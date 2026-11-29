@@ -347,6 +347,10 @@ split_rules_wiped() {
             [ -n "$_cif" ] || return 1
             _what="FORWARD -o $_cif -j ACCEPT"
             ipt_check FORWARD -o "$_cif" -j ACCEPT; _rc=$?
+            if [ "$_rc" = 0 ]; then
+                _what="FORWARD -i $_cif -j ACCEPT"
+                ipt_check FORWARD -i "$_cif" -j ACCEPT; _rc=$?
+            fi
             ;;
     esac
     if [ "$_rc" = 0 ]; then rm -f "$WIPE_SEEN" 2>/dev/null; return 1; fi          # правило есть → всё цело
@@ -436,6 +440,11 @@ do_rule_repair() {   # $1=строка в лог  $2=тема письма  $3=�
     log "$1"
     rm -f "$WIPE_SEEN" "$ROUTELOST_SEEN" "$RULELOST_SEEN" 2>/dev/null   # счёт подтверждений — заново: следующий детект снова начнётся с первого тика
     [ -f "$VPN_TOGGLE" ] && sh "$VPN_TOGGLE" repair >>"$LOG" 2>&1
+    _repair_rc=$?
+    if [ "$_repair_rc" != 0 ]; then
+        log "rule-heal: vpn-toggle.sh repair failed (rc=$_repair_rc)"
+        return "$_repair_rc"
+    fi
     if [ "$(stamp_age "$RULEHEAL_STAMP")" -ge "$RULEHEAL_NOTIFY" ]; then
         date +%s > "$RULEHEAL_STAMP"
         # Троттл тут СВОЙ (RULEHEAL_STAMP выше), поэтому окно обёртки 0: второго троттла не надо,

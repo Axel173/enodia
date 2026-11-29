@@ -206,13 +206,19 @@ slot_remove_routing() {   # $1 = id
     _id="$1"; _tun=$(slot_tun "$_id"); _tab=$(slot_table "$_id")
     tun_remove_routing "$_tun" "$_tab"
 }
+tun_flush_routes() (
+    ip route flush table "$1" 2>/dev/null && return 0
+    if command -v ip_routes_absent >/dev/null 2>&1; then
+        ip_routes_absent "$1"
+        return $?
+    fi
+    _routes=$(LC_ALL=C ip route show table "$1" 2>&1)
+    case "$?:$_routes" in 0:|[1-9]*:*'FIB table does not exist'*) return 0 ;; esac
+    return 1
+)
 tun_remove_routing() {
     _tun=$1; _srr=0
-    if ! ip route flush table "$2" 2>/dev/null; then
-        # iproute2 can report an already absent table during a repeated down.
-        _routes=$(LC_ALL=C ip route show table "$2" 2>&1)
-        case "$?:$_routes" in 0:|*:*'FIB table does not exist'*) ;; *) _srr=1 ;; esac
-    fi
+    tun_flush_routes "$2" || _srr=1
     for _dir in -o -i; do
         iptables -D FORWARD "$_dir" "$_tun" -j ACCEPT 2>/dev/null && continue
         # An absent rule returns 1 for -C. Check the chain as well: a

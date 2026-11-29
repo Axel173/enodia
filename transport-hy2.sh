@@ -545,10 +545,22 @@ cmd_down() {
     stop_daemons defer || return 1
     iptables -D FORWARD -o "$TUN" -j ACCEPT 2>/dev/null
     iptables -D FORWARD -i "$TUN" -j ACCEPT 2>/dev/null
-    ip route flush table "$TABLE" 2>/dev/null || true
+    _down_rc=0
+    if command -v tun_flush_routes >/dev/null 2>&1; then
+        tun_flush_routes "$TABLE" || _down_rc=1
+    elif ! ip route flush table "$TABLE" 2>/dev/null; then
+        if command -v ip_routes_absent >/dev/null 2>&1; then
+            ip_routes_absent "$TABLE" || _down_rc=1
+        else
+            _down_rt=$(LC_ALL=C ip route show table "$TABLE" 2>&1)
+            case "$?:$_down_rt" in 0:|[1-9]*:*'FIB table does not exist'*) ;; *) _down_rc=1 ;; esac
+        fi
+    fi
     set_direct_dns
-    rm -f /tmp/enodia-watchdog.xstate /tmp/enodia-failover-episode 2>/dev/null
+    [ "$?" = 0 ] || _down_rc=1
     ct_flush
+    [ "$_down_rc" = 0 ] || return "$_down_rc"
+    rm -f /tmp/enodia-watchdog.xstate /tmp/enodia-failover-episode 2>/dev/null
     log "Hysteria2-несущая снята (релинквиш) -> прямой режим (fail-open). Следующий транспорт ставит оркестратор."
 }
 

@@ -994,7 +994,16 @@ cmd_down() {
     stop_daemons defer || return 1
     _xdown_rc=0
     xray_remove_forward
-    ip route flush table "$TABLE" 2>/dev/null || _xdown_rc=1
+    if command -v tun_flush_routes >/dev/null 2>&1; then
+        tun_flush_routes "$TABLE" || _xdown_rc=1
+    elif ! ip route flush table "$TABLE" 2>/dev/null; then
+        if command -v ip_routes_absent >/dev/null 2>&1; then
+            ip_routes_absent "$TABLE" || _xdown_rc=1
+        else
+            _xdown_rt=$(LC_ALL=C ip route show table "$TABLE" 2>&1)
+            case "$?:$_xdown_rt" in 0:|[1-9]*:*'FIB table does not exist'*) ;; *) _xdown_rc=1 ;; esac
+        fi
+    fi
     set_direct_dns
     [ "$?" = 0 ] || _xdown_rc=1
     [ "$_xdown_rc" = 0 ] || return "$_xdown_rc"

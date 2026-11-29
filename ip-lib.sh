@@ -262,13 +262,47 @@ wan_gateway() {
     ip route show default 2>/dev/null | awk '/^default/{for(i=1;i<=NF;i++) if($i=="via"){print $(i+1); exit}}'
 }
 
+# After a failed removal, prove that the table (or the default owned by $2) is clear.
+ip_routes_absent() (
+    _routes=$(LC_ALL=C ip route show table "$1" 2>&1)
+    case "$?:$_routes" in
+        *:*'Dump was interrupted'*) return 1 ;;
+        0:|[1-9]*:*'FIB table does not exist'*) return 0 ;;
+        0:*)
+            [ -n "${2:-}" ] || return 1
+            printf '%s\n' "$_routes" | awk -v d="$2" '$1=="default" && $2=="dev" && $3==d {exit 1}' ;;
+        [1-9]*:*'Dump terminated'*)
+            # BE7000 can report only this diagnostic for an absent FIB. Use numeric
+            # IDs even with rt_tables aliases, with a fallback for older iproute2.
+            _num=1
+            _all=$(LC_ALL=C ip -N -4 route show table all 2>&1) || {
+                _num=0
+                _all=$(LC_ALL=C ip -4 route show table all 2>&1) || return 1
+            }
+            case "$_all" in *'Dump was interrupted'*) return 1 ;; esac
+            _alias=''
+            if [ "$_num" = 0 ] && [ -r /etc/iproute2/rt_tables ]; then
+                _alias=$(awk -v t="$1" '$1==t && $2!="" {print $2; exit}' /etc/iproute2/rt_tables 2>/dev/null)
+            fi
+            printf '%s\n' "$_all" | awk -v t="$1" -v a="$_alias" -v d="${2:-}" '
+                {
+                    hit=0
+                    for(i=1;i<NF;i++) if($i=="table" && ($(i+1)==t || (a!="" && $(i+1)==a))) { hit=1; break }
+                    if(!hit) next
+                    if(d=="") exit 1
+                    if($1=="default" && $2=="dev" && $3==d) exit 1
+                }' ;;
+        *) return 1 ;;
+    esac
+)
+
 # carrier_iface — устройство несущей = dev у `default` в боевой table 1000 (awg0 / xtun / tt0). Ставит
 # его ТОЛЬКО плагин несущей, поэтому это единственный честный признак «несущая держит маршрут»:
 # пусто = lookup проваливается в main = трафик идёт ПРЯМО (ровно это и обещает fail-open, см.
 # switch-vpn.sh safety_off). Доп-выходы живут в СВОИХ table 100N и сюда не попадают. Спрашивают
 # сторож (carrier_route_dev) и карточка адаптеров панели (sysinfo).
 carrier_default_rows() {   # optional exit id; a failed kernel read differs from zero defaults
-    _cdr_routes=$(ip route show table "100${1:-0}" 2>/dev/null) || return 1
+    _cdr_routes=$(ip route show table "100${1:-0}" 2>/dev/null) || { ip_routes_absent "100${1:-0}" && return 0 || return 1; }
     printf '%s\n' "$_cdr_routes" | awk '$1=="default" || $1=="0.0.0.0/0" || $2=="default" || $2=="0.0.0.0/0"'
 }
 carrier_route_matches() {   # expected device; 2 if the kernel read failed

@@ -131,8 +131,8 @@ build_env_sed() {
 # префикс, по которому и разбирают маршрутизацию, шаблон не трогает.
 redact() {
     [ -f "$ENV_SED" ] || build_env_sed
-    sed -e 's#[A-Za-z0-9+/]\{43\}=#[KEY-REDACTED]#g' \
-        -e 's#tt://?[A-Za-z0-9_-]*#tt:[REDACTED]#g' \
+    sed -e 's|tt://?[A-Za-z0-9_=-]*\(#[^[:space:]"'"'"']*\)\{0,1\}|tt:[REDACTED]|g' \
+        -e 's#[A-Za-z0-9+/]\{43\}=#[KEY-REDACTED]#g' \
         -e 's#\(username\|password\|client_random\(_prefix\|_auth_key\)\?\)[[:space:]]*=.*#\1 = [REDACTED]#g' \
         -e 's#PrivateKey *=.*#PrivateKey = [KEY-REDACTED]#g' \
         -e 's#PublicKey *=.*#PublicKey = [KEY-REDACTED]#g' \

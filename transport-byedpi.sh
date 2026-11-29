@@ -397,7 +397,17 @@ cmd_down() {
     stop_daemons || return 1
     iptables -D FORWARD -o "$TUN" -j ACCEPT 2>/dev/null
     iptables -D FORWARD -i "$TUN" -j ACCEPT 2>/dev/null
-    ip route flush table "$TABLE" 2>/dev/null || true
+    _down_rc=0
+    if command -v tun_flush_routes >/dev/null 2>&1; then
+        tun_flush_routes "$TABLE" || _down_rc=1
+    elif ! ip route flush table "$TABLE" 2>/dev/null; then
+        if command -v ip_routes_absent >/dev/null 2>&1; then
+            ip_routes_absent "$TABLE" || _down_rc=1
+        else
+            _down_rt=$(LC_ALL=C ip route show table "$TABLE" 2>&1)
+            case "$?:$_down_rt" in 0:|[1-9]*:*'FIB table does not exist'*) ;; *) _down_rc=1 ;; esac
+        fi
+    fi
     # Анти-петлю снимаем ПО REF-COUNT (зеркало cmd_slot_down): owner-RETURN общий у ОСНОВНОГО
     # byedpi и у byedpi-ВЫХОДОВ. Снять её при живом выходе = вернуть egress его ciadpi (uid
     # nobody) под маркировку: трафик выхода уедет в table 1000 — то есть через ОСНОВНОЙ туннель
@@ -406,9 +416,10 @@ cmd_down() {
     # (флаг переписывает оркестратор ПОСЛЕ), поэтому спрашиваем ТОЛЬКО про выходы.
     bd_any_byedpi_slot || owner_rule_del
     dns_direct_rules del    # снять наши DNS-RETURN (следующий транспорт поставит свой DNS)
-    set_dnsmasq_direct      # dnsmasq на прямой резолвер (через DoH, если он включён) — fail-open до подъёма следующего транспорта
-    rm -f /tmp/enodia-watchdog.xstate /tmp/enodia-failover-episode 2>/dev/null
+    set_dnsmasq_direct || _down_rc=1   # dnsmasq uses the direct upstream until the next carrier is up.
     ct_flush
+    [ "$_down_rc" = 0 ] || return "$_down_rc"
+    rm -f /tmp/enodia-watchdog.xstate /tmp/enodia-failover-episode 2>/dev/null
     log "ByeDPI-несущая снята (релинквиш) -> прямой режим (fail-open). Следующий транспорт ставит оркестратор."
 }
 

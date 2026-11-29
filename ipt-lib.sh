@@ -126,21 +126,69 @@ ip6tables() {
 }
 fi
 
-# ipt_top <цепочка> <правило…> — поставить правило В НАЧАЛО INPUT/FORWARD, но НИЖЕ блокировок; уже стоит — ничего.
+# ipt_top <цепочка> <правило…> — поставить правило В НАЧАЛО INPUT/FORWARD, но НИЖЕ блокировок.
 # ЗАЧЕМ. Блокировки по адресам (`ENODIA_BLK` — списки, `ENODIA_GEOBLK` — гео-«Блок») — это DROP, и действуют они, только пока
 # их прыжок стоит РАНЬШЕ любого нашего ACCEPT: первое совпавшее правило решает судьбу пакета. А несущие ставили свой
 # `FORWARD -o <туннель> -j ACCEPT` голым `-I FORWARD 1` — ВЫШЕ уже стоящих блокировок, то есть после каждой смены протокола
 # адрес из списка блокировок, уходящий в туннель, проходил (было всегда; ревью dev233, хвост 11). На буте порядок верный
 # случайно: heal кладёт блокировки ПОСЛЕ несущей. Место считаем ОТ ФАКТА ЯДРА: сразу под последним прыжком в блокировку,
 # нет прыжков — первое. Access schedules (`ENODIA_SCHED`, access-sched.sh: REJECT per MAC) are a block chain of the same kind. Сами блокировки встают `-I` без номера (то есть первыми) у своих владельцев — им хелпер не нужен.
-# ИНДЕКС МОГ УСТАРЕТЬ между чтением и вставкой (чужой `-D` прыжка блокировки): `-I` за концом цепочки падает, и тогда ставим
-# первым, как было раньше, — правило несущей важнее порядка, без него туннель мёртв.
+# Xiaomi installs MAC policy under forwarding_rule. A carrier permit inherited from
+# an older build may already sit above it. Check the relative order on a single
+# snapshot and retry if concurrent edits moved the insertion point.
 ipt_top() {
 	_itc=$1; shift
-	iptables -C "$_itc" "$@" 2>/dev/null && return 0
-	_itp=$(iptables -S "$_itc" 2>/dev/null | awk '/^-A /{n++} /^-A [A-Z]+ -j ENODIA_((GEO)?BLK|SCHED)$/{p=n} END{print p+1}')
-	case "$_itp" in ''|*[!0-9]*) _itp=1 ;; esac
-	iptables -I "$_itc" "$_itp" "$@" 2>/dev/null || iptables -I "$_itc" 1 "$@"
+	_it_had=''; _it_added=0; _it_try=0; _it_limit=4
+	while [ "$_it_try" -lt "$_it_limit" ]; do
+		_it_try=$((_it_try+1))
+		_it_rows=$(iptables -S "$_itc" 2>/dev/null) || continue
+		_itp=$(printf '%s\n' "$_it_rows" | awk -v rule="-A $_itc $*" '
+			/^-A / {
+				n++; hook=$0
+				gsub(/ -m comment --comment[ ]("[^"]*"|[^ ]+)/,"",hook)
+				if($0==rule) {count++; if(!first) first=n; last=n}
+			}
+			/^-A [A-Z]+ -j ENODIA_((GEO)?BLK|SCHED)$/ {p=n}
+			hook ~ /^-A FORWARD -[jg] forwarding_rule$/ && rule ~ /^-A FORWARD -o [^ ]+ -j ACCEPT$/ {p=n}
+			hook ~ /^-A FORWARD -[jg] forwarding_rule$/ && rule ~ /^-A FORWARD -i [^ ]+ -j ACCEPT$/ && !ceiling {ceiling=n}
+			END {
+				if(ceiling && ceiling<=p) print "blocked"
+				else if(!first) print "ins",p+1
+				else if(first<=p && last>p && (!ceiling || last<ceiling)) print "drop"
+				else if(first<=p) print "move_down",p+1
+				else if(ceiling && last>ceiling) print "move_up",p+1
+				else if(count>1) print "drop"
+				else print "ok"
+			}') || break
+		[ "$_itp" != ok ] || return 0
+		_it_ins=${_itp##* }
+		case "$_itp" in
+			'ins '*) : "${_it_had:=0}" ;;
+			'move_up '*|'move_down '*|drop)
+				: "${_it_had:=1}"
+				# Each inherited copy can require its own move or exact delete.
+				if [ "$_it_limit" = 4 ]; then
+					_it_copies=$(printf '%s\n' "$_it_rows" | grep -Fxc -- "-A $_itc $*")
+					_it_limit=$((4+_it_copies))
+				fi ;;
+			*) break ;;
+		esac
+		[ "$_it_try" -lt "$_it_limit" ] || break
+		case "$_itp" in
+			'move_up '*) ipt_delete_all filter "$_itc" "$@" || continue ;;
+		esac
+		case "$_itp" in
+			'ins '*|'move_up '*|'move_down '*)
+				iptables -I "$_itc" "$_it_ins" "$@" 2>/dev/null || continue
+				_it_added=1 ;;
+		esac
+		case "$_itp" in
+			'move_down '*|drop)
+				iptables -D "$_itc" "$@" 2>/dev/null || continue ;;
+		esac
+	done
+	[ "$_it_had:$_it_added" != 0:1 ] || ipt_delete_all filter "$_itc" "$@" >/dev/null 2>&1
+	return 1
 }
 
 # mangle sees the router's WAN address on replies before reverse NAT.
@@ -234,6 +282,13 @@ xrd_filter_off() {
     _xrfo_input=0; _xrfo_output=0
     if printf '%s\n' "$_xrfo_rules" | grep -qxF -- "-N VPN_XRI$1"; then
         ipt_delete_all filter INPUT -p tcp --dport "$_xrfo_port" -j "VPN_XRI$1" || return 1
+        # Release the firmware chain even if final accounting keeps this generation.
+        _xrfo_refs=$(printf '%s\n' "$_xrfo_rules" | awk -v chain="VPN_XRI$1" '
+            $1=="-A" && $2==chain {n++; if(/ -m comment --comment "?enodia-xray-macfilter"? -j macfilter_wan$/) refs[++k]=n}
+            END {while(k) print refs[k--]}') || return 1
+        for _xrfo_num in $_xrfo_refs; do
+            iptables -D "VPN_XRI$1" "$_xrfo_num" || return 1
+        done
         _xrfo_input=1
     fi
     if printf '%s\n' "$_xrfo_rules" | grep -qxF -- "-N VPN_XRO$1"; then
@@ -310,7 +365,7 @@ xrd_policy_run() {
     xrd_locked xrd_policy_impl "$@"
 }
 xrd_forward_clear() {   # filter snapshot on stdin; LAN interface, carrier, bridge prefixes, redirect port
-    awk -v lan="$1" -v carrier="$2" -v lan_net="$3" -v guest_net="$4" -v port="$5" '
+    awk -v lan="$1" -v carrier="$2" -v lan_net="$3" -v guest_net="$4" -v port="$5" -v detail="${6:-}" '
         function stock_tail(c,    i,r,bridge) {
             if(!known[c]) return 0
             bridge=(c ~ /^zone_lan_/ ? lan : "br-guest")
@@ -340,18 +395,62 @@ xrd_forward_clear() {   # filter snapshot on stdin; LAN interface, carrier, brid
             }
             return ""
         }
-        function inspect(c,outbound,    i,r,t,scoped,iif) {
-            if(seen[c,outbound]) return 1
-            seen[c,outbound]=1
+        function macfilter_wan_ok(    i,octet,mac,deny) {
+            if(!known["macfilter_wan"]) return 0
+            octet="[0-9a-fA-F][0-9a-fA-F]"
+            mac=octet ":" octet ":" octet ":" octet ":" octet ":" octet
+            deny="^-m mac --mac-source " mac " -j (DROP|REJECT( --reject-with [a-z0-9-]+)?)$"
+            for(i=1;i<=num["macfilter_wan"];i++)
+                if(rows["macfilter_wan",i] !~ deny) return 0
+            return 1
+        }
+        # Carry scope only across the stock fw3 dispatch edges. An unrelated
+        # visit to the same chain must still audit its denies independently.
+        function hook_scope(c,r,scope) {
+            if(c=="FORWARD" && r=="-j forwarding_rule") return "both"
+            if(c=="FORWARD" && r=="-i " lan " -j zone_lan_forward") return "lan-zone"
+            if(c=="FORWARD" && r=="-i br-guest -j zone_guest_forward") return "guest-zone"
+            if(scope=="lan-zone" && r=="-j forwarding_lan_rule") return "lan"
+            if(scope=="guest-zone" && r=="-j forwarding_guest_rule") return "guest"
+            return ""
+        }
+        function jump_target(r) {
+            if(r !~ /(^| )-[jg] /) return ""
+            sub(/^.*(^| )-[jg] /,"",r); sub(/ .*/,"",r)
+            return r
+        }
+        function chain_can_accept(c,    i,r,t,iif) {
+            if(c in can_accept) return can_accept[c]
+            can_accept[c]=0
+            for(i=1;i<=num[c];i++) {
+                r=rows[c,i]; iif=ingress_if(r)
+                if(iif!="" && iif!=lan && iif!="br-guest" && iif!=carrier) continue
+                t=jump_target(r)
+                if(t=="ACCEPT" || (known[t] && chain_can_accept(t))) {can_accept[c]=1; break}
+                if(r=="-j RETURN" || r=="-j DROP" || r=="-j REJECT" || r=="-g " t) break
+            }
+            return can_accept[c]
+        }
+        function inspect(c,outbound,scope,    i,r,t,scoped,iif,early_bypass) {
+            if(seen[c,outbound,scope]) return 1
+            seen[c,outbound,scope]=1
             if(!known[c]) return 0
             for(i=1;i<=num[c];i++) {
-                r=rows[c,i]; t=r
+                r=rows[c,i]
+                if(r=="-j macfilter_wan" && (scope=="both" || scope=="lan" || scope=="guest")) {
+                    if(early_bypass || !macfilter_wan_ok()) return 0
+                    if(scope!="guest") mf_lan=1
+                    if(scope!="lan") mf_guest=1
+                    continue
+                }
                 # Only an exact non-negated ingress match can exclude both bridges and the return path.
                 iif=ingress_if(r)
                 if(iif!="" && iif!=lan && iif!="br-guest" && iif!=carrier) continue
-                if(t !~ /(^| )-[jg] /) continue
-                sub(/^.*(^| )-[jg] /,"",t); sub(/ .*/,"",t)
-                if(t=="ACCEPT" || t=="RETURN" || t=="LOG") continue
+                t=jump_target(r)
+                if(t=="") continue
+                if(t=="macfilter_wan") return 0
+                if(t=="ACCEPT" || t=="RETURN") {early_bypass=1; continue}
+                if(t=="LOG") continue
                 if(r ~ /^(-o [A-Za-z0-9_.+-]+ )?-m conntrack --ctstate INVALID -j DROP$/) continue
                 if(c=="FORWARD") {
                     if(r=="-j reject" && (std[c,i] || i==num[c])) continue
@@ -362,7 +461,8 @@ xrd_forward_clear() {   # filter snapshot on stdin; LAN interface, carrier, brid
                         carrier!="br-guest" && index(r,"-i br-guest ")==1)
                 if(scoped && c ~ /^zone_(lan|guest)_forward$/ &&
                    r ~ /^-j zone_(lan|guest)_dest_(REJECT|DROP)$/ && stock_tail(t)) continue
-                if(!inspect(t,scoped)) return 0
+                if(scope ~ /^(both|lan|guest)$/ && chain_can_accept(t)) early_bypass=1
+                if(!inspect(t,scoped,hook_scope(c,r,scope))) return 0
             }
             return 1
         }
@@ -483,6 +583,10 @@ xrd_forward_clear() {   # filter snapshot on stdin; LAN interface, carrier, brid
                output_policy!~/^(ACCEPT|DROP)$/ || !inspect("FORWARD",0)) exit 1
             if(bridge_ok(lan,lan_net)) {print lan; allowed=1}
             if(bridge_ok("br-guest",guest_net)) {print "br-guest"; allowed=1}
+            if(detail=="meta") {
+                if(mf_lan) print "mf_lan=1"
+                if(mf_guest) print "mf_guest=1"
+            }
             exit !allowed
         } '
 }
@@ -543,10 +647,13 @@ xrd_route_run() {
     fi
     xrd_locked xrd_route_impl "$@"
 }
-xrd_ingress_rule() {   # operation, carrier id, interface, address/prefix
-    _xrir_op=$1; _xrir_id=$2; _xrir_if=$3; _xrir_net=$4; _xrir_port=$(xrd_port "$2") || return 1
+xrd_ingress_rule() {   # operation, carrier id, interface, address/prefix, live MAC hook
+    _xrir_op=$1; _xrir_id=$2; _xrir_if=$3; _xrir_net=$4; _xrir_mf=$5; _xrir_port=$(xrd_port "$2") || return 1
     # The OUTPUT proof covers this client prefix. Other addresses on the bridge use hev.
     set -- -i "$_xrir_if" -s "$_xrir_net" -d "${_xrir_net%/*}" -p tcp -m mark --mark "0x$_xrir_id" -m conntrack --ctstate DNAT --ctdir ORIGINAL
+    if [ "$_xrir_mf" = 1 ]; then
+        iptables "$_xrir_op" "VPN_XRI$_xrir_id" "$@" -m comment --comment enodia-xray-macfilter -j macfilter_wan || return 1
+    fi
     ct_redirect_save "$_xrir_op" "VPN_XRI$_xrir_id" "$@" &&
         iptables "$_xrir_op" "VPN_XRI$_xrir_id" "$@" -m comment --comment "xray-tx-$_xrir_id-$_xra_gen" -j ACCEPT &&
         iptables "$_xrir_op" "VPN_XRO$_xrir_id" -o "$_xrir_if" -s "${_xrir_net%/*}" -p tcp \
@@ -565,28 +672,50 @@ EOF
     for _xrr_net in "$4" "$5"; do
         [ -z "$_xrr_net" ] || iptables -t nat "$1" "VPN_XRN$2" -d "$_xrr_net" -j RETURN || return 1
     done
-    [ "$_xra_lan" = 0 ] || xrd_ingress_rule "$1" "$2" "$3" "$4" || return 1
-    [ "$_xra_guest" = 0 ] || xrd_ingress_rule "$1" "$2" br-guest "$5" || return 1
+    [ "$_xra_lan" = 0 ] || xrd_ingress_rule "$1" "$2" "$3" "$4" "$_xra_mf_lan" || return 1
+    [ "$_xra_guest" = 0 ] || xrd_ingress_rule "$1" "$2" br-guest "$5" "$_xra_mf_guest" || return 1
     return 0
 }
 xrd_arm() {   # locked; listener ownership and live carrier verified by caller
     _xra_port=$(xrd_port "$1") || return 1
     xrd_guard "$1" || return 1
-    if ! xrd_requested || ! _xra_bridges=$(xrd_policy_clear "$2" "$5" "$3" "$4" "$_xra_port"); then xrd_disarm "$1"; return 1; fi
+    if ! xrd_requested || ! _xra_bridges=$(xrd_policy_clear "$2" "$5" "$3" "$4" "$_xra_port" meta); then xrd_disarm "$1"; return 1; fi
     _xra_lan=0; _xra_guest=0
     [ -z "$3" ] || ! printf '%s\n' "$_xra_bridges" | grep -qxF "$2" || _xra_lan=1
     [ -z "$4" ] || ! printf '%s\n' "$_xra_bridges" | grep -qxF br-guest || _xra_guest=1
     [ "$_xra_lan:$_xra_guest" != 0:0 ] || { xrd_disarm "$1"; return 1; }
+    case "$_xra_bridges" in *mf_lan=1*) _xra_mf_lan=1 ;; *) _xra_mf_lan=0 ;; esac
+    case "$_xra_bridges" in *mf_guest=1*) _xra_mf_guest=1 ;; *) _xra_mf_guest=0 ;; esac
     _xra_exclusions=$(xrd_exclusions) || { xrd_disarm "$1"; return 1; }
     if xrd_live "$1"; then
-        _xra_gen=$(iptables -S "VPN_XRI$1" 2>/dev/null | sed -n "s/.*--comment \"\{0,1\}xray-tx-$1-\([0-9a-f-]*\)\"\{0,1\} .*/\1/p" | head -n 1)
+        _xra_in=$(iptables -S "VPN_XRI$1" 2>/dev/null) || _xra_in=''
+        _xra_gen=$(printf '%s\n' "$_xra_in" | sed -n "s/.*--comment \"\{0,1\}xray-tx-$1-\([0-9a-f-]*\)\"\{0,1\} .*/\1/p" | head -n 1)
         _xra_have=$(iptables -t nat -S "VPN_XRN$1" 2>/dev/null) || _xra_have=''
-        _xra_rules=$(printf '%s\n' "$_xra_exclusions" | grep -c .)
+        _xra_rules=$(printf '%s\n' "$_xra_exclusions" | grep -c . || true)
+        _xra_in_rules=$((_xra_rules + _xra_lan * (2 + _xra_mf_lan) + _xra_guest * (2 + _xra_mf_guest)))
         [ -z "$3" ] || _xra_rules=$((_xra_rules + 1))
         [ -z "$4" ] || _xra_rules=$((_xra_rules + 1))
         _xra_rules=$((_xra_rules + _xra_lan + _xra_guest))
         if [ -n "$_xra_gen" ] && xrd_input_order "$1" active &&
             [ "$(printf '%s\n' "$_xra_have" | grep -c '^-A ')" = "$_xra_rules" ] &&
+            [ "$(printf '%s\n' "$_xra_in" | grep -c '^-A ')" = "$_xra_in_rules" ] &&
+            printf '%s\n' "$_xra_have" "$_xra_in" | awk '
+                /^-A VPN_XRN/ {
+                    if(/ -j REDIRECT /) redirect=1
+                    if(redirect && / -j RETURN$/) exit 1
+                }
+                /^-A VPN_XRI/ {
+                    if(/ --comment "?enodia-xray-scope"? -j RETURN$/) {if(ingress) exit 1; next}
+                    ingress=1
+                    for(i=3;i<NF;i++) if($i=="-i") break
+                    bridge=$(i+1)
+                    if(/ -j macfilter_wan$/) stage=1
+                    else if(/ -j CONNMARK --save-mark( |$)/) stage=2
+                    else if(/ -j ACCEPT$/) stage=3
+                    else exit 1
+                    if(stage<=previous[bridge]) exit 1
+                    previous[bridge]=stage
+                }' &&
             xrd_reply_rule -C '' "$_xra_port" &&
             iptables -C INPUT -p tcp --dport "$_xra_port" -j "VPN_XRI$1" &&
             iptables -C OUTPUT -p tcp --sport "$_xra_port" -j "VPN_XRO$1" &&

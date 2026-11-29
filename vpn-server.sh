@@ -541,12 +541,12 @@ cmd_peer_mode() {
 cmd_peer_lan() {
     _id="$1"; peer_exists "$_id" || { log "нет устройства №$_id"; return 1; }
     case "$2" in on|off) ;; *) log "нужно on|off"; return 1 ;; esac
+    srv_peer_begin || return 1
     peer_set_field "$_id" 7 "$2" || { log "не удалось сохранить устройство"; return 1; }
-    srv_running && srv_rules
     # Правило меняется точечно, а УЖЕ ОТКРЫТЫЕ сессии пира едут по offload'у мимо новых правил:
     # без сброса «доступ в домашнюю сеть выключен» не рвал открытую вкладку панели/сессию к NAS,
     # то есть запрет не действовал ровно там, где его включают — после потери телефона.
-    peer_conntrack "$_id"
+    srv_peer_finish "$_id" || return 1
     log "устройство №$_id: доступ в домашнюю сеть $2"
 }
 
@@ -746,7 +746,7 @@ srv_rules() {
     # «доступ в домашнюю сеть выключен» — ложь: пир открывает панель, SSH и всё остальное, что
     # слушает роутер (поймано на железе первым же подключением телефона).
     iptables -A "$IN_CHAIN" -i "$IFACE" -j DROP
-    ipt_top INPUT -j "$IN_CHAIN"
+    ipt_top INPUT -j "$IN_CHAIN" || return 1
 
     # 3) FORWARD. У fw3 policy DROP, а awgs0 не в зоне ⇒ без своих правил трафик пира не поедет
     #    никуда. Пир без доступа в дом не должен видеть домашние подсети — режем ПРИВАТКУ явным
@@ -761,7 +761,7 @@ srv_rules() {
         done
     done < "$PEERS"
     iptables -A "$FWD_CHAIN" -i "$IFACE" -j ACCEPT
-    ipt_top FORWARD -j "$FWD_CHAIN"
+    ipt_top FORWARD -j "$FWD_CHAIN" || return 1
 
     # 4) Прямой путь пира наружу: подсеть туннеля не в зоне fw3 ⇒ стоковый маскарад её не берёт.
     #    Путь «в VPN» маскарадит плагин несущей (-o awg0), тут только WAN.

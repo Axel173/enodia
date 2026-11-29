@@ -419,7 +419,7 @@ cmd_repair() {
     # на буте с флагом их ставит), а прежде `repair` с флагом выходил сразу — и снесённое чужим reload молча пропадало до ребута
     # при включённых тумблерах (хвост 10 ревью dev233). Критерий тот же, что у `off`: после починки роутер обязан быть ТЕМ ЖЕ,
     # что после ребута с флагом. Код 0: для вызывающего (панель, сторож) это не отказ.
-    repair_off=0
+    repair_off=0; repair_failed=0
     if [ -f "$VPN_OFF_FLAG" ]; then
         repair_off=1
         echo "VPN выключен человеком — восстанавливаю блокировки, запрет IPv6, «доступ домой» и выходы, которым разрешено работать при выключенном VPN."
@@ -509,12 +509,15 @@ cmd_repair() {
         :
     elif [ "$repair_t" = "awg" ]; then
         # awg несёт сама (awg0): default table 1000 + MASQUERADE + FORWARD на awg0.
-        ip route replace default dev awg0 table $TABLE 2>/dev/null
         iptables -t nat -C POSTROUTING -o awg0 -j MASQUERADE 2>/dev/null || \
             iptables -t nat -A POSTROUTING -o awg0 -j MASQUERADE
         mss_clamp awg0
-        ipt_top FORWARD -o awg0 -j ACCEPT
-        ipt_top FORWARD -i awg0 -j ACCEPT
+        if ipt_top FORWARD -o awg0 -j ACCEPT && ipt_top FORWARD -i awg0 -j ACCEPT; then
+            ip route replace default dev awg0 table $TABLE 2>/dev/null || repair_failed=1
+        else
+            echo "ВНИМАНИЕ: не удалось установить правила FORWARD для awg0, маршрут не установлен." >&2
+            repair_failed=1
+        fi
     elif [ -f "$ENODIA_DIR/transport.sh" ]; then
         # Альт (xray/hy2): несущую (default xtun + FORWARD xtun + DNS) ставит ПЛАГИН
         # идемпотентно (демоны живы — не перезапускает). default table 1000 на awg0 НЕ
@@ -524,6 +527,7 @@ cmd_repair() {
         # их EOF (тот же замер, что у переигрыша в cmd_on).
         _rpu="/tmp/enodia-repair-up.$$"
         if ! sh "$ENODIA_DIR/transport.sh" up "$repair_t" >"$_rpu" 2>&1; then
+            repair_failed=1
             echo "ВНИМАНИЕ: несущая $repair_t не поднялась — правила восстановлены, поднимать её будет сторож:"
             tail -n 3 "$_rpu"
         fi
@@ -568,8 +572,9 @@ cmd_repair() {
     # переставал подключаться, а панель показывала «включён»: правила и несущая — РАЗНЫЕ вопросы
     # (тот же урок, что с доп-выходами).
     # -f + `sh`, а не -x: снятый бит превратил бы переигрыш в тихий пропуск (класс Б5-9).
-    [ -f "$ENODIA_DIR/vpn-server.sh" ] && [ -f "$ENODIA_STATE/server/.on" ] && \
-        sh "$ENODIA_DIR/vpn-server.sh" recover >/dev/null 2>&1
+    if [ -f "$ENODIA_DIR/vpn-server.sh" ] && [ -f "$ENODIA_STATE/server/.on" ]; then
+        sh "$ENODIA_DIR/vpn-server.sh" recover >/dev/null 2>&1 || repair_failed=1
+    fi
 
     # БЛОКИРОВКИ ПО АДРЕСАМ И ЗАПРЕТ IPv6 — их reload сносит так же, а возвращал до сих пор только heal на буте: после правки в
     # вебморде Xiaomi (и после нашего же awg_setup) DROP по вредоносным адресам, гео-«Блок» и IPv6-запрет молча исчезали до
@@ -600,6 +605,7 @@ cmd_repair() {
     # лока — awg0 физически ИСЧЕЗ; его закрывает сам watchdog (см. rm HEAL_LOCK в его ветке
     # «awg0 ИСЧЕЗ»), где пересоздание интерфейса действительно нужно.
 
+    [ "$repair_failed" = 0 ] || return 1
     if [ "$repair_off" = 1 ]; then echo "OK: блокировки, запрет IPv6 и «доступ домой» восстановлены; VPN остаётся выключенным."
     elif [ "$REPAIR_CARRIER" = 1 ]; then echo "OK: правила восстановлены (транспорт: $repair_t)."
     else echo "OK: правила восстановлены без несущей (транспорт: $repair_t)."; fi
@@ -649,7 +655,7 @@ cmd_on() {
     on_admit || return 1
     # Admission already restored the removed cron lines and the flag that enables home access during replay.
     # If repair refuses, the watchdog and heal schedule is already back.
-    cmd_repair || return 1
+    cmd_repair; _on_rc=$?
     # `repair` возвращает ПРАВИЛА (он про снос от fw3 reload, где наборы в RAM живы). А после
     # «Отключить VPN» теряются САМИ НАБОРЫ и dnsmasq-сниппеты: их владельцы — groups.sh, geo.sh,
     # lists-update.sh, dns-hosts.sh, и зовёт их РОВНО heal.sh. Тот сидит на бутовом локе, значит
@@ -682,7 +688,9 @@ cmd_on() {
         elif [ "$_rc" != 0 ]; then
             echo "ВНИМАНИЕ: персист подсистем НЕ переигран (код $_rc) — группы, гео, списки и десинк могут не работать; разбор в /tmp/enodia-startup.log."
         fi
+        if [ "$_on_rc" -ne 0 ] && [ "$_rc" -gt "$_on_rc" ]; then _on_rc=$_rc; fi
     fi
+    [ "$_on_rc" = 0 ] || return "$_on_rc"
     echo "VPN глобально ВКЛЮЧЁН."
 }
 restore_cron() { if [ -f "$ENODIA_DIR/uninstall.sh" ]; then sh "$ENODIA_DIR/uninstall.sh" cron-restore >/dev/null 2>&1 || true; fi; }

@@ -81,9 +81,10 @@ tt_start_allowed() {
 }
 write_config() {   # normalized endpoint, device, optional resolved address array
     printf '%s\n' 'loglevel = "error"' 'vpn_mode = "general"' 'exclusions = []' 'killswitch_enabled = false' '[endpoint]' || return 1
-    if [ -n "${3:-}" ]; then
-        sed '/^addresses = /d' "$1" && printf 'addresses = [%s]\n' "$3" || return 1
-    else cat "$1" || return 1; fi
+    awk -v resolved="$3" '
+        /^upstream_fallback_protocol = / {next}
+        /^addresses = / && resolved!="" {print "addresses = [" resolved "]"; next}
+        {print}' "$1" || return 1
     printf '[listener.tun]\ndevice_name = "%s"\n' "$2" || return 1
     printf '%s\n' 'use_existing = true' 'included_routes = []' 'excluded_routes = []' 'change_system_dns = false' || return 1
     # With the upstream 1350-byte TUN, a fragmented LAN UDP datagram can be truncated.
@@ -276,6 +277,9 @@ start_client() {
     (umask 077; prepare "$ram" "$profiles/$tt_name.toml" "$tt_tun" && printf '%s\n' "$tt_name" > "$ram/name") || return 1
     tt_hash=$(lbl_sha256 < "$ram/endpoint") && lbl_commit "$ram/profile-sha256" "$tt_hash" || return 1
     publish_endpoint && tt_make_tun || return 1
+    tt_launch || tt_try_fallback
+}
+tt_launch() {
     # The client can print endpoint settings on failure. Only Enodia emits diagnostics.
     # packages.sh reads the conventional pidfile. The daemon writes into the verified RAM directory.
     if [ -e "$pidfile" ]; then [ -f "$pidfile" ] && rm -f "$pidfile" || return 1; fi
@@ -283,6 +287,33 @@ start_client() {
     daemon_exec_nofile start-stop-daemon -S -b -m -p "$ram/pid" -x "$TT" -- -c "$ram/client.toml" >/dev/null 2>&1 ||
         { log "client start failed"; return 1; }
     daemon_wait_dev "$pidfile" trusttunnel-client 15 "$tt_tun" tt_ready || { log "$tt_tun attach failed"; return 1; }
+}
+tt_fallback_protocol() {
+    [ -f "$ram/endpoint" ] || return 1
+    awk -F '"' '/^upstream_protocol = / {p=$2} /^upstream_fallback_protocol = / {f=$2}
+        END {if (p==f || f!~/^(http2|http3)$/) exit 1; print f}' "$ram/endpoint"
+}
+tt_client_proto() {
+    sed -n 's/^upstream_protocol = "\([^"]*\)"$/\1/p' "$ram/client.toml" 2>/dev/null | head -n 1
+}
+tt_switch_proto() {
+    stop_client && (umask 077; lbl_commit_out "$ram/client.toml" sed \
+        -e '/^upstream_fallback_protocol = /d' -e "s/^upstream_protocol = .*/upstream_protocol = \"$1\"/" \
+        "$ram/client.toml") || return 1
+    tt_launch
+}
+tt_try_fallback() {
+    local fallback prior
+    fallback=$(tt_fallback_protocol) || return 1
+    prior=$(tt_client_proto)
+    [ -n "$prior" ] && [ "$prior" != "$fallback" ] || return 1
+    [ "$(uptime_s)" -lt "$tt_end" ] && tt_start_allowed && [ -f "$ram/claim" ] && tt_owns_tun || return 1
+    # Keep the resolved addresses, persistent TUN, routes and saved profile digest.
+    log "$tt_tun retrying with $fallback"
+    if tt_switch_proto "$fallback"; then return 0; fi
+    log "$tt_tun fallback $fallback failed, restoring $prior"
+    tt_switch_proto "$prior" >/dev/null 2>&1 || true
+    return 1
 }
 tt_loose_rpf() { printf '2\n' > "/proc/sys/net/ipv4/conf/$tt_tun/rp_filter"; }
 tt_firewall() {
@@ -302,13 +333,18 @@ tt_remove_rules() (
         return $?
     fi
     rc=0
+    # A stale claim can outlive a carrier switch. Delete only our own default.
     if ! ip route del default dev "$tt_tun" table "$tt_table" 2>/dev/null; then
-        rows=$(LC_ALL=C ip route show table "$tt_table" 2>&1)
-        case "$?:$rows" in
-            0:*) printf '%s\n' "$rows" | awk -v d="$tt_tun" '$1=="default" && $2=="dev" && $3==d {exit 1}' || rc=1 ;;
-            *:*'FIB table does not exist'*) ;;
-            *) rc=1 ;;
-        esac
+        if command -v ip_routes_absent >/dev/null 2>&1; then
+            ip_routes_absent "$tt_table" "$tt_tun" || rc=1
+        else
+            _tt_rt=$(LC_ALL=C ip route show table "$tt_table" 2>&1)
+            case "$?:$_tt_rt" in
+                0:|[1-9]*:*'FIB table does not exist'*) ;;
+                0:*) printf '%s\n' "$_tt_rt" | awk -v d="$tt_tun" '$1=="default" && $2=="dev" && $3==d {exit 1}' || rc=1 ;;
+                *) rc=1 ;;
+            esac
+        fi
     fi
     ipt_delete_all filter FORWARD -o "$tt_tun" -j ACCEPT || rc=1
     ipt_delete_all filter FORWARD -i "$tt_tun" -j ACCEPT || rc=1
@@ -379,7 +415,7 @@ cmd_down() {
     [ "$tt_down_rc" = 0 ] && rm -f "$ram/claim"
 }
 activate_main() {
-    if [ "$1" = verify ]; then cmd_health '' "$tt_name" || return 1; fi
+    if [ "$1" = verify ] || tt_fallback_protocol >/dev/null; then cmd_health '' "$tt_name" || return 1; fi
     tt_prior=$(cat "$TRANSPORT_FLAG" 2>/dev/null)
     # Encrypted DNS keys its path verdict to the selected carrier. Publish only
     # after validation and restore the selection if DNS cannot use the new path.
@@ -411,7 +447,9 @@ cmd_slot_up() {
     instance "$1" && [ -n "$tt_slot" ] || return 1
     tt_name=$2
     tt_start_allowed || return 1
-    if start_client && apply_route; then ct_flush_slot "$1"; return 0; fi
+    if start_client && apply_route && { ! tt_fallback_protocol >/dev/null || cmd_health "$1" "$tt_name"; }; then
+        ct_flush_slot "$1"; return 0
+    fi
     cmd_slot_down "$1"; return 1
 }
 tt_health_identity() {
@@ -444,16 +482,50 @@ tt_health_local() (
     fi
     if [ "$3" = standalone ]; then tt_health_identity; fi
 )
-cmd_health() (
-    [ -n "${tt_end:-}" ] || tt_budget
-    instance "${1:-}" && tt_before=$(tt_health_local "$@") || return 1
+tt_probe() {
     probe_wait=$((tt_end - $(uptime_s))); [ "$probe_wait" -gt 0 ] || return 1
     [ "$probe_wait" -le 8 ] || probe_wait=8
     # Interface-only binding also fails closed if a concurrent down removes the TUN.
-    probe_egress_ok "--interface if!$tt_tun" "$probe_wait" "${HEALTH_ALT:-1}" || { log "$tt_tun egress failed"; return 1; }
+    probe_egress_ok "--interface if!$tt_tun" "$probe_wait" "${HEALTH_ALT:-1}"
+}
+tt_lock_probed_instance() {
+    lock_instance "$1" && tt_routed && tt_after=$(tt_health_identity) &&
+        [ "$tt_after" = "$tt_before" ]
+}
+cmd_health() (
+    [ -n "${tt_end:-}" ] || tt_budget
+    instance "${1:-}" && tt_before=$(tt_health_local "$@") || return 1
+    if ! tt_probe; then
+        log "$tt_tun egress failed"
+        # A standalone probe runs unlocked. Replace only the client we probed,
+        # then release the writer lock again while testing the replacement.
+        tt_prior_proto=''
+        tt_switched=$(
+            if [ "$3" = standalone ]; then
+                tt_lock_probed_instance "$1" && ! carrier_run_barred "$1" "${1:+trusttunnel}" || exit 1
+            fi
+            _p=$(tt_client_proto)
+            tt_try_fallback >&2 && tt_routed || exit 1
+            printf '%s\n' "$_p"
+            if [ "$3" = standalone ]; then tt_health_identity; fi
+        ) || return 1
+        tt_prior_proto=$(printf '%s\n' "$tt_switched" | sed -n '1p')
+        tt_before=$(printf '%s\n' "$tt_switched" | sed -n '2p')
+        if ! tt_probe; then
+            if [ -n "$tt_prior_proto" ]; then
+                (
+                    if [ "$3" = standalone ]; then
+                        tt_lock_probed_instance "$1" && ! carrier_run_barred "$1" "${1:+trusttunnel}" || exit 0
+                    fi
+                    log "$tt_tun fallback egress failed, restoring $tt_prior_proto" >&2
+                    tt_switch_proto "$tt_prior_proto" >&2 || true
+                )
+            fi
+            return 1
+        fi
+    fi
     if [ "$3" = standalone ]; then
-        lock_instance "$1" && tt_routed && tt_after=$(tt_health_identity) &&
-            [ "$tt_after" = "$tt_before" ] || return 1
+        tt_lock_probed_instance "$1"
     fi
 )
 tt_health_down() (
@@ -536,6 +608,7 @@ case "$1" in
     dns) if carrier_barred; then tt_dns direct; else tt_dns tunnel; fi ;;
     status) instance ''; if tt_ready; then log "native TUN $tt_tun"; else log "offline ($tt_tun)"; fi ;;
     running) instance '' && tt_routed ;;
+    active-proto) instance '' && tt_ready && [ "$(cat "$ram/name" 2>/dev/null)" = "$2" ] && tt_client_proto ;;
     slot-running) instance "$2" && [ -n "$tt_slot" ] && tt_ready ;;
     test) test_config "$2" ;;
     slot-up) case "$2" in [2-7]) carrier_run -s trusttunnel cmd_slot_down cmd_slot_up "$2" "$3" ;; *) exit 2 ;; esac ;;

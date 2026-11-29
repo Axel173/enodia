@@ -639,8 +639,7 @@
     // Признак СВЯЗАН с проводкой намеренно: «не везёт» — это состояние ПОДНЯТОГО туннеля. Вердикт
     // сторожа живёт дольше самой несущей (в терминальной ветке он снимает её и ТОЛЬКО ПОТОМ пишет
     // FAILED), и без связки с live честный fail-open — туннеля нет вовсе — подписывался бы как
-    // «Туннель поднят, но сервер не отвечает», а тумблер при этом предлагал бы ВКЛЮЧИТЬ. Это ровно
-    // то смешение двух состояний, ради разделения которого признак и заведён.
+    // «Туннель поднят, но сервер не отвечает».
     cur.dead = cur.live && (d.carrier==='fail');
     var ok = cur.live && !cur.dead;              // «всё хорошо» — только когда и проводка, и трафик
     cur.transport = d.transport;
@@ -656,6 +655,7 @@
     cur.configured = !(d.configured===0 || d.configured==='0');
     // «Выключено человеком» — ОТДЕЛЬНОЕ состояние, а не разновидность «не активен»:
     // тумблер снят руками и переживает ребут. Поле от роутера; старый CGI его не знает.
+    cur.vpnOffKnown = ('vpn_off' in d);
     cur.vpnOff = (d.vpn_off===1 || d.vpn_off==='1');
     cur.exitsKept = slotKeepIds(d.exits_kept);
     cur.exitsKeptLive = slotKeepIds(d.exits_kept_live);
@@ -776,30 +776,17 @@
     // уже переведённый текст (ключ — в атрибуте, не сверка innerHTML: см. карту проекта про сериализацию браузера).
     if(cfgSub){ var sl=d.sub_label||''; if(cfgSub.getAttribute('data-sl')!==sl){ cfgSub.setAttribute('data-sl', sl); cfgSub.innerHTML = sl ? '↳ подписка: <span>'+esc(sl)+'</span>' : ''; } }
     var hero=document.getElementById('hero');
-    // ТРИ класса, а не два: вид ТУМБЛЕРА задаётся именно классом hero (.hero-off уводит ручку
-    // влево и красит его серым), поэтому в третьем состоянии переключатель выглядел бы
-    // ВЫКЛЮЧЕННЫМ, хотя VPN включён и клик по нему делает vpn_off. hero-bad = предупреждение
-    // рамкой/иконкой/подписью, тумблер остаётся во включённом положении.
-    // …И ЧЕТВЁРТОЕ СОСТОЯНИЕ, КОТОРОЕ БЬЁТ ВСЕ ТРИ: «выключил человек». Флаг — это НАМЕРЕНИЕ, и
-    // оно старше фактов ядра: правила в нём могут ещё стоять (тумблер прибили на середине,
-    // чужой `repair`, ручной запуск скрипта мимо панели), и тогда `live` истинен ⇒ hero
-    // рисовался «включённым с предупреждением» ПОВЕРХ заголовка «VPN выключен вами», а клик
-    // (он смотрел на тот же `live`) предлагал ВЫКЛЮЧИТЬ уже выключенное. Обратной дороги из
-    // панели не было вовсе, хотя подпись обещает «включить обратно можно этим же тумблером».
-    // Поймано в браузере 02.09.2026. Одно правило на вид и на действие — см. vpnToggle().
-    // ВИД ШАПКИ И ПОЛОЖЕНИЕ ТУМБЛЕРА — РАЗНЫЕ ВОПРОСЫ, и с редизайном они разъехались по
-    // разным классам. Фон говорит о ФАКТЕ (норма · тревога · выключено), тумблер — о
-    // НАМЕРЕНИИ. Состояние «поднят, но не везёт» — ровно тот случай, ради которого их и
-    // разделили: фон тревожный, а тумблер остаётся включённым, потому что человек ничего не
-    // выключал и клик по нему обязан ВЫКЛЮЧАТЬ, а не «включать» уже включённое.
-    // Не выбран протокол и «выключил человек» — серые: в обоих случаях наших правил в роутере
-    // нет, а разницу объясняет подпись, а не цвет.
-    if(hero) hero.className='hero' + ((cur.vpnOff||!cur.configured) ? ' off' : (ok ? '' : ' warn'));
+    // An off intent takes precedence over stale kernel state. While enabled, the hero and
+    // live traffic show carrier health, and the toggle still lets the user stop recovery.
+    var intentOn=vpnIntentOn();
+    if(hero) hero.className='hero' + (intentOn ? (ok ? '' : ' warn') : ' off');
     var vtg=document.getElementById('vtoggle');
-    if(vtg) vtg.className='vtoggle' + ((cur.vpnOff||!cur.configured||!cur.live) ? ' off' : '');
-    // Живая скорость в шапке — только в штатном состоянии, тем же правилом, что зелёный фон
-    // (разбор у heroLiveShow): «поднят, но не везёт» линией трафика не рисуем.
-    if(heroLiveShow(cur.configured && !cur.vpnOff && cur.live && !cur.dead)) loadTraffic();
+    if(vtg){
+      vtg.className='vtoggle' + (intentOn ? '' : ' off');
+      if(cur.configured) vtg.setAttribute('aria-pressed', intentOn ? 'true' : 'false');
+      else vtg.removeAttribute('aria-pressed');
+    }
+    if(heroLiveShow(intentOn && ok)) loadTraffic();
     // Индикатор «поддержка активна» в шапке — виден, пока открыт удалённый доступ разработчику.
     var supInd=document.getElementById('support-ind');
     if(supInd) supInd.style.display = (d.support_active===1||d.support_active==='1') ? 'inline-flex' : 'none';
@@ -1029,7 +1016,8 @@
       ['cpu','ram','rom','store'].forEach(function(g){ gaugeSet(g, null, '—'); });
       t('proto','—'); t('cfg','—'); t('hs','—'); t('cn-now-p','—');
       var htd=document.getElementById('h-today'); if(htd && htd.textContent==='…') t('h-today','—');
-      var vtg=document.getElementById('vtoggle'); if(vtg) vtg.className='vtoggle unk';
+      var vtg=document.getElementById('vtoggle');
+      if(vtg){ vtg.className='vtoggle unk'; vtg.removeAttribute('aria-pressed'); }
     }
   }
   // Перезапуск CSS-анимации: снять класс → форс-reflow → навесить. Иначе повторное навешивание
@@ -3747,7 +3735,7 @@
   // на главном экране — openProtoMenu; `names` остаётся, им пользуются другие ветки.
   var vt=document.getElementById('vtoggle');
   // СОСТОЯНИЯ ЕЩЁ НЕ ЗНАЕМ (статус не отвечал ни разу) — ДЕЙСТВИЯ ШАПКИ НЕ ИМЕЮТ ОСНОВАНИЯ. Тумблер
-  // выбирает направление по `live`, а у ещё не спрошенного роутера он `null` — и клик уходил в
+  // раньше выбирал направление по `live`, а у ещё не спрошенного роутера он `null` — и клик уходил в
   // `vpn_on` БЕЗ вопроса: человек, выключивший VPN сам, тумблером загружающейся шапки включал его
   // обратно (найдено на шаге 2k). «Протокол» и «Сервер» — то же: по пустому `ready` меню называло все
   // пять транспортов «не установлен», по пустому `transport` — «нет конфигов» (независимое ревью).
@@ -3758,6 +3746,7 @@
     showToast('роутер ещё не ответил на запрос статуса — дождитесь ответа', false);
     return true;
   }
+  function vpnIntentOn(){ return cur.configured && (cur.vpnOffKnown===false ? cur.live : !cur.vpnOff); }
   function vpnToggle(){
     if(busy) return;
     if(heroUnknown()) return;
@@ -3770,19 +3759,16 @@
       if((cur.ready||[]).length && protoCell) openProtoMenu(protoCell, document.getElementById('vtoggle')); else openPackages();
       return;
     }
-    // НАПРАВЛЕНИЕ ТУМБЛЕРА РЕШАЕТ НАМЕРЕНИЕ, А НЕ ФАКТ. `live` — про ядро (ip rule + маршрут +
-    // бэкенд), `vpnOff` — про человека, и когда они расходятся (флаг стоит, а правила ещё живы)
-    // выбор по `live` предлагал «выключить» на уже выключенном VPN: единственная дорога назад
-    // ведёт через этот же тумблер, и она была закрыта. Флаг снимает только `vpn_on` — значит и
-    // клик при флаге обязан быть `vpn_on`. Тот же признак красит hero (см. выше).
-    if(cur.live && !cur.vpnOff) postAction('vpn_off',vpnOffPrompt(cur.exitsKept,cur.exitsKeptLive,cur.exitsKeptRoadLost),'выключаю VPN…');
+    if(vpnIntentOn()) postAction('vpn_off',vpnOffPrompt(cur.exitsKept,cur.exitsKeptLive,cur.exitsKeptRoadLost,cur.live),'выключаю VPN…');
     else postAction('vpn_on', null, 'включаю VPN…');
   }
   function slotKeepIds(ids){
     return Array.isArray(ids) ? ids.filter(function(id){return /^[2-7]$/.test(String(id));}) : [];
   }
-  function vpnOffPrompt(ids,live,roadLost){
-    if(!ids || !ids.length) return 'Выключить VPN? Весь трафик пойдёт напрямую.';
+  function vpnOffPrompt(ids,live,roadLost,carrierLive){
+    if(!ids || !ids.length) return carrierLive
+      ? tkL('Выключить VPN? Весь трафик пойдёт напрямую.', 'Turn off VPN? All traffic will go directly.')
+      : tkL('Выключить VPN? Автовосстановление остановится, весь трафик пойдёт напрямую.', 'Turn off VPN? Automatic recovery will stop and all traffic will go directly.');
     var lost=(roadLost||[]).map(String);
     var eligible=ids.filter(function(id){return lost.indexOf(String(id))<0;});
     var active=eligible.filter(function(id){return (live||[]).some(function(n){return String(n)===String(id);});});
@@ -10504,8 +10490,8 @@
     "невалидный JSON (проверьте скобки и запятые)":"invalid JSON (check brackets and commas)",
     "нет outbounds в JSON":"no outbounds in the JSON","нет server: в YAML":"no server: in the YAML",
     "не похоже на awg-конфиг (нет [Interface])":"does not look like an awg config (no [Interface])",
-    "Свой сервер TrustTunnel через HTTP/2":"Self-hosted TrustTunnel over HTTP/2",
-    "HTTP/2 переносит TCP и UDP. DNS выбирает роутер. Для QUIC на UDP/443 нужен домен в первом пакете.":"HTTP/2 carries TCP and UDP. The router selects DNS. QUIC on UDP/443 needs a hostname in the initial packet.",
+    "Свой сервер TrustTunnel через HTTP/2 или HTTP/3":"Self-hosted TrustTunnel over HTTP/2 or HTTP/3",
+    "TrustTunnel переносит TCP и UDP через HTTP/2 или HTTP/3. DNS выбирает роутер. Для QUIC на UDP/443 нужен домен в первом пакете.":"TrustTunnel carries TCP and UDP over HTTP/2 or HTTP/3. The router selects DNS. QUIC on UDP/443 needs a hostname in the initial packet.",
     "Выберите или перетащите файл TOML своего сервера.":"Choose or drop the TOML file from your server.",
     "Проверить конфигурацию":"Test saved configuration",
     "Для TrustTunnel требуется ARM64 или ARMv7 с VFPv3.":"TrustTunnel requires ARM64 or ARMv7 with VFPv3.",
@@ -16710,7 +16696,7 @@
         },false) : '<div class="lempty">нет конфигов</div>')
       + '<div class="tiny" style="margin-top:10px">'+(key==='awg'
           ? 'У активного конфига крестика нет — удалить то, на чём стоит несущая, нельзя. У конфига, который служит дорогой другому серверу, — тоже.'
-          : key==='trusttunnel' ? 'HTTP/2 переносит TCP и UDP. DNS выбирает роутер. Для QUIC на UDP/443 нужен домен в первом пакете.' : 'Имена могут прийти из подписки вместе с флагами. «✎» — редактор конфига: форма и сырой YAML; у AmneziaWG его нет.')+'</div></div>';
+          : key==='trusttunnel' ? 'TrustTunnel переносит TCP и UDP через HTTP/2 или HTTP/3. DNS выбирает роутер. Для QUIC на UDP/443 нужен домен в первом пакете.' : 'Имена могут прийти из подписки вместе с флагами. «✎» — редактор конфига: форма и сырой YAML; у AmneziaWG его нет.')+'</div></div>';
     h+='<div class="card dz-area" data-kind="'+key+'"><div class="wt">Добавить конфиг</div>'+srvAddHtml(key)+'</div>';
     if(key==='awg') h+=noteBox('<b>Редактора конфига у AmneziaWG нет</b>: <span class="mono kw">awg setconf</span> принимает конфиг только целиком, и полуправка оставила бы интерфейс без рукопожатия. Поправленный конфиг загрузите заново — панель спросит, заменить ли им прежний. Endpoint и MTU — на экране сервера.','info');
     return '<div class="tpane srv-tab-panel" data-tab="'+key+'"'+((key===tab)?'':' style="display:none"')+'>'+h+'</div>';
@@ -18034,7 +18020,7 @@
     var agl=(tpt==='awg') ? awgGenLbl(name) : '';
     var ml='<span>'+esc(names[tpt]+(/^AWG /.test(agl) ? agl.slice(3) : ''))+'</span>'+(agl==='WireGuard' ? ' · <span>WireGuard</span>' : '');
     if(tpt==='xray'){ ml+=' · <span>'+esc(protoBadge(meta))+'</span>'; if(meta.host) ml+=' · <span class="sens">'+esc(meta.host)+'</span>'; }
-    if(tpt==='trusttunnel') ml+=' · HTTP/2 · SOCKS5';
+    if(tpt==='trusttunnel') ml+=' · TUN';
     if(tpt==='hy2'){ var hm=hy2Meta[name]||{}; ml+=' · <span>QUIC</span>'+(hm.host ? ' · <span class="sens">'+esc(hm.host)+'</span>' : '')+(hm.obfs ? ' · <span>'+esc(hm.obfs)+'</span>' : ''); }
     if(tpt==='awg') ml+=(isWarp(name) ? ' · <span>WARP</span>' : '')+' · <span>нативный .conf</span>'+(carrier ? ' · <span>интерфейс awg0</span>' : '');
     if(subLbl) ml+=' · <span>подписка</span> «<span class="sens" translate="no">'+esc(subLbl)+'</span>»';
@@ -30066,7 +30052,7 @@
   // ЧТО ЭТО — одной фразой, без названий технологий (вопрос тестера: «что это и зачем оно мне»). Ключ — id связки движка;
   // незнакомая связка (движок новее панели) остаётся без фразы, а не с чужой.
   var PKG_DS={
-    trusttunnel:'Свой сервер TrustTunnel через HTTP/2',
+    trusttunnel:'Свой сервер TrustTunnel через HTTP/2 или HTTP/3',
     awg:'VPN-протокол для серверов Amnezia; на нём же работает «доступ домой»',
     xray:'VPN-протокол для серверов из подписок и ссылок',
     hy2:'VPN-протокол, устойчивый к плохой связи',
