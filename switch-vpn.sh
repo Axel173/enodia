@@ -252,6 +252,7 @@ wait_for_handshake() {
 # разложился конфиг (ревью 4, 08.09.2026): не поднялся awg0 и не пришло рукопожатие — то же самое.
 # Возврат: 0 — случай наш и обработан (несущая вернулась ИЛИ мы честно ушли в прямой режим),
 #          1 — чужой несущей не было, вызыватель идёт прежним путём (откат на снимок).
+# Restore the previous registered carrier by ID, including self-hosted TrustTunnel.
 alt_back() {
     [ -n "$cur_t" ] && [ "$cur_t" != awg ] || return 1
     # ОРКЕСТРАТОРА НЕТ ⇒ МЫ ЕЁ И НЕ ОТПУСКАЛИ: гард на `transport.sh` стоит и у отпускания (см.
@@ -282,7 +283,7 @@ alt_back() {
         return 0
     fi
     printf "${RED}[FAIL]${NC} прежняя несущая (%s) не вернулась — включаю прямой режим.\n" "$cur_t"
-    safety_off
+    safety_off || return 1
     if [ "$NF_LANG" = en ]; then
         notify_event "switch-failopen" 3600 "BE7000: CRIT — VPN did not come up, direct mode" \
 "Switching to the config $target did not work out, and the PREVIOUS carrier ($cur_t) did not
@@ -584,13 +585,16 @@ off_stop() {
 # (awg_setup/fw3-reload НЕ трогаются). split-route.sh оставлен лишь фолбэком для
 # старых роутеров без плагинов.
 apply_routing() {
-    [ -f "$ENODIA_DIR/mark-core.sh" ] && sh "$ENODIA_DIR/mark-core.sh" >/dev/null 2>&1
+    _ar_rc=0
+    if [ -f "$ENODIA_DIR/mark-core.sh" ]; then sh "$ENODIA_DIR/mark-core.sh" >/dev/null 2>&1 || _ar_rc=1; fi
     if [ -f "$ENODIA_DIR/transport-awg.sh" ]; then
-        if sh "$ENODIA_DIR/transport-awg.sh" up >/dev/null 2>&1 && [ -f "$ENODIA_DIR/geo.sh" ]; then
-            sh "$ENODIA_DIR/geo.sh" start-default >/dev/null 2>&1
+        if sh "$ENODIA_DIR/transport-awg.sh" up >/dev/null 2>&1; then
+            [ ! -f "$ENODIA_DIR/geo.sh" ] || sh "$ENODIA_DIR/geo.sh" start-default >/dev/null 2>&1
+        else
+            _ar_rc=1
         fi
     elif [ -f "$ENODIA_DIR/split-route.sh" ]; then
-        sh "$ENODIA_DIR/split-route.sh" >/dev/null 2>&1
+        sh "$ENODIA_DIR/split-route.sh" >/dev/null 2>&1 || _ar_rc=1
     fi
     # enodia_list НЕ флашим. Прежний код это делал с мотивировкой «там осели старые IP, привязанные
     # к старому endpoint» — она НЕВЕРНА: в enodia_list лежат адреса САЙТОВ (их кладёт dnsmasq по
@@ -603,10 +607,14 @@ apply_routing() {
     # Несущая через туннель восстановлена — синхронизируем watchdog в NORMAL (safety_off ставил
     # FAILOPEN). Иначе после успешного ручного failover/rollback STATE залипал бы в FAILOPEN и
     # сторож на следующем тике зря дёргал бы restore_awg_carrier.
-    echo NORMAL > "$WD_STATE" 2>/dev/null || true
     # Несущая жива и правила ядра на месте — самое время вернуть всё, что смёл наш же
     # firewall reload (bypass/порты/устройства/zapret/доп-выходы/«доступ домой»).
     replay_after_fw3
+    if [ "$_ar_rc" != 0 ] || ! carrier_route_matches awg0 || ! carrier_rule_present; then
+        printf "${RED}[FAIL]${NC} Маршрутизация VPN не подтверждена.\n"
+        return 1
+    fi
+    echo NORMAL > "$WD_STATE" 2>/dev/null
 }
 
 # SAFETY NET: туннель окончательно мёртв (новый конфиг не поднялся и
@@ -623,6 +631,21 @@ apply_routing() {
 # если awg.conf к тому моменту валиден (после rollback он уже OLD).
 safety_off() {
     printf "${YELLOW}[safety]${NC} убираю маршрут/марку/DNS-привязку к дохлому awg0\n"
+    # Cached REDIRECT bindings may outlive the NAT jump and conntrack flush.
+    if command -v xrd_main_absent >/dev/null 2>&1; then
+        xrd_main_absent
+        case "$?" in
+            0) ;;
+            1)
+                if [ "$(cat "$ENODIA_STATE/.transport" 2>/dev/null)" = xray ]; then
+                    sh "$ENODIA_DIR/transport.sh" down xray || return 1
+                else
+                    sh "$ENODIA_DIR/transport.sh" cold xray || return 1
+                fi
+                xrd_main_absent || return 1 ;;
+            *) return 1 ;;
+        esac
+    fi
 
     # 1. КЛЮЧЕВОЕ: убрать сам МАРШРУТ в дохлый туннель. `default dev awg0` в table 1000 —
     #    единственная причина блэкхола, и снять его надо ДО/ВМЕСТО возни с марками:
@@ -635,7 +658,10 @@ safety_off() {
     #        уезжать в мёртвый awg0 — блэкхол вместо fail-open (находка ревью, батч 4).
     #    Пустая table 1000 = lookup проваливается в main = НАПРЯМУЮ, что и обещает fail-open.
     #    Живые доп-выходы со СВОЕЙ несущей (table 100N) при этом продолжают работать — правильно.
-    ip route del default dev awg0 table 1000 2>/dev/null
+    _sfo_rc=0
+    if ! _sfo_routes=$(carrier_default_rows) || [ -n "$_sfo_routes" ]; then
+        ip route flush table 1000 2>/dev/null || _sfo_rc=1
+    fi
     ip rule del fwmark 0x1 table 1000 2>/dev/null
     # Марки в mangle снимать не нужно и вредно копировать сюда список сетов: их у mark-core
     # ПЯТЬ (+слот-сеты), а здешняя копия отстала на двух и молча не снимала grp_vpn/enodia_ip_vpn/
@@ -685,12 +711,13 @@ DNS_FALLBACK
     # с живым handshake раньше HS_DEAD — типичный кейс: ручной switch → rollback → safety_off
     # оставлял STATE=NORMAL → VPN молча выключен «навсегда» (heal под boot-локом). apply_routing
     # вернёт NORMAL при успешном подъёме несущей.
-    echo FAILOPEN > "$WD_STATE" 2>/dev/null || true
-
     # Если сюда пришли ПОСЛЕ нашего же awg_setup.sh — его firewall reload снёс и цепочки
     # «доступа домой». Полный repair тут запрещён (вернул бы маршрут в дохлый awg0), поднимаем
     # только независимое от туннеля.
     replay_rules_only
+
+    [ "$_sfo_rc" = 0 ] && _sfo_routes=$(carrier_default_rows) && [ -z "$_sfo_routes" ] || return 1
+    echo FAILOPEN > "$WD_STATE" 2>/dev/null || return 1
 
     printf "${YELLOW}[safety]${NC} %s, трафик весь напрямую\n" "${_dnsmsg:-DNS не менялся}"
 }
@@ -835,11 +862,11 @@ switch_to() {
         # в неё маршрут и DNS всего дома — получился бы блэкхол под зелёным рапортом (тот же
         # разбор, что в откате ниже), и держался бы он до тика сторожа.
         if bring_up && wait_for_handshake; then
-            apply_routing
+            apply_routing || return 1
             printf "${YELLOW}[возврат]${NC} awg0 снова на прежнем конфиге (%s).\n" "${_sw_prev:-?}"
         else
             printf "${RED}[FAIL]${NC} прежняя несущая тоже не поднялась — включаю прямой режим.\n"
-            safety_off
+            safety_off || return 1
             # ПРЯМОЙ РЕЖИМ БЕЗ ПИСЬМА — ЭТО МОЛЧАНИЕ О ГЛАВНОМ. Все прочие пути в safety_off шлют
             # событие (оно же строка в центре уведомлений панели), и новая ветка не имеет права
             # быть исключением: снаружи это выглядит как «нажал сменить сервер — и VPN пропал».
@@ -877,7 +904,7 @@ Check the log and free space: cat /tmp/enodia-switch-vpn-setup.log; df -h"
         printf " ${GREEN}есть${NC}\n"
         off_stop "сервер $target разложен, поднимется при включении VPN" && return 1
         printf "${BLUE}[5/5]${NC} Применяю правила маршрутизации...\n"
-        apply_routing
+        apply_routing || return 1
         printf "\n${GREEN}[OK]${NC} Переключение на ${YELLOW}%s${NC} успешно.\n\n" "$target"
         show_status
         # Осознанный (ручной) выбор страны = новый «основной» (home) для режима
@@ -917,7 +944,7 @@ rollback() {
         fi
         printf "${RED}[FAIL]${NC} откатываться не на что: %s\n" "$_rb_why"
         off_stop "откат не нужен" && return 1
-        safety_off
+        safety_off || return 1
         if [ "$NF_LANG" = en ]; then
             notify_event "switch-failopen" 3600 "BE7000: CRIT — VPN did not come up, direct mode" \
 "The new config did not come up, and there is nothing to roll back to: $_rb_whye.
@@ -955,7 +982,7 @@ Log in via SSH: cat /tmp/enodia-switch-vpn-setup.log; then sh $ENODIA_BOOT/boot.
     off_stop "конфиг $prev_label возвращён на диск" && return 1
     if [ "$_rb_ic" = 0 ] && bring_up && wait_for_handshake; then
         off_stop "конфиг $prev_label возвращён на диск" && return 1
-        apply_routing
+        apply_routing || return 1
         printf "\n${GREEN}[ОТКАТ OK]${NC} вернулся на ${YELLOW}%s${NC}\n\n" "$prev_label"
         show_status
         if [ "$NF_LANG" = en ]; then
@@ -989,7 +1016,7 @@ VPN снова работает на нём. Проверьте новый ко�
         # amnezia_for_awg.conf снят, вендорный скрипт заведомо откажется, и попытка стоила бы
         # пятнадцати секунд ожидания интерфейса ни за чем.
         if [ "$_rb_ic" = 1 ] && [ -z "${_sw_bak:-}" ] && bring_up && wait_for_handshake; then
-            apply_routing
+            apply_routing || return 1
             printf "\n${YELLOW}[ОТКАТ НЕ ВЫШЕЛ]${NC} %s — но конфиг на диске жив, несущая возвращена на него.\n" "$_rb_fail"
             show_status
             return 1
@@ -997,7 +1024,7 @@ VPN снова работает на нём. Проверьте новый ко�
         off_stop "конфиг $prev_label возвращён на диск" && return 1
         printf "\n${RED}[ОТКАТ FAIL]${NC} %s\n" "$_rb_fail"
         printf "${RED}Включаю safety_off — чтобы роутер не упёрся в дохлый awg0.${NC}\n"
-        safety_off
+        safety_off || return 1
         if [ "$NF_LANG" = en ]; then
             notify_event "switch-failopen" 3600 "BE7000: CRIT — VPN did not come up, direct mode" \
 "The config change failed, and $_rb_faile.
@@ -1075,7 +1102,7 @@ do_failover() {
     printf "${BLUE}[failover]${NC} активный сервер ${YELLOW}%s${NC} не отвечает — перебираю резервы\n" "${cur_name:-?}"
 
     # 1) Немедленно вернуть интернет/публичный DNS (см. шапку функции).
-    safety_off
+    safety_off || return 4   # Teardown failed; the watchdog must retry without reporting direct mode.
 
     # 2) Favourites first, then the original file order. The first handshake wins.
     tried=""
@@ -1123,7 +1150,7 @@ do_failover() {
         _fo_dirty=0
         if bring_up && wait_for_handshake; then
             carrier_barred && { _fo_off=1; break; }
-            apply_routing            # он же вернёт туннельный DNS: плагин + слой DoH
+            apply_routing || return 4   # Routing failed after the handshake.
             ip=$(probe_ext_ip "--interface awg0" 5)
             printf "\n${GREEN}[failover OK]${NC} встал на ${YELLOW}%s${NC} (внешний IP: %s)\n" "$name" "${ip:-?}"
             if [ "$NF_LANG" = en ]; then

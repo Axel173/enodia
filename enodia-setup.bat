@@ -32,6 +32,8 @@ REM архив сверяется по sha256 (суммы — из релиза 
 REM не запускаем. Всё лежит в %LOCALAPPDATA%\enodia\uv (удалить папку = убрать след).
 REM Вшить Python в архив проекта отвергнуто (+100 МБ, чужие уязвимости на нас), exe-сборку
 REM тоже (антивирусы, платная подпись). Нет сети — прежняя ОСТАНОВКА с объяснением.
+set "LEGACY_WINDOWS="
+for /f "tokens=2 delims=[]" %%V in ('ver') do for /f "tokens=2 delims=. " %%M in ("%%V") do if %%M LSS 10 set "LEGACY_WINDOWS=1"
 set "PYEXE="
 where py >nul 2>nul || goto python
 REM The Python install manager can be on PATH but fail before starting Python (Windows 8.1).
@@ -52,6 +54,12 @@ call python -V >nul 2>nul || goto uvsetup
 set "PYEXE=python"
 
 :haspy
+REM Windows 8.1's console fails Unicode writes from CPython on code page 65001.
+REM Use the system OEM page for Python; 437 also works if the setting cannot be read.
+if defined LEGACY_WINDOWS (
+    chcp 437 >nul
+    for /f "tokens=3" %%C in ('reg query "HKLM\SYSTEM\CurrentControlSet\Control\Nls\CodePage" /v OEMCP 2^>nul') do if not "%%C"=="65001" chcp %%C >nul
+)
 REM Без аргументов — мастер в браузере. "cli" — текстовое меню. Прочее (--exec/--push) прокидываем.
 if "%~1"=="" goto wizard
 if /I "%~1"=="cli" goto cli
@@ -71,8 +79,7 @@ if errorlevel 1 pause
 goto done
 
 :uvsetup
-REM Use the Windows version in brackets (6.3 on Windows 8.1).
-for /f "tokens=2 delims=[]" %%V in ('ver') do for /f "tokens=2 delims=. " %%M in ("%%V") do if %%M LSS 10 goto legacy_python
+if defined LEGACY_WINDOWS goto legacy_python
 REM Архитектура — по двум переменным: 32-битный cmd на 64-битной Windows видит x86 в
 REM PROCESSOR_ARCHITECTURE, а настоящую — в PROCESSOR_ARCHITEW6432. x86 без второй — это
 REM настоящая 32-битная Windows: у uv для неё своя сборка (i686).

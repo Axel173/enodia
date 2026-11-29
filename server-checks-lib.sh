@@ -5,6 +5,8 @@ SC_STORE="$SC_STATE/.srv-checks.d"
 SC_LOCK=/tmp/enodia-srv-check.lock
 SC_HOLDERS='cgi-bin/(ping|action)|subs-import\.sh'
 SC_MAX_KIB=2048
+# A single atomic record is at most 1.5 KiB. It needs 1 MiB of headroom. Binary installs need 1 MiB.
+SC_RESERVE_B=1048576
 SC_TAB=$(printf '\t')
 if [ -f "$ENODIA_DIR/label-lib.sh" ]; then . "$ENODIA_DIR/label-lib.sh"; fi
 if ! command -v pid_runs >/dev/null 2>&1 && [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi
@@ -29,14 +31,13 @@ sc_move_locked() { [ ! -f "$1" ] || mv -f "$1" "$2"; }
 sc_save() { sc_mutate sc_save_locked "$@"; }
 sc_save_locked() ( # family, config path, digest, endpoint|egress, then the fields of one result
     _sc_kind=$1; _sc_cfg=$2; _sc_rev=$3; _sc_scope=$4; shift 4
-    case "$_sc_kind" in awg|hy2|xray) ;; *) exit 1 ;; esac
+    case "$_sc_kind" in awg|hy2|trusttunnel|xray) ;; *) exit 1 ;; esac
     _sc_name=${_sc_cfg##*/}; _sc_name=${_sc_name%.*}
     case "$_sc_name" in ''|*[!A-Za-z0-9_.-]*) exit 1 ;; esac
     [ -n "$_sc_rev" ] && [ "$(sc_rev "$_sc_cfg")" = "$_sc_rev" ] || exit 1
-    # A temp record and its directory entries need room above the normal
-    # maintenance reserve, even when a check only replaces an existing row.
+    # Leave room for the temp record and directory entries even on replacement.
     _sc_free=$(fs_free_b "$SC_STATE") || exit 1
-    [ "$_sc_free" -ge "$((DATA_RESERVE_B+16384))" ] || exit 1
+    [ "$_sc_free" -ge "$((SC_RESERVE_B+16384))" ] || exit 1
     umask 077
     [ ! -L "$SC_STORE" ] && [ ! -L "$SC_STORE/$_sc_kind" ] || exit 1
     mkdir -p "$SC_STORE/$_sc_kind" || exit 1
@@ -96,8 +97,8 @@ sc_egress() {
 sc_rows() (
     [ -d "$SC_STORE" ] && [ -f "$ENODIA_DIR/xray-profile-lib.sh" ] || exit 0
     . "$ENODIA_DIR/xray-profile-lib.sh"
-    for _scr_kind in awg xray hy2; do
-        case "$_scr_kind" in awg) _scr_dir=configs; _scr_ext=conf ;; xray) _scr_dir=xray-configs; _scr_ext=json ;; hy2) _scr_dir=hy2-configs; _scr_ext=yaml ;; esac
+    for _scr_kind in awg xray hy2 trusttunnel; do
+        case "$_scr_kind" in awg) _scr_dir=configs; _scr_ext=conf ;; xray) _scr_dir=xray-configs; _scr_ext=json ;; hy2) _scr_dir=hy2-configs; _scr_ext=yaml ;; trusttunnel) _scr_dir=trusttunnel-configs; _scr_ext=toml ;; esac
         [ -d "$SC_STORE/$_scr_kind" ] || continue
         set --
         for _scr_cfg in "$SC_STATE/$_scr_dir"/*."$_scr_ext"; do

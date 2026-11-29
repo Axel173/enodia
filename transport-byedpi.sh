@@ -81,6 +81,7 @@ command -v bin_path >/dev/null 2>&1 || bin_path() { printf '%s' "$ENODIA_BIN/$1"
 # Нет файла (частичный apply-scripts) — шим повторяет ПРЕЖНИЙ путь: фиксированный срок и никакого
 # различения «умер»/«жив, но не готов».
 if [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi
+command -v daemon_exec_nofile >/dev/null 2>&1 || daemon_exec_nofile() { "$@"; }
 # «VPN выключен вручную — несущую не берёт никто» (carrier_barred/carrier_run, разбор в daemon-lib.sh). Нет — прежний путь.
 command -v carrier_barred >/dev/null 2>&1 || carrier_barred() { return 1; }
 command -v carrier_run >/dev/null 2>&1 || carrier_run() { [ "$1" != -s ] || shift 2; shift; "$@"; }
@@ -242,7 +243,7 @@ spawn_byedpi() {
     daemon_log_fresh "$CIADPI_LOG"
     chmod 666 "$CIADPI_LOG" 2>/dev/null || true   # nobody должен дописывать
     args=$(desync_args)
-    start-stop-daemon -S -b -c nobody -m -p "$CIADPI_PID" -x /bin/sh -- -c "exec '$CIADPI' -i $SOCKS_ADDR -p $SOCKS_PORT $args >>'$CIADPI_LOG' 2>&1"
+    daemon_exec_nofile start-stop-daemon -S -b -c nobody -m -p "$CIADPI_PID" -x /bin/sh -- -c "exec '$CIADPI' -i $SOCKS_ADDR -p $SOCKS_PORT $args >>'$CIADPI_LOG' 2>&1"
 }
 # migrate: 1.3.6 updater EXIT trap
 legacy_socks_down() {
@@ -291,7 +292,7 @@ start_daemons() {
     socks_ours || { log "socks $SOCKS_PORT держит ЧУЖОЙ демон — наш ciadpi не забиндил (не поднимаю несущую поверх чужого socks)"; return 1; }
     if ! proc_alive "$HEV_PID"; then
         log "запускаю hev (tun2socks)…"
-        start-stop-daemon -S -b -m -p "$HEV_PID" -x "$HEV" -- "$HEV_YAML"
+        daemon_exec_nofile start-stop-daemon -S -b -m -p "$HEV_PID" -x "$HEV" -- "$HEV_YAML"
     fi
     daemon_wait_dev "$HEV_PID" hev 6 "$TUN" || {
         log "tun $TUN не создан: $DAEMON_WAIT_WHY. Лог hev:"; tail -n 15 "$HEV_LOG" 2>/dev/null; return 1; }
@@ -300,7 +301,7 @@ start_daemons() {
 stop_daemons() {
     # hev — с ожиданием смерти (slot-tun-lib.sh::hev_stop): за `down` в смене транспорта и в перезапуске сразу идёт `up` с новым hev
     # на тот же TUN. Нет слоя — прежний путь.
-    if command -v hev_stop >/dev/null 2>&1; then hev_stop "$HEV_PID"; else start-stop-daemon -K -p "$HEV_PID" 2>/dev/null; fi
+    if command -v hev_stop >/dev/null 2>&1; then hev_stop "$HEV_PID" || return 1; else start-stop-daemon -K -p "$HEV_PID" 2>/dev/null; fi
     start-stop-daemon -K -p "$CIADPI_PID" 2>/dev/null
     ip link del "$TUN" 2>/dev/null
     # Пидфайлы убираем СРАЗУ (как slot_stop_daemons/slot_hev_down): busybox start-stop-daemon -K
@@ -342,12 +343,12 @@ reup_carrier() {
     socks_ours || { log "reup: socks $SOCKS_PORT держит чужой демон — несущую не считаю поднятой"; return 1; }
     if ! proc_alive "$HEV_PID"; then
         log "reup: hev мёртв — перезапускаю"
-        start-stop-daemon -S -b -m -p "$HEV_PID" -x "$HEV" -- "$HEV_YAML"
+        daemon_exec_nofile start-stop-daemon -S -b -m -p "$HEV_PID" -x "$HEV" -- "$HEV_YAML"
         daemon_wait_dev "$HEV_PID" hev 6 "$TUN" || log "reup: $DAEMON_WAIT_WHY"
     fi
     ip link show "$TUN" >/dev/null 2>&1 || { log "reup: нет $TUN"; return 1; }
     owner_rule_add          # анти-петля могла слететь? переутверждаем (идемпотентно)
-    apply_byedpi_routing
+    apply_byedpi_routing || { cmd_down; return 1; }
     # …and DNS past the marking — the part `down` took: its RETURN rules, unless dnsmasq is on the DoH proxy (as `up` lays them). A
     # carrier raised here after `down` (the retry out of the watchdog's direct mode) came back without them, and with DoH off
     # dnsmasq's upstream rode the marking into ciadpi — the probe by IP passed, the house resolved nothing (review s.171 r1). The
@@ -360,9 +361,9 @@ reup_carrier() {
 
 # ---- маршрутизация (xtun-слой поверх общих правил) --------------------------
 apply_byedpi_routing() {
-    ip link set "$TUN" up 2>/dev/null
-    ipt_top FORWARD -o "$TUN" -j ACCEPT
-    ipt_top FORWARD -i "$TUN" -j ACCEPT
+    ip link set "$TUN" up 2>/dev/null || return 1
+    ipt_top FORWARD -o "$TUN" -j ACCEPT || return 1
+    ipt_top FORWARD -i "$TUN" -j ACCEPT || return 1
     ip route replace default dev "$TUN" table "$TABLE"
 }
 
@@ -376,9 +377,9 @@ cmd_up() {
         bd_any_byedpi_slot || owner_rule_del   # ref-count: анти-петля общая с byedpi-ВЫХОДАМИ (см. cmd_down)
         return 1
     fi
-    apply_byedpi_routing
+    apply_byedpi_routing || { cmd_down; return 1; }
     set_direct_dns
-    echo byedpi > "$TRANSPORT_FLAG"
+    [ "$(cat "$TRANSPORT_FLAG" 2>/dev/null | tr -d ' \r\n')" = byedpi ] || echo byedpi > "$TRANSPORT_FLAG"
     rm -f /tmp/enodia-watchdog.xstate /tmp/enodia-failover-episode 2>/dev/null
     carrier_up_mark         # грейс сторожу: демоны стартовали, но egress поднимается ещё секунды (clock-lib.sh)
     # Отметка «путь через hev мёртв» (slot-tun-lib.sh) — про ПРЕЖНЮЮ несущую: она общая на xray/hy2/byedpi, и без снятия до получаса
@@ -393,7 +394,7 @@ cmd_down() {
     # ЧИСТЫЙ РЕЛИНКВИШ (симметрично xray/hy2): отпускаем ТОЛЬКО свою несущую (xtun) → fail-open
     # в прямой. НЕ решаем, что поднять следом, и НЕ трогаем .transport — забота ОРКЕСТРАТОРА.
     [ -f "$SWEEP_BAK" ] && sweep_restore   # свип шёл при down → вернуть исходную стратегию, снять lock
-    stop_daemons
+    stop_daemons || return 1
     iptables -D FORWARD -o "$TUN" -j ACCEPT 2>/dev/null
     iptables -D FORWARD -i "$TUN" -j ACCEPT 2>/dev/null
     ip route flush table "$TABLE" 2>/dev/null || true
@@ -791,7 +792,7 @@ slot_spawn_ciadpi() {   # $1 = id
     daemon_log_fresh "$_log"
     chmod 666 "$_log" 2>/dev/null || true          # nobody должен дописывать
     _a=$(slot_desync_args "$_id")
-    start-stop-daemon -S -b -c nobody -m -p "$(slot_ciadpi_pid "$_id")" -x /bin/sh -- -c "exec '$CIADPI' -i $SOCKS_ADDR -p $_port $_a >>'$_log' 2>&1"
+    daemon_exec_nofile start-stop-daemon -S -b -c nobody -m -p "$(slot_ciadpi_pid "$_id")" -x /bin/sh -- -c "exec '$CIADPI' -i $SOCKS_ADDR -p $_port $_a >>'$_log' 2>&1"
 }
 
 slot_start_daemons() {   # $1 = id ; 0 = ciadpi+hev+tun подняты
@@ -811,7 +812,7 @@ slot_start_daemons() {   # $1 = id ; 0 = ciadpi+hev+tun подняты
 }
 slot_stop_daemons() {   # $1 = id
     _id="$1"
-    slot_hev_down "$_id"        # hev + снятие xtunN + чистка пидфайла (общий слой)
+    slot_hev_down "$_id" || return 1        # hev + снятие xtunN + чистка пидфайла (общий слой)
     start-stop-daemon -K -p "$(slot_ciadpi_pid "$_id")" 2>/dev/null
     rm -f "$(slot_ciadpi_pid "$_id")" 2>/dev/null   # не копить stale-пидфайлы (риск переиспользования pid)
 }
@@ -828,7 +829,7 @@ cmd_slot_up() {   # $1 = id ; $2 = cfg (игнор)
         owner_rule_needed "$_id" || owner_rule_del
         return 1
     fi
-    slot_apply_routing "$_id"
+    slot_apply_routing "$_id" || { cmd_slot_down "$_id"; return 1; }
     ct_flush_slot "$_id"   # only this exit's flows (ct-lib.sh)
     log "слот №$_id: byedpi-несущая $(slot_tun "$_id") в table $(slot_table "$_id") (десинк напрямую)"
     return 0
@@ -836,13 +837,14 @@ cmd_slot_up() {   # $1 = id ; $2 = cfg (игнор)
 cmd_slot_down() {   # $1 = id
     _id="$1"
     case "$_id" in [2-7]) ;; *) log "слот: id = 2..7"; return 1 ;; esac
-    slot_remove_routing "$_id"
-    slot_stop_daemons "$_id"
+    _down_rc=0
+    slot_remove_routing "$_id" || _down_rc=1
+    slot_stop_daemons "$_id" || _down_rc=1
     owner_rule_needed "$_id" || owner_rule_del   # снять анти-петлю, если не нужна ни транспорту, ни др. byedpi-слоту
-    rm -f "$(slot_hev_yaml "$_id")" 2>/dev/null
-    ct_flush_slot "$_id"
-    log "слот №$_id: byedpi-несущая снята"
-    return 0
+    rm -f "$(slot_hev_yaml "$_id")" 2>/dev/null || _down_rc=1
+    ct_flush_slot "$_id" || _down_rc=1
+    [ "$_down_rc" = 0 ] && log "слот №$_id: byedpi-несущая снята"
+    return "$_down_rc"
 }
 
 # slot-reload <id> — применить новую per-slot стратегию (.byedpi-args-s<id>) БЕЗ обрыва выхода:

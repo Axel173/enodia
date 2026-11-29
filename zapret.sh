@@ -137,6 +137,9 @@ MARK=0x40000000                                     # метка nfqws на св
 MARKM="$MARK/$MARK"
 NFQ_PID=/tmp/enodia-zapret-nfqws.pid
 NFQ_LOG=/tmp/enodia-zapret-nfqws.log
+NFQ_PKTS_BASE="${NFQ_PID%.pid}.pkts0"
+NFQ_DAEMON_LOCK=/tmp/enodia-zapret-daemon.lock
+NFQ_QUEUE_PROC=${NFQ_QUEUE_PROC:-/proc/net/netfilter/nfnetlink_queue}
 ON_FLAG="$ENODIA_STATE/.zapret-on"
 ARGS_FILE="$ENODIA_STATE/.zapret-args"
 CATS_FILE="$ENODIA_STATE/.zapret-cats"
@@ -180,8 +183,29 @@ command -v dns_upstream_put >/dev/null 2>&1 || dns_upstream_put() { mkdir -p /et
 
 log() { echo "[zapret] $*"; }
 
-# Пустой/0-байтовый пидфайл = НЕ жив (busybox kill -0 "" врёт «жив»).
-proc_alive() { p=$(cat "$1" 2>/dev/null | tr -d ' \r\n'); [ -n "$p" ] && kill -0 "$p" 2>/dev/null; }
+# A stale pidfile can point to another daemon, including nfqws bound to a different queue.
+proc_alive() {
+    p=$(cat "$1" 2>/dev/null | tr -d ' \r\n')
+    nfq_pid_alive "$p" "${2:-}"
+}
+nfq_pid_alive() {
+    case "$1" in ''|0*|*[!0-9]*) return 1 ;; esac
+    tr '\000' '\n' 2>/dev/null < "/proc/$1/cmdline" | awk -v target="$QNUM" -v launch="${2:-}" '
+        NR==1 {
+            sub(/^.*\//, "")
+            nfqws=($0=="nfqws")
+            launcher=($0=="sh" && launch!="")
+            next
+        }
+        launcher { if (NR==2) shell_c=($0=="-c"); if (NR==3) cmd=($0==launch); next }
+        want_q { q=$0; want_q=0; next }
+        /^--q(num|nu|n)?$/ { want_q=1; next }
+        /^--q(num|nu|n)?=/ { q=substr($0,index($0,"=")+1) }
+        END {
+            if (launcher) exit !(shell_c && cmd && NR==3)
+            exit !(nfqws && !want_q && q == target)
+        }'
+}
 
 # nfqws-демон и анти-петля ОБЩИЕ для двух потребителей: zapret-ТРАНСПОРТ (весь дом) и
 # zapret-СЛОТ(ы) (десинк рядом с VPN, Ф1). Гасить их можно, только когда НИ ОДИН не нужен.
@@ -289,14 +313,18 @@ migrate_cats() {
 # Санитайз под charset аргументов nfqws (буквы/цифры/пробел/-+,.:/=_@). @ — для токенов фейков.
 # …AND BY OPTION (review s.153 r2): the strategy travels in the settings backup, and nfqws runs as ROOT — the charset stops a shell,
 # not an option. Dropped whole: what WRITES a file or changes who nfqws is (--pidfile, --debug[=@file], --daemon, --user/--uid/
-# --gid, --hostlist-auto*), and ANY word that carries a path (`/` or `..`) — a fake's file would go out as packet payload, and the
-# value decides, not the option's name: nfqws takes `--opt value` as well as `--opt=value`, and getopt_long takes an abbreviated
+# --gid, --hostlist-auto*), the launcher's queue number, and ANY word that carries a path (`/` or `..`).
+# A fake's file would go out as packet payload: nfqws takes `--opt value` as well as `--opt=value`, and getopt_long takes an abbreviated
 # name (review s.153 r3). The project's strategies carry no path at all: fakes are @tokens (@tls, @quic), the import drops file
 # lists. A name allow-list would be stricter — backlog.
 strip_sani() {
     printf '%s' "$1" | tr '\r\n' '  ' \
         | sed 's#[^A-Za-z0-9 +,.:/=_@-]##g; s#[[:space:]]\{1,\}# #g; s#^ ##; s# $##' \
-        | tr ' ' '\n' | grep -vE '^--(pidfile|debug|daemon|user|uid|gid|hostlist-auto[a-z-]*)(=|$)|/|\.\.' \
+        | tr ' ' '\n' | awk '
+            skip { skip=0; next }
+            /^--q(num|nu|n)?$/ { skip=1; next }
+            /^--q(num|nu|n)?=/ { next }
+            !/^--(pidfile|debug|daemon|user|uid|gid|hostlist-auto[a-z-]*)(=|$)|\/|\.\./' \
         | tr '\n' ' ' | sed 's# $##'
 }
 # Аргументы из .zapret-args (непустой, без #-комментов) либо DEFAULT_ARGS.
@@ -611,40 +639,171 @@ rules_add() { for _zs in $ZAPRET_SETS; do nfq_set_rules "$_zs" add || return 1; 
 rules_del() { for _zs in $ZAPRET_SETS; do nfq_set_rules "$_zs" del || return 1; done; }
 
 # ---- демон nfqws ------------------------------------------------------------
+zt_daemon_holder_live() {
+    case "$1" in ''|0*|*[!0-9]*) return 1 ;; esac
+    if command -v pid_runs >/dev/null 2>&1; then
+        pid_runs "$1" 'zapret\.sh'
+    else
+        tr '\000' ' ' 2>/dev/null < "/proc/$1/cmdline" | grep -qE 'zapret\.sh'
+    fi
+}
+zt_daemon_lock_live() {
+    [ -d "$NFQ_DAEMON_LOCK" ] && zt_daemon_holder_live "$(cat "$NFQ_DAEMON_LOCK/pid" 2>/dev/null)"
+}
+zt_daemon_reclaim_drop() {
+    rmdir "$_zdl_reclaim/$_zdl_holder" 2>/dev/null && rmdir "$_zdl_reclaim" 2>/dev/null
+}
+zt_daemon_reclaim_take() {
+    # Publish the reclaim owner as a PID-named directory. A late cleaner can only
+    # rmdir an empty mutex, and cannot remove another holder's PID marker.
+    if ! mkdir "$_zdl_reclaim" 2>/dev/null; then
+        [ ! -L "$_zdl_reclaim" ] || return 1
+        for _zdr_owner in "$_zdl_reclaim"/[1-9]*; do
+            if [ -d "$_zdr_owner" ] && ! zt_daemon_holder_live "${_zdr_owner##*/}"; then
+                rmdir "$_zdr_owner" 2>/dev/null || :
+            fi
+        done
+        [ "$_zdl_try" -ge 2 ] && rmdir "$_zdl_reclaim" 2>/dev/null &&
+            mkdir "$_zdl_reclaim" 2>/dev/null || return 1
+    fi
+    mkdir "$_zdl_reclaim/$_zdl_holder" 2>/dev/null || return 1
+    # The empty directory could have been reclaimed before this PID was published.
+    set -- "$_zdl_reclaim"/*
+    [ "$#" = 1 ] && [ "$1" = "$_zdl_reclaim/$_zdl_holder" ] && return 0
+    zt_daemon_reclaim_drop
+    return 1
+}
+zt_daemon_claim() {
+    # Take and publish new primary locks under the same mutex as stale removal.
+    [ ! -L "$NFQ_DAEMON_LOCK" ] || return 1
+    if [ -d "$NFQ_DAEMON_LOCK" ]; then
+        _zdc_pid=$(cat "$NFQ_DAEMON_LOCK/pid" 2>/dev/null)
+        if [ -z "$_zdc_pid" ]; then
+            sleep 1
+            _zdc_pid=$(cat "$NFQ_DAEMON_LOCK/pid" 2>/dev/null)
+        fi
+        zt_daemon_holder_live "$_zdc_pid" && return 1
+        rm -f "$NFQ_DAEMON_LOCK/pid" && { [ ! -d "$NFQ_DAEMON_LOCK" ] || rmdir "$NFQ_DAEMON_LOCK"; } || return 1
+    fi
+    mkdir "$NFQ_DAEMON_LOCK" 2>/dev/null || return 1
+    printf '%s\n' "$_zdl_holder" > "$NFQ_DAEMON_LOCK/pid"
+}
+zt_daemon_lock_take() {
+    _zdl_try=0
+    while :; do
+        if ! zt_daemon_lock_live && zt_daemon_reclaim_take; then
+            zt_daemon_claim
+            _zdl_claim_rc=$?
+            zt_daemon_reclaim_drop
+            [ "$_zdl_claim_rc" = 0 ] && return 0
+        fi
+        [ "$_zdl_try" -lt 8 ] || return 1
+        _zdl_try=$((_zdl_try+1))
+        sleep 1
+    done
+}
+zt_daemon_lock_drop() {
+    [ "$(cat "$NFQ_DAEMON_LOCK/pid" 2>/dev/null)" = "$_zdl_holder" ] || return 0
+    rm -f "$NFQ_DAEMON_LOCK/pid" && rmdir "$NFQ_DAEMON_LOCK" 2>/dev/null
+}
+
+nfq_daemon_run() (
+    read -r _zdl_holder _zdl_stat < /proc/self/stat || return 1
+    _zdl_reclaim="$NFQ_DAEMON_LOCK.reclaim"
+    trap 'zt_daemon_lock_drop; zt_daemon_reclaim_drop' EXIT
+    trap 'exit 1' HUP INT TERM PIPE
+    zt_daemon_lock_take || return 1
+    # Source operations may enter here with source.lock held.
+    "$@"
+)
+ensure_nfqws() { nfq_daemon_run ensure_nfqws_locked; }
+ensure_nfqws_locked() { nfq_antiloop add && start_nfqws_locked; }
+stop_nfqws_if_unused() { nfq_daemon_run stop_nfqws_if_unused_locked "$@"; }
+stop_nfqws_if_unused_locked() {
+    [ -z "${1:-}" ] || clear_slot_pkts_base_locked "$1" || return 1
+    # Transport down leaves the selected transport in .transport for heal.
+    if zt_transport_active && { [ "${2:-}" != teardown ] || zt_transport_wired; }; then return 0; fi
+    if zt_any_slot_enabled "${1:-}" || zt_any_src_wired keep; then return 0; fi
+    nfq_antiloop del && stop_nfqws_locked || return 1
+    [ "${2:-}" != teardown ] || nfq_platform release
+}
+restart_nfqws_locked() { stop_nfqws_locked && start_nfqws_locked; }
+restart_nfqws_if_live() {   # caller holds daemon.lock
+    if ! zt_desync_live; then [ "${1:-}" = allow-idle ]; return; fi
+    restart_nfqws_locked || return 1
+    ct_flush
+    return 0
+}
+
+nfq_queue_bound() {
+    [ ! -r "$NFQ_QUEUE_PROC" ] || awk -v q="$QNUM" '$1==q { found=1; exit } END { exit !found }' "$NFQ_QUEUE_PROC"
+}
+nfq_wait_ready() {
+    if ! command -v usleep >/dev/null 2>&1; then
+        sleep 1
+        proc_alive "$NFQ_PID" && nfq_queue_bound
+        return
+    fi
+    _zwr=0
+    until proc_alive "$NFQ_PID" && nfq_queue_bound; do
+        [ "$_zwr" -lt 20 ] || return 1
+        _zwr=$((_zwr+1))
+        usleep 50000
+    done
+}
+capture_slot_pkts_base() {
+    if _zbc=$(read_slot_pkts); then write_slot_pkts_base "$1" "$_zbc"
+    else write_slot_pkts_base "pending:$1"; fi
+}
+
 # ЗАПУСК ЧЕРЕЗ `sh -c exec`, а не напрямую бинарём. Причина: `start-stop-daemon -b` заворачивает
 # stdio демона в /dev/null, поэтому $NFQ_LOG был пуст ВСЕГДА — и ветка «не перезапустился, вот лог»
 # показывала пустоту ровно тогда, когда причина (отвергнутый флаг стратегии) уходила в stderr.
 # `exec` заменяет sh самим nfqws, так что пид в пидфайле остаётся пидом демона, а `ps | grep nfqws`
 # по-прежнему его видит. Аргументы уже прошли strip_sani (ни кавычек, ни $) ⇒ подстановка безопасна.
-spawn_nfqws() {
+start_nfqws_locked() {
+    if proc_alive "$NFQ_PID"; then
+        nfq_queue_bound || return 1
+        IFS= read -r _zns_owner 2>/dev/null < "$NFQ_PKTS_BASE" || _zns_owner=
+        [ "$_zns_owner" = "$p" ] || capture_slot_pkts_base "$p"
+        return
+    fi
     : > "$NFQ_LOG" 2>/dev/null || true
     args=$(resolve_args "$(desync_args)")
-    start-stop-daemon -S -b -m -p "$NFQ_PID" -x /bin/sh -- -c "exec '$NFQWS' --qnum=$QNUM $args >>'$NFQ_LOG' 2>&1"
-}
-stop_nfqws() {
-    _snp=$(cat "$NFQ_PID" 2>/dev/null | tr -cd '0-9')
-    start-stop-daemon -K -p "$NFQ_PID" >/dev/null 2>&1   # -K reports to STDOUT: it landed in callers' answers (CGI JSON)
-    [ -z "$_snp" ] || kill "$_snp" 2>/dev/null
-    rm -f "$NFQ_PID" 2>/dev/null
-    # kill returns before the process dies; the queue it binds keeps nfnetlink_queue in use, and the platform's release right
-    # after would leave the module loaded until a reboot.
-    if [ -n "$_snp" ] && command -v daemon_wait_gone >/dev/null 2>&1; then daemon_wait_gone "$_snp" 3; fi
-    return 0
-}
-# Код возврата ЧЕСТНЫЙ: `start-stop-daemon -S -b` отдаёт 0 за факт ФОРКА, а не за живой демон, и
-# отвергнутая nfqws стратегия давала «nfqws перезапущен» при фактически ВЫКЛЮЧЕННОМ десинке. Судим
-# по ФАКТУ после короткой паузы — тем же приёмом, что уже применён в cmd_t_failover.
-restart_nfqws() {
-    stop_nfqws
-    i=0; while [ $i -lt 3 ]; do ps w 2>/dev/null | grep -q 'nfqw[s]' || break; sleep 1; i=$((i+1)); done
-    spawn_nfqws
-    sleep 1
-    proc_alive "$NFQ_PID" && return 0
-    # Демон не встал (битая стратегия/нет прав) — в пидфайле остался ПОКОЙНИК от `sh -c exec`.
-    # proc_alive его отбивает верно, но пиды в ядре переиспользуются: дождавшись совпадения,
-    # stop_nfqws убил бы ЧУЖОЙ процесс, а slot_state показал бы «up». Чистим за собой.
-    rm -f "$NFQ_PID" 2>/dev/null
+    write_slot_pkts_base starting && rm -f "$NFQ_PID" || return 1
+    _zns_launch="exec '$NFQWS' --qnum=$QNUM $args >>'$NFQ_LOG' 2>&1"
+    if start-stop-daemon -S -b -m -p "$NFQ_PID" -x /bin/sh -- -c "$_zns_launch" &&
+        nfq_wait_ready; then
+        # Include bypassed packets in the baseline only after the queue binds.
+        capture_slot_pkts_base "$p"
+        return
+    fi
+    stop_nfqws_locked "$_zns_launch"
     return 1
+}
+nfq_wait_gone() {
+    nfq_pid_alive "$1" "$3" || return 0
+    if command -v daemon_wait_gone >/dev/null 2>&1; then
+        daemon_wait_gone "$1" "$2" || ! nfq_pid_alive "$1" "$3"
+        return
+    fi
+    _znw=0
+    while nfq_pid_alive "$1" "$3"; do
+        [ "$_znw" -lt "$2" ] || return 1
+        _znw=$((_znw+1))
+        sleep 1
+    done
+}
+stop_nfqws_locked() {
+    if proc_alive "$NFQ_PID" "${1:-}"; then
+        _snp=$p
+        kill "$_snp" 2>/dev/null || :
+        if ! nfq_wait_gone "$_snp" 3 "${1:-}"; then
+            if nfq_pid_alive "$_snp" "${1:-}"; then kill -9 "$_snp" 2>/dev/null || :; fi
+            nfq_wait_gone "$_snp" 1 "${1:-}" || return 1
+        fi
+    fi
+    rm -f "$NFQ_PID" "$NFQ_PKTS_BASE" 2>/dev/null
 }
 
 # ============================================================
@@ -659,17 +818,9 @@ teardown() {
     # мастер-тумблер и свой снимок, и обнулять их на каждом выключении десинка значило бы терять
     # скачанное и качать заново при включении.
     ipset flush "$SET" 2>/dev/null || true
-    # Демон и анти-петля ОБЩИЕ на трёх потребителей (транспорт · доп-выходы · устройства «в
-    # десинк»): гасим, только когда не нужны НИКОМУ. Забыть здесь про устройства значило бы
-    # «выключил zapret-транспорт — и у ТВ тихо пропал десинк», причём правила остались бы на месте.
-    if zt_any_slot_enabled || zt_any_src_wired keep; then
-        ct_flush
-        return 0
-    fi
-    nfq_antiloop del
-    stop_nfqws
+    stop_nfqws_if_unused "" teardown || return 1
     ct_flush
-    nfq_platform release
+    return 0
 }
 
 cmd_apply() {
@@ -685,7 +836,7 @@ cmd_apply() {
     del_dnsmasq          # снять легаси-сниппет вшитых категорий (см. комментарий у функции)
     migrate_cats         # разовый перенос старого выбора в гео-реестр
     rules_add || return 1
-    proc_alive "$NFQ_PID" || spawn_nfqws || return 1
+    ensure_nfqws || return 1
     ct_flush
     log "десинк ВКЛ (пулы: $(pool_summary); стратегия: $(desync_args))"
 }
@@ -771,6 +922,127 @@ cmd_t_failover() {
 # (нет бинаря/битый id). Марок/таблиц у zapret-слота НЕТ — mark-core его сеты пропускает.
 zt_slot_sets() { echo "grp_vpn_s$1 geo_vpn_s$1"; }
 
+read_slot_pkts() {
+    _zpk_rules=$(iptables -t mangle -xvnL POSTROUTING 2>/dev/null) || return 1
+    _zpk_sets=$(for _zpk_id in 2 3 4 5 6 7; do zt_slot_sets "$_zpk_id"; done)
+    # The verbose listing prints xtables match names and "NFQUEUE num N".
+    # Presence of a matching rule distinguishes a wired zero from an unwired exit.
+    printf '%s\n' "$_zpk_rules" | awk -v q="$QNUM" -v sets="$_zpk_sets" '
+        BEGIN {
+            n=split(sets, names, /[[:space:]]+/)
+            for (i=1; i<=n; i++) slot[names[i]]=int((i-1)/2)+2
+            queue="[[:space:]]NFQUEUE[[:space:]]+num[[:space:]]+" q "([[:space:]]+bypass)?[[:space:]]*$"
+        }
+        $3=="NFQUEUE" && $1 ~ /^[0-9]+$/ {
+            gsub(/\/\*[^*]*\*\//, "")
+            if ($0 !~ queue) next
+            for (i=10; i+2<=NF; i++) {
+                if ($i=="match-set" && $(i-1)!="!" && $(i+1) in slot && $(i+2)=="dst") {
+                    printf "%d:%s:%s %s\n", slot[$(i+1)], $4, $(i+1), $1
+                    break
+                }
+            }
+        }'
+}
+
+sum_slot_pkts() {
+    printf '%s\n' "$1" | awk -v snapshot="$2" '
+        BEGIN {
+            max=9007199254740991
+            n=split(snapshot, fields, /[[:space:]]+/)
+            for (i=1; i<n; i+=2) base[fields[i]]=fields[i+1]+0
+        }
+        NF==2 {
+            id=substr($1,1,1)+0
+            cur=$2+0
+            delta=($1 in base && cur>=base[$1]) ? cur-base[$1] : cur
+            pkts[id]+=delta
+            if (pkts[id]>max) pkts[id]=max
+        }
+        END {
+            for (i=2; i<=7; i++) if (i in pkts) printf "%d\t%.0f\n", i, pkts[i]
+        }'
+}
+
+write_slot_pkts_base() {
+    printf '%s\n' "$@" 2>/dev/null > "$NFQ_PKTS_BASE.$$" &&
+        mv -f "$NFQ_PKTS_BASE.$$" "$NFQ_PKTS_BASE" 2>/dev/null && return 0
+    rm -f "$NFQ_PKTS_BASE.$$" 2>/dev/null
+    return 1
+}
+
+clear_slot_pkts_base_locked() {
+    [ -f "$NFQ_PKTS_BASE" ] || return 0
+    _zpb=$(awk -v id="$1" -v prior="${2:-}" '
+        BEGIN {
+            n=split(prior, fields, /[[:space:]]+/)
+            for (i=1; i<n; i+=2) kept[fields[i]]=1
+        }
+        NR==1 || $1 !~ ("^" id "(:|$)") || $1 in kept
+    ' 2>/dev/null < "$NFQ_PKTS_BASE") || return 1
+    [ -z "$_zpb" ] || write_slot_pkts_base "$_zpb"
+}
+prune_reset_slot_pkts_base() {
+    printf '%s\n' "$2" | awk -v current="$1" '
+        BEGIN {
+            n=split(current, fields, /[[:space:]]+/)
+            for (i=1; i<n; i+=2) live[fields[i]]=fields[i+1]+0
+        }
+        NF==2 && (!($1 in live) || live[$1] >= $2+0)'
+}
+
+cmd_slot_pkts() {
+    # With queue bypass, the kernel counts matches even with no daemon listening.
+    proc_alive "$NFQ_PID" || return 0
+    slot_pkts_for_daemon "$p"
+}
+
+slot_pkts_for_daemon() {
+    _zpk_base=
+    _zpk_recover=0
+    if [ -f "$NFQ_PKTS_BASE" ]; then
+        {
+            IFS= read -r _zpk_owner || return 0
+            case "$_zpk_owner" in
+                starting)
+                    if [ "$#" = 1 ] && zt_daemon_lock_live; then return 0; fi
+                    _zpk_recover=1 ;;
+                pending|pending:*) _zpk_recover=1 ;;
+                "$1")
+                    _zpk_base=$(cat) || return 1
+                    # An aggregate baseline from an older script cannot identify surviving rules.
+                    case "$_zpk_base" in [2-7][[:space:]]*) _zpk_recover=1 ;; esac ;;
+                *) return 0 ;;
+            esac
+        } 2>/dev/null < "$NFQ_PKTS_BASE" || return 0
+    fi
+    if [ "$_zpk_recover" = 1 ] && [ "$#" = 1 ]; then
+        nfq_daemon_run slot_pkts_for_daemon "$1" recover
+        return $?
+    fi
+    _zpk_current=$(read_slot_pkts) || return 1
+    proc_alive "$NFQ_PID" && [ "$p" = "$1" ] && nfq_queue_bound || return 0
+    if [ "$_zpk_recover" = 1 ]; then
+        write_slot_pkts_base "$1" "$_zpk_current" || return 1
+        _zpk_base=$_zpk_current
+    elif [ -n "$_zpk_base" ]; then
+        _zpk_kept=$_zpk_base
+        # Preserve the reset we observed before locking, even if packets have
+        # since caught up. A changed baseline belongs to a newer snapshot.
+        if [ "$#" = 3 ] && [ "$_zpk_base" = "$2" ]; then _zpk_kept=$3; fi
+        _zpk_trimmed=$(prune_reset_slot_pkts_base "$_zpk_current" "$_zpk_kept") || return 1
+        if [ "$_zpk_trimmed" != "$_zpk_base" ]; then
+            if [ "$#" = 1 ]; then
+                nfq_daemon_run slot_pkts_for_daemon "$1" "$_zpk_base" "$_zpk_trimmed"
+                return
+            fi
+            write_slot_pkts_base "$1" "$_zpk_trimmed" || return 1
+            _zpk_base=$_zpk_trimmed
+        fi
+    fi
+    sum_slot_pkts "$_zpk_current" "$_zpk_base"
+}
+
 cmd_slot_health() {
     case "$1" in [2-7]) ;; *) return 1 ;; esac
     proc_alive "$NFQ_PID" || return 1
@@ -825,36 +1097,41 @@ cmd_slot_up() {   # <id> <config-игнор> — поднять zapret-деси�
     # ЕДИНСТВЕННЫЙ исход «выход включён, правил нет»: в момент включения наборов ещё не бывает
     # никогда. Пустой набор ничего не заворачивает — правило на нём столь же безвредно, сколько
     # и бесполезно, ровно до первой привязки; зато привязка начинает работать САМА, без ребута.
-    for _s in $(zt_slot_sets "$_id"); do
-        zt_ensure_slot_set "$_s"
-        # СУДИМ ПО ФАКТУ, а не по коду create: набор мог не создаться (нет прав, занято чужим
-        # типом). Правило на несуществующий сет iptables отвергает — и молча, потому что stderr
-        # тут глушится: получилось бы ровно то, что чиним, только без следов в логе.
-        if ! ipset list -n 2>/dev/null | grep -qx "$_s"; then
-            log "слот №$_id: набор $_s не создан — правило не ставлю (десинк этого набора не заработает)"
-            cmd_slot_down "$_id" >/dev/null 2>&1
-            return 1
-        fi
-        # A refused step undoes the sets already wired: their ACCEPT would take the group past the tunnel with nothing to desync it.
-        nfq_set_rules "$_s" add || { cmd_slot_down "$_id" >/dev/null 2>&1; return 1; }
-    done
-    nfq_antiloop add
-    proc_alive "$NFQ_PID" || spawn_nfqws || { cmd_slot_down "$_id" >/dev/null 2>&1; return 1; }
+    nfq_daemon_run slot_up_rules_locked "$_id"
+    _zpu_rc=$?
+    if [ "$_zpu_rc" != 0 ]; then
+        [ "$_zpu_rc" != 2 ] || cmd_slot_down "$_id" >/dev/null 2>&1
+        return 1
+    fi
     if command -v ct_flush_slot >/dev/null 2>&1; then ct_flush_slot "$_id" origin; fi
     log "слот №$_id: zapret-десинк рядом с VPN (сеты grp_vpn_s$_id/geo_vpn_s$_id; стратегия: $(desync_args))"
     log "слот №$_id: правила стоят заранее — пока наборы пусты, десинк ничего не заворачивает и включится сам при первой привязке группы или гео-категории"
     return 0
 }
+slot_up_rules_locked() {
+    # Remember each surviving TCP/UDP rule before add can recreate its partner.
+    _zpu_known=0
+    if [ -s "$NFQ_PKTS_BASE" ] && _zpu_prior=$(read_slot_pkts); then _zpu_known=1; fi
+    for _s in $(zt_slot_sets "$1"); do
+        zt_ensure_slot_set "$_s"
+        # СУДИМ ПО ФАКТУ, а не по коду create: набор мог не создаться (нет прав, занято чужим
+        # типом). Правило на несуществующий сет iptables отвергает — и молча, потому что stderr
+        # тут глушится: получилось бы ровно то, что чиним, только без следов в логе.
+        if ! ipset list -n 2>/dev/null | grep -qx "$_s"; then
+            log "слот №$1: набор $_s не создан — правило не ставлю (десинк этого набора не заработает)"
+            return 2
+        fi
+        # A refused step undoes the sets already wired: their ACCEPT would take the group past the tunnel with nothing to desync it.
+        nfq_set_rules "$_s" add || return 2
+    done
+    [ "$_zpu_known" = 0 ] || clear_slot_pkts_base_locked "$1" "$_zpu_prior" || return 2
+    ensure_nfqws_locked || return 2
+}
 cmd_slot_down() {   # <id> — снять zapret-десинк слота
     _id="$1"
     case "$_id" in [2-7]) ;; *) return 1 ;; esac
     for _s in $(zt_slot_sets "$_id"); do nfq_set_rules "$_s" del || return 1; done
-    # nfqws/анти-петля ОБЩИЕ: гасим, только если не нужны НИ транспорту, НИ ДРУГОМУ zapret-слоту,
-    # НИ устройствам «целиком в десинк» (правила по источнику живут отдельно от слотов).
-    if ! zt_transport_active && ! zt_any_slot_enabled "$_id" && ! zt_any_src_wired keep; then
-        nfq_antiloop del
-        stop_nfqws
-    fi
+    stop_nfqws_if_unused "$_id" || return 1
     if command -v ct_flush_slot >/dev/null 2>&1; then ct_flush_slot "$_id" origin; fi
     log "слот №$_id: zapret-десинк снят"
     nfq_platform release
@@ -915,8 +1192,7 @@ cmd_src_wire() {   # <ip>
         nfq_src_rules "$_sip" add || return 1
         _src_changed=1
     fi
-    nfq_antiloop add
-    proc_alive "$NFQ_PID" || spawn_nfqws || return 1
+    ensure_nfqws || return 1
     # Точечно по источнику: рвать сессии всей сети из-за одного устройства незачем (зеркало
     # ports_conntrack в apply-bypass). Без сброса NSS/ECM держал бы старый путь до таймаута.
     [ "$_src_changed" = 0 ] || ct_flush_src "$_sip"
@@ -927,10 +1203,7 @@ cmd_src_unwire() {   # <ip>
     _sip=$(printf '%s' "$1" | tr -d ' \r\n')
     echo "$_sip" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || return 1
     nfq_src_rules "$_sip" del || return 1
-    if ! zt_transport_active && ! zt_any_slot_enabled && ! zt_any_src_wired keep; then
-        nfq_antiloop del
-        stop_nfqws
-    fi
+    stop_nfqws_if_unused || return 1
     ct_flush_src "$_sip"
     log "устройство $_sip: десинк по источнику снят"
     nfq_platform release
@@ -1044,15 +1317,16 @@ cmd_remove() {
 
 # reload — перечитать .zapret-args и перезапустить ТОЛЬКО nfqws (правила/набор не трогаем) → без
 # обрыва. Зовёт панель после смены стратегии. Выключено → no-op (применится при следующем on).
-cmd_reload() {
+cmd_reload() { nfq_daemon_run reload_nfqws_locked; }
+reload_nfqws_locked() {
     zt_desync_live || { log "reload: десинк выключен — стратегия применится при включении"; return 0; }
-    if restart_nfqws; then
+    if restart_nfqws_locked; then
         ct_flush
         log "nfqws перезапущен (стратегия: $(desync_args))"
         return 0
     fi
-    # Лог теперь РЕАЛЬНО пишется (см. spawn_nfqws): обычная причина — nfqws отверг флаг стратегии.
-    log "reload: nfqws не перезапустился — десинк сейчас ВЫКЛЮЧЕН. Стратегия: $(desync_args)"
+    # Лог теперь РЕАЛЬНО пишется (см. start_nfqws): обычная причина — nfqws отверг флаг стратегии.
+    log "reload: не удалось перезапустить nfqws. Стратегия: $(desync_args)"
     log "reload: вывод nfqws:"; tail -n 15 "$NFQ_LOG" 2>/dev/null | grep . || log "  (пусто — бинарь не запустился вовсе?)"
     return 1
 }
@@ -1160,14 +1434,14 @@ cmd_sweep_begin() {
     return 0
 }
 # применить ОДНУ стратегию к боевому nfqws. $1 = args (санитизированы в CGI); пусто = дефолт.
-cmd_sweep_apply() {
+cmd_sweep_apply() { nfq_daemon_run sweep_apply_locked "$1"; }
+sweep_apply_locked() {
     zt_desync_live || { log "sweep-apply: десинк выключен"; return 1; }
     [ -f "$SWEEP_BAK" ] || { log "sweep-apply: свип не начат — отказ"; return 1; }
     sweep_touch
     a=$(strip_sani "$1")
     if [ -n "$a" ]; then printf '%s\n' "$a" > "$ARGS_FILE.new" && mv "$ARGS_FILE.new" "$ARGS_FILE"; else rm -f "$ARGS_FILE"; fi
-    if restart_nfqws; then
-        ct_flush
+    if restart_nfqws_if_live; then
         sweep_touch
         log "sweep-apply: применена стратегия ($(desync_args))"
         return 0
@@ -1176,9 +1450,10 @@ cmd_sweep_apply() {
     log "sweep-apply: nfqws не поднялся на этой стратегии"
     return 1
 }
-cmd_sweep_end() {
+cmd_sweep_end() { nfq_daemon_run sweep_end_locked; }
+sweep_end_locked() {
     sweep_restore
-    zt_desync_live && { restart_nfqws >/dev/null 2>&1; ct_flush; }
+    restart_nfqws_if_live allow-idle >/dev/null 2>&1 || return 1
     log "sweep-end: исходная стратегия восстановлена, свип завершён"
     return 0
 }
@@ -1280,6 +1555,7 @@ case "$1" in
     # zapret-СЛОТ (десинк рядом с VPN, Ф1) — зовёт оркестратор transport.sh slot-up/slot-down.
     slot-up)   carrier_run -s zapret cmd_slot_down cmd_slot_up "$2" "$3" ;;
     slot-health) cmd_slot_health "$2" ;;
+    slot-pkts) cmd_slot_pkts ;;
     slot-off-clean) cmd_slot_off_clean ;;
     slot-down) cmd_slot_down "$2" ;;
     # десинк по ИСТОЧНИКУ (устройство целиком в десинк) — зовёт apply-bypass.sh, владелец списка.
@@ -1303,5 +1579,5 @@ case "$1" in
     sweep-begin) cmd_sweep_begin ;;
     sweep-apply) cmd_sweep_apply "$2" ;;
     sweep-end)   cmd_sweep_end ;;
-    *) echo "usage: $0 up|down|cold|health|failover|nfq-ok|slot-up <id>|slot-down <id>|src-wire <ip>|src-unwire <ip>|src-clear|install [update]|remove|apply|rewire|status|wired|t-wired|reload|import|presets|defaults|categories|sweep-begin|sweep-apply <args>|sweep-end"; exit 2 ;;
+    *) echo "usage: $0 up|down|cold|health|failover|nfq-ok|slot-up <id>|slot-down <id>|slot-pkts|src-wire <ip>|src-unwire <ip>|src-clear|install [update]|remove|apply|rewire|status|wired|t-wired|reload|import|presets|defaults|categories|sweep-begin|sweep-apply <args>|sweep-end"; exit 2 ;;
 esac

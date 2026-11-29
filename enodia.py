@@ -42,7 +42,7 @@ from collections import namedtuple
 
 # Версия PC-стороны проекта. Держится В СИНХРОНЕ с `version` в pyproject.toml и requirements.txt
 # (копии сознательные — uv-путь и pip-путь; разъезд ловит C35). См. CHANGELOG.md.
-PROJECT_VERSION = "1.3.9"
+PROJECT_VERSION = "1.4.0"
 
 # --- Зависимость paramiko (in-process SSH) — с авто-доустановкой ---
 # paramiko ОБЯЗАТЕЛЕН (in-process SSH). Если его нет — НЕ падаем молча с кодом 1: на
@@ -353,6 +353,9 @@ BIN_NAMES = (
     # An option too: runs only while some device is limited.
     "dns-filter.user",
 )
+# Additional artifacts ship only for the listed userspace and CPU capabilities.
+BIN_ARCH_ONLY = {"trusttunnel-client.user": ("arm64", "armv7")}
+
 # Three bin sets. ELF resolves the userspace ISA; only detect_router_arch refines
 # ARM32 by CPU features. Duplicate EM_ARM entries are artifact identities, never
 # a first-match detector. install.sh verifies all staged bytes before using them.
@@ -383,6 +386,15 @@ def _shq(v):
     return "'" + str(v).replace("'", "'\\''") + "'"
 
 
+def _sh_tt_running(plugin: str) -> str:
+    return (
+        f"if grep -q '^    running)' {plugin} 2>/dev/null; then "
+        f"sh {plugin} running >/dev/null 2>&1; "
+        f"else {SH_CARRIER_ROUTE} && "
+        "netstat -ltn 2>/dev/null | grep -q '127[.]0[.]0[.]1:10808[[:space:]]'; fi"
+    )
+
+
 def data_reserve_kb():
     # Неснижаемый резерв /data. ЧИСЛО ЖИВЁТ В store-lib.sh (DATA_RESERVE_B) — читаем его из
     # payload, а не дублируем здесь: разъехавшись, две копии дали бы гард, который пропускает
@@ -398,7 +410,8 @@ def data_reserve_kb():
 
 def bin_files(arch=DEFAULT_ARCH):
     # {имя на роутере: путь в репо} для набора одной арки.
-    return {n: f"bin/{arch}/{n}" for n in BIN_NAMES}
+    scoped = [n for n, arches in BIN_ARCH_ONLY.items() if arch in arches]
+    return {n: f"bin/{arch}/{n}" for n in (*BIN_NAMES, *scoped)}
 
 
 _PKG = {}
@@ -1617,6 +1630,7 @@ class App:
 
     # ---- сводка для шапки (прошивка/CPU/RAM/диск + транспорт + живость несущей) ----
     def get_router_summary(self):
+        tt_running = _sh_tt_running('"$D/transport-trusttunnel.sh"')
         sh = (
             'F=/usr/share/xiaoqiang/xiaoqiang_version\n'
             'rom=$(grep -E "option ROM " $F 2>/dev/null | sed "s/.*\'\\(.*\\)\'.*/\\1/")\n'
@@ -1685,6 +1699,7 @@ class App:
             'echo "ACONF $(cat $ST/.active 2>/dev/null)"\n'
             'echo "XCONF $(cat $ST/.xray-active 2>/dev/null)"\n'
             'echo "HCONF $(cat $ST/.hy2-active 2>/dev/null)"\n'
+            'echo "TTCONF $(cat "$ST/.trusttunnel-active" 2>/dev/null)"\n'
             't=$(cat $ST/.transport 2>/dev/null || echo awg)\n'
             'live=0\n'
             # У zapret НЕТ несущей и НЕТ маркировки (десинк идёт по прямому пути) ⇒ гейт
@@ -1699,6 +1714,7 @@ class App:
             f"    if ip rule show 2>/dev/null | grep -q 'fwmark 0x1' && {SH_CARRIER_ROUTE}; then\n"
             '      case "$t" in\n'
             "        awg) hs=$($BN/awg show awg0 latest-handshakes 2>/dev/null | awk 'NR==1{print $2}'); case \"$hs\" in ''|*[!0-9]*) hs=0;; esac; [ \"$hs\" -gt 0 ] && [ $(( $(date +%s) - hs )) -lt 180 ] && live=1 ;;\n"
+            f"        trusttunnel) {tt_running} && live=1 ;;\n"
             "        *)   netstat -ltn 2>/dev/null | grep -q '127.0.0.1:10808' && live=1 ;;\n"
             '      esac\n'
             '    fi ;;\n'
@@ -1710,7 +1726,7 @@ class App:
         if not out:
             return None
         fw = load = ram = disk = None
-        tpt = "awg"; aconf = xconf = hconf = None
+        tpt = "awg"; aconf = xconf = hconf = ttconf = None
         tcfg = 1   # 0 = транспорт не выбран вовсе (установка «только панель»)
         live = -1  # -1 = неизвестно (старый роутер без токена LIVE)
         for ln in out.splitlines():
@@ -1731,6 +1747,8 @@ class App:
                 xconf = p[1]
             elif tok == "HCONF" and len(p) >= 2 and p[1]:
                 hconf = p[1]
+            elif tok == "TTCONF" and len(p) >= 2:
+                ttconf = p[1]
             elif tok == "LIVE" and len(p) >= 2 and p[1] in ("0", "1"):
                 live = int(p[1])
             elif tok == "TCFG" and len(p) >= 2 and p[1] in ("0", "1", "2"):
@@ -1776,6 +1794,8 @@ class App:
             pname, cfg = "Xray", (xconf or "?")
         elif tpt == "hy2":
             pname, cfg = "Hysteria2", (hconf or "?")
+        elif tpt == "trusttunnel":
+            pname, cfg = "TrustTunnel", (ttconf or "?")
         elif tpt == "byedpi":
             pname, cfg = "ByeDPI", "десинк без VPS"
         elif tpt == "zapret":
@@ -3203,10 +3223,17 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
                 info("загрузки. Подождите и повторите проверку; «Перезапустить панель» тут не нужно.")
             else:
                 warn(f"С ПК не достучаться до :8088 ({e}). Панель не поднята? — «Перезапустить панель».")
-        # Несущая VPN (одна строка): есть ли default-маршрут в table 1000.
-        live = self.router.get(f"{SH_CARRIER_ROUTE} && echo LIVE || echo DOWN")
-        if "LIVE" in live:
+        # TrustTunnel's persistent default can survive the client process.
+        transport_flag = _shq(self.router_paths()["state"] + "/.transport")
+        plugin = _shq(self.code_dir() + "/transport-trusttunnel.sh")
+        live = self.router.get(
+            self.renv() + f"if [ \"$(tr -d ' \\r\\n' 2>/dev/null < {transport_flag})\" = trusttunnel ]; then "
+            f"{_sh_tt_running(plugin)} && echo LIVE || echo TT_DOWN; "
+            f"elif {SH_CARRIER_ROUTE}; then echo LIVE; else echo DOWN; fi").strip()
+        if live == "LIVE":
             ok("Несущая VPN: default в table 1000 есть — заблок-трафик идёт в туннель.")
+        elif live == "TT_DOWN":
+            warn("Несущая TrustTunnel не работает — проверьте VPN в панели.")
         else:
             warn("Несущая VPN: default в table 1000 НЕ найден — сейчас прямой режим / fail-open (панели это не мешает).")
 
@@ -3551,12 +3578,16 @@ def run_check_archive(argv):
     if bm is None:
         bad.append(L("в пакете нет bin-manifest.txt — бинари сверить не с чем",
                      "the package has no bin-manifest.txt — nothing to check the binaries against"))
+    expected = {rel for arch in BIN_ARCHES for rel in bin_files(arch).values()}
     nbin, known = 0, set()
     for ln in (bm or b"").decode("utf-8", "replace").splitlines():
         c = ln.split("\t")
         if ln.startswith("#") or len(c) < 5:
             continue
         rel = f"bin/{c[1]}/{c[0]}.user"
+        if rel not in expected or rel in known:
+            bad.append(L(f"лишняя или повторная строка манифеста {rel}", f"unexpected or duplicate manifest row {rel}"))
+            continue
         known.add(rel)
         try:
             with open(os.path.join(SCRIPT_DIR, rel), "rb") as fh:
@@ -3568,12 +3599,9 @@ def run_check_archive(argv):
         nbin += 1
     # Лишнее в bin/ — не опасно (бутстрап сверяется с манифестом), но это признак сборки не по манифесту: сборщик кладёт
     # ровно его строки.
-    for arch in BIN_ARCHES:
-        try:
-            extra = sorted(f"bin/{arch}/{n}" for n in os.listdir(os.path.join(SCRIPT_DIR, "bin", arch)))
-        except OSError:
-            extra = []
-        for rel in extra:
+    for directory, _, files in os.walk(os.path.join(SCRIPT_DIR, "bin")):
+        for name in sorted(files):
+            rel = os.path.relpath(os.path.join(directory, name), SCRIPT_DIR).replace(os.sep, "/")
             if rel not in known and bm is not None:
                 bad.append(L(f"{rel} — нет в манифесте пакета", f"{rel} is not in the package manifest"))
     for arch in BIN_ARCHES:

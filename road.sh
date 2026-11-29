@@ -77,6 +77,10 @@ alt_members() (   # kind, config path, hosts|ips, seed file, [shared]
     . "$ENODIA_DIR/dns-lib.sh"
     case "$1" in
         xray) [ -f "$ENODIA_DIR/xray-profile-lib.sh" ] && . "$ENODIA_DIR/xray-profile-lib.sh" && xp_members "$2" "$3" "$4" "${5:-}" ;;
+        trusttunnel) sh "$ENODIA_DIR/trusttunnel-profile.sh" addresses "$2" | while IFS= read -r addr; do
+                host=${addr%:*}
+                if [ "$3" = hosts ]; then printf '%s\n' "$host"; else seed_ipv4_rows "$host" "$4" "${5:-}"; fi
+            done | sort -u ;;
         hy2) _ram_host=$(hy2_conf_host "$2")
              if [ "$3" = hosts ]; then printf '%s\n' "$_ram_host"; else seed_ipv4_rows "$_ram_host" "$4" "${5:-}" | sort -u; fi ;;
     esac
@@ -100,7 +104,7 @@ key_ips() {   # addresses known before an edit, including any live publication
     for _rki_store in "$ENODIA_STATE/.endpoint-bypass" "$ENODIA_STATE"/.endpoint-bypass-s[2-7]; do
         [ "$(lbl_endpoint_key "$_rki_store")" = "$1" ] || continue
         sed '/^key=/,$d' "$_rki_store"
-        case "$1" in xray/*|hy2/*)
+        case "$1" in xray/*|hy2/*|trusttunnel/*)
             _rki_suffix=${_rki_store##*/.endpoint-bypass}
             live_pin_ips "$(cat "$_rki_store")" "/etc/dnsmasq.d/02-altserver$_rki_suffix.conf" ;;
         esac
@@ -251,7 +255,7 @@ road_main_rows() {
     _rr_selected=''
     case "$_rr_kind" in
         awg|'') _rr_selected=${_rr_cfg:+awg/$_rr_cfg} ;;
-        xray|hy2)
+        xray|hy2|trusttunnel)
             _rr_name=$(head -n1 "$ENODIA_STATE/.$_rr_kind-active" 2>/dev/null | tr -d '\r')
             _rr_selected=${_rr_name:+$_rr_kind/$_rr_name} ;;
     esac
@@ -437,6 +441,11 @@ cmd_main_path() {   # kind, active config (legacy AWG fallback)
         END { if (id && !mixed) print id }'
 }
 
+road_route_add() {
+    _rra_dst="$1/32"
+    set -- ip rule add to "$_rra_dst" lookup "100$2" pref "8$2"
+    if command -v xrd_route_run >/dev/null 2>&1; then xrd_route_run road "$_rra_dst" "$@"; else "$@"; fi
+}
 cmd_wire() {
     _rwchg=""; _rwfail=0
     _rwerr="[road] не удалось применить правила дороги — повторите выбор"
@@ -469,7 +478,7 @@ EOF
     while [ "$_rwfail" = 0 ] && IFS="$TAB" read -r _rwt _rwid; do
         [ -n "$_rwt" ] || continue
         printf '%s\n' "$_rwseen" | grep -qxF "$_rwt$TAB$_rwid" && continue
-        if ip rule add to "$_rwt/32" lookup "100$_rwid" pref "8$_rwid" 2>/dev/null; then _rwchg="$_rwchg $_rwt"
+        if road_route_add "$_rwt" "$_rwid" 2>/dev/null; then _rwchg="$_rwchg $_rwt"
         else _rwfail=1; fi
     done <<EOF
 $_rww
@@ -574,7 +583,7 @@ runners() {   # $1 = file
 }
 
 cmd_set() {   # $1 = kind, $2 = file, $3 = id | "", $4 = observed digest (optional for CLI)
-    lbl_cfg_key "$1/$2" || { echo "[road] дорога доступна для конфигов AmneziaWG, Xray и Hysteria2"; return 1; }
+    lbl_cfg_key "$1/$2" || { echo "[road] дорога доступна для конфигов AmneziaWG, Xray, Hysteria2 и TrustTunnel"; return 1; }
     [ -z "${4:-}" ] || road_expect "$1/$2" "$4" || return 1
     _rso=$(via_of "$1/$2")
     if [ -n "$3" ] && [ "$_rso" != "$3" ]; then

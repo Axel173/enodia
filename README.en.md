@@ -10,7 +10,7 @@
 ### [Русский](README.md) | English
 
 Enodia is an open-source project for Xiaomi routers on stock firmware (BE3600, BE6500, BE7000, BE10000, AX3600),
-without OpenWrt. Blocked sites go through your VPN server (AmneziaWG, Xray, Hysteria2, WARP) or open without a server
+without OpenWrt. Blocked sites go through your VPN server (AmneziaWG, Xray, Hysteria2, TrustTunnel, WARP) or open without a server
 (ByeDPI, Zapret), all other traffic goes direct. Everything is configured in a web panel on the router itself.
 
 <img src="assets/panel-overview.jpg" alt="The Enodia web panel on a tablet and a phone: VPN status, traffic and where it goes" width="100%">
@@ -41,7 +41,7 @@ without OpenWrt. Blocked sites go through your VPN server (AmneziaWG, Xray, Hyst
 - A server whose address your ISP blocked: the panel says so («address blocked»), not «not responding», and sends it
   over a road — another exit, for example your own Cloudflare WARP, which the router gets by itself with one button; if
   the ISP starts cutting WARP's port, the watchdog picks another one by itself.
-- Home access: the router works as an AmneziaWG server, a phone connects with a QR code.
+- Home access: the router works as an AmneziaWG server (selectable protocol versions 1.0 / 1.5 / 2.0 / 3.1, up to 20 devices), a phone connects with a QR code.
 - Encrypted DNS (DoH, DoT, DoQ and DoH3 over QUIC, and ODoH — through a relay: the resolver never learns whose questions they are), ad blocking, panel login with two-factor authentication.
 - Catalogue DNS checks over DoH, DoT, DoQ and DoH3: directly and through the current tunnel, with latency and failure reasons.
   Checks leave DNS unchanged; with encryption enabled, “Use” applies your choice with a fresh check and rolls back
@@ -71,6 +71,7 @@ it takes almost 4 MB of flash), the wizard and the panel offer to turn that copy
 [![AmneziaWG](https://img.shields.io/badge/AmneziaWG-2dd4bf)](https://github.com/amnezia-vpn/amneziawg-go)
 [![Xray](https://img.shields.io/badge/Xray-a371f7)](https://github.com/XTLS/Xray-core)
 [![Hysteria2](https://img.shields.io/badge/Hysteria2-3fb950)](https://github.com/apernet/hysteria)
+[![TrustTunnel](https://img.shields.io/badge/TrustTunnel-0ea5e9)](https://github.com/TrustTunnel/TrustTunnelClient)
 [![ByeDPI](https://img.shields.io/badge/ByeDPI-d29922)](https://github.com/hufrea/byedpi)
 [![Zapret](https://img.shields.io/badge/Zapret-db6d28)](https://github.com/bol-van/zapret)
 
@@ -91,6 +92,7 @@ No need to install Python: if it's missing, the launcher downloads it. Details a
 - [AmneziaWG](https://github.com/amnezia-vpn/amneziawg-go), [amneziawg-tools](https://github.com/amnezia-vpn/amneziawg-tools)
 - [Xray-core](https://github.com/XTLS/Xray-core)
 - [Hysteria](https://github.com/apernet/hysteria)
+- [TrustTunnel](https://github.com/TrustTunnel/TrustTunnelClient)
 - [ByeDPI](https://github.com/hufrea/byedpi)
 - [zapret](https://github.com/bol-van/zapret)
 - [hev-socks5-tunnel](https://github.com/heiher/hev-socks5-tunnel)

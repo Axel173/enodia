@@ -10,7 +10,7 @@
 ### Русский | [English](README.en.md)
 
 Enodia — открытый проект для роутеров Xiaomi на стоковой прошивке (BE3600, BE6500, BE7000, BE10000, AX3600),
-без OpenWrt. Заблокированные сайты идут через ваш VPN-сервер (AmneziaWG, Xray, Hysteria2, WARP) или открываются
+без OpenWrt. Заблокированные сайты идут через ваш VPN-сервер (AmneziaWG, Xray, Hysteria2, TrustTunnel, WARP) или открываются
 без сервера (ByeDPI, Zapret), остальной трафик — напрямую. Настраивается всё в веб-панели на самом роутере.
 
 <img src="assets/panel-overview.jpg" alt="Веб-панель Enodia на планшете и телефоне: состояние VPN, трафик и куда он идёт" width="100%">
@@ -39,7 +39,7 @@ Enodia — открытый проект для роутеров Xiaomi на с�
 - Сервер, чей адрес заблокировал провайдер: панель так и пишет («адрес заблокирован»), а не «не отвечает», и пускает
   его через дорогу — другой выход, например свой WARP от Cloudflare, который роутер получает сам одной кнопкой; если
   провайдер начнёт резать порт WARP, сторож сам подберёт другой.
-- Доступ домой: роутер работает как сервер AmneziaWG, телефон подключается по QR-коду.
+- Доступ домой: роутер работает как сервер AmneziaWG (выбор версии протокола 1.0 / 1.5 / 2.0 / 3.1, до 20 устройств), телефон подключается по QR-коду.
 - Шифрованный DNS (DoH, DoT, DoQ и DoH3 по QUIC и ODoH — через посредника: резолвер не видит, чьи вопросы), блокировка рекламы, вход в панель с двухфакторной аутентификацией.
 - Проверка DNS из каталога по DoH, DoT, DoQ и DoH3: напрямую и через текущий туннель, с задержкой и причиной сбоя.
   Проверка не меняет DNS; при включённом шифровании «Использовать» применяет ваш выбор с повторной проверкой
@@ -69,6 +69,7 @@ Enodia — открытый проект для роутеров Xiaomi на с�
 [![AmneziaWG](https://img.shields.io/badge/AmneziaWG-2dd4bf)](https://github.com/amnezia-vpn/amneziawg-go)
 [![Xray](https://img.shields.io/badge/Xray-a371f7)](https://github.com/XTLS/Xray-core)
 [![Hysteria2](https://img.shields.io/badge/Hysteria2-3fb950)](https://github.com/apernet/hysteria)
+[![TrustTunnel](https://img.shields.io/badge/TrustTunnel-0ea5e9)](https://github.com/TrustTunnel/TrustTunnelClient)
 [![ByeDPI](https://img.shields.io/badge/ByeDPI-d29922)](https://github.com/hufrea/byedpi)
 [![Zapret](https://img.shields.io/badge/Zapret-db6d28)](https://github.com/bol-van/zapret)
 
@@ -89,6 +90,7 @@ Python ставить не нужно: если его нет, лаунчер с
 - [AmneziaWG](https://github.com/amnezia-vpn/amneziawg-go), [amneziawg-tools](https://github.com/amnezia-vpn/amneziawg-tools)
 - [Xray-core](https://github.com/XTLS/Xray-core)
 - [Hysteria](https://github.com/apernet/hysteria)
+- [TrustTunnel](https://github.com/TrustTunnel/TrustTunnelClient)
 - [ByeDPI](https://github.com/hufrea/byedpi)
 - [zapret](https://github.com/bol-van/zapret)
 - [hev-socks5-tunnel](https://github.com/heiher/hev-socks5-tunnel)

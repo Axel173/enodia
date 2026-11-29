@@ -199,7 +199,7 @@ doh_ips() {
 # Владелец ответа с 05.09.2026 — ip-lib.sh::wan_iface (тот же дефолт main + тот же гард на свои
 # несущие); эта библиотека ip-lib не сорсит, потому шим той же строки — на случай, если у
 # вызывающего владельца нет (сорсит ли он ip-lib ПОСЛЕ нас — не важно: его определение победит).
-command -v wan_iface >/dev/null 2>&1 || wan_iface() { ip route show default 2>/dev/null | awk '/^default/{d=""; for(i=1;i<=NF;i++) if($i=="dev") d=$(i+1); if(d!="" && d !~ /^(awg|xtun)/){print d; exit}}'; }
+command -v wan_iface >/dev/null 2>&1 || wan_iface() { ip route show default 2>/dev/null | awk '/^default/{d=""; for(i=1;i<=NF;i++) if($i=="dev") d=$(i+1); if(d!="" && d !~ /^(awg|xtun|tt[0-9])/){print d; exit}}'; }
 _dnslib_wan() { wan_iface; }
 
 # --- ЧЕМ ЭТОМУ curl ДОВЕРЯТЬ — ЕДИНСТВЕННЫЙ ответ на роутер --------------------------------
@@ -221,8 +221,53 @@ _dnslib_wan() { wan_iface; }
 # (6/7/28 — не резолвится/не коннектится/таймаут) = мы ничего не узнали ⇒ не пишем ничего и
 # спросим в следующий раз. Потребители — DoH-цикл ниже и `gh-update.sh`; ВТОРОЙ КОПИИ НЕ
 # ЗАВОДИТЬ (следит C26).
-CURL_CA_CAP="${CURL_CA_CAP:-/tmp/.enodia-curl-cafile}"
+CURL_CA_CAP_DEFAULT="/tmp/.enodia-ca/cafile"
+CURL_CA_CAP="${CURL_CA_CAP:-$CURL_CA_CAP_DEFAULT}"
 CURL_CA_CANDIDATES="${CURL_CA_CANDIDATES:-/etc/ssl/certs/ca-certificates.crt /etc/ssl/cert.pem /usr/share/ca-certificates/ca-certificates.crt}"
+curl_ca_is_candidate() {   # exact member of CURL_CA_CANDIDATES that exists and is non-empty
+    local _cci
+    [ -n "${1:-}" ] && [ -s "$1" ] || return 1
+    for _cci in $CURL_CA_CANDIDATES; do
+        [ "$_cci" = "$1" ] && return 0
+    done
+    return 1
+}
+curl_ca_candidates() {   # existing readable system CA candidates, one per line
+    local _cci
+    for _cci in $CURL_CA_CANDIDATES; do
+        [ -s "$_cci" ] && printf '%s\n' "$_cci"
+    done
+}
+_dns_ca_cap_dir_ok() {   # verify cache parent directory is a non-symlink directory owned by current uid and not group/world-writable
+    local _ccd _ccst _ccu
+    [ -n "$CURL_CA_CAP" ] && [ "$CURL_CA_CAP" != /dev/null ] || return 1
+    _ccd=$(dirname "$CURL_CA_CAP")
+    if [ "$CURL_CA_CAP" = "$CURL_CA_CAP_DEFAULT" ]; then
+        [ -e "$_ccd" ] || [ -L "$_ccd" ] || ( umask 077; mkdir "$_ccd" 2>/dev/null || : )
+        [ ! -L "$_ccd" ] && [ -d "$_ccd" ] && [ "$(stat -c '%u:%a' "$_ccd" 2>/dev/null)" = "$(id -u):700" ]
+        return $?
+    fi
+    [ ! -L "$_ccd" ] && [ -d "$_ccd" ] || return 1
+    _ccu=$(id -u 2>/dev/null)
+    _ccst=$(stat -c '%u:%a' "$_ccd" 2>/dev/null)
+    case "$_ccst" in "$_ccu:700"|"$_ccu:750"|"$_ccu:755") return 0 ;; esac
+    return 1
+}
+_dns_ca_cap_put() {   # exclusive temp + atomic rename without following symlinks or touching char/dir/special paths
+    local _ccd _cct
+    [ -n "$CURL_CA_CAP" ] && [ "$CURL_CA_CAP" != /dev/null ] || return 0
+    _dns_ca_cap_dir_ok || return 0
+    if [ -e "$CURL_CA_CAP" ] || [ -L "$CURL_CA_CAP" ]; then
+        [ -f "$CURL_CA_CAP" ] && [ ! -L "$CURL_CA_CAP" ] || return 0
+    fi
+    _ccd=$(dirname "$CURL_CA_CAP")
+    _cct=$(umask 077; mktemp "$_ccd/.enodia-ca.XXXXXX" 2>/dev/null) || return 0
+    if printf '%s' "$1" > "$_cct" 2>/dev/null && [ ! -d "$CURL_CA_CAP" ] && [ ! -L "$CURL_CA_CAP" ] && mv -f "$_cct" "$CURL_CA_CAP" 2>/dev/null; then
+        :
+    else
+        rm -f "$_cct" 2>/dev/null
+    fi
+}
 _dns_ca_curl() {   # max time, URL, curl arguments
     local limit=$1 url=$2
     shift 2
@@ -230,11 +275,15 @@ _dns_ca_curl() {   # max time, URL, curl arguments
 }
 curl_ca_opt() { curl_ca_opt_via _dns_ca_curl "$@"; }   # URL, curl arguments; no URL = cached answer only
 curl_ca_opt_via() {   # same selection and cache with a caller-supplied curl runner
-    local _cc_curl=$1
+    local _cc_curl=$1 _ccp
     shift
-    if [ -f "$CURL_CA_CAP" ]; then
-        [ -s "$CURL_CA_CAP" ] && printf -- '--cacert %s' "$(cat "$CURL_CA_CAP" 2>/dev/null)"
-        return 0
+    if _dns_ca_cap_dir_ok && [ -f "$CURL_CA_CAP" ] && [ ! -L "$CURL_CA_CAP" ]; then
+        if [ ! -s "$CURL_CA_CAP" ]; then return 0; fi
+        _ccp=$(head -c 512 "$CURL_CA_CAP" 2>/dev/null)
+        if curl_ca_is_candidate "$_ccp"; then
+            printf -- '--cacert %s' "$_ccp"
+            return 0
+        fi
     fi
     [ -n "$1" ] || return 0
     _ccu="$1"; shift
@@ -254,11 +303,11 @@ curl_ca_opt_via() {   # same selection and cache with a caller-supplied curl run
             # (6/7/28 — не резолвится/не коннектится/таймаут) — про ПУТЬ, а не про бандл: другой
             # файл её не вылечит, а платить за него ещё одним таймаутом на горячем пути незачем.
             ''|000) case "$_ccr" in 60|77) _cc60=1 ;; *) return 0 ;; esac ;;
-            *) printf '%s' "$_cca" > "$CURL_CA_CAP" 2>/dev/null
+            *) _dns_ca_cap_put "$_cca"
                printf -- '--cacert %s' "$_cca"; return 0 ;;
         esac
     done
-    [ "$_cc60" = 1 ] && : > "$CURL_CA_CAP" 2>/dev/null   # это ОТВЕТ «бандлы не помогают» — помним до ребута
+    [ "$_cc60" = 1 ] && _dns_ca_cap_put ""   # это ОТВЕТ «бандлы не помогают» — помним до ребута
     return 0
 }
 
@@ -636,18 +685,76 @@ seed_resolve_host() {
     if [ "$_sh_from_cache" = 0 ] && [ "$_sh_ip" != "$_sh_cached" ]; then seed_cache_put "$_sh_host" "$_sh_ip"; fi
 }
 
+# Emit fresh "host[:port] IPv4" rows under one monotonic deadline. When
+# a list exhausts its turn, resume with the clipped or first untried host.
+# Callers with the same list share a cursor and publish their own results.
+dns_resolve_rows() (
+    end=$1; shift
+    count=$#; [ "$count" -gt 0 ] || return 0
+    turns=${DNS_TURN_DIR:-/tmp/enodia-dns-turns}
+    cursor=; offset=0; retry=0
+    if [ "$count" -gt 1 ]; then
+        (umask 077; mkdir "$turns" 2>/dev/null) || :
+        if [ -d "$turns" ] && [ ! -L "$turns" ] &&
+            [ "$(stat -c '%u:%a' "$turns")" = "$(id -u):700" ] &&
+            key=$(printf '%s\n' "$@" | md5sum); then
+            cursor="$turns/${key%% *}"
+            offset=$(cat "$cursor" 2>/dev/null)
+            case "$offset" in ''|*[!0-9]*) offset=0 ;; *) retry=1 ;; esac
+            [ "$offset" -lt "$count" ] || offset=0
+        fi
+    fi
+    tried=0; clipped=
+    printf '%s\n' "$@" | awk -v n="$offset" 'NR<=n {early[NR]=$0; next} {print} END {for(i=1;i<=n;i++) print early[i]}' |
+    {
+        while IFS= read -r entry; do
+            now=$(uptime_s); left=$((end - now)); [ "$left" -gt 0 ] || break
+            DNS_SEED_DEADLINE=$end
+            if [ "$retry" = 0 ]; then
+                # A fast alternate should still be reachable on the first pass.
+                slice=$((left / (count - tried))); [ "$slice" -ge 3 ] || slice=3
+                [ "$slice" -ge "$left" ] || DNS_SEED_DEADLINE=$((now + slice))
+            fi
+            tried=$((tried + 1))
+            host=${entry%:*}; ip4=$(resolve_ipv4 "$host")
+            if ! is_ipv4 "$ip4"; then
+                # Retry a host clipped by earlier lookups with one full window.
+                # If it already went first, advance even when it exhausted the deadline.
+                finished=$(uptime_s)
+                if [ "$finished" -ge "$DNS_SEED_DEADLINE" ] && [ "$DNS_SEED_DEADLINE" -lt "$end" ]; then
+                    clipped=$(((offset + tried - 1) % count))
+                fi
+                if [ "$tried" -gt 1 ] && [ "$finished" -ge "$end" ]; then
+                    tried=$((tried - 1)); break
+                fi
+                continue
+            fi
+            printf '%s %s\n' "$entry" "$ip4" || return 1
+            [ "$ip4" = "$(seed_cache_get "$host")" ] || seed_cache_put "$host" "$ip4"
+        done
+        if [ "$tried" -gt 0 ] && [ -n "$cursor" ]; then
+            if [ "$tried" -lt "$count" ]; then
+                clipped=$(((offset + tried) % count))
+            fi
+            if [ -n "$clipped" ]; then lbl_commit_out "$cursor" printf '%s\n' "$clipped"
+            else rm -f "$cursor"; fi || :
+        fi
+    }
+)
+
 # An empty seed path returns resolved rows without publishing; pass those rows
 # back as the third argument to publish them after retiring the old daemon.
 # seed_hosts_dns <newline-separated hosts> <seed file> [resolved rows]
 # and one DNS reload. Repeated scalar setters would erase earlier pool members.
 seed_hosts_dns() (
-    _shs_hosts=$1; _shs_file=$2; _shs_uncached=''; _shs_cached=''
+    _shs_hosts=$1; _shs_file=$2
     # A failover sweep shares this lookup/verification deadline across all
     # candidates. Standalone starts get their own budget. A complete cached
     # set can still be published (and reloaded) after the deadline.
     DNS_SEED_DEADLINE=${DNS_SEED_DEADLINE:-$(($(uptime_s) + 12))}
     _shs_rows=${3:-}
     if [ -z "$_shs_rows" ]; then _shs_rows=$(
+        set --
         for _shs_host in $_shs_hosts; do
             if is_ipv4 "$_shs_host"; then printf '%s\n' literal; continue; fi
             case "$_shs_host" in *:*) printf '%s\n' literal; continue ;; esac
@@ -655,18 +762,10 @@ seed_hosts_dns() (
             _shs_ip=$(seed_cache_get "$_shs_host")
             if is_ipv4 "$_shs_ip"; then
                 printf '%s %s\n' "$_shs_host" "$_shs_ip"
-                _shs_cached="$_shs_cached $_shs_host"
-            else
-                _shs_uncached="$_shs_uncached $_shs_host"
             fi
+            set -- "$@" "$_shs_host"
         done
-        for _shs_host in $_shs_uncached $_shs_cached; do
-            _dns_time_left 1 >/dev/null || break
-            _shs_ip=$(resolve_ipv4 "$_shs_host")
-            is_ipv4 "$_shs_ip" || continue
-            seed_cache_put "$_shs_host" "$_shs_ip"
-            printf '%s %s\n' "$_shs_host" "$_shs_ip"
-        done
+        dns_resolve_rows "$DNS_SEED_DEADLINE" "$@"
     ); fi
     [ -n "$_shs_rows" ] || return 1
     [ -n "$_shs_file" ] || { printf '%s\n' "$_shs_rows"; return 0; }

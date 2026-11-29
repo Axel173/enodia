@@ -253,7 +253,7 @@ wan_enabled() { [ -f "$WAN_FLAG" ]; }
 # get 1.1.1.1`: uci отвечает именем и при мёртвом WAN (адрес тогда протухший), а `ip route get`
 # искажён тем, что мы чиним (awg-режим кладёт /32-маршруты, 1.1.1.1 ∈ iplist_set). Шим = та же
 # строка владельца, на случай payload без библиотеки.
-command -v wan_iface >/dev/null 2>&1 || wan_iface() { ip route show default 2>/dev/null | awk '/^default/{d=""; for(i=1;i<=NF;i++) if($i=="dev") d=$(i+1); if(d!="" && d !~ /^(awg|xtun)/){print d; exit}}'; }
+command -v wan_iface >/dev/null 2>&1 || wan_iface() { ip route show default 2>/dev/null | awk '/^default/{d=""; for(i=1;i<=NF;i++) if($i=="dev") d=$(i+1); if(d!="" && d !~ /^(awg|xtun|tt[0-9])/){print d; exit}}'; }
 wan_addr() {
 	i=$(wan_iface); [ -n "$i" ] || return 1
 	ip -4 addr show dev "$i" 2>/dev/null | awk '/inet /{print $2; exit}' | cut -d/ -f1

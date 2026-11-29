@@ -60,6 +60,7 @@ bin_present() {
 		awg)  [ -x "$(bin_path amneziawg-go)" ] && [ -x "$(bin_path awg)" ] ;;
 		xray) [ -x "$(bin_path xray)" ]     && [ -x "$(bin_path hev)" ] ;;
 		hy2)  [ -x "$(bin_path hysteria)" ] && [ -x "$(bin_path hev)" ] ;;
+		trusttunnel)  [ -x "$(bin_path trusttunnel-client)" ] ;;
 		*)    false ;;
 	esac && printf true || printf false
 }
@@ -236,14 +237,14 @@ cfg_revisions() (
 	[ -f "$D/xray-profile-lib.sh" ] || exit 0
 	. "$D/xray-profile-lib.sh"
 	set --
-	for f in "$DS"/configs/*.conf "$DS"/xray-configs/*.json "$DS"/hy2-configs/*.yaml; do
+	for f in "$DS"/configs/*.conf "$DS"/xray-configs/*.json "$DS"/hy2-configs/*.yaml "$DS"/trusttunnel-configs/*.toml; do
 		[ ! -f "$f" ] || set -- "$@" "$f"
 	done
 	[ "$#" -gt 0 ] || exit 0
 	_xmr_live_sums "$@" | awk -F "$TAB" '
 		{ n=split($2,p,"/")
 		  dir=p[n-1]; file=p[n]; sub(/\.[^.]+$/, "", file)
-		  k=(dir=="configs"?"awg":(dir=="xray-configs"?"xray":"hy2"))
+		  k=(dir=="configs"?"awg":(dir=="xray-configs"?"xray":(dir=="trusttunnel-configs"?"trusttunnel":"hy2")))
 		  if (file ~ /^[A-Za-z0-9_.-]+$/) printf "%s\"%s|%s\":\"%s\"", (i++?",":""), k, file, $1 }
 	'
 )
@@ -252,6 +253,9 @@ printf '"revisions":{'; cfg_revisions; printf '},'
 printf '"awg":{"active":"%s","ready":%s,"bin":%s,"servers":[%s],"held":{%s},"gen":{%s},"ep":{%s}},'  "${aw_active:-?}" "$(is_ready awg)"  "$(bin_present awg)"  "$(list_dir "$DS/configs" conf)" "$(awg_held)" "$(awg_gen)" "$(awg_ep)"
 printf '"xray":{"active":"%s","ready":%s,"bin":%s,"servers":[' "${xr_active:-?}" "$(is_ready xray)" "$(bin_present xray)"
 list_dir "$DS/xray-configs" json; printf '],"meta":{'; meta_xray --cached; printf '},'
+tt_active=$(head -n1 "$DS/.trusttunnel-active" 2>/dev/null | tr -cd 'A-Za-z0-9_.-')
+printf '"trusttunnel":{"active":"%s","ready":%s,"bin":%s,"servers":[' "${tt_active:-?}" "$(is_ready trusttunnel)" "$(bin_present trusttunnel)"
+list_dir "$DS/trusttunnel-configs" toml; printf ']},'
 printf '"hy2":{"active":"%s","ready":%s,"bin":%s,"servers":[' "${hy_active:-?}" "$(is_ready hy2)" "$(bin_present hy2)"
 list_dir "$DS/hy2-configs" yaml; printf '],"meta":{'; meta_hy2; printf '}},'
 printf '"subs":[%s],' "$(subs_list)"

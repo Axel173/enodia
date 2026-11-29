@@ -22,7 +22,7 @@
 #   lbl_grep <grep args…>                   — grep for lbl_commit_out: «nothing selected» is not a failure
 #   lbl_without <file> <pattern> [line]     — a producer: the file without the pattern's lines, then the line
 LBL_TAB=$(printf '\t')
-LBL_CFG_KEY_RE='^(awg|xray|hy2)/[A-Za-z0-9_.-]+$'
+LBL_CFG_KEY_RE='^(awg|xray|hy2|trusttunnel)/[A-Za-z0-9_.-]+$'
 lbl_cfg_key() {
     case "$1" in *"$LBL_NL"*) return 1 ;; esac
     printf '%s' "$1" | grep -qE "$LBL_CFG_KEY_RE"
@@ -117,13 +117,14 @@ lbl_merge() {
     lbl_commit "$1" "$_lblw"
 }
 lbl_cfg_keys() {
-    for _lcf in "$1"/configs/*.conf "$1"/xray-configs/*.json "$1"/hy2-configs/*.yaml; do
+    for _lcf in "$1"/configs/*.conf "$1"/xray-configs/*.json "$1"/hy2-configs/*.yaml "$1"/trusttunnel-configs/*.toml; do
         [ -f "$_lcf" ] || continue
         _lcn=${_lcf##*/}
         case "$_lcf" in
             "$1"/configs/*) printf 'awg/%s\n' "${_lcn%.conf}" ;;
             "$1"/xray-configs/*) printf 'xray/%s\n' "${_lcn%.json}" ;;
             "$1"/hy2-configs/*) printf 'hy2/%s\n' "${_lcn%.yaml}" ;;
+            "$1"/trusttunnel-configs/*) printf 'trusttunnel/%s\n' "${_lcn%.toml}" ;;
         esac
     done
 }
@@ -156,6 +157,16 @@ EOF
 
 # Записать готовое содержимое АТОМАРНО (пусто = файл снять). Временный файл сверяем с тем, что хотели записать: полный раздел
 # обрезал бы его молча.
+# Subscription revisions and endpoint identities hash exact bytes on stdin.
+# Stock BusyBox omits sha256sum; OpenSSL is also used to verify signed updates.
+lbl_sha256() {
+	_lbl_digest=$(openssl dgst -sha256 2>/dev/null) || return 1
+	_lbl_digest=${_lbl_digest##* }
+	case "$_lbl_digest" in *[!0-9a-f]*) return 1 ;; esac
+	[ "${#_lbl_digest}" = 64 ] || return 1
+	printf '%s\n' "$_lbl_digest"
+}
+
 lbl_commit() {
     if [ -z "$2" ]; then rm -f "$1"; return $?; fi
     _lblt="$1.$$"
@@ -218,6 +229,7 @@ lbl_cfg_path() {
         awg) printf 'configs/%s.conf\n' "$2" ;;
         xray) printf 'xray-configs/%s.json\n' "$2" ;;
         hy2) printf 'hy2-configs/%s.yaml\n' "$2" ;;
+        trusttunnel) printf 'trusttunnel-configs/%s.toml\n' "$2" ;;
         *) return 1 ;;
     esac
 }

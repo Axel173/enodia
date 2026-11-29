@@ -107,7 +107,7 @@ command -v lan_if >/dev/null 2>&1 || lan_if() { echo br-lan; }   # lan-lit: ши
 # Имя WAN-интерфейса — у владельца (ip-lib.sh::wan_iface, следит C81): им биндится проба
 # интернета «в обход туннеля» ниже. Шим = прежняя строка на случай payload без библиотеки.
 if [ -f "$ENODIA_DIR/ip-lib.sh" ]; then . "$ENODIA_DIR/ip-lib.sh"; fi
-command -v wan_iface >/dev/null 2>&1 || wan_iface() { ip route show default 2>/dev/null | awk '/^default/{d=""; for(i=1;i<=NF;i++) if($i=="dev") d=$(i+1); if(d!="" && d !~ /^(awg|xtun)/){print d; exit}}'; }
+command -v wan_iface >/dev/null 2>&1 || wan_iface() { ip route show default 2>/dev/null | awk '/^default/{d=""; for(i=1;i<=NF;i++) if($i=="dev") d=$(i+1); if(d!="" && d !~ /^(awg|xtun|tt[0-9])/){print d; exit}}'; }
 command -v bin_path    >/dev/null 2>&1 || bin_path()    { printf '%s' "$ENODIA_BIN/$1"; }
 command -v bin_install >/dev/null 2>&1 || bin_install() { chmod 755 "$1" && [ -x "$1" ] && mv -f "$1" "$ENODIA_BIN/$2"; }
 # The switching lock for step 5b — its owner's way of taking it (daemon-lib.sh::switch_hold: waits for a live watchdog tick or heal
@@ -240,7 +240,7 @@ purge_unselected_alt() {
     # файлов, а не по намерению: так ref-count совпадает с packages.sh hev_needed_after().
     _hev_keep=0
     for _a in xray hy2 byedpi; do [ -f "$(_alt_bin "$_a")" ] && { _hev_keep=1; break; }; done
-    _hev_in_use_by_slot && _hev_keep=1
+    if _hev_in_use_by_slot; then _hev_keep=1; fi
     if [ "$_hev_keep" = 1 ]; then
         { [ -z "$_keep" ] && [ -f "$ENODIA_BIN/hev" ] && warn "hev (tun2socks) оставлен: его ещё держит установленный альт или дополнительный выход."; } || true
     else

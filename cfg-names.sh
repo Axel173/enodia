@@ -7,7 +7,7 @@
 # лежит рядом (`.sub-names`). Конфиг, добавленный руками (vpn://, файл, ссылка) или переименованный, такого не имел — флаг и
 # эмодзи терялись. Теперь у него то же самое: файл — латиницей, показ — как назвал человек.
 #
-# ГДЕ ЖИВЁТ: `$ENODIA_STATE/.cfg-names` — TSV `вид/файл⇥имя` (вид — awg|xray|hy2: у разных протоколов файл может совпасть по
+# ГДЕ ЖИВЁТ: `$ENODIA_STATE/.cfg-names` — TSV `вид/файл⇥имя` (вид — awg|xray|hy2|trusttunnel: у разных протоколов файл может совпасть по
 # имени), единственная истина; переживает ребут и обновление, входит в бэкап. Пишут CGI загрузки, переименования и удаления
 # конфига; читает `cgi-bin/list` (поле `cfgnames`, ОДИН запуск на весь список) и `cgi-bin/status` (имя активного в шапке).
 # Серверы подписок сюда не пишутся — их показ у `.sub-names` (идентичность файлов подписки — там, subs-update.sh).
@@ -29,7 +29,7 @@ STORE="$ENODIA_STATE/.cfg-names"
 # Потолок — БАЙТАМИ и ОТКАЗОМ, как у меток устройств (обрезка `cut -c` режет байты и рвёт UTF-8). Эмодзи — 4 байта: 240 байт —
 # это 60 букв даже из одних эмодзи — ровно столько панель и отправляет (dispCap режет показ по буквам ещё до отправки).
 NAME_MAX=240
-KEY_RE='^(awg|xray|hy2)/[A-Za-z0-9_.-]+$'
+KEY_RE='^(awg|xray|hy2|trusttunnel)/[A-Za-z0-9_.-]+$'
 if [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi
 command -v pid_runs >/dev/null 2>&1 || pid_runs() { [ -n "$1" ] && [ -r "/proc/$1/cmdline" ] && tr '\000' ' ' 2>/dev/null < "/proc/$1/cmdline" | grep -qE "$2"; }
 if [ -f "$ENODIA_DIR/label-lib.sh" ]; then . "$ENODIA_DIR/label-lib.sh"; else
@@ -49,6 +49,11 @@ cmd_display() {
 # Записать «вид/файл → имя» под локом. Имя, совпавшее с именем файла, — не своё имя: строку снимаем (показ и так тот же).
 put() {   # $1 = вид/файл, $2 = имя (пусто = снять)
     lbl_lock_take "$LOCK" "$LBL_CFG_NAMES_HOLDERS" || { echo "[cfg-names] имена сейчас правит другая операция — повторите"; return 1; }
+    _cur=$(cmd_list | awk -F"$LBL_TAB" -v k="$1" '($1 "") == (k "") { print $2; exit }')
+    if [ "$_cur" = "$2" ] && { [ -n "$2" ] || ! awk -F"$LBL_TAB" -v k="$1" '($1 "") == (k "") { f=1; exit } END { exit !f }' "$STORE" 2>/dev/null; }; then
+        lbl_lock_drop "$LOCK"
+        return 0
+    fi
     lbl_write "$STORE" "$1" "$2" "$KEY_RE"; _pr=$?
     lbl_lock_drop "$LOCK"
     [ "$_pr" = 0 ] || { echo "[cfg-names] не удалось записать имя (место на разделе?)"; return 1; }

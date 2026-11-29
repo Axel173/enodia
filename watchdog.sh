@@ -248,7 +248,7 @@ DOMWARM_INTERVAL=${DOMWARM_INTERVAL:-3600}     # не чаще раза в N с�
 # эпизоде аварии. cross-эскалация не прыгает в протокол, который уже пробовали →
 # терминал всегда safety_off, без флаппинга. Чистится, когда транспорт снова здоров.
 FAILOVER_EPISODE=/tmp/enodia-failover-episode
-TRANSPORT_HOME_FILE="$ENODIA_STATE/.transport-home"  # awg|xray|hy2 — предпочитаемый транспорт (ручной выбор в меню); пусто → авто-возврат транспорта выключен
+TRANSPORT_HOME_FILE="$ENODIA_STATE/.transport-home"  # awg|xray|hy2|trusttunnel — предпочитаемый транспорт (ручной выбор в меню); пусто → авто-возврат транспорта выключен
 XT_AWG="$ENODIA_DIR/transport-awg.sh"              # плагин awg-несущей (возврат awg-роутинга вместо split-route)
 MARK_CORE="$ENODIA_DIR/mark-core.sh"               # ядро маркировки (транспорт-агностично; было в split-route)
 TRANSPORT_SH="$ENODIA_DIR/transport.sh"            # ОРКЕСТРАТОР: switch/up/down/health/failover/next — ВСЯ работа с tunnel-транспортами идёт через него (имя файла плагина знает только он)
@@ -272,8 +272,8 @@ restore_marking() {
 # Вернуть awg-несущую целиком (mark-core + transport-awg.sh up): default dev awg0 + FORWARD +
 # MASQUERADE + туннельный DNS + .transport=awg. Замена split-route.sh для «awg снова активен».
 restore_awg_carrier() {
-    restore_marking
-    if [ -f "$XT_AWG" ]; then sh "$XT_AWG" up >>"$LOG" 2>&1; fi
+    restore_marking || return 1
+    if [ -f "$XT_AWG" ]; then sh "$XT_AWG" up >>"$LOG" 2>&1 || return 1; fi
     off_bail "возврата несущей AmneziaWG"
 }
 
@@ -296,7 +296,7 @@ uses_marking() {
         sh "$ENODIA_DIR/transport.sh" marking "$1" >/dev/null 2>&1
         case "$?" in 0) return 0 ;; 1) return 1 ;; esac
     fi
-    case "$1" in awg|xray|hy2|byedpi) return 0 ;; *) return 1 ;; esac
+    case "$1" in awg|xray|hy2|trusttunnel|byedpi) return 0 ;; *) return 1 ;; esac
 }
 # Устройство несущей = dev у `default` в боевой table 1000. Ставит его ТОЛЬКО плагин несущей,
 # поэтому это единственный честный признак «несущая держит маршрут»: пусто = lookup проваливается
@@ -383,8 +383,11 @@ split_rules_wiped() {
 # принцип, что у ensure_direct_mode): и глобальное выключение (vpn-toggle off), и safety_off
 # снимают САМО правило `ip rule fwmark 0x1 table 1000` — маркированному трафику некуда
 # проваливаться, блэкхола нет, судить не о чем. Правило на месте + таблица пуста = дефект.
-carrier_rule_present() {
-    slot_rules_show | grep -qE 'fwmark 0x1(/\S+)? lookup 1000'
+carrier_route_ready() {
+    case "$1" in awg) carrier_route_matches awg0 ;; trusttunnel) carrier_route_matches tt0 ;; xray|hy2|byedpi) carrier_route_matches xtun ;; *) return 1 ;; esac
+}
+carrier_client_routing() {
+    ! uses_marking "$1" || { carrier_route_ready "$1" && carrier_rule_present; }
 }
 carrier_route_lost() {
     uses_marking "$1" || return 1                  # zapret несущей не держит — сторожить нечего
@@ -609,7 +612,7 @@ ROAD_PROBE_T=${ROAD_PROBE_T:-6}   # s per node: a live road answers in well unde
 # reserves' ladder, the road's exit restarted every tick (review s.123, round 3). Before the verdict two OTHER operators are asked
 # by address, and ANY HTTP answer through the road is a road that carries. Measured on BE7000 11.10.2026 through a VPS exit and a
 # WARP exit: 8.8.8.8 → 302, 9.9.9.9 → 404, 0.2–0.5 s. Asked only after Cloudflare kept silent: a live road costs one request.
-ROAD_PROBE_ALT="https://8.8.8.8/ https://9.9.9.9/"
+ROAD_PROBE_ALT=${IP_PROBE_ALT_URLS:-"https://8.8.8.8/ https://9.9.9.9/"}
 road_carries_alt() {   # $1 = interface → 0 when another operator answered through it
     for _rau in $ROAD_PROBE_ALT; do
         _rac=$(curl -s -k --interface "$1" --max-time "$ROAD_PROBE_T" -o /dev/null -w '%{http_code}' "$_rau" 2>/dev/null)
@@ -666,7 +669,7 @@ alt_road_failed() {
     off_bail "проверки дороги $TRANSPORT"
     if [ "$_wrfo" = 1 ]; then ensure_direct_mode "$TRANSPORT"; return; fi
     wd_switch_take "снятие $TRANSPORT при отказе дороги"
-    sh "$TRANSPORT_SH" down "$TRANSPORT" >>"$LOG" 2>&1
+    ensure_direct_mode "$TRANSPORT" force || { wd_switch_drop; return 1; }
     off_bail "снятия $TRANSPORT при отказе дороги"
     echo FAILOPEN > "$STATE"; echo FAILED > "$XSTATE"
     printf '%s\n' "$_road_episode" > "$ROAD_FO"
@@ -796,17 +799,24 @@ road_silent_own() {   # $1 = id ; $2 = cfg ; $3 = fallback ; $4 = transport ; $5
     road_repick "$1" "$2"
     slot_boot_window || slot_fail_event "$1" "$2" "$3" silent "$4"
 }
+slot_down_confirmed() {
+    if [ -f "$TRANSPORT_SH" ] && sh "$TRANSPORT_SH" slot-down "$1" >>"$LOG" 2>&1; then return 0; fi
+    log "slot-health: teardown for exit #$1 is unconfirmed"
+    return 1
+}
 # The exit's road is down: its live carrier goes down as usual (else its groups' traffic would stand in a dead tunnel) and the reason
 # named is the road — no probe of its server, no return backoff (it would count the idle time of somebody else's exit).
 slot_road_lies() {   # $1 = id ; $2 = cfg ; $3 = fallback ; $4 = the exit's transport ; $5 = the road exit's id
     case "$4" in
         awg) ip link show "awg$1" >/dev/null 2>&1 || return 0 ;;
+        trusttunnel)
+            [ -f "$SLOT_DOWN.$1" ] && ! ip link show "tt$1" >/dev/null 2>&1 && return 0 ;;
         xray|hy2)
             # The first down also repairs fallback rules when hev already lost its interface.
             [ -f "$SLOT_DOWN.$1" ] && ! ip link show "xtun$1" >/dev/null 2>&1 && return 0 ;;
     esac
     log "slot-health: $4-выход №$1 едет по дороге (выход №$5), а она лежит → гашу несущую → fallback=$3; сервер не сужу"
-    [ -f "$TRANSPORT_SH" ] && sh "$TRANSPORT_SH" slot-down "$1" >>"$LOG" 2>&1
+    slot_down_confirmed "$1" || return 1
     slot_boot_window || slot_fail_event "$1" "$2" "$3" "road:$5" "$4"
 }
 # A settling road postpones judgment. A down road takes its rider to fallback.
@@ -1089,7 +1099,7 @@ slot_awg_return() {   # $1=id $2=cfg $3=fallback $4=транспорт выхо�
 # круг 2) ⇒ снимаем выход (трафик — запасным путём) и ждём с растущей паузой; причина в письме — правдивая.
 slot_hevpath_down() {   # $1=id $2=cfg $3=fallback $4=транспорт выхода
     log "slot-health: $4-выход №$1 ($2): сервер отвечает, а путь клиентов через hev мёртв и перезапуск hev не помог → гашу несущую (fallback=$3), следующая попытка — с растущей паузой"
-    sh "$TRANSPORT_SH" slot-down "$1" >>"$LOG" 2>&1
+    slot_down_confirmed "$1" || return 1
     slot_retry_next "$1" "$4"
     slot_boot_window || slot_fail_event "$1" "$2" "$3" hevpath "$4"
 }
@@ -1218,13 +1228,13 @@ EOF
             elif slot_boot_window; then
                 log "slot-health: byedpi-выход №$sid не поднялся, но идёт бут — вердикт откладываю до тика после грейса"
             else
-                [ -f "$TRANSPORT_SH" ] && sh "$TRANSPORT_SH" slot-down "$sid" >>"$LOG" 2>&1
+                slot_down_confirmed "$sid" || continue
                 slot_fail_event "$sid" "$scfg" "$sfb" desync "$st"
                 slot_retry_next "$sid" "$st"         # the next raise after a growing pause (see SLOT_RETRY), not on every tick
             fi
             continue
         fi
-        if [ "$st" = xray ] || [ "$st" = hy2 ]; then
+        if [ "$st" = xray ] || [ "$st" = hy2 ] || [ "$st" = trusttunnel ]; then
             # xray/hy2-выход (Ф3): несущая = демон+hev+xtunN, но смерть VPS видна ТОЛЬКО
             # egress-пробой (процесс и tun при мёртвом сервере живы) ⇒ здоровье спрашиваем у
             # САМОГО плагина вербом slot-health (он знает свои pid/порт) — в отличие от
@@ -1234,7 +1244,8 @@ EOF
             # Перебора РЕЗЕРВОВ у слота нет by design (v1, дизайн §«Отказ слота»).
             [ -f "$TRANSPORT_SH" ] || continue
             slot_road_gate && continue
-            slot_retry_wait "$sid" "$st" && ! ip link show "xtun$sid" >/dev/null 2>&1 && continue    # снят (мёртвый путь через hev или сервер) — ждём паузу, пока его не подняли (как у byedpi выше)
+            case "$st" in trusttunnel) _slot_health_if=tt$sid ;; *) _slot_health_if=xtun$sid ;; esac
+            slot_retry_wait "$sid" "$st" && ! ip link show "$_slot_health_if" >/dev/null 2>&1 && continue    # снят (мёртвый путь через туннель или сервер) — ждём паузу до подъёма
             sh "$TRANSPORT_SH" slot-health "$sid" >>"$LOG" 2>&1; _rc=$?
             [ "$_rc" = 0 ] && { rm -f "$SLOT_RETRY.$sid"; slot_back_event "$sid" "$scfg"; continue; }   # выход жив
             [ "$_rc" = 2 ] && continue                  # плагин старой версии (дрейф деплоя) — судить не по чем, не трогаем
@@ -1258,7 +1269,7 @@ EOF
             elif slot_boot_window; then
                 log "slot-health: $st-выход №$sid ещё не отвечает, но идёт бут (outbound холодный) — вердикт откладываю до тика после грейса"
             else
-                sh "$TRANSPORT_SH" slot-down "$sid" >>"$LOG" 2>&1
+                slot_down_confirmed "$sid" || continue
                 slot_fail_event "$sid" "$scfg" "$sfb" noanswer "$st"
                 slot_retry_next "$sid" "$st"            # the next raise after a growing pause (see SLOT_RETRY), not on every tick
                 [ "$st" = xray ] && premium_kick "$scfg"   # an Amnezia Premium VLESS server: a new key in the background (review s.136, L1)
@@ -1402,12 +1413,12 @@ EOF
         # An Amnezia Premium server: a new key in the background (premium_kick) — the exit's retry raises it once it is laid out.
         slot_boot_window || premium_kick "$scfg"
         if slot_boot_window; then
-            [ -f "$TRANSPORT_SH" ] && sh "$TRANSPORT_SH" slot-down "$sid" >>"$LOG" 2>&1
+            slot_down_confirmed "$sid" || continue
             slot_retry_arm "$sid" "" "$st"
             log "slot-health: идёт бут — письмо о выходе №$sid откладываю до тика после грейса (его скажет первая проба возврата)"
             continue
         fi
-        [ -f "$TRANSPORT_SH" ] && sh "$TRANSPORT_SH" slot-down "$sid" >>"$LOG" 2>&1
+        slot_down_confirmed "$sid" || continue
         slot_retry_arm "$sid" "" "$st"
         slot_fail_event "$sid" "$scfg" "$sfb" "hs:$_age" "$st"
     done
@@ -1567,7 +1578,7 @@ log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >>"$LOG"; }
 # флаг в начале (хвост (7) ревью dev233).
 tsw() {
     # Ручная смена идёт ПРЯМО СЕЙЧАС (лок появился после начала тика) — она побеждает: cross поверх неё переписал бы выбор человека.
-    if [ -e "$SWITCH_LOCK" ]; then log "идёт смена транспорта (лок) — смену на $1 не делаю, тик дальше не ведёт"; finish; fi
+    if [ "$WD_SWL" != 1 ] && [ -e "$SWITCH_LOCK" ]; then log "идёт смена транспорта (лок) — смену на $1 не делаю, тик дальше не ведёт"; finish; fi
     sh "$TRANSPORT_SH" switch "$1" >>"$LOG" 2>&1; _tswrc=$?
     off_bail "смены на $1"
     return "$_tswrc"
@@ -1587,6 +1598,22 @@ wd_switch_take() {   # $1 — что собирались делать (в ло�
     finish
 }
 wd_switch_drop() { [ "$WD_SWL" = 1 ] && rm -f "$SWITCH_LOCK" 2>/dev/null; WD_SWL=0; return 0; }
+wd_alt_failover() {
+    if [ "$1" = trusttunnel ]; then _wd_tt_profile=$(cat "$ENODIA_STATE/.trusttunnel-active" 2>/dev/null); fi
+    sh "$TRANSPORT_SH" failover "$1" >>"$LOG" 2>&1; _wd_fo_rc=$?
+    if [ "$1" = trusttunnel ] && [ "$_wd_fo_rc" = 4 ]; then finish; fi
+    return "$_wd_fo_rc"
+}
+# A panel selection can complete between a failed probe and escalation.
+wd_tt_escalate() {
+    wd_switch_take "эскалацию TrustTunnel"
+    off_bail "проверки TrustTunnel"
+    if [ "$(cat "$ENODIA_STATE/.transport" 2>/dev/null)" != trusttunnel ] ||
+        [ "$(cat "$ENODIA_STATE/.trusttunnel-active" 2>/dev/null)" != "$_wd_tt_profile" ] ||
+        sh "$TRANSPORT_SH" health trusttunnel >>"$LOG" 2>&1; then
+        wd_switch_drop; finish
+    fi
+}
 # off_bail <что> — ТО ЖЕ для КАЖДОЙ долгой операции тика, а не только смены транспорта: перебор серверов (минуты), переподъём awg0,
 # возврат несущей из прямого режима. Несущую при флаге плагин уже не поднимет (daemon-lib.sh::carrier_run), но тик после такой
 # операции писал NORMAL/FAILOPEN, «встали на резерв» и событие «VPN восстановлен» про VPN, выключенный вручную (ревью ветки, круг 2).
@@ -1693,6 +1720,7 @@ External IP now: ${ip:-unknown}."
 # `cross-rollback`: уровень — «работает, но не штатно» (глоб `*rollback` в events.sh), класс — переключения. Окно 1800 с, как у
 # ухода на резерв: мигающий VPS иначе слал бы письмо на каждую попытку (их держит пауза лестницы, 10–30 мин).
 revived_event() {   # $1 — подпись протокола, на который не ушли
+    carrier_client_routing "$TRANSPORT" || return 1
     ip=$(ext_ip)
     if [ "$NF_LANG" = en ]; then
         notify_ev "cross-rollback" 1800 "BE7000: $TLABEL carries traffic again — the move to $1 did not happen" \
@@ -1800,7 +1828,7 @@ episode_has() { [ -f "$FAILOVER_EPISODE" ] && grep -qw "$1" "$FAILOVER_EPISODE" 
 episode_add() { episode_has "$1" || echo "$1" >> "$FAILOVER_EPISODE"; }
 episode_reset() { : > "$FAILOVER_EPISODE"; }
 
-# Предпочитаемый («домашний») транспорт: awg|xray|hy2. ПУСТО (нет файла) → авто-возврат
+# Предпочитаемый («домашний») транспорт: awg|xray|hy2|trusttunnel. ПУСТО (нет файла) → авто-возврат
 # транспорта выключен (пишется только ручным выбором человека в панели — авто-cross
 # его НЕ трогает, иначе «дом» уехал бы за аварийным переключением).
 transport_home() { cat "$TRANSPORT_HOME_FILE" 2>/dev/null | tr -d ' \t\r\n'; }
@@ -1812,6 +1840,7 @@ transport_label() {
         awg)  echo "AmneziaWG" ;;
         xray) echo "Xray" ;;
         hy2)  echo "Hysteria2" ;;
+        trusttunnel)  echo "TrustTunnel" ;;
         byedpi) echo "ByeDPI" ;;
         zapret) echo "Zapret" ;;
         *)    echo "$1" ;;
@@ -2157,7 +2186,7 @@ boot_grace_waived() {
 # шлюз провайдера просто режет ICMP. Дефолт туннеля живёт в table 1000, поэтому дефолт
 # из main = реальный WAN-iface (та же логика, что в cgi-bin/ip).
 # Владелец — ip-lib.sh (wan_iface нужен и сверке часов); здесь шим на случай старой библиотеки.
-command -v wan_iface >/dev/null 2>&1 || wan_iface() { ip route show default 2>/dev/null | awk '/^default/{d=""; for(i=1;i<=NF;i++) if($i=="dev") d=$(i+1); if(d!="" && d !~ /^(awg|xtun)/){print d; exit}}'; }
+command -v wan_iface >/dev/null 2>&1 || wan_iface() { ip route show default 2>/dev/null | awk '/^default/{d=""; for(i=1;i<=NF;i++) if($i=="dev") d=$(i+1); if(d!="" && d !~ /^(awg|xtun|tt[0-9])/){print d; exit}}'; }
 
 # --- Часы: сверка с HTTP-датой мимо туннеля (clock-lib.sh::clock_boot_sync) ---------------------
 # ЗАЧЕМ ЗДЕСЬ, если то же делает heal (шаг 0a+) и плагин awg (cmd_up): heal бежит на ~47-й секунде
@@ -2385,7 +2414,7 @@ off_retry_same() {
         log "$TRANSPORT режим=off: пока шла проверка, несущую поднял кто-то другой — не снимаю"
         wd_switch_drop; return 0
     fi
-    sh "$TRANSPORT_SH" down "$TRANSPORT" >>"$LOG" 2>&1
+    ensure_direct_mode "$TRANSPORT" force || { wd_switch_drop; return 1; }
     wd_switch_drop
     echo FAILED > "$XSTATE"
     if rider_road_gate main probe fresh; then
@@ -2400,11 +2429,26 @@ off_retry_same() {
 }
 
 ensure_direct_mode() {
-    _edev=$(carrier_route_dev)
-    [ -n "$_edev" ] || return 0    # table 1000 пуста → прямой режим НАСТОЯЩИЙ, тишина
-    log "FAILOPEN, но несущая ($_edev) снова держит default в table 1000 → снимаю (fail-open, не блэкхол)"
-    sh "$TRANSPORT_SH" down "$1" >>"$LOG" 2>&1
-    echo "FAILOPEN" > "$STATE"
+    _ed_rc=0
+    if command -v xrd_main_absent >/dev/null 2>&1; then
+        xrd_main_absent
+        case "$?" in
+            0) ;;
+            1) sh "$TRANSPORT_SH" cold xray >>"$LOG" 2>&1 || _ed_rc=1 ;;
+            *) _ed_rc=1 ;;
+        esac
+    fi
+    _ed_read=0; _ed_routes=$(carrier_default_rows) || _ed_read=1
+    if [ -n "$_ed_routes" ] || [ "${2:-}" = force ] || [ "$_ed_read" != 0 ]; then
+        [ -z "$_ed_routes" ] || log "FAILOPEN: default in table 1000 ($_ed_routes), releasing carrier"
+        sh "$TRANSPORT_SH" down "$1" >>"$LOG" 2>&1 || _ed_rc=1
+    fi
+    _ed_after=$(carrier_default_rows) || _ed_rc=1
+    [ -z "$_ed_after" ] || _ed_rc=1
+    if command -v xrd_main_absent >/dev/null 2>&1; then xrd_main_absent || _ed_rc=1; fi
+    if [ "$_ed_rc" != 0 ]; then log "FAILOPEN: снятие несущей или Xray REDIRECT ещё не подтверждено"; return 1; fi
+    [ "${2:-}" != force ] && { [ -n "$_ed_routes" ] || [ "$_ed_read" != 0 ]; } || return 0
+    echo "FAILOPEN" > "$STATE" && echo FAILED > "$XSTATE" || return 1
     # ВЕРДИКТ ВОЗВРАЩАЕМ СВОИМ ИМЕНЕМ. `down` у КАЖДОГО плагина делает `rm -f` по xstate (штатно:
     # так ручной switch не дерётся со сторожем — см. коммент выше), но здесь down зовём МЫ, и
     # вместе с ним теряется ровно то состояние, на котором держится троттл лестницы. Без этой
@@ -2413,7 +2457,13 @@ ensure_direct_mode() {
     # «резервы недоступны» (здешний notify() без throttle): пауза вместо 10→20→30 мин выходила
     # ~4 мин. Файл эпизода тем же rm тоже уходит, но он ПОАТТЕМПТНЫЙ (лестница начинается с
     # episode_reset), поэтому его не восстанавливаем — только вердикт.
-    echo FAILED > "$XSTATE"
+}
+
+wd_safety_off() {
+    if [ -f "$SWITCH_VPN" ] && sh "$SWITCH_VPN" safety-off >>"$LOG" 2>&1 &&
+        _wdso_routes=$(carrier_default_rows) && [ -z "$_wdso_routes" ]; then return 0; fi
+    log "FAILOPEN: safety-off did not confirm direct mode"
+    finish 1
 }
 
 # Эскалация awg→другой транспорт (вариант A). Зовётся, когда awg-пул исчерпан и система
@@ -2450,8 +2500,9 @@ cross_awg_to_other() {
     _xaw=1; _xafl=$(cat "$ENODIA_STATE/.transport" 2>/dev/null | tr -d ' \r\n')
     [ "$_xafl" = "$other" ] || _xaw=0
     [ "$_xsc" = 0 ] || _xaw=0
-    if [ "$_xaw" = 1 ] && { HEV_CHECK=1 sh "$TRANSPORT_SH" health "$other" >>"$LOG" 2>&1 || sh "$TRANSPORT_SH" failover "$other" >>"$LOG" 2>&1; }; then
+    if [ "$_xaw" = 1 ] && { HEV_CHECK=1 sh "$TRANSPORT_SH" health "$other" >>"$LOG" 2>&1 || wd_alt_failover "$other"; }; then
         off_bail "перебора резервов $other"
+        carrier_client_routing "$other" || finish 1
         echo NORMAL > "$STATE"; echo HEALTHY > "$XSTATE"
         ip=$(ext_ip)
         # «be7000 меню -> Протокол» тут стояло с тех пор, когда протокол переключал ПК-скрипт.
@@ -2472,11 +2523,13 @@ To go back to AmneziaWG: panel :8088 -> the VPN card."
         return 0
     fi
     off_bail "перебора резервов $other"
+    if [ "$_xaw" = 1 ] && [ "$other" = trusttunnel ]; then wd_tt_escalate; fi
     # Снимаем ТО, что несёт по флагу: цель (встала, но не везёт; или подъём не удался, а откатываться не на что) — её `down`;
     # откат на awg — его маршрут снимает safety-off ниже, а `down` неактивной цели полез бы в чужую несущую.
-    [ "$_xafl" != awg ] && sh "$TRANSPORT_SH" down "$other" >>"$LOG" 2>&1
-    [ -f "$SWITCH_VPN" ] && sh "$SWITCH_VPN" safety-off >>"$LOG" 2>&1
+    if [ "$_xafl" != awg ]; then ensure_direct_mode "$other" force || finish 1; fi
+    wd_safety_off
     echo FAILOPEN > "$STATE"; echo FAILED > "$XSTATE"
+    wd_switch_drop
     if [ "$_xaw" = 1 ]; then log "cross: $other тоже недоступен → прямой режим"
     else log "cross: $other не поднялся (флаг: ${_xafl:-—}) → прямой режим"; fi
     return 1
@@ -2509,6 +2562,7 @@ stamp_age() {
 
 # Запустить перебор резервов через switch-vpn.sh и выставить STATE по коду:
 # 0 — встали на резерв (NORMAL); 1 — прямой режим (FAILOPEN). Письма шлёт switch-vpn.
+# Status 4 means the switch owner could not confirm teardown.
 run_failover() {
     # A switch started after this tick's gate wins, as in tsw: the reserve sweep over it would undo the person's choice — or run beside
     # a background raise of a server's new config (subs-update.sh refresh_awg; review s.136 r2, L3).
@@ -2516,12 +2570,19 @@ run_failover() {
     date +%s > "$FAILOVER_STAMP"
     if sh "$SWITCH_VPN" failover >>"$LOG" 2>&1; then
         off_bail "перебора серверов AmneziaWG"
+        carrier_client_routing awg || finish 1
         echo "NORMAL" > "$STATE"
         log "failover: встали на резерв ($(cat "$ACTIVE_NAME" 2>/dev/null))"
         told_fall_back "резервный сервер AmneziaWG $(cat "$ACTIVE_NAME" 2>/dev/null)" "the AmneziaWG backup server $(cat "$ACTIVE_NAME" 2>/dev/null)"
         return 0
     else
+        _wf_rc=$?
         off_bail "перебора серверов AmneziaWG"
+        if [ "$_wf_rc" = 4 ] || { command -v xrd_main_absent >/dev/null 2>&1 && ! xrd_main_absent; } ||
+            ! _wf_routes=$(carrier_default_rows) || [ -n "$_wf_routes" ]; then
+            log "FAILOPEN: AWG failover did not confirm direct mode"
+            finish 1
+        fi
         echo "FAILOPEN" > "$STATE"
         log "failover: резервы недоступны → прямой режим"
         return 1
@@ -3046,9 +3107,9 @@ fi
 # `killall amneziawg-go` (сам killall вычищен, но страховка нужна и на прочие смерти демона).
 # Дёшево (одна `ip link show` в тик) и идемпотентно; флаг server/.on = НАМЕРЕНИЕ человека,
 # поэтому решение «поднимать» принимаем по нему, а не по наличию интерфейса.
-if [ -f "$VPNSRV_SH" ] && [ -f "$ENODIA_STATE/server/.on" ] && ! ip link show awgs0 >/dev/null 2>&1; then
-    log "доступ домой: сервер включён, но несущей awgs0 нет (демон умер?) → поднимаю"
-    sh "$VPNSRV_SH" up >>"$LOG" 2>&1
+if [ -f "$VPNSRV_SH" ] && [ -f "$ENODIA_STATE/server/.on" ] && { ! ip link show awgs0 >/dev/null 2>&1 || [ -f "$ENODIA_STATE/server/.reconcile" ]; }; then
+    log "доступ домой: восстанавливаю включённый сервер awgs0"
+    sh "$VPNSRV_SH" recover >>"$LOG" 2>&1
 fi
 
 # Транспорт-aware. При активном TUNNEL-транспорте (.transport != awg: xray/hy2/…) awg-логику
@@ -3077,6 +3138,7 @@ TRANSPORT=$(cat "$ENODIA_STATE/.transport" 2>/dev/null | tr -d ' \r\n')
 if [ -n "$TRANSPORT" ] && [ "$TRANSPORT" != "awg" ] && [ -f "$TRANSPORT_SH" ]; then
     TLABEL=$(transport_label "$TRANSPORT")
     xcur=HEALTHY; [ -f "$XSTATE" ] && xcur=$(cat "$XSTATE")
+    _wd_tt_profile=; [ "$TRANSPORT" = trusttunnel ] && _wd_tt_profile=$(cat "$ENODIA_STATE/.trusttunnel-active" 2>/dev/null)
 
     # HEV_CHECK=1 — путь клиентов через hev судит главный health тика (slot-tun-lib.sh::hev_path_check) и ПРОВЕРКИ ТИКА «встали /
     # вернулись» (cross, возврат домой, откат на прежний): тот же health проверяет кандидатов перебора и прогрев, и залипший путь
@@ -3090,6 +3152,19 @@ if [ -n "$TRANSPORT" ] && [ "$TRANSPORT" != "awg" ] && [ -f "$TRANSPORT_SH" ]; t
     # — the revival blinked once after the told fall, or brought the carrier back with no «VPN восстановлен» (review s.171 r1).
     _xrv=1; if [ "$xcur" = FAILED ]; then _xrv=; fi
     if HEALTH_REVIVE=$_xrv HEV_CHECK=1 sh "$TRANSPORT_SH" health "$TRANSPORT" >>"$LOG" 2>&1; then
+        _xstate_before=$(cat "$STATE" 2>/dev/null)
+        if [ "$_xstate_before" != NORMAL ] && uses_marking "$TRANSPORT"; then
+            restore_marking && carrier_rule_present || finish 1
+            carrier_route_ready "$TRANSPORT"
+            case "$?" in
+                0) ;;
+                1)
+                    sh "$TRANSPORT_SH" up "$TRANSPORT" >>"$LOG" 2>&1 || finish 1
+                    off_bail "возврата несущей"
+                    carrier_route_ready "$TRANSPORT" && carrier_rule_present || finish 1 ;;
+                *) finish 1 ;;
+            esac
+        fi
         # ВИДЕЛИ СВОИМИ ГЛАЗАМИ: несущая этого транспорта в эту загрузку везёт. Дальше провал
         # health читается как ПАДЕНИЕ, а не как «её ещё не поднимали» (см. carrier_seen).
         # Счётчик попыток подъёма сбрасываем тут же: он про НЕЗАВЕРШЁННЫЙ СТАРТ, а старт
@@ -3103,7 +3178,7 @@ if [ -n "$TRANSPORT" ] && [ "$TRANSPORT" != "awg" ] && [ -f "$TRANSPORT_SH" ]; t
         # since boot never carried, and its return — by the «Выкл» retry, the ladder's failover or a revival by this very probe outside
         # our own direct mode (ByeDPI, AX3600 27.10.2026) — came without the event after the fall's mail (review s.166 r2, walk s.167).
         _xback=0
-        if [ "$(cat "$STATE" 2>/dev/null)" = FAILOPEN ] && { carrier_seen "$TRANSPORT" || [ -f "$VPN_DOWN_EP" ]; }; then _xback=1; fi
+        if [ "$_xstate_before" = FAILOPEN ] && { carrier_seen "$TRANSPORT" || [ -f "$VPN_DOWN_EP" ]; }; then _xback=1; fi
         carrier_seen_mark "$TRANSPORT"; carrier_tries_reset "$TRANSPORT"
         if [ "$xcur" != "HEALTHY" ]; then echo HEALTHY > "$XSTATE"; episode_reset; log "$TRANSPORT health: ок"; fi
         rm -f "$ROAD_FO"
@@ -3122,13 +3197,12 @@ if [ -n "$TRANSPORT" ] && [ "$TRANSPORT" != "awg" ] && [ -f "$TRANSPORT_SH" ]; t
         # идёт мимо туннеля при зелёной панели. restore_marking идемпотентен и conntrack не трогает,
         # так что чиним СРАЗУ, а не двумя тиками rule-heal ниже (тот остаётся страховкой на случай,
         # когда правило пропало без смены состояния — fw3-reload, ручное `ip rule del`).
-        if [ "$(cat "$STATE" 2>/dev/null)" != "NORMAL" ]; then
+        if [ "$_xstate_before" != NORMAL ]; then
             # ...но ТОЛЬКО тем, кто везёт ПО МАРКЕ. У zapret марок нет вовсе (десинк идёт прямым
             # путём), и mark-core положил бы ему `ip rule` в ПУСТУЮ table 1000 — правила, которых
             # у этого транспорта не бывает по определению. Его проводку (jump ENODIA_ZAPRET)
             # сторожит отдельная ветка split_rules_wiped ниже.
-            uses_marking "$TRANSPORT" && restore_marking
-            echo NORMAL > "$STATE"
+            echo NORMAL > "$STATE" || finish 1
             if [ "$_xback" = 1 ]; then
                 if uses_marking "$TRANSPORT"; then
                     vpn_restored_event "$TLABEL снова везёт трафик (проверка здоровья прошла)." "$TLABEL carries traffic again (the health check passed)."
@@ -3183,7 +3257,7 @@ if [ -n "$TRANSPORT" ] && [ "$TRANSPORT" != "awg" ] && [ -f "$TRANSPORT_SH" ]; t
     if ! carrier_installed "$TRANSPORT"; then
         if [ "$xcur" != FAILED ]; then
             log "transport=$TRANSPORT, но компонент не установлен — лестницу не кручу (ставить в панели: «Компоненты»)"
-            [ -f "$SWITCH_VPN" ] && sh "$SWITCH_VPN" safety-off >>"$LOG" 2>&1
+            wd_safety_off
             echo "FAILOPEN" > "$STATE"; echo FAILED > "$XSTATE"
             transport_missing_event "$TLABEL"
         fi
@@ -3229,9 +3303,9 @@ if [ -n "$TRANSPORT" ] && [ "$TRANSPORT" != "awg" ] && [ -f "$TRANSPORT_SH" ]; t
 
     # A failed alternate carrier can still have a healthy server. The slot
     # sweep owns recovery of its AWG road, just as for an AWG rider.
-    if rider_road_gate main probe; then alt_road_failed; finish; fi
+    if rider_road_gate main probe; then alt_road_failed || finish 1; finish; fi
     main_road_episode
-    if [ "$_wrfo" = 1 ]; then off_retry_same road; finish; fi
+    if [ "$_wrfo" = 1 ]; then off_retry_same road || finish 1; finish; fi
 
     # --- НЕСУЩУЮ В ЭТУ ЗАГРУЗКУ НЕ ПОДНИМАЛИ НИ РАЗУ: это НЕЗАВЕРШЁННЫЙ СТАРТ, а не падение ---
     # ЗАЧЕМ ОТДЕЛЬНАЯ ВЕТКА, если лестница ниже тоже кончается подъёмом. Лестница — это ответ на
@@ -3281,7 +3355,7 @@ if [ -n "$TRANSPORT" ] && [ "$TRANSPORT" != "awg" ] && [ -f "$TRANSPORT_SH" ]; t
             log "$TRANSPORT: несущую в эту загрузку не поднимали ни разу (heal не смог — бинарь/накопитель приехали позже) → поднимаю, попытка $((_cnt + 1)) из $CARRIER_UP_TRIES"
             sh "$TRANSPORT_SH" up "$TRANSPORT" >>"$LOG" 2>&1; _startup_rc=$?
             wd_switch_drop
-            if [ "$_startup_rc" != 0 ] && rider_road_gate main probe fresh; then alt_road_failed; fi
+            if [ "$_startup_rc" != 0 ] && rider_road_gate main probe fresh; then alt_road_failed || finish 1; fi
             finish
         fi
         # СКАЗАТЬ ОДИН РАЗ. Счётчик здесь уже не про попытки, а про «сообщили»: перешагиваем
@@ -3311,7 +3385,9 @@ if [ -n "$TRANSPORT" ] && [ "$TRANSPORT" != "awg" ] && [ -f "$TRANSPORT_SH" ]; t
     # иначе ожидание проходило бы с живым маршрутом в никуда. mode=off сюда не входит: там своя
     # терминальная ветка ниже (она несущую уже сняла и лестницу не крутит).
     if [ "$xcur" = FAILED ] && [ "$mode" != off ]; then
-        ensure_direct_mode "$TRANSPORT"
+        if [ "$TRANSPORT" = trusttunnel ] && [ -n "$(carrier_route_dev)" ]; then wd_tt_escalate; fi
+        ensure_direct_mode "$TRANSPORT" || finish 1
+        wd_switch_drop
         _ret=$(fo_retry); [ "$_ret" -gt "$TUNNEL_RETRY_MAX" ] && _ret=$TUNNEL_RETRY_MAX
         _left=$(( _ret - $(stamp_age "$FAILOVER_STAMP") ))
         if [ "$_left" -gt 0 ]; then
@@ -3365,6 +3441,7 @@ if [ -n "$TRANSPORT" ] && [ "$TRANSPORT" != "awg" ] && [ -f "$TRANSPORT_SH" ]; t
             fi
         fi
         if [ "$_fb_awg" = 1 ]; then
+            carrier_client_routing awg || finish 1
             echo FAILED > "$XSTATE"
             ip=$(ext_ip)
             if [ "$NF_LANG" = en ]; then
@@ -3407,13 +3484,15 @@ To turn $TLABEL back on: panel :8088 -> the VPN card."
                     _fb_ten="The watchdog retries the same server by itself (every 10–30 min); to bring $TLABEL back now: panel :8088 -> the VPN card."
                     log "$TRANSPORT режим=off, AmneziaWG не установлен (нет конфига или программы) → прямой режим (fail-open)"
                 fi
-                sh "$TRANSPORT_SH" down "$TRANSPORT" >>"$LOG" 2>&1
+                if [ "$TRANSPORT" = trusttunnel ]; then wd_tt_escalate; fi
+                ensure_direct_mode "$TRANSPORT" force || finish 1
                 echo FAILED > "$XSTATE"
                 # Nowhere to fall back to ⇒ this direct mode lasts until the same-server retry (off_retry_same) carries: its first
                 # pause counts from the fall (the base 10 min, as the ladder's), and the state says FAILOPEN as the sticky ladder's
                 # does — the healthy branch's return (NORMAL, the marking rule, «VPN восстановлен») keys on it. Without it the
                 # return was silent and STATE never left NORMAL (BE6500 tester, 26.10.2026).
                 if [ "$_fb_why" = absent ]; then date +%s > "$FAILOVER_STAMP"; echo FAILOPEN > "$STATE"; fi
+                wd_switch_drop
                 ip=$(ext_ip)
                 if [ "$NF_LANG" = en ]; then
                     failopen_mail "BE7000: $TLABEL went down -> direct mode" \
@@ -3438,11 +3517,13 @@ $_fb_tru"
                 # ВЕРДИКТ — СВОИМ ИМЕНЕМ, и при ПУСТОЙ table 1000 тоже: повтор фолбэка звал `switch`, чей `down` стирает xstate, а
                 # откат мог и не поднять несущую (у Hysteria2 при мёртвом VPS — штатно), тогда `ensure_direct_mode` выходит молча.
                 # Без FAILED следующий тик читал «здоров» → SUSPECT → повтор без паузы и второе письмо (ревью dev233, круг 3).
-                ensure_direct_mode "$TRANSPORT"
+                if [ "$TRANSPORT" = trusttunnel ] && [ -n "$(carrier_route_dev)" ]; then wd_tt_escalate; fi
+                ensure_direct_mode "$TRANSPORT" || finish 1
                 echo FAILED > "$XSTATE"
+                wd_switch_drop
                 # Nowhere to fall back to — the same server again, on the ladder (with AmneziaWG the retry is the `switch awg` above:
                 # its rollback raises this tunnel too and asks it).
-                if [ "$_fb_why" = absent ]; then off_retry_same; fi
+                if [ "$_fb_why" = absent ]; then off_retry_same || finish 1; fi
             fi
         fi
         finish
@@ -3450,10 +3531,11 @@ $_fb_tru"
 
     # sticky/home → перебор резервов транспорта (внутри плагина: xray-configs/*.json и т.п.)
     log "→ перебор резервов $TRANSPORT"
-    # Отметка ПОПЫТКИ (не результата) — от неё считает троттл повторов выше. Ставим до вызова:
-    # свип может идти минуты, и «с момента прошлой попытки» честнее мерить от её начала.
-    date +%s > "$FAILOVER_STAMP"
-    if sh "$TRANSPORT_SH" failover "$TRANSPORT" >>"$LOG" 2>&1; then
+    # Charge the start time of a real attempt. A busy panel did not consume a retry.
+    _wd_fo_start=$(date +%s)
+    wd_alt_failover "$TRANSPORT"; _wd_fo_rc=$?
+    echo "$_wd_fo_start" > "$FAILOVER_STAMP"
+    if [ "$_wd_fo_rc" = 0 ]; then
         off_bail "перебора резервов $TRANSPORT"
         echo HEALTHY > "$XSTATE"
         log "$TRANSPORT-failover: встали на резервный сервер"
@@ -3469,6 +3551,7 @@ $_fb_tru"
     # → прямой режим, без попыток поднять отсутствующий awg0).
     esc=$(fo_escalate)
     other=$(sh "$TRANSPORT_SH" next "$TRANSPORT")
+    [ "$TRANSPORT" != trusttunnel ] || wd_tt_escalate
     if [ "$esc" = "cross" ] && [ -n "$other" ] && ! episode_has "$other"; then
         episode_add "$other"
         log "$TRANSPORT-пул исчерпан → cross: переключаюсь на $other"
@@ -3488,6 +3571,7 @@ $_fb_tru"
             revived_event "$(transport_label "$other")"
         elif [ "$_xsw" = 1 ] && HEV_CHECK=1 sh "$TRANSPORT_SH" health "$other" >>"$LOG" 2>&1; then
             # Несущая $other поднята; здоровье — через контракт плагина. Жив → остаёмся.
+            carrier_client_routing "$other" || finish 1
             echo "NORMAL" > "$STATE"; echo HEALTHY > "$XSTATE"
             log "cross: $other жив — остаёмся на нём"
             told_fall_back "$(transport_label "$other")" "$(transport_label "$other")"
@@ -3495,20 +3579,20 @@ $_fb_tru"
             # awg: текущий default-конфиг мёртв → перебор awg-резервов (единый бэкенд switch-vpn;
             # do_failover здесь НЕзачем — он пропустил бы рабочий default по имени).
             off_bail "перебора серверов AmneziaWG"
+            carrier_client_routing awg || finish 1
             echo "NORMAL" > "$STATE"; echo HEALTHY > "$XSTATE"
             log "cross: текущий awg мёртв → встали на awg-резерв"
             told_fall_back "резервный сервер AmneziaWG $(cat "$ACTIVE_NAME" 2>/dev/null)" "the AmneziaWG backup server $(cat "$ACTIVE_NAME" 2>/dev/null)"
-        elif [ "$_xsw" = 1 ] && [ "$other" != "awg" ] && sh "$TRANSPORT_SH" failover "$other" >>"$LOG" 2>&1; then
+        elif [ "$_xsw" = 1 ] && [ "$other" != "awg" ] && wd_alt_failover "$other"; then
             # tunnel-цель (hy2/…): перебор её собственных резервов
             off_bail "перебора резервов $other"
+            carrier_client_routing "$other" || finish 1
             echo "NORMAL" > "$STATE"; echo HEALTHY > "$XSTATE"
             log "cross: перебор резервов $other — встали"
             told_fall_back "$(transport_label "$other")" "$(transport_label "$other")"
         else
+            if [ "$_xsw" = 1 ] && [ "$other" = trusttunnel ]; then wd_tt_escalate; fi
             off_bail "перебора резервов $other"
-            echo "FAILOPEN" > "$STATE"; echo FAILED > "$XSTATE"
-            if [ "$_xsw" = 1 ]; then log "cross: $other тоже недоступен → прямой режим"
-            else log "cross: $other не поднялся (флаг: ${_xfl:-—}) → прямой режим"; fi
             # …и прямой режим обязан быть НАСТОЯЩИМ: switch уже поднял несущую $other (или откат —
             # прежнюю), а health она не прошла — без снятия её default в table 1000 остался бы блэкхол.
             # Чью — говорит ФЛАГ, а не цель: после отката несёт прежний туннель.
@@ -3523,12 +3607,15 @@ $_fb_tru"
             # собственным капом FAILOVER_MAX, поэтому сужать лестницу до TUNNEL_RETRY_MAX там
             # незачем (у awg несущая остаётся тёплой — см. коммент к константе).
             if [ "$_xfl" = awg ]; then
-                [ -f "$SWITCH_VPN" ] && sh "$SWITCH_VPN" safety-off >>"$LOG" 2>&1
+                wd_safety_off
                 fo_backoff_bump
             else
-                ensure_direct_mode "$_xfl"
+                ensure_direct_mode "$_xfl" || finish 1
                 fo_backoff_bump "$TUNNEL_RETRY_MAX"
             fi
+            echo "FAILOPEN" > "$STATE"; echo FAILED > "$XSTATE"
+            if [ "$_xsw" = 1 ]; then log "cross: $other тоже недоступен → прямой режим"
+            else log "cross: $other не поднялся (флаг: ${_xfl:-—}) → прямой режим"; fi
             # ПИСЬМО — И ЗДЕСЬ. Прямой режим без cross (ветка ниже) шлёт его на первом отказе, а неудачный cross кончается своим
             # finish, и до ветки с письмом тик не доходил НИКОГДА: следующие тики видят FAILED и эпизод с целью — и молчат. Роутер
             # уходил в прямой режим без единого слова, ровно на самой тяжёлой аварии (хвост 12 ревью dev233). Ключ — тот же
@@ -3536,6 +3623,7 @@ $_fb_tru"
             # ТОЛЬКО НА ПЕРЕХОДЕ (`xcur != FAILED`), как у ветки ниже: повтор лестницы по троттлу сбрасывает эпизод, и cross к той
             # же цели идёт заново на КАЖДОМ повторе — без гарда письмо приходило бы каждые 10–30 мин всю аварию. И не вторым:
             # если прямой режим объявил перебор резервов AmneziaWG (`switch-vpn failover`), письмо о нём уже ушло оттуда.
+            wd_switch_drop
             if [ "$xcur" != FAILED ] && [ "$_xsvf" = 0 ]; then
             _xol=$(transport_label "$other")
             ip=$(ext_ip)
@@ -3558,6 +3646,7 @@ The watchdog keeps retrying by itself; to bring the VPN back now: panel :8088 ->
             fi
             fi
         fi
+        wd_switch_drop
         finish
     fi
 
@@ -3566,9 +3655,10 @@ The watchdog keeps retrying by itself; to bring the VPN back now: panel :8088 ->
     # (tunnel-only / исчерпанный cross) эта ветка крутилась бы каждый тик = спам.
     if [ "$xcur" != FAILED ]; then
         log "$TRANSPORT-пул исчерпан → прямой режим (escalate=$esc)"
-        sh "$TRANSPORT_SH" down "$TRANSPORT" >>"$LOG" 2>&1
-        [ -f "$SWITCH_VPN" ] && sh "$SWITCH_VPN" safety-off >>"$LOG" 2>&1
+        ensure_direct_mode "$TRANSPORT" force || finish 1
+        wd_safety_off
         echo "FAILOPEN" > "$STATE"; echo FAILED > "$XSTATE"
+        wd_switch_drop
         ip=$(ext_ip)
         if [ "$NF_LANG" = en ]; then
             failopen_mail "BE7000: $TLABEL and its backups are unreachable -> direct mode" \
@@ -3592,7 +3682,8 @@ To bring the VPN back by hand: panel :8088 -> the VPN card."
         # прямой режим: ФАЗА 0 плагина внутри failover могла поднять несущую под мёртвый VPS, а
         # письмо/переход здесь уже не повторяются — раньше на этом месте оставался блэкхол.
         fo_backoff_bump "$TUNNEL_RETRY_MAX"
-        ensure_direct_mode "$TRANSPORT"
+        ensure_direct_mode "$TRANSPORT" || finish 1
+        wd_switch_drop
         log "$TRANSPORT-пул исчерпан, остаёмся в прямом режиме (escalate=$esc)"
     fi
     finish
@@ -3637,7 +3728,7 @@ else
     if [ -f "$ENODIA_STATE/awg.conf" ] && ! carrier_installed awg; then
         if [ "$cur" != "FAILOPEN" ]; then
             log "transport=awg, но компонент не установлен (бинарей нет) — heal-лок НЕ снимаю, пересоздавать awg0 нечем"
-            [ -f "$SWITCH_VPN" ] && sh "$SWITCH_VPN" safety-off >>"$LOG" 2>&1
+            wd_safety_off
             echo "FAILOPEN" > "$STATE"
             transport_missing_event AmneziaWG
         fi
@@ -3689,7 +3780,7 @@ else
             # встал сам). Ответ даёт СВОЁ наблюдение — отметка $AWG0_SEEN, см. её у boot-grace.
             if [ ! -f "$AWG0_SEEN" ]; then
                 log "transport=awg, но awg0 в эту загрузку ещё не поднимался (компонент/конфиг приехали позже) → safety_off + снимаю heal-лок; письма нет — это не падение"
-                [ -f "$SWITCH_VPN" ] && sh "$SWITCH_VPN" safety-off >>"$LOG" 2>&1
+                wd_safety_off
                 echo "FAILOPEN" > "$STATE"
                 # ПОМЕТКА «ПРЯМОЙ РЕЖИМ ЗДЕСЬ — НАШ И ПЕРВИЧНЫЙ»: heal сейчас поднимет awg0 ВПЕРВЫЕ,
                 # и следующий тик увидит свежий handshake при STATE=FAILOPEN — то есть ветку «VPS
@@ -3701,7 +3792,7 @@ else
                 finish
             fi
             log "awg0 ИСЧЕЗ при transport=awg → safety_off (снимаю DNS-SPOF)"
-            [ -f "$SWITCH_VPN" ] && sh "$SWITCH_VPN" safety-off >>"$LOG" 2>&1
+            wd_safety_off
             echo "FAILOPEN" > "$STATE"
             # …а про лок говорит САМ heal_lock_release: при исчерпанном потолке он его не трогает,
             # и обещание «heal пересоздаст awg0» в этой строке было бы ложью (ревью 4).
@@ -3903,10 +3994,9 @@ if [ "$age" -ge "$HS_DEAD" ]; then
     # рукопожатие вернётся, и ветка «VPS жив» вернёт туннель штатно.
     if rider_road_gate main probe; then
         _wroad=$_rof; main_road_episode
-        printf '%s\n' "$_road_episode" > "$ROAD_FO"
         if [ "$cur" != "FAILOPEN" ]; then
             log "handshake ${age}с, но сервер едет по дороге (выход №$_wroad), а она лежит → прямой режим; сервер не переключаю — сперва дорога"
-            [ -f "$SWITCH_VPN" ] && sh "$SWITCH_VPN" safety-off >>"$LOG" 2>&1
+            wd_safety_off
             echo "FAILOPEN" > "$STATE"
             active=$(cat "$ACTIVE_NAME" 2>/dev/null)
             if [ "$NF_LANG" = en ]; then
@@ -3930,6 +4020,7 @@ back up; once it answers, the VPN returns by itself and a second email arrives."
         else
             log "handshake ${age}с, уже FAILOPEN: дорога (выход №$_wroad) всё ещё лежит — жду её, сервер не трогаю"
         fi
+        printf '%s\n' "$_road_episode" > "$ROAD_FO"
         finish
     fi
     # --- Reup: ОДИН переподъём ТЕКУЩЕЙ несущей ПЕРЕД перебором резервов ---
@@ -3979,8 +4070,8 @@ back up; once it answers, the VPN returns by itself and a second email arrives."
         done
         if rider_road_gate main probe fresh; then
             main_road_episode
+            wd_safety_off
             printf '%s\n' "$_road_episode" > "$ROAD_FO"
-            [ -f "$SWITCH_VPN" ] && sh "$SWITCH_VPN" safety-off >>"$LOG" 2>&1
             echo FAILOPEN > "$STATE"
             finish
         fi
@@ -3988,9 +4079,9 @@ back up; once it answers, the VPN returns by itself and a second email arrives."
         # ПРЯМОЙ РЕЖИМ БЫЛ — ВЕРНУТЬ ЕГО: `up awg` вернул маршрут в awg0, ip rule метки и туннельный DNS, а ветка «уже FAILOPEN» ниже
         # прямой режим считает настоящим и safety-off не зовёт — дом ехал бы в мёртвый туннель (без DoH — и без имён вовсе), пока
         # состояние, письмо и панель говорят «прямой режим» (ревью с.118, круг 3).
-        if [ "$_wrfo" = 1 ] && [ -f "$SWITCH_VPN" ]; then
+        if [ "$_wrfo" = 1 ]; then
             log "переподъём после ожившей дороги не помог — возвращаю прямой режим (safety-off)"
-            sh "$SWITCH_VPN" safety-off >>"$LOG" 2>&1
+            wd_safety_off
         fi
     fi
     # AN AMNEZIA PREMIUM SERVER: a new key in the background (premium_kick), and the ladder goes on now. The tick does not wait: a fresh
@@ -4015,13 +4106,13 @@ back up; once it answers, the VPN returns by itself and a second email arrives."
         elif [ "$mode" != "off" ] && [ "$(fo_escalate)" = "cross" ] && [ -n "$(cross_target_from_awg)" ]; then
             # failover включён, awg-резервов нет → сразу cross на другой транспорт (A)
             log "VPS МЁРТВ (handshake ${age}с), awg-резервов нет → cross на другой транспорт"
-            [ -f "$SWITCH_VPN" ] && sh "$SWITCH_VPN" safety-off >>"$LOG" 2>&1
+            wd_safety_off
             echo "FAILOPEN" > "$STATE"
             cross_awg_to_other || fo_backoff_bump
         else
             # режим off, либо нет ни awg-резервов, ни другого транспорта — классический fail-open
             log "VPS МЁРТВ (handshake ${age}с) → прямой режим (режим=$mode, резервов=$nbk)"
-            [ -f "$SWITCH_VPN" ] && sh "$SWITCH_VPN" safety-off >>"$LOG" 2>&1
+            wd_safety_off
             echo "FAILOPEN" > "$STATE"
             active=$(cat "$ACTIVE_NAME" 2>/dev/null)
             ip=$(ext_ip)
@@ -4076,11 +4167,6 @@ elif awg_hs_alive "$age"; then
     # Туннель здоров ⇒ прошлый reup-троттл своё отработал: снимаем штамп, чтобы СЛЕДУЮЩАЯ авария
     # снова получила попытку «починить на месте», а не упёрлась в остаток получасового окна.
     rm -f "$REUP_STAMP" "$ROAD_FO" 2>/dev/null
-    # The return a «Выкл» move owes (VPN_BACK_PENDING — its told fall, AmneziaWG without a handshake at the move): said now, BEFORE
-    # health_back starts the quiet count that would close that episode in silence (review s.171 r3). From FAILOPEN the branches below
-    # say their own word.
-    if [ -f "$VPN_BACK_PENDING" ]; then rm -f "$VPN_BACK_PENDING"; [ "$cur" = NORMAL ] && told_fall_back "AmneziaWG" "AmneziaWG"; fi
-    health_back   # бэкофф перебора, «интернета нет» и (продержавшись) «прямой режим» закрыты: handshake свежий ⇒ аплинк жив
     doh_follow_carrier ok       # awg0 везёт ⇒ резолвер можно вернуть в туннель
     if [ "$cur" = "FAILOPEN" ] && [ -f "$AWG0_FIRSTUP" ]; then
         # ПЕРВЫЙ ПОДЪЁМ, А НЕ ВОЗВРАТ. FAILOPEN сюда поставили МЫ же — веткой «awg0 в эту загрузку
@@ -4095,18 +4181,21 @@ elif awg_hs_alive "$age"; then
         # 5.6. Напиши мы NORMAL вслепую — трафик идёт мимо туннеля, и это не починит НИКТО: все три
         # rule-heal'а ниже требуют либо маршрут, либо правило (ревью 3, 06.09.2026). Проверяем и
         # чиним идемпотентным restore_awg_carrier.
-        if [ -z "$(carrier_route_dev)" ] || ! carrier_rule_present; then
+        if ! carrier_route_ready awg || ! carrier_rule_present; then
             log "awg0 поднят ВПЕРВЫЕ, но ядро не восстановлено (маршрут/ip rule) — возвращаю несущую"
-            restore_awg_carrier
+            restore_awg_carrier || finish 1
         fi
+        carrier_route_ready awg && carrier_rule_present || finish 1
         rm -f "$AWG0_FIRSTUP" 2>/dev/null
-        echo "NORMAL" > "$STATE"; episode_reset
+        echo "NORMAL" > "$STATE" || finish 1
+        episode_reset
+        health_back
         log "awg0 поднят ВПЕРВЫЕ в эту загрузку (handshake ${age}с назад) — прямой режим был нашим ожиданием, а не аварией: NORMAL, письма нет"
     elif [ "$cur" = "FAILOPEN" ]; then
         log "VPS ОЖИЛ (handshake ${age}с назад) → возврат VPN"
         # 1) awg-несущая обратно: mark-core + transport-awg.sh up (default dev awg0 +
         #    FORWARD + MASQUERADE + туннельный DNS). Замена ретайрнутого split-route.sh.
-        restore_awg_carrier
+        restore_awg_carrier && carrier_route_ready awg && carrier_rule_present || finish 1
         # 2) DNS-upstream. ВЛАДЕЛЕЦ ОДИН — плагин: `restore_awg_carrier` выше уже позвал
         #    `transport-awg.sh up` → `restore_vpn_dns`, а тот ПЕРВОЙ строкой спрашивает
         #    `doh_apply_dns tunnel`. Здесь жил дубль мимо этого вопроса (ровно тот, что вырезали из
@@ -4125,8 +4214,10 @@ elif awg_hs_alive "$age"; then
             # doh-skip: the old layout without the carrier plugin predates «Шифрованный DNS» — nothing there to ask (C146)
             dns_upstream_put "$VPN_DNS"
         fi
-        echo "NORMAL" > "$STATE"; episode_reset   # эпизод аварии закрыт
+        echo "NORMAL" > "$STATE" || finish 1
+        episode_reset
         vpn_restored_event "VPS снова отвечает (последний handshake ${age} сек назад)." "The VPS answers again (last handshake ${age} s ago)."
+        health_back
     else
         # Rule-heal: awg жив (handshake свежий) + NORMAL, но fw3-reload мог снести FORWARD/сплит
         # (mipctld-guard вернул бы лишь маркировку, не FORWARD несущей) → переиграть правила.
@@ -4138,6 +4229,14 @@ elif awg_hs_alive "$age"; then
         # …и ТРЕТЬЯ половина того же вопроса: маршрут на месте, а `ip rule fwmark→1000` пропал ⇒
         # метка никуда не ведёт, трафик идёт мимо туннеля при зелёном статусе. См. carrier_rule_lost.
         carrier_rule_lost awg && heal_carrier_rule awg
+        if carrier_client_routing awg; then
+            # Deliver an owed recovery before starting the quiet timer.
+            if [ -f "$VPN_BACK_PENDING" ] && [ "$cur" = NORMAL ]; then
+                rm -f "$VPN_BACK_PENDING"
+                told_fall_back "AmneziaWG" "AmneziaWG"
+            fi
+            health_back
+        fi
         # ===== уже NORMAL: в режиме home пробуем вернуться на основной =====
         # После прошлого failover мы можем работать на РЕЗЕРВНОМ конфиге. Если
         # режим home и активный != основного — раз в FAILBACK_INTERVAL проверяем,
@@ -4150,7 +4249,7 @@ elif awg_hs_alive "$age"; then
         if fo_home_transport_back awg \
            && [ "$(stamp_age "$FAILBACK_STAMP")" -ge "$FAILBACK_INTERVAL" ]; then
             case "$home_t" in
-                xray|hy2)
+                xray|hy2|trusttunnel)
                     home_cfg=$(head -n1 "$ENODIA_STATE/.$home_t-active" 2>/dev/null)
                     home_road_wait "$(home_road "$home_t" "$home_cfg")" home-transport && finish ;;
             esac

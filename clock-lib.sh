@@ -236,7 +236,7 @@ CLOCK_LOCK=/tmp/enodia-clock.lock           # heal и тик сторожа мо
 # Имя WAN-интерфейса даёт ip-lib.sh::wan_iface (владелец). Шим — здесь, а не у каждого из
 # вызывающих: сверку зовут heal, плагин awg и сторож, и без библиотеки все трое молча получили
 # бы «нет интерфейса». Сорсится ip-lib раньше этого файла ⇒ command -v видит владельца.
-command -v wan_iface >/dev/null 2>&1 || wan_iface() { ip route show default 2>/dev/null | awk '/^default/{d=""; for(i=1;i<=NF;i++) if($i=="dev") d=$(i+1); if(d!="" && d !~ /^(awg|xtun)/){print d; exit}}'; }
+command -v wan_iface >/dev/null 2>&1 || wan_iface() { ip route show default 2>/dev/null | awk '/^default/{d=""; for(i=1;i<=NF;i++) if($i=="dev") d=$(i+1); if(d!="" && d !~ /^(awg|xtun|tt[0-9])/){print d; exit}}'; }
 
 clock_synced() { [ -f "$CLOCK_SYNC_MARK" ]; }
 # «ВРЕМЯ СВЕРЕНО» — the clock was set from the network THIS boot: our HTTP-date sync of two agreeing sources (the mark above;

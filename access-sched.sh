@@ -565,29 +565,28 @@ sc_fill() {
 		_kf=$_ks; [ "$_ks" = limited ] && [ "$1" = ip6tables ] && [ "$SC_NAT6" != 1 ] && _kf=closed
 		case "$_kf" in
 			closed)
-				"$1" -A "$SC_CHAIN" -m mac --mac-source "$_km" -p tcp -j REJECT --reject-with tcp-reset 2>/dev/null
-				"$1" -A "$SC_CHAIN" -m mac --mac-source "$_km" -j REJECT 2>/dev/null ;;
+				"$1" -A "$SC_CHAIN" -m mac --mac-source "$_km" -p tcp -j REJECT --reject-with tcp-reset 2>/dev/null || exit 1
+				"$1" -A "$SC_CHAIN" -m mac --mac-source "$_km" -j REJECT 2>/dev/null || exit 1 ;;
 			limited)
-				"$1" -A "$SC_CHAIN" -m mac --mac-source "$_km" -p tcp --dport 853 -j REJECT --reject-with tcp-reset 2>/dev/null
-				"$1" -A "$SC_CHAIN" -m mac --mac-source "$_km" -p udp --dport 853 -j REJECT 2>/dev/null
+				"$1" -A "$SC_CHAIN" -m mac --mac-source "$_km" -p tcp --dport 853 -j REJECT --reject-with tcp-reset 2>/dev/null || exit 1
+				"$1" -A "$SC_CHAIN" -m mac --mac-source "$_km" -p udp --dport 853 -j REJECT 2>/dev/null || exit 1
 				# the schedule's categories closed by address too (messengers dialling their own addresses — header)
 				for _kst in $(printf '%s\n' "$SC_ASETS" | awk -v i="$_ki" -v f="$_kfm" '$1 == i && $2 == f { print $3 }'); do
-					"$1" -A "$SC_CHAIN" -m mac --mac-source "$_km" -m set --match-set "$_kst" dst -p tcp -j REJECT --reject-with tcp-reset 2>/dev/null
-					"$1" -A "$SC_CHAIN" -m mac --mac-source "$_km" -m set --match-set "$_kst" dst -j REJECT 2>/dev/null
+					"$1" -A "$SC_CHAIN" -m mac --mac-source "$_km" -m set --match-set "$_kst" dst -p tcp -j REJECT --reject-with tcp-reset 2>/dev/null || exit 1
+					"$1" -A "$SC_CHAIN" -m mac --mac-source "$_km" -m set --match-set "$_kst" dst -j REJECT 2>/dev/null || exit 1
 				done ;;
 			safe)   # safe search only: its DNS goes to the filter (nat), encrypted DNS refused — nothing else is closed
-				"$1" -A "$SC_CHAIN" -m mac --mac-source "$_km" -p tcp --dport 853 -j REJECT --reject-with tcp-reset 2>/dev/null
-				"$1" -A "$SC_CHAIN" -m mac --mac-source "$_km" -p udp --dport 853 -j REJECT 2>/dev/null ;;
+				"$1" -A "$SC_CHAIN" -m mac --mac-source "$_km" -p tcp --dport 853 -j REJECT --reject-with tcp-reset 2>/dev/null || exit 1
+				"$1" -A "$SC_CHAIN" -m mac --mac-source "$_km" -p udp --dport 853 -j REJECT 2>/dev/null || exit 1 ;;
 		esac
 		# v6 plain DNS to OUTSIDE resolvers of a captured device: refused — without ip6 nat nothing of v6 is steered, with it only
 		# the private sources are (sc_nat_put); a public v6 resolver would answer the real Google past safe search, or a category
 		# past «limited». A limited device without ip6 nat is closed whole in v6 already. It falls back to v4, where the REDIRECT stands.
 		if [ "$1" = ip6tables ] && { [ "$_ks" = safe ] || { [ "$_ks" = limited ] && [ "$SC_NAT6" = 1 ]; }; }; then
-			"$1" -A "$SC_CHAIN" -m mac --mac-source "$_km" -p tcp --dport 53 -j REJECT --reject-with tcp-reset 2>/dev/null
-			"$1" -A "$SC_CHAIN" -m mac --mac-source "$_km" -p udp --dport 53 -j REJECT 2>/dev/null
+			"$1" -A "$SC_CHAIN" -m mac --mac-source "$_km" -p tcp --dport 53 -j REJECT --reject-with tcp-reset 2>/dev/null || exit 1
+			"$1" -A "$SC_CHAIN" -m mac --mac-source "$_km" -p udp --dport 53 -j REJECT 2>/dev/null || exit 1
 		fi
 	done
-	return 0
 }
 sc_rules_n() {   # $1 = 4|6 — rules the plan makes in that family: the home RETURN, two per device, two per address set of a limited
 	# one, two more for a captured one in v6 (plain DNS to outside resolvers refused: «safe» always, «limited» with ip6 nat)
@@ -608,6 +607,17 @@ sc_drop_fam() {   # $1 = iptables|ip6tables — jump(s) and chain away
 	return 0
 }
 sc_put_fam() {   # $1 = iptables|ip6tables
+	if [ "$1" = iptables ] && command -v xrd_policy_run >/dev/null 2>&1 && sc_forward_blocks; then
+		xrd_policy_run sc_put_fam_impl "$1"
+	else sc_put_fam_impl "$1"; fi
+}
+sc_forward_blocks() { printf '%s\n' "$SC_PLAN" | awk '$2=="closed" || $2=="limited" {found=1} END {exit !found}'; }
+sc_xray_forward_policy() {
+	sc_now
+	sc_plan
+	if sc_forward_blocks; then echo blocked; else echo clear; fi
+}
+sc_put_fam_impl() {
 	"$1" -N "$SC_CHAIN" 2>/dev/null || "$1" -F "$SC_CHAIN" 2>/dev/null || return 1
 	sc_fill "$1" || return 1
 	# at the TOP: every forwarded packet of the house passes here before any ACCEPT (fw3 accepts ESTABLISHED early, and the
@@ -664,7 +674,8 @@ sc_apply() {
 	if [ -z "$SC_PLAN" ]; then
 		if [ -n "$_aold" ]; then sc_drop_fam iptables; if have_v6; then sc_drop_fam ip6tables; fi; _achg=1; fi
 	elif [ "$_aput" = 1 ]; then
-		sc_put_fam iptables; if have_v6; then sc_put_fam ip6tables; fi; _achg=1
+		sc_put_fam iptables || return 1
+		if have_v6; then sc_put_fam ip6tables || return 1; fi; _achg=1
 	fi
 	# address sets no rule refers to any more go AFTER the chains are rebuilt (a referenced set cannot be destroyed)
 	[ "$SC_ASETS" = "$_asold" ] || { sc_aset_gc; _achg=1; }
@@ -1137,11 +1148,11 @@ sc_tick_locked() {
 	clock_trusted && sc_use_tick
 	sc_plan
 	sc_filter_sync keep   # may take the limited lines out of the plan (fail-open) — before the kernel converges
-	sc_apply
+	sc_apply || return 1
 	# the ports kept for leaving devices go now that no REDIRECT names them (a failure there takes lines out: sc_apply again)
 	# …not after a failure (sc_ffail stopped the daemon, the kept ports with it): the second pass wrote «idle» over «dead», and the
 	# panel showed «Ограничено» for devices open whole (review s.113, round 5)
-	if [ -n "$(echo $SC_FKEPT)" ] && [ -z "$SC_FFAILED" ]; then sc_filter_sync; sc_apply; fi
+	if [ -n "$(echo $SC_FKEPT)" ] && [ -z "$SC_FFAILED" ]; then sc_filter_sync; sc_apply || return 1; fi
 	clock_trusted || return 0
 	SC_LANG=""
 	for _ti in $SC_IDS; do
@@ -1449,7 +1460,7 @@ cmd_save() {
 	sc_write "$_vid" || jfail "не удалось записать расписание"
 	_vv=$SC_VER          # the tick and the keys' sync load OTHER schedules into the same SC_* — the answer is this one's
 	sc_want_sync
-	sc_tick_locked
+	sc_tick_locked || jfail "не удалось применить правила расписаний"
 	jok "\"id\":\"$_vid\",\"ver\":$_vv,\"dropped\":$_vdrop"
 }
 cmd_del() {
@@ -1458,7 +1469,7 @@ cmd_del() {
 	[ -f "$SC_DIR/$1.sch" ] || jfail "нет такого расписания"
 	rm -f "$SC_DIR/$1.sch" "$SC_DIR/$1.ovr" "$SC_RUN/st.$1" 2>/dev/null
 	sc_want_sync
-	sc_tick_locked
+	sc_tick_locked || jfail "не удалось применить правила расписаний"
 	jok
 }
 cmd_toggle() {
@@ -1468,7 +1479,7 @@ cmd_toggle() {
 	sc_load "$1" || jfail "нет такого расписания"
 	SC_ON=$_tv; SC_VER=$((SC_VER + 1))
 	sc_write "$1" || jfail "не удалось записать расписание"
-	_tvv=$SC_VER; sc_tick_locked
+	_tvv=$SC_VER; sc_tick_locked || jfail "не удалось применить правила расписаний"
 	jok "\"ver\":$_tvv"
 }
 # minutes|HH:MM|0 -> SC_UNTIL (epoch; 0 = until cancelled). `end` is handled by the caller (it needs the week).
@@ -1530,7 +1541,7 @@ cmd_ovr() {
 			echo "open $(( _pc + _pm * 60 )) postpone" > "$SC_DIR/$1.ovr" ;;
 		*) jfail "неизвестное действие" ;;
 	esac
-	sc_tick_locked
+	sc_tick_locked || jfail "не удалось применить правила расписаний"
 	jok
 }
 cmd_all() {
@@ -1546,7 +1557,7 @@ cmd_all() {
 		sc_until "$1" || jfail "неверный срок"
 		echo "$SC_UNTIL" > "$SC_DIR/.all.$$" && mv -f "$SC_DIR/.all.$$" "$SC_DIR/.all"
 	fi
-	sc_tick_locked
+	sc_tick_locked || jfail "не удалось применить правила расписаний"
 	jok
 }
 cmd_hol() {
@@ -1564,7 +1575,7 @@ cmd_hol() {
 	fi
 	SC_VER=$((SC_VER + 1))
 	sc_write "$1" || jfail "не удалось записать расписание"
-	_hvv=$SC_VER; sc_tick_locked
+	_hvv=$SC_VER; sc_tick_locked || jfail "не удалось применить правила расписаний"
 	jok "\"ver\":$_hvv"
 }
 
@@ -1606,7 +1617,7 @@ cmd_import() {
 	sc_num _ma "$(cat "$1/.last-id" 2>/dev/null | tr -cd '0-9')" 0; sc_num _ml "$(cat "$SC_DIR/.last-id" 2>/dev/null | tr -cd '0-9')" 0
 	[ "$_ma" -gt "$_ml" ] && [ "$_ma" -le 999999 ] && echo "$_ma" > "$SC_DIR/.last-id"
 	sc_want_sync
-	sc_tick_locked
+	sc_tick_locked || jfail "не удалось применить правила расписаний"
 	jok "\"n\":$(set -- $_mi; echo $#)"
 }
 
@@ -1628,7 +1639,7 @@ cmd_filter_restart() {
 	sc_lock || { echo "расписания сейчас меняет другой запрос — повторите"; return 1; }
 	sc_fstop
 	SC_FFAILED=""
-	sc_tick_locked
+	sc_tick_locked || { echo "не удалось применить правила расписаний"; return 1; }
 	# the tick's sc_ffail takes the limited lines out of the plan — «nothing limited» was then said of a filter that did not come up
 	if [ -n "$SC_FFAILED" ]; then echo "фильтр не поднялся — устройства с «ограничено» открыты (подробности в $SC_FLOG)"; return 1; fi
 	[ -z "$SC_FMAP" ] && [ -z "$(printf '%s\n' "$SC_PLAN" | awk '$2 == "limited" || $2 == "safe"')" ] && { echo "сейчас ничего не ограничено — фильтр не нужен"; return 0; }
@@ -1684,6 +1695,7 @@ case "$SC_VERB" in
 	unwire)    cmd_unwire ;;
 	dump)      cmd_dump ;;
 	uses-filter)    cmd_uses_filter ;;
+	xray-forward-policy) sc_xray_forward_policy ;;
 	filter-restart) cmd_filter_restart ;;
 	*) echo "usage: access-sched.sh list-json|get-json <id>|save <spec>|del <id>|toggle <id> on|off|ovr <id> …|all …|hol <id> …|import <dir>|tick|unwire|dump|uses-filter|filter-restart"; exit 1 ;;
 esac

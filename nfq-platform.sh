@@ -165,7 +165,7 @@ km_install() {
     fi
     command -v fs_free_b >/dev/null 2>&1 || { km_log 'нет store-lib.sh — обновите скрипты'; return 1; }
     km_free=$(fs_free_b "$KM_STORE")
-    [ "$km_free" -ge "$((KM_BYTES+DATA_RESERVE_B))" ] || { km_log 'не хватает места с резервом 2,5 МиБ'; return 1; }
+    [ "$km_free" -ge "$((KM_BYTES+DATA_RESERVE_B))" ] || { km_log 'не хватает места с резервом 1 МиБ'; return 1; }
     mkdir -p "$KM_STORE" || return 1
     km_tmp=$(mktemp -d /tmp/enodia-nfq-install.XXXXXX) || return 1
     tar -tzf "$KM_BUNDLE" | sort > "$km_tmp/members"

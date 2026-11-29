@@ -664,6 +664,9 @@ wire_rules() {
 # никогда не дропаем) → DROP по source ТОЛЬКО с WAN-iface → DROP по dst. Наполнение geo_block СТРОГО
 # strip_bogon'ится в do_build. ДОМЕН-блок идёт через dnsmasq address= (не эту цепочку) — независимо.
 geo_block_wire() {
+    if command -v xrd_policy_run >/dev/null 2>&1; then xrd_policy_run geo_block_wire_impl; else geo_block_wire_impl; fi
+}
+geo_block_wire_impl() {
 	set_ensure "$SET_BLK"
 	ensure_allow_set
 	_wif=$(wan_iface)
@@ -754,7 +757,7 @@ WANT_DIR="$GEO/want"                    # one file per consumer: a key per line
 WSNAP="$GEO/.wsnap.$RESOLVER_VER"       # gz snapshots of wanted keys; keyed by the resolver version (new logic = stale data)
 WSNAP_MAX=1048576                       # bytes of one gz snapshot; a bigger key lives in RAM only (a journal line, as snap_flash)
 WSNAP_TOTAL=${WSNAP_TOTAL:-4194304}                     # bytes of all of them (32 pools × 16 schedules could not reach /data's 20 MB otherwise)
-WSNAP_RESERVE=2097152                   # free bytes the volume keeps after a snapshot (store-lib.sh fs_free_b; none = no check)
+WSNAP_RESERVE=${DATA_RESERVE_B:-1048576} # free bytes the volume keeps after writing a snapshot
 want_keys() { cat "$WANT_DIR"/* 2>/dev/null | tr -d '\r' | grep . | sort -u; }
 # Is the key one the catalogue OFFERS? The patterns of cat_url/cat_kind take any name after a prefix (v2fly-anything would pass and
 # stay «downloading» for ever), so the enumerated lists are asked too — the same files catalog_lines reads, no list built.
@@ -805,13 +808,20 @@ _wanted_pass() {
 			# a snapshot is rewritten only when the data changed: the flash is written by content, not by the clock
 			gzip -c "$CACHE/$_wf" > "$RAM/.wsnap.$$" 2>/dev/null || { rm -f "$RAM/.wsnap.$$"; continue; }
 			_wsz=$(wc -c < "$RAM/.wsnap.$$" | tr -d ' ')
-			# the total of the OTHER snapshots + this one, and the volume's reserve — over either: RAM only, said like a big key
+			# Compare the decoded contents first. An unchanged snapshot needs no free space to stay on flash.
+			_wsame=0
+			if [ -f "$WSNAP/$_wf.gz" ] && gunzip -t "$WSNAP/$_wf.gz" 2>/dev/null &&
+			   [ "$(gunzip -c "$WSNAP/$_wf.gz" 2>/dev/null | md5sum)" = "$(md5sum < "$CACHE/$_wf" 2>/dev/null)" ]; then
+				_wsame=1
+				_wsz=$(wc -c < "$WSNAP/$_wf.gz" | tr -d ' ')
+			fi
+			# The caps still apply to a snapshot already on flash.
 			_wtot=$(for _wq in "$WSNAP"/*.gz; do [ -f "$_wq" ] && [ "$_wq" != "$WSNAP/$_wf.gz" ] && wc -c < "$_wq"; done | awk '{ t += $1 } END { print t + 0 }')
-			_wfree=$(command -v fs_free_b >/dev/null 2>&1 && fs_free_b "$WSNAP")
 			# The per-file and total caps guard the router's 20-MB flash; on our drive (path_on_store) only its room counts.
 			_wcap=1; command -v path_on_store >/dev/null 2>&1 && path_on_store "$WSNAP" && _wcap=0
 			if { [ "$_wcap" = 1 ] && { [ "$_wsz" -gt "$WSNAP_MAX" ] || [ $(( _wtot + _wsz )) -gt "$WSNAP_TOTAL" ]; }; } \
-			   || { [ -n "$_wfree" ] && [ "$_wfree" -gt 0 ] && [ "$_wfree" -lt $(( _wsz + WSNAP_RESERVE )) ]; }; then
+			   || { [ "$_wsame" = 0 ] && _wfree=$(command -v fs_free_b >/dev/null 2>&1 && fs_free_b "$WSNAP") &&
+			        [ -n "$_wfree" ] && [ "$_wfree" -gt 0 ] && [ "$_wfree" -lt $(( _wsz + WSNAP_RESERVE )) ]; }; then
 				rm -f "$RAM/.wsnap.$$" "$WSNAP/$_wf.gz"
 				if [ -f "$ENODIA_DIR/events.sh" ]; then
 					sh "$ENODIA_DIR/events.sh" add geo-want-snap-skip 86400 \
@@ -820,8 +830,7 @@ _wanted_pass() {
 				fi
 				continue
 			fi
-			# by md5: a busybox without `cmp` would rewrite every snapshot on every pass (the flash is written by content)
-			if [ -f "$WSNAP/$_wf.gz" ] && [ "$(gunzip -c "$WSNAP/$_wf.gz" 2>/dev/null | md5sum)" = "$(md5sum < "$CACHE/$_wf" 2>/dev/null)" ]; then
+			if [ "$_wsame" = 1 ]; then
 				rm -f "$RAM/.wsnap.$$"
 			else
 				mv -f "$RAM/.wsnap.$$" "$WSNAP/$_wf.gz"
@@ -948,7 +957,7 @@ _build_pass() {
 	fi
 	# Цепочку CIDR-DROP держим только пока есть что блокировать по CIDR (домен-блок независим — dnsmasq).
 	_bn=$(grep -c '' "$_blk" 2>/dev/null); case "$_bn" in ''|*[!0-9]*) _bn=0 ;; esac
-	if [ "$_bn" -gt 0 ]; then geo_block_wire; else geo_block_teardown; fi
+	if [ "$_bn" -gt 0 ]; then geo_block_wire || return 1; else geo_block_teardown; fi
 	dns_reload
 	# NSS/ECM-offload держит установленные соединения на старом маршруте до таймаута — сброс обязателен.
 	[ -n "$2" ] || ct_flush
@@ -1028,7 +1037,7 @@ do_reapply() {
 		grep -q "/geo_vpn_s$_sn\$" "$DNSCONF" 2>/dev/null && set_ensure "geo_vpn_s$_sn"
 	done
 	wire_rules
-	if [ -s "$SNAP_BLK" ]; then geo_block_wire; else geo_block_teardown; fi
+	if [ -s "$SNAP_BLK" ]; then geo_block_wire || return 1; else geo_block_teardown; fi
 	dns_reload
 	ct_flush
 	return 0
@@ -1429,10 +1438,10 @@ case "$1" in
 	wire)
 		[ -s "$SNAP_BLK" ] || exit 0
 		_gwd=$(cat "$GEO_DIRTY" 2>/dev/null | tr -d ' \r\n'); [ "$_gwd" = 1 ] || _gwd=0
-		ls_lock_take "$GEO_LOCK" "$GEO_DIRTY" "$_gwd" || exit 0
+		ls_lock_take "$GEO_LOCK" "$GEO_DIRTY" "$_gwd" || exit 1
 		trap 'ls_lock_drop "$GEO_LOCK"' EXIT
 		trap 'exit 1' INT TERM HUP PIPE
-		geo_block_wire
+		geo_block_wire || exit 1
 		trap - EXIT INT TERM HUP PIPE; ls_lock_drop "$GEO_LOCK"
 		[ ! -f "$GEO_DIRTY.rebind" ] || exec sh "$0" rebind
 		exit 0 ;;
@@ -1447,6 +1456,13 @@ case "$1" in
 		[ "$_gwi" = 2 ] || [ "$_gwf" = 2 ] && exit 2
 		[ "$_gwi" = 0 ] && [ "$_gwf" = 0 ] && exit 0
 		exit 3 ;;
+	xray-forward-policy)
+		if [ -s "$SNAP_BLK" ] || { [ -f "$REG" ] && awk -F '\t' '$2=="block" {found=1} END {exit !found}' "$REG"; }; then
+			echo blocked
+		else
+			[ ! -f "$REG" ] || [ -r "$REG" ] || exit 1
+			echo clear
+		fi ;;
 	enabled) geo_enabled && echo 1 || echo 0 ;;
 	provider)     provider_get "$2" ;;         # provider <type> → выбранный pid (дормант)
 	provider-set)                              # provider-set <type> <pid> → дормант (панель без дропдауна)

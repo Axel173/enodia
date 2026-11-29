@@ -54,6 +54,18 @@
 #   json                      — ЕДИНЫЙ срез состояния для веб-панели
 #   endpoint-set [хост]       — адрес для клиентских конфигов вручную (DDNS); пусто = по WAN
 
+# A peer's ID is its last IPv4 octet; .1 belongs to the router. The CGI
+# checks both incoming IDs and allocation receipts against this same limit.
+PEER_MAX=20
+peer_id_ok() {
+    case "$1" in [2-9]|[1-9][0-9]|[1-9][0-9][0-9]) [ "$1" -le $((PEER_MAX + 1)) ] ;; *) return 1 ;; esac
+}
+if [ "$1" = peer-id ]; then
+    peer_id_ok "$2" || exit 1
+    echo ok
+    exit 0
+fi
+
 ENODIA_DIR=${ENODIA_DIR:-/data/usr/app/enodia}
 ENODIA_STATE=${ENODIA_STATE:-/data/usr/app/enodia-state}
 ENODIA_BIN=${ENODIA_BIN:-/data/usr/app/enodia-bin}
@@ -75,13 +87,13 @@ SRV="$ENODIA_STATE/server"
 IFACE=awgs0
 PEERS="$SRV/peers.tsv"         # id<TAB>имя_b64<TAB>priv<TAB>pub<TAB>psk<TAB>mode<TAB>lan<TAB>on
 ON_FLAG="$SRV/.on"
+RECONCILE_FLAG="$SRV/.reconcile"
 APPLY_BYPASS="$ENODIA_DIR/apply-bypass.sh"
 IFCONF=/tmp/enodia-$IFACE.conf # конфиг для setconf — в RAM: несёт приватные ключи всех пиров
 WAN_HOOK=input_wan_rule        # штатный пустой хук fw3 (тот же, что у панели)
 WAN_CHAIN=VPNSRV_WAN
 IN_CHAIN=VPNSRV_IN
 FWD_CHAIN=VPNSRV_FWD
-PEER_MAX=8                     # пиры = последний октет 2..9
 MTU_PEER=1280                  # клиенту консервативно: его пакеты могут ехать ВТОРЫМ хопом в awg0
 MTU_IFACE=1420
 KEEPALIVE=25
@@ -121,6 +133,7 @@ command -v is_private_ip >/dev/null 2>&1 || is_private_ip() {
 # «телефон на связи был 21 час назад» у пира, подключившегося минуту назад.
 # go_quiet (daemon-lib.sh) — the daemon's start without its banner in the log; nothing else of the library is used here.
 if [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi
+command -v daemon_exec_nofile >/dev/null 2>&1 || daemon_exec_nofile() { "$@"; }
 command -v go_quiet >/dev/null 2>&1 || go_quiet() { "$@"; }   # the shim of a missing library: the launch as it was, with the banner
 if [ -f "$ENODIA_DIR/label-lib.sh" ]; then . "$ENODIA_DIR/label-lib.sh"; fi   # lbl_commit_out: peers.tsv replaced whole or not at all
 command -v lbl_commit_out_as >/dev/null 2>&1 || { lbl_commit_out_as() { _lct=$1; _lcf=$2; shift 2; "$@" > "$_lct" && mv -f "$_lct" "$_lcf" && return 0; rm -f "$_lct"; return 1; }; lbl_commit_out() { _lcf=$1; shift; lbl_commit_out_as "$_lcf.$$.new" "$_lcf" "$@"; }; lbl_grep() { grep "$@" || [ "$?" -le 1 ]; }; lbl_without() { if [ -f "$1" ]; then lbl_grep -v -- "$2" "$1" || return 1; fi; [ -z "${3:-}" ] || printf '%s\n' "$3"; }; }   # write-blind: the shim of a missing library is the old line
@@ -149,7 +162,7 @@ awg_bin() { if [ -x "$ENODIA_BIN/awg" ]; then echo "$ENODIA_BIN/awg"; else comma
 # WAN-интерфейс по дефолт-маршруту (пусто = WAN не настроен). Владелец — ip-lib.sh::wan_iface
 # (сорсится выше); здесь ШИМ на случай старой библиотеки, а не вторая копия: безусловное
 # определение перебивало бы библиотечное и давало ДРУГОЙ ответ (без гарда «дефолт смотрит в туннель»).
-command -v wan_iface >/dev/null 2>&1 || wan_iface() { ip route show default 2>/dev/null | awk '/^default/{d=""; for(i=1;i<=NF;i++) if($i=="dev") d=$(i+1); if(d!="" && d !~ /^(awg|xtun)/){print d; exit}}'; }
+command -v wan_iface >/dev/null 2>&1 || wan_iface() { ip route show default 2>/dev/null | awk '/^default/{d=""; for(i=1;i<=NF;i++) if($i=="dev") d=$(i+1); if(d!="" && d !~ /^(awg|xtun|tt[0-9])/){print d; exit}}'; }
 wan_addr()  { ip -4 addr show dev "$(wan_iface)" 2>/dev/null | sed -n 's/.*inet \([0-9.]*\)\/.*/\1/p' | head -1; }
 
 subnet()    { cat "$SRV/subnet" 2>/dev/null || echo 10.77.0; }      # /24, без последнего октета
@@ -218,23 +231,135 @@ rnd() {   # $1=min $2=max
 }
 
 # ================= ИНИЦИАЛИЗАЦИЯ (ключи, обфускация, порт) =================
+proto_ok() {
+    case "$1" in 1.0|1.5|2.0|3.1) return 0 ;; *) return 1 ;; esac
+}
+
+srv_proto() {
+    [ -f "$SRV/params" ] || { echo 1.0; return; }
+    awk -F= '{k=tolower($1); gsub(/^[ \t]+|[ \t]+$/, "", k); sub(/#.*/, "", $2)
+        if (NF<2) next
+        if (k ~ /^(headerprotectionkey|randomtrailers|disablecookies|contentpaddingaddition|rekeyaftertime|rekeytimeout|rejectaftertime|keepalivetimeout|maxhandshakeattempts)$/) hp=1
+        if (k=="s3" || k=="s4" || (k ~ /^h[1-4]$/ && $2 ~ /[0-9][ \t]*-[ \t]*[0-9]/)) ranges=1
+        if (k ~ /^i[1-5]$/) cps=1
+    } END {print hp ? "3.1" : ranges ? "2.0" : cps ? "1.5" : "1.0"}' "$SRV/params"
+}
+
+srv_proto_supported() {
+    [ "$1" = 3.1 ] || return 0
+    if _ps_version=$("$_awg" --version 2>/dev/null) && printf '%s\n' "$_ps_version" | awk '
+        $1=="amneziawg-tools" && $2 ~ /^v[0-9]+\.[0-9]+(\.[0-9]+)*$/ {
+            split(substr($2,2), v, "."); ok=(v[1]+0>3 || (v[1]+0==3 && v[2]+0>=1))
+        } END {exit !ok}'; then return 0; fi
+    log "Для версии 3.1 обновите AmneziaWG в разделе «Компоненты»."
+    return 1
+}
+
+# Accept custom/partial parameter sets and comments. A truncated line or a
+# section header cannot be exported as a device configuration.
+srv_params_valid() {
+    # The tools store junk sizes and timings in 16 bits, header IDs in 32.
+    # Reject overflow before the tools can narrow a custom timing silently.
+    LC_ALL=C awk '
+        function uint(v, limit) { return v ~ /^\+?[0-9]+$/ && v+0 <= limit }
+        function interval(v, limit,    a,n) {
+            gsub(/[ \t]/,"",v)
+            n=split(v,a,"-")
+            return uint(a[1],limit) && (n==1 || (n==2 && uint(a[2],limit) && a[1]+0<=a[2]+0))
+        }
+        function cps(v,    t,a,n) {
+            while (v!="") {
+                if (!match(v,/^<[ \t]*[^<>]+>[ \t]*/)) return 0
+                t=substr(v,2,RLENGTH-1); v=substr(v,RLENGTH+1)
+                sub(/>[ \t]*$/,"",t); gsub(/^[ \t]+|[ \t]+$/,"",t)
+                n=split(t,a,/[ \t]+/)
+                if (a[1]=="b" && n==2) {
+                    sub(/^0x/,"",a[2])
+                    if (a[2] !~ /^[[:xdigit:]]+$/ || length(a[2])%2) return 0
+                } else if (a[1] ~ /^(r|rc|rd|dz)$/ && n==2) {
+                    if (!uint(a[2],65535)) return 0
+                } else if (n!=1 || a[1] !~ /^(t|d|ds)$/) return 0
+            }
+            return 1
+        }
+        # Omitted header IDs still occupy their standard message types.
+        BEGIN { for (i=1; i<=4; i++) lo["h" i]=hi["h" i]=i }
+        { sub(/\r$/,""); sub(/#.*/,""); if ($0 ~ /^[ \t]*$/) next
+          eq=index($0,"="); k=tolower(substr($0,1,eq-1)); v=substr($0,eq+1)
+          gsub(/^[ \t]+|[ \t]+$/,"",k); gsub(/^[ \t]+|[ \t]+$/,"",v)
+          if (!eq || v=="") exit 1
+          found=1
+          if (k ~ /^(jc|jmin|jmax|s[1-4])$/ && uint(v,65535)) { sizes[k]=v+0; next }
+          if (k ~ /^h[1-4]$/ && interval(v,4294967295)) {
+              gsub(/[ \t]/,"",v); n=split(v,ends,"-")
+              lo[k]=ends[1]+0; hi[k]=ends[n]+0; next
+          }
+          if (k ~ /^(contentpaddingaddition|rekeyaftertime|rekeytimeout|rejectaftertime|keepalivetimeout|maxhandshakeattempts)$/ && interval(v,65535)) next
+          if (k ~ /^(randomtrailers|disablecookies)$/ && (tolower(v) ~ /^(on|off)$/ || (v ~ /^[0-9]+$/ && uint(v,4294967295)))) next
+          if (k=="headerprotectionkey" && length(v)==44 && v ~ /^[A-Za-z0-9+\/]+[AEIMQUYcgkosw048]=$/) {
+              if (v != "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=") hp=1
+              next
+          }
+          if (k ~ /^i[1-5]$/) {
+              # awg preserves argument spaces only when the CPS key starts in column one.
+              if ($0 ~ /^[ \t]/) gsub(/[ \t]/,"",v)
+              if (cps(v)) next
+          }
+          exit 1
+        } END {
+            if (!found || sizes["jmin"]+0 > sizes["jmax"]+0) exit 1
+            if (hp) for (i=1; i<=4; i++) if (sizes["s" i]+0 < 12) exit 1
+            for (a in lo) for (b in lo) if (a!=b && lo[a]<=hi[b] && lo[b]<=hi[a]) exit 1
+        }'
+}
+
 gen_params() {
-    # S1 + 56 == S2 запрещено: init-пакет с мусором совпал бы по размеру с response и обфускация
-    # сама стала бы отличительным признаком. H1..H4 обязаны быть РАЗНЫМИ и не 1..4 (это штатные
-    # типы WG — совпадение вернуло бы узнаваемый заголовок).
+    # Initiations and responses must have distinct lengths. Legacy headers are
+    # random integers; with 3.1 header protection even canonical type IDs are encrypted.
     _jc=$(rnd 4 10); _jmin=$(rnd 40 70); _jmax=$(rnd 800 1200)
     _s1=$(rnd 15 150); _s2=$(rnd 15 150)
-    [ "$((_s1 + 56))" = "$_s2" ] && _s2=$((_s2 + 1))
-    _h1=$(rnd 100000 900000000); _h2=$(rnd 100000 900000000)
-    _h3=$(rnd 100000 900000000); _h4=$(rnd 100000 900000000)
-    while [ "$_h2" = "$_h1" ]; do _h2=$(rnd 100000 900000000); done
-    while [ "$_h3" = "$_h1" ] || [ "$_h3" = "$_h2" ]; do _h3=$(rnd 100000 900000000); done
-    while [ "$_h4" = "$_h1" ] || [ "$_h4" = "$_h2" ] || [ "$_h4" = "$_h3" ]; do _h4=$(rnd 100000 900000000); done
-    printf 'Jc = %s\nJmin = %s\nJmax = %s\nS1 = %s\nS2 = %s\nH1 = %s\nH2 = %s\nH3 = %s\nH4 = %s\n' \
-        "$_jc" "$_jmin" "$_jmax" "$_s1" "$_s2" "$_h1" "$_h2" "$_h3" "$_h4"
+    while [ "$((_s1 + 56))" = "$_s2" ]; do _s2=$(rnd 15 150); done
+    printf 'Jc = %s\nJmin = %s\nJmax = %s\nS1 = %s\nS2 = %s\n' "$_jc" "$_jmin" "$_jmax" "$_s1" "$_s2" || return 1
+    _gp_seen=' '
+    for _gp_i in 1 2 3 4; do
+        case "$1" in
+            1.0|1.5)
+                while :; do
+                    _gp_h=$(rnd 100000 900000000)
+                    case "$_gp_seen" in *" $_gp_h "*) continue ;; esac
+                    break
+                done
+                _gp_seen="$_gp_seen$_gp_h " ;;
+            2.0)
+                # Disjoint bands separate the types. Narrow intervals limit accidental
+                # matches when the receiver samples encrypted data at a header offset.
+                _gp_base=$(( (2 * _gp_i - 1) * 100000000 ))
+                _gp_lo=$(rnd "$_gp_base" $((_gp_base + 99999999)))
+                _gp_h="$_gp_lo-$((_gp_lo + $(rnd 1000 3000) - 1))" ;;
+            3.1) _gp_h=$_gp_i ;;
+            *) return 1 ;;
+        esac
+        printf 'H%s = %s\n' "$_gp_i" "$_gp_h" || return 1
+    done
+    case "$1" in
+        2.0|3.1)
+            _gp_s3=$(rnd 15 64)
+            while [ "$((64 + _gp_s3))" = "$((92 + _s2))" ]; do _gp_s3=$(rnd 15 64); done
+            printf 'S3 = %s\nS4 = %s\n' "$_gp_s3" "$(rnd 12 32)" || return 1 ;;
+    esac
+    case "$1" in
+        1.5|2.0)
+            _gp_cps=$(sh "$ENODIA_DIR/warp.sh" i1 stun) && [ -n "$_gp_cps" ] || return 1
+            printf 'I1 = %s\n' "$_gp_cps" ;;
+        3.1)
+            _gp_key=$("$_awg" genkey) && [ "${#_gp_key}" = 44 ] &&
+                printf '%s' "$_gp_key" | grep -Eq '^[A-Za-z0-9+/]{43}=$' || return 1
+            printf 'HeaderProtectionKey = %s\nRandomTrailers = on\nDisableCookies = on\nContentPaddingAddition = 10-100\n' "$_gp_key" ;;
+    esac
 }
 
 cmd_init() {
+    proto_ok "${1-1.0}" || { log "неизвестная версия AmneziaWG"; return 1; }
     mkdir -p "$SRV" 2>/dev/null
     chmod 700 "$SRV" 2>/dev/null
     _awg=$(awg_bin)
@@ -242,10 +367,17 @@ cmd_init() {
     if [ ! -s "$SRV/server.key" ]; then
         "$_awg" genkey > "$SRV/server.key" 2>/dev/null || { log "не удалось сгенерировать ключ"; return 1; }
         chmod 600 "$SRV/server.key"
-        "$_awg" pubkey < "$SRV/server.key" > "$SRV/server.pub"
+        lbl_commit_out "$SRV/server.pub" "$_awg" pubkey < "$SRV/server.key" || return 1
         log "ключ сервера создан"
+    elif [ ! -s "$SRV/server.pub" ]; then
+        lbl_commit_out "$SRV/server.pub" "$_awg" pubkey < "$SRV/server.key" || return 1
     fi
-    [ -s "$SRV/params" ] || { gen_params > "$SRV/params"; log "параметры обфускации сгенерированы (уникальны для этой установки)"; }
+    if [ ! -e "$SRV/params" ] || { [ "${2:-}" = repair ] && [ -f "$SRV/params" ] && [ ! -s "$SRV/params" ]; }; then
+        srv_proto_supported "${1-1.0}" || return 1
+        lbl_commit_out "$SRV/params" gen_params "${1-1.0}" || { log "не удалось создать параметры AmneziaWG"; return 1; }
+        log "параметры обфускации сгенерированы (уникальны для этой установки)"
+    fi
+    [ -s "$SRV/params" ] || { log "файл параметров AmneziaWG пуст"; return 1; }
     if [ -z "$(srv_port)" ]; then
         # Порт случайный высокий: 51820 узнаётся эвристикой «по порту» ещё до разбора пакета.
         _p=$(rnd 20000 60000)
@@ -265,45 +397,86 @@ unb64() { printf '%s' "$1" | base64 -d 2>/dev/null; }
 peer_field() {   # $1=id $2=номер поля -> значение
     awk -F'\t' -v id="$1" -v f="$2" '$1==id {print $f}' "$PEERS" 2>/dev/null | head -1
 }
-peer_exists() { [ -n "$(peer_field "$1" 1)" ]; }
+peer_exists() { peer_id_ok "$1" && [ -n "$(peer_field "$1" 1)" ]; }
 
 next_free_id() {
-    _i=2
-    while [ "$_i" -le $((PEER_MAX + 1)) ]; do
-        peer_exists "$_i" || { echo "$_i"; return 0; }
-        _i=$((_i + 1))
-    done
-    return 1
+    awk -F'\t' -v last="$((PEER_MAX + 1))" '{used[$1]=1} END {
+        for (i=2; i<=last; i++) if (!(i in used)) {print i; exit}
+    }' "$PEERS"
 }
 
 peer_del_line() {   # $1=id ; переписываем файл целиком (sed -i по TAB на busybox капризен)
     lbl_commit_out "$PEERS" awk -F'\t' -v id="$1" '$1!=id' "$PEERS" 2>/dev/null
 }
 
+# With an older pending edit, the whole subnet needs a flush. Only a carrier
+# replacement can retire a pending profile switch.
+srv_peer_begin() {
+    _pe_live=0
+    _pe_pending=0
+    srv_running || return 0
+    _pe_live=1
+    if [ -f "$RECONCILE_FLAG" ]; then _pe_pending=1; return 0; fi
+    lbl_commit_out "$RECONCILE_FLAG" printf '%s\n' sync
+}
+
+srv_peer_finish() {
+    if [ "$_pe_live" = 1 ]; then
+        srv_rules || return 1
+    fi
+    peer_conntrack "$1" || return 1
+    [ "$_pe_live" = 1 ] || return 0
+    if [ "$_pe_pending" = 1 ]; then
+        [ "$(cat "$RECONCILE_FLAG")" = sync ] || return 0
+        srv_link_up || { srv_carrier_down; return 1; }
+        ct_flush_src "$(subnet).0/24" || return 1
+    fi
+    rm -f "$RECONCILE_FLAG" || return 1
+    return 0
+}
+
 cmd_peer_add() {
     cmd_init || return 1
     _name="$1"
     [ -n "$_name" ] || { log "нужно имя устройства"; return 1; }
-    _id=$(next_free_id) || { log "достигнут лимит $PEER_MAX устройств"; return 1; }
+    _id=$(next_free_id) || { log "не удалось прочитать список устройств"; return 1; }
+    [ -n "$_id" ] || { log "достигнут лимит $PEER_MAX устройств"; return 1; }
     _awg=$(awg_bin)
     _priv=$("$_awg" genkey 2>/dev/null)
     _pub=$(printf '%s' "$_priv" | "$_awg" pubkey 2>/dev/null)
     _psk=$("$_awg" genpsk 2>/dev/null)
-    [ -n "$_priv" ] && [ -n "$_pub" ] || { log "не удалось сгенерировать ключи пира"; return 1; }
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-        "$_id" "$(b64 "$_name")" "$_priv" "$_pub" "$_psk" "split" "off" "on" >> "$PEERS"
+    [ -n "$_priv" ] && [ -n "$_pub" ] && [ -n "$_psk" ] || { log "не удалось сгенерировать ключи пира"; return 1; }
+    _row=$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' "$_id" "$(b64 "$_name")" "$_priv" "$_pub" "$_psk" split off on)
+    srv_peer_begin || return 1
+    if [ "$_pe_live" = 1 ]; then
+        _pa_old=$(cat "$PEERS" && printf .) || return 1
+    fi
+    lbl_commit_out "$PEERS" lbl_without "$PEERS" '^$' "$_row" || { log "не удалось сохранить устройство"; return 1; }
+    if [ "$_pe_live" = 1 ]; then
+        if ! srv_setconf || ! srv_peer_finish "$_id"; then
+            lbl_commit_out "$PEERS" printf '%s' "${_pa_old%.}" && srv_setconf && srv_peer_finish "$_id" || srv_carrier_down
+            return 1
+        fi
+    fi
     # Машинный вывод: человеческий текст переводится i18n, парсить его нельзя (урок groups.sh new).
     printf '%s\t%s\n' "$_id" "$(peer_ip "$_id")"
-    srv_running && { srv_setconf; srv_rules; }
     return 0
 }
 
 cmd_peer_del() {
     _id="$1"; peer_exists "$_id" || { log "нет устройства №$_id"; return 1; }
-    peer_mode_apply "$_id" split          # снять вырез/форс, иначе адрес останется в персисте apply-bypass
-    peer_del_line "$_id"
-    srv_running && { srv_setconf; srv_rules; }
-    peer_conntrack "$_id"                 # адрес свободен и достанется СЛЕДУЮЩЕМУ пиру — чужих потоков он унаследовать не должен
+    srv_peer_begin || return 1
+    # Keep the ID reserved until its old bypass/force rule is actually gone.
+    peer_mode_apply "$_id" split --defer-peer-flush
+    [ "$(peer_cur_mode "$(peer_ip "$_id")")" = split ] || { log "не удалось снять правило устройства"; return 1; }
+    if ! peer_del_line "$_id"; then
+        [ "$(peer_field "$_id" 8)" = on ] && srv_running && peer_mode_apply "$_id" "$(peer_field "$_id" 6)" --defer-peer-flush
+        log "не удалось сохранить устройство"; return 1
+    fi
+    if [ "$_pe_live" = 1 ]; then
+        srv_setconf || { srv_carrier_down; return 1; }
+    fi
+    srv_peer_finish "$_id" || return 1
     log "устройство №$_id удалено"
 }
 
@@ -331,20 +504,21 @@ peer_cur_mode() {   # $1=ip -> split|direct|vpn
 # force-del-ip). Ровно от этого cmd_up отказывается тремя строками ниже («флаш всей таблицы рвёт
 # трансляции всему дому ради нулевого эффекта») — а через apply-bypass оно приезжало обратно.
 # Замерено на живом роутере: посторонний поток LAN-устройства исчезал при `peer-lan off`.
-peer_mode_apply() {   # $1=id $2=mode
+peer_mode_apply() {   # $1=id $2=mode, optional bypass flush policy
     [ -n "$1" ] || return 0            # без id адрес выродился бы в «10.77.0.» — молча не трогаем чужое
     _ip=$(peer_ip "$1")
     # -f, а не -x: скрипт зовётся через `sh` (класс Б5-9) — снятый бит иначе тихо отменял бы режим.
     [ -f "$APPLY_BYPASS" ] || return 0
     _want="$2"; case "$_want" in vpn|direct) ;; *) _want=split ;; esac
     [ "$(peer_cur_mode "$_ip")" = "$_want" ] && return 0
-    case "$2" in
-        vpn)    sh "$APPLY_BYPASS" del-ip "$_ip" >/dev/null 2>&1
-                sh "$APPLY_BYPASS" force-add-ip "$_ip" >/dev/null 2>&1 ;;
-        direct) sh "$APPLY_BYPASS" force-del-ip "$_ip" >/dev/null 2>&1
-                sh "$APPLY_BYPASS" add-ip "$_ip" >/dev/null 2>&1 ;;
-        *)      sh "$APPLY_BYPASS" del-ip "$_ip" >/dev/null 2>&1
-                sh "$APPLY_BYPASS" force-del-ip "$_ip" >/dev/null 2>&1 ;;
+    shift 2
+    case "$_want" in
+        vpn)    sh "$APPLY_BYPASS" "$@" del-ip "$_ip" >/dev/null 2>&1
+                sh "$APPLY_BYPASS" "$@" force-add-ip "$_ip" >/dev/null 2>&1 ;;
+        direct) sh "$APPLY_BYPASS" "$@" force-del-ip "$_ip" >/dev/null 2>&1
+                sh "$APPLY_BYPASS" "$@" add-ip "$_ip" >/dev/null 2>&1 ;;
+        *)      sh "$APPLY_BYPASS" "$@" del-ip "$_ip" >/dev/null 2>&1
+                sh "$APPLY_BYPASS" "$@" force-del-ip "$_ip" >/dev/null 2>&1 ;;
     esac
 }
 
@@ -355,7 +529,7 @@ peer_set_field() {   # $1=id $2=номер поля $3=значение
 cmd_peer_mode() {
     _id="$1"; peer_exists "$_id" || { log "нет устройства №$_id"; return 1; }
     case "$2" in split|vpn|direct) ;; *) log "режим: split|vpn|direct"; return 1 ;; esac
-    peer_set_field "$_id" 6 "$2"
+    peer_set_field "$_id" 6 "$2" || { log "не удалось сохранить устройство"; return 1; }
     # Выключенному устройству и при выключенном СЕРВЕРЕ режим только ЗАПОМИНАЕМ: применят его `peer-toggle on` и `srv_rules` на
     # подъёме. Иначе смена режима дёргала бы apply-bypass — его ветки кончаются ГЛОБАЛЬНЫМ сбросом conntrack (рвали соединения всему
     # дому ради адреса, которым никто не пользуется), а при снятом сервере адрес пира остался бы в персисте apply-bypass вопреки
@@ -367,7 +541,7 @@ cmd_peer_mode() {
 cmd_peer_lan() {
     _id="$1"; peer_exists "$_id" || { log "нет устройства №$_id"; return 1; }
     case "$2" in on|off) ;; *) log "нужно on|off"; return 1 ;; esac
-    peer_set_field "$_id" 7 "$2"
+    peer_set_field "$_id" 7 "$2" || { log "не удалось сохранить устройство"; return 1; }
     srv_running && srv_rules
     # Правило меняется точечно, а УЖЕ ОТКРЫТЫЕ сессии пира едут по offload'у мимо новых правил:
     # без сброса «доступ в домашнюю сеть выключен» не рвал открытую вкладку панели/сессию к NAS,
@@ -379,18 +553,28 @@ cmd_peer_lan() {
 cmd_peer_rename() {
     _id="$1"; peer_exists "$_id" || { log "нет устройства №$_id"; return 1; }
     [ -n "$2" ] || { log "нужно имя"; return 1; }
-    peer_set_field "$_id" 2 "$(b64 "$2")"
+    peer_set_field "$_id" 2 "$(b64 "$2")" || { log "не удалось сохранить устройство"; return 1; }
     log "устройство №$_id переименовано"
 }
 
 cmd_peer_toggle() {
     _id="$1"; peer_exists "$_id" || { log "нет устройства №$_id"; return 1; }
     case "$2" in on|off) ;; *) log "нужно on|off"; return 1 ;; esac
-    peer_set_field "$_id" 8 "$2"
-    [ "$2" = off ] && peer_mode_apply "$_id" split
+    srv_peer_begin || return 1
+    # Remove the old bypass before publishing disable. If interrupted here,
+    # replay still sees the enabled row and restores its saved mode.
+    if [ "$2" = off ]; then
+        peer_mode_apply "$_id" split --defer-peer-flush
+        [ "$(peer_cur_mode "$(peer_ip "$_id")")" = split ] || { log "не удалось снять правило устройства"; return 1; }
+    fi
+    if ! peer_set_field "$_id" 8 "$2"; then
+        log "не удалось сохранить устройство"; return 1
+    fi
+    if [ "$_pe_live" = 1 ]; then
+        srv_setconf || { srv_carrier_down; return 1; }
+    fi
     [ "$2" = on ] && srv_running && peer_mode_apply "$_id" "$(peer_field "$_id" 6)"
-    srv_running && { srv_setconf; srv_rules; }
-    peer_conntrack "$_id"    # выключенный пир не должен доигрывать открытые сессии (см. peer_conntrack)
+    srv_peer_finish "$_id" || return 1
     log "устройство №$_id: $2"
 }
 
@@ -400,9 +584,10 @@ cmd_peer_conf() {
     _id="$1"; peer_exists "$_id" || { log "нет устройства №$_id"; return 1; }
     _host=$(endpoint_host); [ -n "$_host" ] || _host=$(endpoint_auto)
     [ -n "$_host" ] || { log "не определён внешний адрес — WAN не настроен?"; return 1; }
+    _pc_params=$(awk '{sub(/\r$/,""); print}' "$SRV/params") && printf '%s\n' "$_pc_params" | srv_params_valid || return 1
     printf '[Interface]\nPrivateKey = %s\nAddress = %s/32\nDNS = %s\nMTU = %s\n' \
         "$(peer_field "$_id" 3)" "$(peer_ip "$_id")" "$(router_ip)" "$MTU_PEER"
-    cat "$SRV/params"
+    printf '%s\n' "$_pc_params" || return 1
     printf '\n[Peer]\nPublicKey = %s\nPresharedKey = %s\nAllowedIPs = 0.0.0.0/0\nEndpoint = %s:%s\nPersistentKeepalive = %s\n' \
         "$(cat "$SRV/server.pub")" "$(peer_field "$_id" 5)" "$_host" "$(srv_port)" "$KEEPALIVE"
 }
@@ -434,34 +619,94 @@ srv_running() { ip link show "$IFACE" >/dev/null 2>&1; }
 # в логе появлялось «устройство №: доступ в домашнюю сеть off» без номера, а добавленный сюда
 # сброс conntrack получал пустой id. Поэтому у циклов-callee имена СВОИ (`_r*`). Та же грабля и
 # то же лечение, что записаны в шапке support.sh про `proc_alive`/`_ap`.
-srv_setconf() {
-    printf '[Interface]\nPrivateKey = %s\nListenPort = %s\n' "$(cat "$SRV/server.key")" "$(srv_port)" > "$IFCONF"
-    cat "$SRV/params" >> "$IFCONF"
+srv_conf_body() {
+    _rc_key=$(cat "$SRV/server.key") && [ -n "$_rc_key" ] || return 1
+    printf '[Interface]\nPrivateKey = %s\nListenPort = %s\n' "$_rc_key" "$(srv_port)" || return 1
+    cat "$SRV/params" || return 1
     while IFS="$(printf '\t')" read -r _rid _rnb _rpv _rpb _rpk _rmd _rln _ron; do
         [ -n "$_rid" ] || continue
         [ "$_ron" = on ] || continue
         printf '\n[Peer]\nPublicKey = %s\nPresharedKey = %s\nAllowedIPs = %s/32\n' \
-            "$_rpb" "$_rpk" "$(peer_ip "$_rid")" >> "$IFCONF"
-    done < "$PEERS"
-    chmod 600 "$IFCONF" 2>/dev/null
-    "$(awg_bin)" setconf "$IFACE" "$IFCONF" 2>&1 | grep -v '^$' || true
+            "$_rpb" "$_rpk" "$(peer_ip "$_rid")" || return 1
+    done < "$PEERS" || return 1
+}
+
+srv_setconf() {
+    # The complete interface config contains all peer secrets. A unique 0600
+    # RAM file lives only for this command; the subshell keeps caller traps intact.
+    (
+        _rc_conf=$(mktemp "$IFCONF.XXXXXX") || exit 1
+        trap 'rm -f "$_rc_conf"' EXIT
+        trap 'exit 1' HUP INT TERM
+        chmod 600 "$_rc_conf" || exit 1
+        srv_conf_body > "$_rc_conf" && "$(awg_bin)" setconf "$IFACE" "$_rc_conf" >/dev/null 2>&1
+    ) || { log "не удалось применить конфигурацию AmneziaWG"; return 1; }
+}
+
+cmd_proto_set() {
+    proto_ok "$1" || { log "неизвестная версия AmneziaWG"; return 1; }
+    # A fresh installation only needs one generation, including its keys and port.
+    if [ ! -s "$SRV/params" ]; then
+        srv_running && { log "у работающего сервера отсутствуют параметры AmneziaWG"; return 1; }
+        cmd_init "$1" repair; return $?
+    fi
+    cmd_init || return 1
+    srv_proto_supported "$1" || return 1
+    # The sentinel preserves the original trailing newlines for an exact rollback.
+    _ps_old=$(cat "$SRV/params" && printf .) || return 1
+    _ps_new=$(gen_params "$1") && printf '%s\n' "$_ps_new" | srv_params_valid || { log "не удалось создать параметры AmneziaWG"; return 1; }
+    _ps_live=0
+    _ps_pending=0
+    if srv_running; then
+        _ps_live=1
+        [ ! -f "$RECONCILE_FLAG" ] || _ps_pending=1
+        lbl_commit_out "$RECONCILE_FLAG" printf '%s\n' replace || return 1
+    fi
+    lbl_commit_out "$SRV/params" printf '%s\n' "$_ps_new" || { log "не удалось сохранить параметры AmneziaWG"; return 1; }
+    if [ "$_ps_live" = 1 ]; then
+        if ! srv_replace_carrier; then
+            lbl_commit_out "$SRV/params" printf '%s' "${_ps_old%.}" && srv_replace_carrier || {
+                log "не удалось восстановить конфигурацию AmneziaWG"; return 1
+            }
+            if [ "$_ps_pending" = 1 ]; then srv_rules && ct_flush_src "$(subnet).0/24" || return 1; fi
+            rm -f "$RECONCILE_FLAG" || return 1
+            log "прежние параметры AmneziaWG восстановлены"
+            return 1
+        fi
+        [ "$_ps_pending" = 0 ] || srv_rules || return 1
+        ct_flush_src "$(subnet).0/24" && rm -f "$RECONCILE_FLAG" || return 1
+    fi
+    log "параметры AmneziaWG обновлены"
 }
 
 srv_carrier_up() {
-    srv_running && { ip link set "$IFACE" up 2>/dev/null; return 0; }
+    if srv_running; then
+        srv_link_up && return 0
+        srv_carrier_down; return 1
+    fi
     srv_kill_daemon
     # GOMEMLIMIT — см. разбор в шапке net-tune.sh (единственный владелец значения). Несущая
     # «доступа домой» — такой же демон Go с тем же безлимитным пулом буферов.
     # grep по ФОРМЕ — гард на рассинхрон версий: старый net-tune.sh печатает на этот верб `usage: …`
     # в stdout, и оно стало бы первым аргументом env (демон не стартует). См. шапку net-tune.sh.
-    go_quiet env $(sh "$ENODIA_DIR/net-tune.sh" memlimit-env 2>/dev/null | grep -E '^GOMEMLIMIT=[0-9]+MiB$') "$ENODIA_BIN/amneziawg-go" "$IFACE" || { log "amneziawg-go $IFACE не стартовал"; return 1; }
+    go_quiet daemon_exec_nofile env $(sh "$ENODIA_DIR/net-tune.sh" memlimit-env 2>/dev/null | grep -E '^GOMEMLIMIT=[0-9]+MiB$') "$ENODIA_BIN/amneziawg-go" "$IFACE" || { log "amneziawg-go $IFACE не стартовал"; return 1; }
     _i=0; while ! srv_running && [ "$_i" -lt 10 ]; do sleep 1; _i=$((_i + 1)); done
     srv_running || { log "$IFACE не появился"; srv_kill_daemon; return 1; }
-    srv_setconf
-    ip a add "$(router_ip)/24" dev "$IFACE" 2>/dev/null
-    ip link set dev "$IFACE" mtu "$MTU_IFACE" 2>/dev/null
-    ip link set up "$IFACE"
-    return 0
+    srv_setconf && srv_link_up && return 0
+    srv_carrier_down
+    return 1
+}
+
+srv_link_up() {
+    _sl_addr="$(router_ip)/24"
+    if ! ip a add "$_sl_addr" dev "$IFACE" 2>/dev/null; then
+        ip -4 addr show dev "$IFACE" | awk -v a="$_sl_addr" '$1=="inet" && $2==a {ok=1} END {exit !ok}' || {
+            log "не удалось назначить адрес интерфейсу $IFACE"; return 1
+        }
+    fi
+    ip link set dev "$IFACE" mtu "$MTU_IFACE" && ip link set up "$IFACE" || {
+        log "не удалось поднять интерфейс $IFACE"; return 1
+    }
 }
 
 # ================= ПРАВИЛА ФАЕРВОЛА =================
@@ -549,13 +794,24 @@ srv_unrules() {
 
 cmd_up() {
     cmd_init || return 1
-    srv_carrier_up || return 1
+    if [ -f "$RECONCILE_FLAG" ] && srv_running; then
+        case "$(cat "$RECONCILE_FLAG")" in
+            sync) srv_setconf && srv_link_up || { srv_carrier_down; return 1; } ;;
+            replace) srv_replace_carrier || return 1 ;;
+            *) log "неизвестный режим восстановления AmneziaWG"; return 1 ;;
+        esac
+    else
+        srv_carrier_up || return 1
+    fi
     # Правила не встали — снимаем ВСЁ, а не только демона: srv_rules падает пошагово, и на середине
     # (например, INPUT-цепочка не создалась) порт наружу УЖЕ открыт. Погасив одну несущую, мы бы
     # оставили в интернет открытый UDP-порт, за которым никто не слушает, — ровно «полуоткрытый
     # сервер», от которого эта ветка и защищает. Порядок: сначала правила, потом демон.
     srv_rules || { log "правила не встали — снимаю правила и гашу несущую, полуоткрытым сервер не оставляем"; srv_unrules; srv_kill_daemon; return 1; }
-    : > "$ON_FLAG"
+    : > "$ON_FLAG" || return 1
+    if [ -f "$RECONCILE_FLAG" ]; then
+        ct_flush_src "$(subnet).0/24" && rm -f "$RECONCILE_FLAG" || return 1
+    fi
     # Переигрываем ЯДРО маркировки. Гард «ответы сервера идут мимо туннеля» (vpnsrv-guard) живёт
     # в mark-core.sh и читает server/port В МОМЕНТ СВОЕГО ЗАПУСКА, а мы этот файл только что и
     # создали. Пока ядро не пробежало, гарда в mangle OUTPUT НЕТ — и ответ на рукопожатие пиру,
@@ -575,7 +831,7 @@ cmd_up() {
 
 cmd_down() {
     # …и отложенное деактивацией намерение (`.on-deact`, разбор у uninstall.sh): выключил человек — «включить обратно» его не вернёт.
-    rm -f "$ON_FLAG" "$SRV/.on-deact"
+    rm -f "$ON_FLAG" "$SRV/.on-deact" || { log "не удалось сохранить выключение сервера"; return 1; }
     srv_unrules
     # Режимы пиров — это адреса в персисте apply-bypass; сервер выключен, значит их там быть не
     # должно, иначе вырез/форс переживёт выключение и всплывёт на чужом устройстве с тем же IP.
@@ -585,9 +841,8 @@ cmd_down() {
             peer_mode_apply "$_rid" split
         done < "$PEERS"
     fi
-    srv_kill_daemon
-    ip link del "$IFACE" 2>/dev/null
-    rm -f "$IFCONF"
+    srv_carrier_down || return 1
+    rm -f "$RECONCILE_FLAG" "$IFCONF" || return 1
     # Точечно: гасим трансляции ТОЛЬКО подсети пиров (иначе «выключил сервер» рвёт соединения
     # всему дому). Ключ -s с маской понимает conntrack-tools; нет его — молча пропускаем.
     ct_flush_src "$(subnet).0/24"
@@ -630,7 +885,7 @@ cmd_json() {
     _ext=""
     [ "$_priv" = true ] && _ext=$(wan_ext_addr)
     _host="$_man"; [ -n "$_host" ] || _host=$(endpoint_auto)
-    # Рукопожатия/счётчики берём ОДНИМ `awg show dump` (по вызову на пира было бы 8 запусков).
+    # Read all handshakes and counters with a single awg process.
     # Имя файла с ПИДом: срез зовёт панель, а вкладок у неё бывает две — на общем имени второй
     # опрос сносил бы файл из-под первого (`rm -f` в конце) и тот показывал бы нули вместо
     # рукопожатий. Дампу с ключами тут же ставим 600 (umask 077 в шапке).
@@ -638,7 +893,8 @@ cmd_json() {
     rm -f "$_dump"
     [ "$_run" = true ] && "$(awg_bin)" show "$IFACE" dump > "$_dump" 2>/dev/null
     _port=$(srv_port); [ -n "$_port" ] || _port=0
-    printf '{"engine":true,"ready":%s,"on":%s,"running":%s,"port":%s,"subnet":"%s","max":%s,' \
+    printf '{"proto":"%s",' "$(srv_proto)"
+    printf '"engine":true,"ready":%s,"on":%s,"running":%s,"port":%s,"subnet":"%s","max":%s,' \
         "$_ready" "$_on" "$_run" "$_port" "$(subnet)" "$PEER_MAX"
     printf '"endpoint":"%s","endpoint_manual":"%s","wan":"%s","wan_private":%s,"ext":"%s","port_open":%s,"peers":[' \
         "$_host" "$_man" "$_wan" "$_priv" "$_ext" "$_open"
@@ -681,6 +937,7 @@ cmd_json() {
 
 cmd_status() {
     echo "=== VPN-сервер (доступ домой) ==="
+    echo "протокол: AmneziaWG $(srv_proto)"
     if srv_running; then
         echo "несущая: $IFACE UP, адрес $(router_ip)/24, порт UDP $(srv_port)"
     else
@@ -708,25 +965,81 @@ cmd_status() {
     fi
 }
 
+srv_carrier_down() {
+    srv_kill_daemon
+    ip link del "$IFACE" 2>/dev/null || ! srv_running || { log "не удалось снять интерфейс $IFACE"; return 1; }
+}
+
+srv_replace_carrier() {
+    srv_carrier_down || return 1
+    srv_carrier_up
+}
+
 # restart — the SAME server on a fresh daemon (Components → «Перезапустить» after a binary update). Carrier only: the rules match
 # the interface by NAME and peer modes live in apply-bypass by address, so both outlive the interface being recreated; the `.on`
 # intent is never touched (down → up would clear it, and a failed `up` then would leave home access off for good). A failed start
 # leaves `.on` with no awgs0 — exactly what the watchdog tick re-ups.
 cmd_restart() {
     [ -f "$ON_FLAG" ] || { log "сервер выключен — перезапускать нечего"; return 0; }
-    srv_kill_daemon
-    ip link del "$IFACE" 2>/dev/null
-    srv_carrier_up || { log "перезапуск: $IFACE не поднялся — сторож поднимет его на следующем тике"; return 1; }
+    srv_replace_carrier || { log "перезапуск: $IFACE не поднялся — сторож поднимет его на следующем тике"; return 1; }
     log "сервер перезапущен: $IFACE на новом демоне"
     return 0
 }
 
+peer_edit_claim() {
+    # Without flock, publish our process identity BEFORE looking at others.
+    # Two arrivals may both be busy; neither can miss an already-admitted writer.
+    # Dead claims in RAM are inert. Never unlink another process's claim.
+    _pe_start=$(proc_start_id "$$") && [ -n "$_pe_start" ] || return 1
+    _pe_uid=$(id -u) || return 1
+    # The parent must either forbid unprivileged renames or enforce sticky
+    # ownership. A foreign directory or link in shared /tmp is never adopted.
+    case "$(stat -c '%u:%a' "${1%/*}" 2>/dev/null)" in
+        "$_pe_uid":[1357][0-7][0-7][0-7]|"$_pe_uid":[0-7][0145][0145]) ;;
+        *) return 1 ;;
+    esac
+    mkdir -m 700 "$1" 2>/dev/null || :
+    [ ! -L "$1" ] && [ -d "$1" ] && [ "$(stat -c '%u:%a' "$1")" = "$_pe_uid:700" ] || return 1
+    _pe_mine="$1/$$.$_pe_start"
+    mkdir "$_pe_mine" || return 1
+    trap 'rmdir "$_pe_mine"' EXIT
+    trap 'exit 1' HUP INT TERM
+    for _pe_file in "$1"/[0-9]*.[0-9]*; do
+        [ "$_pe_file" != "$_pe_mine" ] && [ -d "$_pe_file" ] || continue
+        _pe_ref=${_pe_file##*/}; _pe_pid=${_pe_ref%%.*}
+        [ -d "/proc/$_pe_pid" ] || continue
+        if _pe_seen=$(proc_start_id "$_pe_pid"); then
+            [ "$_pe_seen" != "${_pe_ref#*.}" ] || return 1
+        else
+            # The owner may have exited between the two reads. If its /proc
+            # entry still exists, an unreadable start time cannot prove it dead.
+            [ ! -d "/proc/$_pe_pid" ] || return 1
+        fi
+    done
+    return 0
+}
+
+# Serialize selection of a free address with every registry edit, including
+# deletion, so two panel tabs cannot assign the same IP and different keys.
 case "$1" in
-    init)        cmd_init ;;
-    restart)     cmd_restart ;;
+    init|proto-set|up|down|restart|peer-add|peer-del|peer-mode|peer-lan|peer-toggle|recover|peer-rename|peer-conf)
+        if command -v flock >/dev/null 2>&1; then
+            mkdir -p "$SRV" || exit 1
+            exec 9<"$SRV" || exit 1
+            flock -n 9 || { log "список устройств занят, повторите позже"; exit 1; }
+        else
+            peer_edit_claim /tmp/enodia-vpnsrv-peers.lock || { log "список устройств занят, повторите позже"; exit 1; }
+        fi ;;
+esac
+case "$1" in
+    init)        cmd_init "${2-1.0}" 9<&- ;;
+    proto-set)   cmd_proto_set "$2" 9<&- ;;
+    restart)     cmd_restart 9<&- ;;
     enabled)     [ -f "$ON_FLAG" ] ;;   # код 0 — «доступ домой» включён (намерение); перезапуск в «Компонентах» отличает демон от сироты
-    up)          cmd_up ;;
-    down)        cmd_down ;;
+    up)          cmd_up 9<&- ;;
+    # A watchdog tick can reach admission after shutdown has completed.
+    recover)     if [ -f "$ON_FLAG" ]; then cmd_up 9<&-; fi ;;
+    down)        cmd_down 9<&- ;;
     status)      cmd_status ;;
     # `a && b || c` печатал бы ОДНУ причину на два разных отказа: при живой несущей и провале
     # srv_rules в лог уезжало «несущая не поднята» — ложь ровно там, где отчёт читают (переигрыш
@@ -749,15 +1062,15 @@ case "$1" in
                      [ "$_vwc" = 1 ] && _vwr=3
                  done
                  exit "$_vwr" ;;
-    peer-add)    cmd_peer_add "$2" ;;
-    peer-del)    cmd_peer_del "$2" ;;
+    peer-add)    cmd_peer_add "$2" 9<&- ;;
+    peer-del)    cmd_peer_del "$2" 9<&- ;;
     peer-list)   cmd_peer_list ;;
-    peer-conf)   cmd_peer_conf "$2" ;;
-    peer-mode)   cmd_peer_mode "$2" "$3" ;;
-    peer-lan)    cmd_peer_lan "$2" "$3" ;;
-    peer-toggle) cmd_peer_toggle "$2" "$3" ;;
-    peer-rename) cmd_peer_rename "$2" "$3" ;;
+    peer-conf)   cmd_peer_conf "$2" 9<&- ;;
+    peer-mode)   cmd_peer_mode "$2" "$3" 9<&- ;;
+    peer-lan)    cmd_peer_lan "$2" "$3" 9<&- ;;
+    peer-toggle) cmd_peer_toggle "$2" "$3" 9<&- ;;
+    peer-rename) cmd_peer_rename "$2" "$3" 9<&- ;;
     endpoint-set) cmd_endpoint_set "$2" ;;
     json)        cmd_json ;;
-    *) echo "использование: $0 {init|up|down|status|json|rules|unrules|peer-add <имя>|peer-del <id>|peer-list|peer-conf <id>|peer-mode <id> <split|vpn|direct>|peer-lan <id> <on|off>|peer-toggle <id> <on|off>|peer-rename <id> <имя>|endpoint-set [хост]}" ;;
+    *) echo "использование: $0 {init [версия]|proto-set <версия>|up|down|status|json|rules|unrules|peer-add <имя>|peer-del <id>|peer-list|peer-conf <id>|peer-mode <id> <split|vpn|direct>|peer-lan <id> <on|off>|peer-toggle <id> <on|off>|peer-rename <id> <имя>|endpoint-set [хост]}" ;;
 esac

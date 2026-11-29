@@ -56,6 +56,7 @@
        наследуемая переменная проходит (замер мастера 31.08.2026). Цвета — литералы канона
        `local/logo-t1-ui.svg` (сверяет C45). Ореол — только в «Ночи»: на бумаге это грязь. */
     --mark-ink:#2C2C2A; --mark-glow:none; --mark-glow-big:none;
+    --spruce-shadow:drop-shadow(0 .5px .8px rgba(15,23,42,.18));
     /* СКЕЛЕТОН ПЕРВОГО КАДРА: «кость» обязана читаться И на карточке, И на плашке --soft (мера
        ресурса), поэтому она темнее --soft2; «блик» — бегущая полоса поверх костей. */
     --bone:#e3e3e9; --shim:rgba(255,255,255,.75);
@@ -109,6 +110,7 @@
       --mark-ink:#E8E6DD;
       --mark-glow:drop-shadow(0 0 5px rgba(249,108,0,.6)) drop-shadow(0 0 14px rgba(245,179,0,.26));
       --mark-glow-big:drop-shadow(0 0 12px rgba(249,108,0,.5)) drop-shadow(0 0 30px rgba(245,179,0,.22));
+      --spruce-shadow:none;
       --bone:#2b2b31; --shim:rgba(255,255,255,.06);
       --h0:#1f2622; --h1:#1c4636; --h2:#1e6b4f; --h3:#25996f; --h4:#4fd1a1;
       --sh:0 1px 0 rgba(255,255,255,.04) inset, 0 12px 34px -20px rgba(0,0,0,1);
@@ -137,6 +139,7 @@
     --mark-ink:#E8E6DD;
     --mark-glow:drop-shadow(0 0 5px rgba(249,108,0,.6)) drop-shadow(0 0 14px rgba(245,179,0,.26));
     --mark-glow-big:drop-shadow(0 0 12px rgba(249,108,0,.5)) drop-shadow(0 0 30px rgba(245,179,0,.22));
+    --spruce-shadow:none;
     --bone:#2b2b31; --shim:rgba(255,255,255,.06);
     --h0:#1f2622; --h1:#1c4636; --h2:#1e6b4f; --h3:#25996f; --h4:#4fd1a1;
     --sh:0 1px 0 rgba(255,255,255,.04) inset, 0 12px 34px -20px rgba(0,0,0,1);
@@ -630,6 +633,10 @@
   /* Сворачивание + перетаскивание главных блоков (#mcards). Состояние (порядок/свёрнутость)
      в localStorage — как режим стримера, бэкенд не трогаем. Шапка-бар инжектится из JS:
      [⠿ ручка] [заголовок — виден в свёрнутом] … [↑][↓ перестановка] [▾ шеврон]. */
+  #release-notice:not([hidden]){display:block;width:100%;margin:0 0 12px;padding:12px 14px;text-align:left;color:var(--info);background:var(--info-soft);border:0;border-radius:var(--r);font:inherit;cursor:pointer}
+  #upd-notes details{border-top:1px solid var(--line);padding:10px 0}
+  #upd-notes summary{cursor:pointer} #upd-notes h3{font-size:14px;margin:10px 0 5px}
+  #upd-notes ul{margin:6px 0;padding-left:20px} #upd-notes li+li{margin-top:5px}
   #mcards{display:flex;flex-direction:column;gap:14px}
   .mc-head{display:flex;align-items:center;gap:6px;margin:-6px -6px 8px;padding:2px 4px}
   .mcard.collapsed .mc-head{margin-bottom:-6px}
@@ -828,6 +835,13 @@
      рамки — 1,037 прописной (0,757 em). Прописная Inter = 0,73 кегля (замер макета). */
   .bname{position:relative;display:inline-block}
   .bname .uline{position:absolute;left:-21.5%;width:153.1%;top:.633em;height:.757em;overflow:visible;pointer-events:none}
+  .mbox{position:relative;display:inline-flex;flex:none;line-height:0}
+  .mbox .lhat{display:none;position:absolute;left:-23.1%;top:-26.9%;width:73.1%;height:57.7%;overflow:visible;pointer-events:none;filter:drop-shadow(0 1px 1.5px rgba(0,0,0,.35))}
+  .splash .mbox .lhat{left:-19.5%;top:-23.5%}
+  .bname .lspruce{display:none;position:absolute;left:-18%;width:154%;top:.68em;height:1.12em;overflow:visible;pointer-events:none;filter:var(--spruce-shadow)}
+  .splash .bname .lspruce{top:.64em;height:1.38em}
+  html[data-winter="1"] .mbox .lhat,html[data-winter="1"] .bname .lspruce{display:block}
+  html[data-winter="1"] .bname .uline{display:none}
   /* Третье кольцо крупного знака — токеном (разбор у --mark-ink). Селектор ПРОСТОЙ, без темы:
      с предком он в теневое дерево <use> не проходит. */
   .cc{stroke:var(--mark-ink)}
@@ -1503,6 +1517,9 @@
   .w-phone .rp-bar{bottom:calc(76px + env(safe-area-inset-bottom,0px))}
   .rp-devtop{display:flex;flex-wrap:wrap;align-items:center;gap:9px;min-width:0}
   .rp-devtop>.tiny{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap}
+  .rp-dsearch{width:100%;max-width:560px}
+  .rp-dsearch input::-webkit-search-cancel-button{display:none}
+  #rp-dclear[hidden]{display:none}
   /* «Весь остальной трафик» — строкой макета: имя и пояснение, чип, «Настроить». */
   .rp-oth{display:flex;align-items:center;gap:12px;flex-wrap:wrap;min-width:0}
   /* Основа имени — 180 px, а не ноль: с нулевой основой перенос не случался НИКОГДА, и на телефоне 320 чип пути с «Настроить»
@@ -1961,7 +1978,7 @@
   .lempty{font-size:12.5px;color:var(--ink3);padding:4px 0 2px}
   /* Варианты чипа (акцент · тревога · беда). База `.chip` объявлена выше и остаётся нейтральной:
      цвет здесь несёт СОСТОЯНИЕ, а не украшение, и берётся из тех же токенов, что у пилюль. */
-  .chip.acc{background:var(--acc-soft);color:var(--acc-deep);font-weight:500}
+  .chip.acc,.chip.ok{background:var(--acc-soft);color:var(--acc-deep);font-weight:500}
   .chip.sm{font-size:10px;padding:1px 6px;vertical-align:1px}
   .chip.wr{background:var(--warn-soft);color:var(--warn)}
   .chip.bd{background:var(--bad-soft);color:var(--bad)}
@@ -2129,3 +2146,4 @@
   .dk-c .k{display:inline}
   .dk-act{width:auto;margin-left:auto}
 }
+.enodia-snow{position:fixed;inset:0;width:100%;height:100%;pointer-events:none;z-index:9999}

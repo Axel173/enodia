@@ -827,7 +827,7 @@ fi
 prog_now home
 if [ -f ./vpn-server.sh ] && [ -f "$ENODIA_STATE/server/.on" ]; then
     echo "--- vpn-server: доступ домой (несущая awgs0 + правила) ---"
-    sh ./vpn-server.sh up || echo "    [!] доступ домой не поднялся"
+    sh ./vpn-server.sh recover || echo "    [!] доступ домой не поднялся"
 fi
 
 # 5.14. DoH-прокси (шифрованный DNS): демон https_dns_proxy на 127.0.0.1:5053. При активном

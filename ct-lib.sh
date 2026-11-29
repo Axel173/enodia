@@ -92,6 +92,13 @@ ct_mark_save() {
 	esac
 }
 
+# TCP REDIRECT terminates on INPUT, so it never reaches the forwarded mark save.
+# Store the same low byte before permitting the original half of a redirected flow.
+ct_redirect_save() {
+	_ctr_op=$1; _ctr_chain=$2; shift 2
+	iptables "$_ctr_op" "$_ctr_chain" "$@" -j CONNMARK --save-mark --nfmask "$CT_MARK_MASK" --ctmask "$CT_MARK_MASK"
+}
+
 # ct_flush_mark <mark> — the flows whose ct mark (its low byte) is <mark>.
 ct_flush_mark() {
 	[ -n "$1" ] || return 0
@@ -119,7 +126,7 @@ slot_rule_rows() {
 
 slot_route_default() { ip route show table "$1" 2>/dev/null | grep -q '^default[[:space:]]'; }   # not-wan: owned table
 slot_owned_default() {   # id, transport
-	case "$2" in awg) set -- "$1" "awg$1" ;; xray|hy2|byedpi) set -- "$1" "xtun$1" ;; *) return 1 ;; esac
+	case "$2" in awg) set -- "$1" "awg$1" ;; trusttunnel) set -- "$1" "tt$1" ;; xray|hy2|byedpi) set -- "$1" "xtun$1" ;; *) return 1 ;; esac
 	ip route show table "100$1" 2>/dev/null | grep -qE "^default .*dev $2( |$)"   # not-wan: owned table
 }
 

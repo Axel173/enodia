@@ -569,7 +569,7 @@ cmd_repair() {
     # (тот же урок, что с доп-выходами).
     # -f + `sh`, а не -x: снятый бит превратил бы переигрыш в тихий пропуск (класс Б5-9).
     [ -f "$ENODIA_DIR/vpn-server.sh" ] && [ -f "$ENODIA_STATE/server/.on" ] && \
-        sh "$ENODIA_DIR/vpn-server.sh" up >/dev/null 2>&1
+        sh "$ENODIA_DIR/vpn-server.sh" recover >/dev/null 2>&1
 
     # БЛОКИРОВКИ ПО АДРЕСАМ И ЗАПРЕТ IPv6 — их reload сносит так же, а возвращал до сих пор только heal на буте: после правки в
     # вебморде Xiaomi (и после нашего же awg_setup) DROP по вредоносным адресам, гео-«Блок» и IPv6-запрет молча исчезали до

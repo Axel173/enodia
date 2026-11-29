@@ -111,6 +111,9 @@ ensure_mark_rule() {  # tunnel-cidr: mangle MARK по iplist_set (как в ipli
 #   3) DROP по DST (LAN/роутер → вредоносный адрес) — это и есть цель блокировки.
 # Отдельная цепочка → teardown чистый (флаш+удаление), порядок правил гарантирован при любом апдейте.
 ensure_block_rules() {
+	if command -v xrd_policy_run >/dev/null 2>&1; then xrd_policy_run ensure_block_rules_impl; else ensure_block_rules_impl; fi
+}
+ensure_block_rules_impl() {
 	ipset list -n 2>/dev/null | grep -qx blocklist_set || \
 		ipset create blocklist_set hash:net hashsize 4096 maxelem 1000000 2>/dev/null
 	ensure_allow_set                                   # слой 1: критичные IP в blocklist_allow
@@ -345,7 +348,7 @@ _update_pass() {
 			bogon_inplace "$all" || return 1
 			_a=$(grep -c '' "$all" 2>/dev/null); case "$_a" in ''|*[!0-9]*) _a=0 ;; esac
 			echo "ipblock bogon-фильтр: $_b → $_a CIDR (приватка/широкие вырезаны — защита LAN)"
-			ensure_block_rules
+			ensure_block_rules || return 1
 			if n=$(apply_ipset blocklist_set "$all"); then echo "blocklist_set: $n записей"
 			else ipset flush blocklist_set 2>/dev/null; echo "blocklist пуст"; fi
 			ct_flush
@@ -451,7 +454,7 @@ do_reapply() {
 		tunnel-cidr) _ts=$(ram_dir "$CAT")/.reapply.safe; strip_bogon 4 < "$_snap" > "$_ts"
 		             apply_ipset iplist_set "$_ts" >/dev/null 2>&1 && ensure_mark_rule
 		             rm -f "$_ts" ;;
-		ipblock)     ensure_block_rules
+		ipblock)     ensure_block_rules || return 1
 		             _ss=$(ram_dir "$CAT")/.reapply.safe; strip_bogon < "$_snap" > "$_ss"   # защита LAN и на reapply
 		             apply_ipset blocklist_set "$_ss" >/dev/null 2>&1; rm -f "$_ss"
 		             ct_flush ;;
@@ -484,11 +487,12 @@ do_wire() {
 	# не проходил (ревью хвостов dev233). Лок занят ⇒ dirty: держатель пройдёт ещё раз и проведёт цепочку сам — и после reload,
 	# пришедшего посреди его прохода. Цена — повторная закачка, но совпадение починки с обновлением блок-листа редкое.
 	_wlk="$(ram_dir ipblock)/.update.lock"
-	ls_lock_take "$_wlk" "$(ram_dir ipblock)/.update.dirty" || return 0
+	ls_lock_take "$_wlk" "$(ram_dir ipblock)/.update.dirty" || return 1
 	trap 'ls_lock_drop "$_wlk"' EXIT
 	trap 'exit 1' INT TERM HUP PIPE
-	ensure_block_rules
+	ensure_block_rules; _xrw_rc=$?
 	trap - EXIT INT TERM HUP PIPE; ls_lock_drop "$_wlk"
+	return "$_xrw_rc"
 }
 # wired: снесена ли цепочка, которая обязана стоять — 0 стоит (или ставить нечего), 3 снесена, иное — не знаю. Спрашивает сторож,
 # когда VPN выключен и чужой reload заметить больше не по чему (правила несущей в этом состоянии нет вовсе; хвост 10 ревью dev233).
@@ -926,6 +930,7 @@ case "$CMD" in
 	reapply)  do_reapply ;;
 	wire)     do_wire ;;
 	wired)    do_wired; exit $? ;;
+	xray-forward-policy) if cat_enabled ipblock; then echo blocked; else echo clear; fi ;;
 	list)    valid_cat "$CAT" || { echo '{"error":"unknown category"}'; exit 1; }; emit_list ;;
 	state)    valid_cat "$CAT" || { echo '{"error":"unknown category"}'; exit 1; }; emit_state ;;
 	presets)  valid_cat "$CAT" || { printf '[]\n'; exit 1; }; emit_presets "$CAT"; echo ;;

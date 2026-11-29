@@ -20,7 +20,7 @@
 # «поставить X, снять Y», а не два независимых действия — замена Xray→Hysteria2 при неснижаемом
 # резерве иначе распадается на два прогона, между которыми роутер остаётся без транспорта.
 #
-# РЕЗЕРВ /data — ЖЁСТКИЙ (2.5 МБ, цифра одна и живёт в store-lib.sh). /data всего 20.6 МБ, и «в
+# РЕЗЕРВ /data — ЖЁСТКИЙ (величина задана в store-lib.sh). /data всего 20.6 МБ, и «в
 # ноль» его выбирать нельзя: там же логи, снимки
 # гео, бэкапы обновлений, а UBIFS без свободных блоков начинает отдавать ENOSPC на ровном месте.
 # Не хватило — план возвращает ok=false и СПИСОК того, что можно снять (панель предлагает выбор).
@@ -68,9 +68,8 @@ command -v fs_mount   >/dev/null 2>&1 || fs_mount()   { _fsm=$(fs_line "$1"); pr
 # БЕЗ store-lib.sh переменная пуста, а do_remove сравнивает её с $ENODIA_DIR и делает rm по
 # "$BIN_DIR/$b" — то есть по «/имя» в корне. Дефолт закрывает весь этот класс разом.
 : "${BIN_DIR:=$ENODIA_DIR}"
-# То же и для резерва: цифра живёт в store-lib.sh (её сторожит и usb-offload.sh, возвращая бинари
-# с накопителя), а литерал здесь — ровно шим для установки без библиотеки.
-: "${DATA_RESERVE_B:=2621440}"
+# Keep the 1 MiB reserve from store-lib.sh when the library is unavailable during installation.
+: "${DATA_RESERVE_B:=1048576}"
 GH="$ENODIA_DIR/gh-update.sh"
 STATE="$ENODIA_STATE/.proto-install.state"
 LOG="$ENODIA_STATE/.proto-install.log"
@@ -84,10 +83,10 @@ LOCK=/tmp/enodia-proto-install.lock
 # несёт pid САМОГО движка, но в окне между стартом обёртки и `mkdir` лока его ещё нет, а человек
 # уже нажал кнопку. Два источника отвечают на один вопрос — поэтому оба читает ОДИН верб.
 BGPID=/tmp/enodia-proto-install.pid
-RESERVE_B="$DATA_RESERVE_B"   # 2.5 МБ неснижаемого запаса на /data (единственная цифра — в store-lib.sh)
+RESERVE_B="$DATA_RESERVE_B"
 
 # Реестр связок. Новый компонент = ОДНО слово в PKGS + по строке в трёх case ниже.
-PKGS="awg xray hy2 byedpi zapret doh quic tls filter"
+PKGS="awg xray hy2 trusttunnel byedpi zapret doh quic tls filter"
 
 log() { printf '[%s] %s\n' "$(date '+%H:%M:%S')" "$*" >> "$LOG"; }
 # СОСТОЯНИЕ ПИШЕМ АТОМАРНО (запись рядом + `mv`): `>` сперва ОБРЕЗАЕТ файл, и читатель, попавший между обрезкой и записью,
@@ -99,13 +98,13 @@ set_state() { echo "$1" > "$STATE.new" && mv -f "$STATE.new" "$STATE"; }
 
 pkg_known()  { case " $PKGS " in *" $1 "*) return 0 ;; esac; return 1; }
 pkg_label()  { case "$1" in
-        awg) echo "AmneziaWG" ;; xray) echo "Xray" ;; hy2) echo "Hysteria2" ;;
+        awg) echo "AmneziaWG" ;; xray) echo "Xray" ;; hy2) echo "Hysteria2" ;; trusttunnel) echo "TrustTunnel" ;;
         byedpi) echo "ByeDPI" ;; zapret) echo "Zapret" ;;
         doh) echo "Шифрованный DNS" ;; quic) echo "DoQ и DoH3" ;; tls) echo "HTTPS панели" ;; filter) echo "Фильтр по категориям" ;;
     esac; }
 # Свои бинари связки (их и удаляем).
 pkg_own()    { case "$1" in
-        awg) echo "amneziawg-go awg" ;; xray) echo "xray" ;; hy2) echo "hysteria" ;;
+        awg) echo "amneziawg-go awg" ;; xray) echo "xray" ;; hy2) echo "hysteria" ;; trusttunnel) echo "trusttunnel-client" ;;
         byedpi) echo "byedpi" ;; zapret) echo "nfqws" ;;
         doh) echo "https-dns-proxy dot-proxy dnsq" ;; quic) echo "quic-dns-proxy" ;; tls) echo "panel-tls" ;; filter) echo "dns-filter" ;;
     esac; }
@@ -206,9 +205,10 @@ rst_unit() {   # $1 = pid, $2 = бинарь, $3 = активный трансп
         case "$_run" in
             # The main carrier's daemons only while THAT transport is active: restarting the active transport would not touch an
             # earlier one's leftover.
-            xray|hysteria|byedpi|hev)
-                case "$3:$_run" in xray:xray|xray:hev|hy2:hysteria|hy2:hev|byedpi:byedpi|byedpi:hev) echo main ;; *) echo orphan ;; esac ;;
+            xray|hysteria|trusttunnel|byedpi|hev)
+                case "$3:$_run" in xray:xray|xray:hev|hy2:hysteria|hy2:hev|trusttunnel:trusttunnel|byedpi:byedpi|byedpi:hev) echo main ;; *) echo orphan ;; esac ;;
             xray-s[2-7])     rst_slot_of "${_run##*-s}" xray ;;
+            trusttunnel-s[2-7]) rst_slot_of "${_run##*-s}" trusttunnel ;;
             hysteria-s[2-7]) rst_slot_of "${_run##*-s}" hy2 ;;
             byedpi-s[2-7])   rst_slot_of "${_run##*-s}" byedpi ;;
             hev-s[2-7])      rst_slot_of "${_run##*-s}" xray hy2 byedpi ;;
@@ -456,7 +456,7 @@ pkg_hold() {
     if [ "$(pkg_state "$1")" = absent ]; then return 0; fi
     _t=$(cat "$ENODIA_STATE/.transport" 2>/dev/null | tr -d ' \r\n')
     case "$1" in
-        awg|xray|hy2|byedpi|zapret)
+        awg|xray|hy2|trusttunnel|byedpi|zapret)
             [ "$_t" = "$1" ] && { echo "несёт трафик прямо сейчас — сперва переключите транспорт"; return 0; }
             slot_uses "$1" && { echo "несёт дополнительный выход — сперва уберите его в «Дополнительных выходах»"; return 0; }
             ;;
@@ -621,11 +621,18 @@ cmd_list_json() {
     # arch/staged/need — для двери «Загрузить файл с компьютера» (установка без GitHub): какая арка у роутера (имя файла в архиве
     # проекта — `bin/<арка>/<имя>.user`), что уже принято и ждёт установки, какие файлы нужны связке. Спрашиваем у владельца.
     _arch=$(sh "$GH" bin-arch 2>/dev/null | tr -cd 'a-z0-9')
+    _tta=$(sh "$GH" bin-arch trusttunnel-client 2>/dev/null); _tt_rc=$?
+    _arch_files=
+    if [ "$_tt_rc" = 0 ] && [ -n "$_tta" ] && [ "$_tta" != "$_arch" ]; then
+        _arch_files="\"trusttunnel-client\":\"$_tta\""
+    fi
     _stgj=$(sh "$GH" bin-staged 2>/dev/null | awk '/^[a-z0-9-]+$/ { printf "%s\"%s\"", s, $0; s="," }')
-    printf '{"engine":true,"reserve_b":%s,"free_b":%s,"total_b":%s,"mount":"%s","on_store":%s,"now":%s,"arch":"%s","staged":[%s],"pkgs":[' "$RESERVE_B" "$(disk_free_b)" "$(disk_total_b)" "$(disk_mount)" "$(disk_on_store)" "$(date +%s)" "$_arch" "$_stgj"
+    printf '{"engine":true,"reserve_b":%s,"free_b":%s,"total_b":%s,"mount":"%s","on_store":%s,"now":%s,"arch":"%s","arch_files":{%s},"staged":[%s],"pkgs":[' "$RESERVE_B" "$(disk_free_b)" "$(disk_total_b)" "$(disk_mount)" "$(disk_on_store)" "$(date +%s)" "$_arch" "$_arch_files" "$_stgj"
     _first=1
     for p in $PKGS; do
         _st=$(pkg_state "$p"); _hold=$(pkg_hold "$p"); _warn=$(pkg_warn "$p")
+        _available=true
+        if [ "$p" = trusttunnel ] && [ "$_tt_rc" != 0 ]; then _available=false; _warn="Для TrustTunnel требуется ARM64 или ARMv7 с VFPv3."; fi
         _ver=$(sh "$GH" bin-ver "$(pkg_own "$p" | cut -d' ' -f1)" 2>/dev/null | tr -d ' \r')
         # cur — версия СТОЯЩЕГО (первый свой бинарь; пусто — не знаем), upd — стоит и хоть один файл устарел, run_old — работает
         # прежняя сборка до перезапуска. Строки версий — из манифеста, но экранируем всё равно: кэш лежит на флеше.
@@ -666,8 +673,8 @@ cmd_list_json() {
         # из чего панель может узнать место жительства связки: иначе карточка «Xray» обещала бы
         # освободить 7.9 МБ ФЛЕША, а освободила бы флешку, и полоса не шевельнулась бы.
         # add_b у стоящей связки с обновлением — вес НОВЫХ сборок её устаревших файлов (тот же pkg_add_b, что у плана).
-        printf '{"id":"%s","label":"%s","state":"%s","ver":"%s","cur":"%s","upd":%s,"ub":"%s","ucur":"%s","uver":"%s"%s,"run_old":%s,"rst_units":[%s],"need":[%s],"add_b":%s,"add_data_b":%s,"del_b":%s,"del_data_b":%s,"hold":"%s","warn":"%s"}' \
-            "$p" "$(pkg_label "$p")" "$_st" "$_ver" "$_cur" "$_upd" "$_ub" "$_uc" "$_uv" "$_oldj" "$_ro" "$_rsj" "$_need" \
+        printf '{"available":%s,"id":"%s","label":"%s","state":"%s","ver":"%s","cur":"%s","upd":%s,"ub":"%s","ucur":"%s","uver":"%s"%s,"run_old":%s,"rst_units":[%s],"need":[%s],"add_b":%s,"add_data_b":%s,"del_b":%s,"del_data_b":%s,"hold":"%s","warn":"%s"}' \
+            "$_available" "$p" "$(pkg_label "$p")" "$_st" "$_ver" "$_cur" "$_upd" "$_ub" "$_uc" "$_uv" "$_oldj" "$_ro" "$_rsj" "$_need" \
             "$(pkg_add_b "$p")" "$(pkg_add_b "$p" data)" \
             "$(pkg_del_b "$p" "$p")" "$(pkg_del_b "$p" "$p" data)" "$_hold" "$_warn"
     done
@@ -722,21 +729,80 @@ inpl_start() {   # $1 = unit, $2 = the active transport
 INPL_ADM=/tmp/enodia-xray-test.admit
 INPL_MARK=/tmp/enodia-pkg-inplace
 INPL_MINE=0
+INPL_TOK=""
+PKG_XA_MINE=0
+PKG_XA_TOK=""
 INPL_OLD_PFX=/tmp/enodia-inpl-old
 INPL_OLD=""   # the old build kept in RAM during the swap (inpl_swap); dropped here, so the engine's exit (pkg_exit) drops it too
+pkg_xray_admit_drop() {
+    if [ "$PKG_XA_MINE" = 1 ]; then
+        if command -v daemon_admit_drop >/dev/null 2>&1 && [ -n "$PKG_XA_TOK" ]; then daemon_admit_drop "$INPL_ADM" "$PKG_XA_TOK"
+        else rm -rf "$INPL_ADM" 2>/dev/null; fi
+    fi
+    PKG_XA_MINE=0; PKG_XA_TOK=""
+}
+pkg_fetch_bin() {   # $1 = bin, $2 = dst — keep INPL_ADM held via sup.pid while gh-update.sh runs if packages.sh dies (R9-M2)
+    _pfb_tok=""
+    if [ "$INPL_MINE" = 1 ] && [ -n "$INPL_TOK" ]; then _pfb_tok=$INPL_TOK
+    elif [ "$PKG_XA_MINE" = 1 ] && [ -n "$PKG_XA_TOK" ]; then _pfb_tok=$PKG_XA_TOK; fi
+    if [ -n "$_pfb_tok" ] && command -v daemon_admit_write >/dev/null 2>&1; then
+        (
+            _pfb_self=$(exec sh -c 'echo $PPID' 2>/dev/null)
+            case "$_pfb_self" in ''|*[!0-9]*) exit 1 ;; esac
+            daemon_admit_write "$INPL_ADM" "$_pfb_tok" sup.pid "$_pfb_self" 5 || exit 1
+            trap 'daemon_admit_write "$INPL_ADM" "$_pfb_tok" sup.pid "" 5 >/dev/null 2>&1; [ -d "/proc/$$" ] || daemon_admit_drop "$INPL_ADM" "$_pfb_tok" >/dev/null 2>&1' EXIT
+            trap 'exit 1' INT TERM HUP PIPE
+            sh "$GH" fetch-bin "$1" "$2" >> "$LOG" 2>&1
+        )
+        return $?
+    fi
+    sh "$GH" fetch-bin "$1" "$2" >> "$LOG" 2>&1
+}
+pkg_xray_admit_take() {   # serialize spacious-flash xray fetch-bin against xp_prepare / save_config_raw without INPL_MARK
+    _pxw=0
+    _pxt="$$:xa:$((${_inpl_seq:-0}+1))"; _inpl_seq=$((${_inpl_seq:-0}+1))
+    while :; do
+        if command -v daemon_admit_try >/dev/null 2>&1; then
+            if daemon_admit_try "$INPL_ADM" 'xray-test|subs-import|subs-update|cgi-bin/action' "$_pxt"; then
+                PKG_XA_MINE=1; PKG_XA_TOK=$_pxt; return 0
+            fi
+        elif mkdir "$INPL_ADM" 2>/dev/null; then
+            if echo $$ > "$INPL_ADM/pid" 2>/dev/null && printf '%s\n' "$_pxt" > "$INPL_ADM/tok" 2>/dev/null; then
+                PKG_XA_MINE=1; PKG_XA_TOK=$_pxt; return 0
+            fi
+            rm -rf "$INPL_ADM" 2>/dev/null
+        fi
+        [ "$_pxw" -ge 60 ] && return 1
+        sleep 1; _pxw=$((_pxw + 1))
+    done
+}
 inpl_release() {
-    if [ "$INPL_MINE" = 1 ]; then rm -rf "$INPL_ADM" 2>/dev/null; rm -f "$INPL_MARK" 2>/dev/null; fi; INPL_MINE=0
+    pkg_xray_admit_drop
+    if [ "$INPL_MINE" = 1 ]; then
+        if command -v daemon_admit_drop >/dev/null 2>&1 && [ -n "$INPL_TOK" ]; then daemon_admit_drop "$INPL_ADM" "$INPL_TOK"
+        else rm -rf "$INPL_ADM" 2>/dev/null; fi
+        rm -f "$INPL_MARK" 2>/dev/null
+    fi
+    INPL_MINE=0; INPL_TOK=""
     if [ -n "$INPL_OLD" ]; then rm -f "$INPL_OLD" 2>/dev/null; fi; INPL_OLD=""
     return 0
 }
 inpl_admit() {   # → 0 the tests' admission is ours (a live test holds it while its xray starts — seconds)
     _iaw=0
+    _iat="$$:$((${_inpl_seq:-0}+1))"; _inpl_seq=$((${_inpl_seq:-0}+1))
     while :; do
         # The marker carries OUR pid (xray-test.sh::xt_swap_live): one left by an engine killed mid-swap is no swap (review s.166 r2).
-        if mkdir "$INPL_ADM" 2>/dev/null; then echo $$ > "$INPL_ADM/pid"; INPL_MINE=1; echo "$$ $1" > "$INPL_MARK"; return 0; fi
-        _iap=$(cat "$INPL_ADM/pid" 2>/dev/null | tr -cd '0-9')
-        if [ -n "$_iap" ] && ! pid_runs "$_iap" 'xray-test'; then
-            mv "$INPL_ADM" "$INPL_ADM.stale.$$" 2>/dev/null && rm -rf "$INPL_ADM.stale.$$" 2>/dev/null; continue
+        if command -v daemon_admit_try >/dev/null 2>&1; then
+            if daemon_admit_try "$INPL_ADM" 'xray-test|subs-import|subs-update|cgi-bin/action' "$_iat"; then
+                INPL_MINE=1; INPL_TOK=$_iat; echo "$$ $1" > "$INPL_MARK"; return 0
+            fi
+        else
+            if mkdir "$INPL_ADM" 2>/dev/null; then
+                if echo $$ > "$INPL_ADM/pid" 2>/dev/null && printf '%s\n' "$_iat" > "$INPL_ADM/tok" 2>/dev/null; then
+                    INPL_MINE=1; INPL_TOK=$_iat; echo "$$ $1" > "$INPL_MARK"; return 0
+                fi
+                rm -rf "$INPL_ADM" 2>/dev/null
+            fi
         fi
         [ "$_iaw" -ge 60 ] && return 1
         sleep 1; _iaw=$((_iaw + 1))
@@ -808,7 +874,7 @@ inpl_swap() {   # $1 = bin name, $2 = its place on the flash → 0 the new build
     if ! { cp "$2" "$INPL_OLD" 2>/dev/null && [ "$(md5sum < "$2")" = "$(md5sum < "$INPL_OLD")" ]; }; then rm -f "$INPL_OLD" 2>/dev/null; INPL_OLD=""; fi
     rm -f "$2"; sync 2>/dev/null
     _isr=0
-    if ! sh "$GH" fetch-bin "$1" "$2" >> "$LOG" 2>&1; then
+    if ! pkg_fetch_bin "$1" "$2"; then
         _fw=$(grep '^\[fetch-bin\] FAIL: ' "$LOG" 2>/dev/null | tail -n 1 | sed 's/^\[fetch-bin\] FAIL: //')
         if [ -n "$INPL_OLD" ] && cp "$INPL_OLD" "$2" 2>/dev/null && [ "$(md5sum < "$2")" = "$(md5sum < "$INPL_OLD")" ] && chmod 755 "$2"; then
             I_WHY="${_fw:-не поставил $1} — новая сборка не встала, вернул прежнюю: компонент работает как раньше"
@@ -824,6 +890,9 @@ inpl_swap() {   # $1 = bin name, $2 = its place on the flash → 0 the new build
         inpl_start "$u" "$_ist"
         [ "$_isr" = 0 ] && { if rst_works "$u"; then log "  $(rst_label "$u") — снова работает, на новой сборке"; else log "  $(rst_label "$u") — поднят, но пока не отвечает: сторож проверит на своём тике"; fi; }
     done
+    # Prune any stale copy on the other volume BEFORE dropping admission so a racing test/validator
+    # can never select the stale copy during a drive availability change (R7-M4).
+    [ "$_isr" != 0 ] || bin_prune "$1"
     # The tests' admission goes only now: freed before the daemons were back, a queued test measured the free memory with the main xray
     # still stopped, passed, and started its own xray beside the restarting one — the BE6500 OOM of 24.10 (review s.166 r3).
     inpl_release
@@ -843,6 +912,7 @@ plan_calc() {       # $1 = ставим, $2 = снимаем
         in_list "$p" "$P_DEL" && { P_ERR="$P_ERR $p указан и на установку, и на удаление"; continue; }
         # Стоящая целиком связка с устаревшим файлом в «ставим» — это ОБНОВЛЕНИЕ; журнал и панель называют его своим словом.
         # Частичная — «доставим» (установка, даже если заодно что-то устарело); свежая — пустая операция, а не «обновляю».
+        if [ "$p" = trusttunnel ] && ! sh "$GH" bin-arch trusttunnel-client >/dev/null; then P_ERR="$P_ERR Для TrustTunnel требуется ARM64 или ARMv7 с VFPv3."; continue; fi
         _pst=$(pkg_state "$p")
         [ "$_pst" = installed ] && pkg_upd "$p" && P_UPD="$P_UPD${P_UPD:+ }$p"
         # КАЖДЫЙ ФАЙЛ — ОДИН РАЗ НА ПЛАН: общий hev нужен каждой своей связке, и сумма весов по связкам считала его столько раз,
@@ -1100,11 +1170,23 @@ do_install() {      # $1 = связка
         # строки прогресса идут раз в 2 с, и на медленном канале хвост журнала вытеснил бы её вовсе (ревью шага 6c, круг 1).
         if in_list "$b" "$P_INPLACE"; then
             inpl_swap "$b" "$_dst" || return 1
-        elif ! sh "$GH" fetch-bin "$b" "$_dst" >> "$LOG" 2>&1; then
-            _fw=$(grep '^\[fetch-bin\] FAIL: ' "$LOG" 2>/dev/null | tail -n 1 | sed 's/^\[fetch-bin\] FAIL: //')
-            log "не скачал $b"; I_WHY=${I_WHY:-${_fw:-"не скачал $b"}}; return 1
+        else
+            _xa_held=0
+            if [ "$b" = xray ] && [ "$INPL_MINE" != 1 ]; then
+                if ! pkg_xray_admit_take; then
+                    log "движок Xray сейчас занят проверкой — $b не обновил, повторите позже"
+                    I_WHY=${I_WHY:-"движок Xray сейчас занят — повторите позже"}; return 1
+                fi
+                _xa_held=1
+            fi
+            if ! pkg_fetch_bin "$b" "$_dst"; then
+                [ "$_xa_held" != 1 ] || pkg_xray_admit_drop
+                _fw=$(grep '^\[fetch-bin\] FAIL: ' "$LOG" 2>/dev/null | tail -n 1 | sed 's/^\[fetch-bin\] FAIL: //')
+                log "не скачал $b"; I_WHY=${I_WHY:-${_fw:-"не скачал $b"}}; return 1
+            fi
+            bin_prune "$b"
+            [ "$_xa_held" != 1 ] || pkg_xray_admit_drop
         fi
-        bin_prune "$b"
         bst_mark_fresh "$b"
         [ "$_dst" = "$ENODIA_BIN/$b" ] || log "  $b лёг на внешний накопитель"
     done
@@ -1120,7 +1202,7 @@ do_install() {      # $1 = связка
     in_list "$1" "$P_UPD" && return 0
     case "$1" in
         # Куда идти включать — адресом панели («раздел → экран»): прежнее «Транспорт VPN» было карточкой главной, которой нет.
-        awg|xray|hy2) log "$(pkg_label "$1") установлен. Включить — в «Соединение → Транспорт» (нужен активный конфиг)." ;;
+        awg|xray|hy2|trusttunnel) log "$(pkg_label "$1") установлен. Включить — в «Соединение → Транспорт» (нужен активный конфиг)." ;;
         byedpi) log "ByeDPI установлен. Включить — в «Соединение → Транспорт»." ;;
         doh) log "Компоненты шифрованного DNS установлены. Включить — в «Сеть → Шифрованный DNS»." ;;
         quic) log "DoQ и DoH3 установлены. Выбрать — в «Сеть → Шифрованный DNS», «Протокол и резолвер»." ;;

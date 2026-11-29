@@ -59,6 +59,7 @@ command -v bin_path >/dev/null 2>&1 || bin_path() { printf '%s' "$ENODIA_BIN/$1"
 # Нет файла (частичный apply-scripts) — шим повторяет ПРЕЖНИЙ путь: фиксированный срок и никакого
 # различения «умер»/«жив, но не готов».
 if [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi
+command -v daemon_exec_nofile >/dev/null 2>&1 || daemon_exec_nofile() { "$@"; }
 # «VPN выключен вручную — несущую не берёт никто» (carrier_barred/carrier_run, разбор в daemon-lib.sh). Нет — прежний путь.
 command -v carrier_barred >/dev/null 2>&1 || carrier_barred() { return 1; }
 command -v carrier_run >/dev/null 2>&1 || carrier_run() { [ "$1" != -s ] || shift 2; shift; "$@"; }
@@ -150,6 +151,7 @@ command -v doh_apply_dns >/dev/null 2>&1 || doh_apply_dns() { return 1; }
 # Наш upstream dnsmasq пишет ОДИН владелец (doh-lib.sh, разбор там). Нет библиотеки — прежняя пара «записать + рестарт».
 command -v dns_upstream_put >/dev/null 2>&1 || dns_upstream_put() { mkdir -p /etc/dnsmasq.d; { echo no-resolv; for _dus in "$@"; do echo "server=$_dus"; done; } > /etc/dnsmasq.d/00-upstream.conf; /etc/init.d/dnsmasq restart >/dev/null 2>&1 || killall -HUP dnsmasq 2>/dev/null; }
 command -v probe_ext_ip >/dev/null 2>&1 || probe_ext_ip() { curl -s $1 --max-time "${2:-7}" https://api.ipify.org 2>/dev/null; }
+command -v probe_egress_ok >/dev/null 2>&1 || probe_egress_ok() { [ -n "$(probe_ext_ip "$1" "$2")" ]; }
 # Язык письма/события о hy2-failover — панельный pref lang (деф. ru). Шим на случай установки без файла.
 if [ -f "$ENODIA_DIR/nf-i18n.sh" ]; then . "$ENODIA_DIR/nf-i18n.sh"; fi
 command -v nf_lang >/dev/null 2>&1 || nf_lang() { echo ru; }
@@ -267,7 +269,7 @@ spawn_hysteria() {
     HY2_PUBLISHING=1
     [ "${1:-}" = seeded ] || seed_server_dns || return 1
     hy2_endpoints set '' || return 1
-    start-stop-daemon -S -b -m -p "$HY2_PID" -x /bin/sh -- -c "exec $(hy2_go_cap)'$HY2' -c '$HY2_YAML' >>'$HY2_LOG' 2>&1"
+    daemon_exec_nofile start-stop-daemon -S -b -m -p "$HY2_PID" -x /bin/sh -- -c "exec $(hy2_go_cap)'$HY2' -c '$HY2_YAML' >>'$HY2_LOG' 2>&1"
 }
 
 # Освободить socks-порт, если его держит ЧУЖОЙ процесс. ЗАЧЕМ: hysteria и xray
@@ -324,7 +326,7 @@ start_daemons() {
     fi
     if ! proc_alive "$HEV_PID"; then
         log "запускаю hev (tun2socks)…"
-        start-stop-daemon -S -b -m -p "$HEV_PID" -x "$HEV" -- "$HEV_YAML"
+        daemon_exec_nofile start-stop-daemon -S -b -m -p "$HEV_PID" -x "$HEV" -- "$HEV_YAML"
     fi
     daemon_wait_dev "$HEV_PID" hev 6 "$TUN" || {
         log "tun $TUN не создан: $DAEMON_WAIT_WHY. Лог hev:"; tail -n 15 "$HEV_LOG" 2>/dev/null; return 1; }
@@ -333,7 +335,7 @@ start_daemons() {
 stop_daemons() {
     # hev — с ожиданием смерти (slot-tun-lib.sh::hev_stop): за `down` в смене транспорта и в перезапуске сразу идёт `up` с новым hev
     # на тот же TUN. Нет слоя — прежний путь.
-    if command -v hev_stop >/dev/null 2>&1; then hev_stop "$HEV_PID"; else start-stop-daemon -K -p "$HEV_PID" 2>/dev/null; fi
+    if command -v hev_stop >/dev/null 2>&1; then hev_stop "$HEV_PID" || return 1; else start-stop-daemon -K -p "$HEV_PID" 2>/dev/null; fi
     start-stop-daemon -K -p "$HY2_PID" 2>/dev/null
     ip link del "$TUN" 2>/dev/null
     # Пидфайлы чистим СРАЗУ (как slot_stop_daemons): busybox start-stop-daemon -K их не убирает,
@@ -391,6 +393,7 @@ restart_hy2() {   # [config, name (empty if restored), seed retire mode]
 # Возврат: 0 — встали на рабочий hy2-резерв (.hy2-active обновлён); 1 — ни один не поднялся
 # (вызывающий watchdog эскалирует: cross→awg или прямой режим).
 cmd_failover() {
+    local HEALTH_ALT=1
     [ -e "$SWITCH_LOCK" ] && { log "hy2-failover: идёт ручной switch (lock) — не перебираю"; return 1; }
     # Путь клиентов через hev мёртв, и перезапуск hev не помог — сменой сервера не вылечить (разбор — xray-transport.sh cmd_failover).
     if command -v hev_path_dead >/dev/null 2>&1 && hev_path_dead main; then
@@ -422,7 +425,7 @@ cmd_failover() {
         log "hy2-failover: несущая (hysteria/hev/socks) мертва → ЧИНЮ на месте, серверы НЕ перебираю"
         proc_alive "$HEV_PID" || { start-stop-daemon -K -p "$HEV_PID" 2>/dev/null; ip link del "$TUN" 2>/dev/null; }
         if start_daemons; then
-            apply_hy2_routing
+            apply_hy2_routing || return 1
             ct_flush_route "$FWMARK" "$TABLE"   # the server changed, the transport did not: only the flows riding table $TABLE (ct-lib.sh)
             if cmd_health; then
                 log "hy2-failover: несущая восстановлена на текущем сервере ${cur:-?} — перебор не понадобился"
@@ -462,7 +465,7 @@ cmd_failover() {
         restart_hy2 "$f" "$name" defer; rc=$?
         [ "$rc" = 2 ] || _hfr_touched=1
         [ "$rc" = 2 ] && { dns_dead=1; log "hy2-failover: $name не резолвится — DNS мёртв (upstream заперт в несущей)"; }
-        if [ "$rc" = 0 ] && cmd_health; then
+        if [ "$rc" = 0 ] && HEALTH_ALT=0 cmd_health; then
             seed_dns_reload_pending   # A literal winner can have no new seed to publish.
             ct_flush_route "$FWMARK" "$TABLE"
             ip=$(probe_ext_ip "--socks5-hostname $SOCKS_ADDR:$SOCKS_PORT" 8)
@@ -508,9 +511,9 @@ EOF
 
 # ---- маршрутизация (xtun-слой поверх общих правил) ------------------------
 apply_hy2_routing() {
-    ip link set "$TUN" up 2>/dev/null
-    ipt_top FORWARD -o "$TUN" -j ACCEPT
-    ipt_top FORWARD -i "$TUN" -j ACCEPT
+    ip link set "$TUN" up 2>/dev/null || return 1
+    ipt_top FORWARD -o "$TUN" -j ACCEPT || return 1
+    ipt_top FORWARD -i "$TUN" -j ACCEPT || return 1
     ip route replace default dev "$TUN" table "$TABLE"
 }
 
@@ -521,9 +524,9 @@ cmd_up() {
         stop_daemons
         return 1
     fi
-    apply_hy2_routing
+    apply_hy2_routing || { cmd_down; return 1; }
     set_hy2_dns
-    echo hy2 > "$TRANSPORT_FLAG"
+    [ "$(cat "$TRANSPORT_FLAG" 2>/dev/null | tr -d ' \r\n')" = hy2 ] || echo hy2 > "$TRANSPORT_FLAG"
     # Сброс watchdog-состояния: ручная смена транспорта = новый «эпизод» для авто-failover.
     rm -f /tmp/enodia-watchdog.xstate /tmp/enodia-failover-episode 2>/dev/null
     carrier_up_mark         # грейс сторожу: демоны стартовали, но egress поднимается ещё секунды (clock-lib.sh)
@@ -539,7 +542,7 @@ cmd_down() {
     # ЧИСТЫЙ РЕЛИНКВИШ (симметрично transport-awg/xray down): отпускаем ТОЛЬКО свою несущую
     # (xtun) → fail-open в прямой. НЕ решаем, что поднять следом, и НЕ трогаем .transport —
     # это забота ОРКЕСТРАТОРА (transport.sh switch <name>).
-    stop_daemons defer
+    stop_daemons defer || return 1
     iptables -D FORWARD -o "$TUN" -j ACCEPT 2>/dev/null
     iptables -D FORWARD -i "$TUN" -j ACCEPT 2>/dev/null
     ip route flush table "$TABLE" 2>/dev/null || true
@@ -569,17 +572,17 @@ cmd_status() {
 
 # health для watchdog: 0 = здоров ИЛИ транспорт не hy2; 1 = hy2 нездоров.
 cmd_health() {
+    local PROBE_EGRESS_LAST=
     t=awg; [ -f "$TRANSPORT_FLAG" ] && t=$(cat "$TRANSPORT_FLAG")
     [ "$t" = hy2 ] || return 0
     proc_alive "$HY2_PID" || { log "health: hysteria не жив"; return 1; }
     proc_alive "$HEV_PID" || { log "health: hev не жив"; return 1; }
     ip link show "$TUN" >/dev/null 2>&1 || { log "health: нет $TUN"; return 1; }
-    ip=$(probe_ext_ip "--socks5-hostname $SOCKS_ADDR:$SOCKS_PORT" 8)
-    [ -n "$ip" ] || { log "health: проба egress пуста"; return 1; }
+    probe_egress_ok "--socks5-hostname $SOCKS_ADDR:$SOCKS_PORT" 8 "${HEALTH_ALT:-1}" || { log "health: проба egress пуста"; return 1; }
     # Сервер жив — а путь КЛИЕНТОВ (TUN → hev → socks)? Мимо hev проба выше не видит залипшего hev (разбор и лечение —
     # slot-tun-lib.sh::hev_path_check). Нет функции (старый слой) — как раньше.
     command -v hev_path_check >/dev/null 2>&1 || return 0
-    hev_path_check apply_hy2_routing
+    PROBE_EGRESS_HINT=${PROBE_EGRESS_LAST:-} hev_path_check apply_hy2_routing
 }
 
 # ============================================================
@@ -630,7 +633,7 @@ slot_start_daemons() {   # $1 = id ; $2 = имя конфига
     if ! proc_alive "$(slot_hy2_pid "$_id")"; then
         log "слот №$_id: запускаю hysteria на socks :$_port (конфиг $2)…"
         daemon_log_fresh "$(slot_hy2_log "$_id")"
-        start-stop-daemon -S -b -m -p "$(slot_hy2_pid "$_id")" -x /bin/sh -- -c "exec $(hy2_go_cap)'$HY2' -c '$(slot_conf "$_id")' >>'$(slot_hy2_log "$_id")' 2>&1" || return 1
+        daemon_exec_nofile start-stop-daemon -S -b -m -p "$(slot_hy2_pid "$_id")" -x /bin/sh -- -c "exec $(hy2_go_cap)'$HY2' -c '$(slot_conf "$_id")' >>'$(slot_hy2_log "$_id")' 2>&1" || return 1
     fi
     if ! slot_wait_socks "$_port" "$(slot_hy2_pid "$_id")" hysteria 25; then
         if ! hy2_warp_timeout "$(slot_hy2_log "$_id")" "$(hy2_endpoint_ip "$(slot_seed "$_id")" "$(slot_conf "$_id")")"; then
@@ -643,7 +646,7 @@ slot_start_daemons() {   # $1 = id ; $2 = имя конфига
 }
 slot_stop_daemons() {   # $1 = id
     _id="$1"
-    slot_hev_down "$_id"
+    slot_hev_down "$_id" || return 1
     start-stop-daemon -K -p "$(slot_hy2_pid "$_id")" 2>/dev/null
     rm -f "$(slot_hy2_pid "$_id")" 2>/dev/null
     seed_host_retire "$(slot_seed "$_id")"
@@ -660,7 +663,7 @@ cmd_slot_up() {   # $1 = id ; $2 = имя конфига
         slot_stop_daemons "$_id"
         return 1
     fi
-    slot_apply_routing "$_id"
+    slot_apply_routing "$_id" || { cmd_slot_down "$_id"; return 1; }
     ct_flush_slot "$_id"   # only this exit's flows (ct-lib.sh)
     log "слот №$_id: hy2-несущая $(slot_tun "$_id") в table $(slot_table "$_id") (конфиг $_cfg)"
     return 0
@@ -668,25 +671,26 @@ cmd_slot_up() {   # $1 = id ; $2 = имя конфига
 cmd_slot_down() {   # $1 = id
     _id="$1"
     case "$_id" in [2-7]) ;; *) log "слот: id = 2..7"; return 1 ;; esac
-    slot_remove_routing "$_id"
-    slot_stop_daemons "$_id"
-    rm -f "$(slot_hev_yaml "$_id")" "$(slot_conf "$_id")" 2>/dev/null
-    ct_flush_slot "$_id"
-    log "слот №$_id: hy2-несущая снята"
-    return 0
+    _down_rc=0
+    slot_remove_routing "$_id" || _down_rc=1
+    slot_stop_daemons "$_id" || _down_rc=1
+    rm -f "$(slot_hev_yaml "$_id")" "$(slot_conf "$_id")" 2>/dev/null || _down_rc=1
+    ct_flush_slot "$_id" || _down_rc=1
+    [ "$_down_rc" = 0 ] && log "слот №$_id: hy2-несущая снята"
+    return "$_down_rc"
 }
 # Здоровье выхода для watchdog: 0 = жив, 1 = просел (смерть VPS видна только egress-пробой).
 cmd_slot_health() {   # $1 = id
+    local PROBE_EGRESS_LAST=
     _id="$1"
     case "$_id" in [2-7]) ;; *) return 1 ;; esac
     proc_alive "$(slot_hy2_pid "$_id")" || { log "слот №$_id health: hysteria не жива"; return 1; }
     proc_alive "$(slot_hev_pid "$_id")" || { log "слот №$_id health: hev не жив"; return 1; }
     ip link show "$(slot_tun "$_id")" >/dev/null 2>&1 || { log "слот №$_id health: нет $(slot_tun "$_id")"; return 1; }
-    _ip=$(probe_ext_ip "--socks5-hostname $SOCKS_ADDR:$(slot_socks_port "$_id")" 8)
-    [ -n "$_ip" ] || { log "слот №$_id health: проба egress пуста"; return 1; }
+    probe_egress_ok "--socks5-hostname $SOCKS_ADDR:$(slot_socks_port "$_id")" 8 "${HEALTH_ALT:-1}" || { log "слот №$_id health: проба egress пуста"; return 1; }
     # Сервер жив — а путь клиентов выхода через его hev? (slot-tun-lib.sh::slot_hev_path_check; нет функции — как раньше)
     command -v slot_hev_path_check >/dev/null 2>&1 || return 0
-    slot_hev_path_check "$_id"
+    PROBE_EGRESS_HINT=${PROBE_EGRESS_LAST:-} slot_hev_path_check "$_id"
 }
 
 case "$1" in

@@ -30,6 +30,31 @@ IP_PROBE_TRACE="https://1.1.1.1/cdn-cgi/trace"      # DNS-free дефолт; Clo
 IP_PROBE_TRACE2="https://1.0.0.1/cdn-cgi/trace"
 IP_PROBE_URL="${IP_PROBE_URL:-$IP_PROBE_TRACE}"      # можно переопределить окружением/аргументом
 
+IP_PROBE_ALT_URLS=${IP_PROBE_ALT_URLS:-"https://8.8.8.8/ https://9.9.9.9/"}
+IP_PROBE_ALT_TIMEOUT=${IP_PROBE_ALT_TIMEOUT:-2}
+
+_ip_probe_now() {
+    if ! command -v uptime_s >/dev/null 2>&1 && [ -n "${ENODIA_DIR:-}" ] && [ -f "$ENODIA_DIR/clock-lib.sh" ]; then
+        . "$ENODIA_DIR/clock-lib.sh"
+    fi
+    command -v uptime_s >/dev/null 2>&1 || uptime_s() { _cl_u=$(awk '{print int($1)}' /proc/uptime 2>/dev/null); case "$_cl_u" in ''|*[!0-9]*) _cl_u=999999999 ;; esac; echo "$_cl_u"; }
+    uptime_s
+}
+
+# Curl treats zero as unlimited. Return a positive decimal number of seconds,
+# clipped to the caller's absolute deadline when it supplied one.
+_ip_probe_timeout() {
+    local _ip_wait _ip_left
+    _ip_wait=${1#"${1%%[!0]*}"}
+    case "$_ip_wait" in ''|*[!0-9]*) _ip_wait=${2:-7} ;; esac
+    if [ -n "${IP_PROBE_END:-}" ]; then
+        _ip_left=$((IP_PROBE_END - ${3:-$(_ip_probe_now)}))
+        [ "$_ip_left" -gt 0 ] || return 1
+        [ "$_ip_wait" -le "$_ip_left" ] 2>/dev/null || _ip_wait=$_ip_left
+    fi
+    printf '%s' "$_ip_wait"
+}
+
 # _ip_from_body <body> — выцепить IPv4 из ответа пробы. Сперва trace-строка `ip=1.2.3.4`; иначе
 # тело целиком = «голый» IP (совместимость с api.ipify.org и подобными). Печатает IP или ничего.
 # ВАЖНО: тело передаём АРГУМЕНТОМ, а не пайпом — иначе первая же стадия (`sed`) съест весь stdin,
@@ -38,6 +63,15 @@ _ip_from_body() {
     _e=$(printf '%s\n' "$1" | sed -n 's/^ip=\([0-9.]*\).*/\1/p' | head -1)
     [ -n "$_e" ] || _e=$(printf '%s' "$1" | tr -d ' \t\r\n')
     printf '%s' "$_e" | grep -qE '^([0-9]{1,3}\.){3}[0-9]{1,3}$' && printf '%s' "$_e"
+}
+
+# A timed-out or truncated transfer can still print a complete ip= line.
+_ip_probe_url() {
+    local _ipu_body _ipu_wait
+    _ipu_wait=$(_ip_probe_timeout "$2") || return 1
+    # The bind argument contains the option and its value.
+    _ipu_body=$(curl -s -k $1 --max-time "$_ipu_wait" "$3" 2>/dev/null) || return 1
+    _ip_from_body "$_ipu_body"
 }
 
 # probe_ext_ip <curl-bind-args> [timeout] [url] — IPv4, увиденный снаружи через заданный путь.
@@ -55,41 +89,83 @@ _ip_from_body() {
 probe_ext_ip() {
     _pa="$1"; _pt="${2:-7}"; _url="${3:-$IP_PROBE_URL}"; _pn="${4:-1}"
     [ -n "$_url" ] || _url="$IP_PROBE_TRACE"
-    _body=$(curl -s -k $_pa --max-time "$_pt" "$_url" 2>/dev/null)   # $_pa НАМЕРЕННО без кавычек — сплит на аргументы
-    _ip=$(_ip_from_body "$_body")
-    [ -n "$_ip" ] && { printf '%s' "$_ip"; return 0; }
+    local _ip_first
+    _ip_first=$_pt
+    if [ "$_url" != "$IP_PROBE_TRACE" ] && [ -n "${IP_PROBE_END:-}" ]; then
+        _ip_first=$(_ip_probe_timeout "$_pt") || return 0
+        [ "$_ip_first" -le 1 ] || _ip_first=$((_ip_first / 2))
+    fi
+    _ip_probe_url "$_pa" "$_ip_first" "$_url" && return 0
     if [ "$_url" != "$IP_PROBE_TRACE" ]; then                         # primary был кастомным — добиваем trace'ом
-        if [ -n "${IP_PROBE_END:-}" ]; then
-            if ! command -v uptime_s >/dev/null 2>&1 && [ -n "${ENODIA_DIR:-}" ] && [ -f "$ENODIA_DIR/clock-lib.sh" ]; then
-                . "$ENODIA_DIR/clock-lib.sh"
-            fi
-            command -v uptime_s >/dev/null 2>&1 || uptime_s() { _cl_u=$(awk '{print int($1)}' /proc/uptime 2>/dev/null); case "$_cl_u" in ''|*[!0-9]*) _cl_u=999999999 ;; esac; echo "$_cl_u"; }
-            _ip_left=$((IP_PROBE_END - $(uptime_s)))
-            [ "$_ip_left" -gt 0 ] || return 0
-            [ "$_pt" -le "$_ip_left" ] || _pt=$_ip_left
-        fi
-        _body=$(curl -s -k $_pa --max-time "$_pt" "$IP_PROBE_TRACE" 2>/dev/null)
-        _ip=$(_ip_from_body "$_body")
-        [ -n "$_ip" ] && { printf '%s' "$_ip"; return 0; }
+        _ip_probe_url "$_pa" "$_pt" "$IP_PROBE_TRACE" && return 0
     fi
     # Второй узел — по запросу И только с bind'ом/socks: у пробы «как решат маршруты» он измерил бы
     # ДРУГОЙ путь (1.0.0.1 вне iplist_set), а у health-цикла отнял бы минуты на переборе конфигов.
     if [ "$_pn" -gt 1 ] 2>/dev/null; then
         case "$_pa" in
             *--interface*|*--socks5*)
-                _body=$(curl -s -k $_pa --max-time "$_pt" "$IP_PROBE_TRACE2" 2>/dev/null)
-                _ip_from_body "$_body" ;;
+                _ip_probe_url "$_pa" "$_pt" "$IP_PROBE_TRACE2" || : ;;
         esac
     fi
     # КОД ВОЗВРАТА ВСЕГДА 0: контракт функции — «путь не ответил» это ПУСТАЯ СТРОКА, а не ошибка.
     # Без этой строки последней командой оставался бы grep внутри _ip_from_body, и rc зависел бы от
     # того, какой ветвью вышли (прежний код на дефолтном URL выходил через свой `return 0` ДО
     # фолбэка, а на кастомном — отдавал rc grep'а: разнобой на пустом ответе).
-    # ЧЕСТНАЯ ГРАНИЦА (замерено, а не выведено): под `set -e` эта функция всё равно роняет скрипт, но
-    # РАНЬШЕ — на `_body=$(curl …)`, потому что curl на таймауте выходит с 28. Сегодня из-под `set -e`
-    # её не зовёт никто (только install.sh и build-byedpi.sh с `set -e`, и они её не зовут);
-    # кто соберётся — обязан гасить сам (`|| true`), одним `return 0` тут не закрыться.
     return 0
+}
+
+# An alternate proves reachability with a complete HTTP response, including 4xx/5xx.
+_ip_probe_alt_ok() {
+    local _ipa_wait _ipa_code
+    _ipa_wait=$(_ip_probe_timeout "$2") || return 1
+    _ipa_code=$(curl -s -k -o /dev/null -w '%{http_code}' $1 --max-time "$_ipa_wait" "$3" 2>/dev/null) || return 1
+    case "$_ipa_code" in [1-5][0-9][0-9]) PROBE_EGRESS_LAST=$3; return 0 ;; esac
+    return 1
+}
+
+# probe_egress_ok <bind> [seconds] [alternates] [preferred alternate URL]
+# A SOCKS winner can be passed explicitly to its paired TUN check. An empty
+# PROBE_EGRESS_LAST means the primary won or no operator answered.
+probe_egress_ok() {
+    local _pe_now _pe_total _pe_primary _pe_alt _pe_count _pe_url _pe_wait _pe_hint
+    PROBE_EGRESS_LAST=
+    _pe_now=$(_ip_probe_now)
+    _pe_total=$(_ip_probe_timeout "${2:-7}" 7 "$_pe_now") || return 1
+    local IP_PROBE_END=$((_pe_now + _pe_total))
+    _pe_primary=$_pe_total
+    _pe_count=0; _pe_hint=
+    if [ "${3:-1}" = 1 ]; then
+        for _pe_url in $IP_PROBE_ALT_URLS; do
+            _pe_count=$((_pe_count + 1))
+            [ "$_pe_url" != "${4:-}" ] || _pe_hint=$_pe_url
+        done
+    fi
+    if [ "$_pe_count" -gt 0 ]; then
+        _pe_alt=$(_ip_probe_timeout "$IP_PROBE_ALT_TIMEOUT" 2 "$_pe_now") || return 1
+        _pe_wait=$(((_pe_total - 1) / _pe_count))
+        [ "$_pe_wait" -ge 1 ] || _pe_wait=1
+        [ "$_pe_alt" -le "$_pe_wait" ] || _pe_alt=$_pe_wait
+        _pe_primary=$((_pe_total - _pe_count * _pe_alt))
+        [ "$_pe_primary" -ge 1 ] || _pe_primary=1
+        # Give both the configured URL and the DNS-free trace a turn.
+        if [ "$IP_PROBE_URL" != "$IP_PROBE_TRACE" ] && [ "$_pe_total" -ge 4 ] && [ "$_pe_primary" -lt 2 ]; then
+            _pe_primary=2
+        fi
+    fi
+    if [ -n "$_pe_hint" ]; then
+        _pe_wait=$_pe_alt
+        [ "$_pe_wait" -le 2 ] || _pe_wait=2
+        _ip_probe_alt_ok "$1" "$_pe_wait" "$_pe_hint" && return 0
+        _pe_now=$(_ip_probe_now)
+        _pe_primary=$(_ip_probe_timeout "$_pe_primary" 1 "$_pe_now") || return 1
+    fi
+    [ -n "$(IP_PROBE_END=$((_pe_now + _pe_primary)) probe_ext_ip "$1" "$_pe_primary")" ] && return 0
+    [ "$_pe_count" -gt 0 ] || return 1
+    for _pe_url in $IP_PROBE_ALT_URLS; do
+        [ "$_pe_url" != "$_pe_hint" ] || continue
+        _ip_probe_alt_ok "$1" "$_pe_alt" "$_pe_url" && return 0
+    done
+    return 1
 }
 
 # is_private_ip <ipv4> — 0, если адрес приватный/CGNAT/link-local/loopback (т.е. НЕ настоящий
@@ -138,7 +214,7 @@ ip_is_self() {
 # а не биндит пробу «мимо туннеля» в сам туннель. Шим у потребителей — ЭТА ЖЕ awk-строка, C81
 # сверяет её текст с каноном (шим с иным телом = вторая реализация).
 wan_iface() {
-    ip route show default 2>/dev/null | awk '/^default/{d=""; for(i=1;i<=NF;i++) if($i=="dev") d=$(i+1); if(d!="" && d !~ /^(awg|xtun)/){print d; exit}}'
+    ip route show default 2>/dev/null | awk '/^default/{d=""; for(i=1;i<=NF;i++) if($i=="dev") d=$(i+1); if(d!="" && d !~ /^(awg|xtun|tt[0-9])/){print d; exit}}'
 }
 
 # Only literal IPv6 destinations can get a verdict from a local route rejection.
@@ -186,11 +262,28 @@ wan_gateway() {
     ip route show default 2>/dev/null | awk '/^default/{for(i=1;i<=NF;i++) if($i=="via"){print $(i+1); exit}}'
 }
 
-# carrier_iface — устройство несущей = dev у `default` в боевой table 1000 (awg0 / xtun). Ставит
+# carrier_iface — устройство несущей = dev у `default` в боевой table 1000 (awg0 / xtun / tt0). Ставит
 # его ТОЛЬКО плагин несущей, поэтому это единственный честный признак «несущая держит маршрут»:
 # пусто = lookup проваливается в main = трафик идёт ПРЯМО (ровно это и обещает fail-open, см.
 # switch-vpn.sh safety_off). Доп-выходы живут в СВОИХ table 100N и сюда не попадают. Спрашивают
 # сторож (carrier_route_dev) и карточка адаптеров панели (sysinfo).
+carrier_default_rows() {   # optional exit id; a failed kernel read differs from zero defaults
+    _cdr_routes=$(ip route show table "100${1:-0}" 2>/dev/null) || return 1
+    printf '%s\n' "$_cdr_routes" | awk '$1=="default" || $1=="0.0.0.0/0" || $2=="default" || $2=="0.0.0.0/0"'
+}
+carrier_route_matches() {   # expected device; 2 if the kernel read failed
+    _crm_routes=$(carrier_default_rows) || return 2
+    [ -n "$_crm_routes" ] && printf '%s\n' "$_crm_routes" | awk -v dev="$1" '
+        $1!="default" || $2!="dev" || $3!=dev || /(^|[[:space:]])(nexthop|linkdown)([[:space:]]|$)/ {exit 1}'
+}
+carrier_rule_present() {
+    if command -v slot_rules_show >/dev/null 2>&1; then
+        _crp_rules=$(slot_rules_show) || return 1
+    else
+        _crp_rules=$(ip rule show 2>/dev/null) || return 1
+    fi
+    printf '%s\n' "$_crp_rules" | grep -qE '^[0-9]+:[[:space:]]+from all fwmark 0x1(/0xffffffff)? (lookup|table) 1000[[:space:]]*$'
+}
 carrier_iface() {   # optional exit id; the main carrier uses table 1000
     ip route show table "100${1:-0}" 2>/dev/null | awk '/^default/{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}'
 }

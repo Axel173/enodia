@@ -38,6 +38,32 @@ DAEMON_PID_GRACE=${DAEMON_PID_GRACE:-3}
 # Почему не дождались — заполняет _daemon_wait, читают плагины в строке отказа.
 DAEMON_WAIT_WHY=''
 
+# Raise only the child's limits. Prefer a soft-only change when the hard
+# limit already has headroom. A refused raise must never prevent startup.
+DAEMON_NOFILE=${DAEMON_NOFILE:-16384}
+daemon_raise_nofile() {
+    local _dn_target _dn_soft _dn_hard _dn_n
+    _dn_target=${1:-$DAEMON_NOFILE}
+    case "$_dn_target" in ''|*[!0-9]*) return 0 ;; esac
+    _dn_soft=$(ulimit -Sn) || return 0
+    case "$_dn_soft" in unlimited|''|*[!0-9]*) return 0 ;; esac
+    [ "$_dn_soft" -lt "$_dn_target" ] 2>/dev/null || return 0
+    _dn_hard=$(ulimit -Hn) || return 0
+    set -- "$_dn_target"
+    [ "$_dn_target" -le 8192 ] || set -- "$@" 8192
+    [ "$_dn_target" -le 4096 ] || set -- "$@" 4096
+    for _dn_n do
+        [ "$_dn_n" -gt "$_dn_soft" ] || break
+        if [ "$_dn_hard" = unlimited ] || [ "$_dn_n" -le "$_dn_hard" ]; then
+            ulimit -Sn "$_dn_n" 2>/dev/null && return 0
+        else
+            ulimit -n "$_dn_n" 2>/dev/null && return 0
+        fi
+    done
+    return 0
+}
+daemon_exec_nofile() ( daemon_raise_nofile; "$@" )
+
 # Сколько ждать ЭТОГО демона: на флеше — срок вызывающего, на накопителе — не меньше потолка.
 daemon_wait_secs() {   # $1 = имя бинаря ; $2 = срок для флеша ; -> секунды
     _dws=${2:-8}
@@ -141,8 +167,9 @@ switch_work_alive() {   # $1 — пид держателя из лока
     case "$1" in ''|*[!0-9]*) return 1 ;; esac
     for _swf in $(grep -l "ENODIA_SWITCH_HOLDER=$1" /proc/[0-9]*/environ 2>/dev/null); do
         tr '\000' '\n' 2>/dev/null < "$_swf" | grep -qxF "ENODIA_SWITCH_HOLDER=$1" || continue
-        tr '\000' '\n' 2>/dev/null < "${_swf%/environ}/cmdline" | awk -v d="$ENODIA_DIR/" \
-            'substr($0, 1, length(d)) == d && substr($0, length($0) - 2) == ".sh" { f = 1 } END { exit f ? 0 : 1 }' && return 0
+        _swp=${_swf#/proc/}; _swp=${_swp%/environ}
+        tr '\000' '\n' 2>/dev/null < "${_swf%/environ}/cmdline" | awk -v d="$ENODIA_DIR/" -v self="$1" -v pid="$_swp" \
+            '(substr($0, 1, length(d)) == d && substr($0, length($0) - 2) == ".sh") || (pid != self && substr($0, 1, length(d)) == d && substr($0, length($0) - 14) == "/cgi-bin/action") { f = 1 } END { exit f ? 0 : 1 }' && return 0
     done
     return 1
 }
@@ -350,6 +377,22 @@ daemon_wait_gone() {   # $1 pid ; $2 потолок, с (по умолчанию
     done
     return 0
 }
+
+tt_retire_native() (
+    tt="$ENODIA_DIR/transport-trusttunnel.sh"
+    failed=0
+    # The caller closed startup admission. Enter every instance lock, even
+    # while a start admitted earlier has yet to publish any owned resource.
+    for id in 0 2 3 4 5 6 7; do
+        if [ "$id" = 0 ]; then sh "$tt" down || failed=1
+        else sh "$tt" slot-down "$id" || failed=1; fi
+    done
+    for id in 0 2 3 4 5 6 7; do
+        sh "$tt" owned "${id#0}" && failed=1
+    done
+    [ "$failed" = 0 ]
+)
+
 daemon_port_listens()  { netstat -ltn 2>/dev/null | grep -q "$1:$2 "; }
 daemon_uport_listens() { netstat -lnu 2>/dev/null | grep -q "$1:$2 "; }   # UDP: резолвер DoH/DoT
 daemon_dev_exists()    { ip link show "$1" >/dev/null 2>&1; }
@@ -366,6 +409,11 @@ daemon_step() { if [ "${DAEMON_STEP_Q:-1}" = 5 ]; then usleep 200000; else sleep
 _daemon_wait() {   # $1 пидфайл ; $2 бинарь ; $3 срок-на-флеше ; $4 «чего ждём» словами ; далее — КОМАНДА-проба
     _dwpid="$1"; _dwbin="$2"; _dwwhat="$4"
     _dwmax=$(daemon_wait_secs "$_dwbin" "$3")
+    if [ -n "${DAEMON_WAIT_END:-}" ]; then
+        _dwleft=$((DAEMON_WAIT_END - $(uptime_s)))
+        [ "$_dwleft" -gt 0 ] || return 1
+        [ "$_dwmax" -le "$_dwleft" ] || _dwmax=$_dwleft
+    fi
     shift 4
     # ШАГ — ПЯТАЯ ДОЛЯ СЕКУНДЫ (`usleep`, как у daemon_wait_gone): демон обычно готов через доли секунды, а секундный шаг
     # добавлял почти целую секунду к КАЖДОМУ подъёму — у смены сервера с «Шифрованным DNS» это прокси, у альтов hev и socks.
@@ -402,6 +450,44 @@ daemon_wait_port() {   # $1 пидфайл ; $2 бинарь ; $3 срок-на-
     _daemon_wait "$1" "$2" "$3" "порт $4:$5" daemon_port_listens "$4" "$5"
 }
 
+# A transparent listener is enabled only when the kernel names our PID as
+# its owner. Unknown ownership is enough to keep the SOCKS path in use.
+daemon_netstat_tcp() {
+    if [ -x /bin/netstat ]; then /bin/netstat -ltnp; else netstat -ltnp; fi
+}
+daemon_owns_tcp() {   # pid file, IPv4 address, port
+    _dot_pid=$(cat "$1" 2>/dev/null) || return 1
+    case "$_dot_pid" in ''|*[!0-9]*|0|1) return 1 ;; esac
+    if _dot_rows=$(daemon_netstat_tcp 2>/dev/null); then
+        printf '%s\n' "$_dot_rows" | awk -v a="$2:$3" -v p="$_dot_pid/" '
+            $1=="tcp" && $4==a && $6=="LISTEN" {
+                n++
+                for(i=7;i<=NF;i++) if($i ~ /^[0-9]+\//) {
+                    if(index($i,p)==1) owned=1; else foreign=1
+                    break
+                }
+            }
+            END {if(n>1 || foreign) exit 2; exit !owned}'
+        case "$?" in 0) return 0 ;; 2) return 1 ;; esac
+    fi
+    # Some stock netstat builds leave PID blank. Correlate a unique IPv4 LISTEN
+    # inode with this process's open descriptors on the supported little-endian routers.
+    _dot_key=$(printf '%s\n' "$2" | awk -F. -v p="$3" '
+        NF==4 && p ~ /^[0-9]+$/ && p>=1 && p<=65535 {
+            for(i=1;i<=4;i++) if($i !~ /^[0-9]+$/ || $i>255) exit 1
+            printf "%02X%02X%02X%02X:%04X\n",$4,$3,$2,$1,p
+        }') || return 1
+    [ -n "$_dot_key" ] || return 1
+    _dot_proc=${DAEMON_PROC_ROOT:-/proc}
+    _dot_ino=$(awk -v a="$_dot_key" '$2==a && $4=="0A" {n++; ino=$10} END {if(n==1 && ino ~ /^[1-9][0-9]*$/) print ino}' \
+        "$_dot_proc/net/tcp" 2>/dev/null) || return 1
+    [ -n "$_dot_ino" ] || return 1
+    for _dot_fd in "$_dot_proc/$_dot_pid/fd/"*; do
+        [ "$(readlink "$_dot_fd" 2>/dev/null)" = "socket:[$_dot_ino]" ] && return 0
+    done
+    return 1
+}
+
 # То же для UDP-порта: резолвер DoH/DoT слушает :5053/udp, и «жив» там тоже не значит «готов»
 # (замер 31.08.2026: между стартом и Listening у https-dns-proxy проходит 26-28 с).
 daemon_wait_uport() {  # $1 пидфайл ; $2 бинарь ; $3 срок-на-флеше ; $4 адрес ; $5 порт
@@ -410,7 +496,7 @@ daemon_wait_uport() {  # $1 пидфайл ; $2 бинарь ; $3 срок-на-
 
 # Дождаться, пока демон СОЗДАСТ УСТРОЙСТВО (tun2socks → xtun/xtunN). 0 = есть; 1 = нет.
 daemon_wait_dev() {    # $1 пидфайл ; $2 бинарь ; $3 срок-на-флеше ; $4 имя интерфейса
-    _daemon_wait "$1" "$2" "$3" "устройство $4" daemon_dev_exists "$4"
+    _daemon_wait "$1" "$2" "$3" "устройство $4" "${5:-daemon_dev_exists}" "$4"
 }
 
 # go_quiet <команда запуска amneziawg-go…> — ТА ЖЕ КОМАНДА БЕЗ РАМКИ-ПРЕДУПРЕЖДЕНИЯ В stderr. Код возврата — команды.
@@ -453,6 +539,7 @@ daemon_log_fresh() {   # $1 = log path
 # (or no number in it) — no guard: the old behaviour. MEMINFO — the stands' substitute (the convention of dump.sh / packages.sh).
 DAEMON_GO_NEED_KB=${DAEMON_GO_NEED_KB:-40960}         # a Go tunnel daemon at its start: 39 MB measured (a test xray, BE6500 armv7)
 DAEMON_RAM_RESERVE_KB=${DAEMON_RAM_RESERVE_KB:-49152}  # what the system keeps after it
+DAEMON_TT_NEED_KB=16384    # native TrustTunnel client and TUN buffers
 DAEMON_RAM_WHY=''
 daemon_ram_room() {   # $1 = KB the new daemon takes → 0 room; 1 none (DAEMON_RAM_WHY — the numbers, in words)
     DAEMON_RAM_WHY=''
@@ -461,6 +548,173 @@ daemon_ram_room() {   # $1 = KB the new daemon takes → 0 room; 1 none (DAEMON_
     [ "$_drm" -ge $(( $1 + DAEMON_RAM_RESERVE_KB )) ] && return 0
     DAEMON_RAM_WHY="доступно $(( _drm / 1024 )) МБ, нужно $(( ($1 + DAEMON_RAM_RESERVE_KB) / 1024 ))"
     return 1
+}
+
+# Shared kernel-serialized admission lock for /tmp/enodia-xray-test.admit
+# (xray-test.sh, packages.sh, xray-profile-lib.sh). Non-blocking `flock -x -n 9`
+# on a stable inode inside a private 0700 owner-only dir (never a shared-/tmp
+# FIFO/symlink target), with an atomic `mkdir` meta-lock fallback on firmware
+# without `flock`, serializes stale-owner checks, reaping, atomic replacement
+# and token-verified writes/release. Also checks `$1/sup.pid` and `$1/xray.pid`
+# so a dying CGI/importer/updater never opens admission while its child runs.
+_DAEMON_ADMIT_SEQ=0
+_daemon_admit_dir() {   # $1 = lock dir -> sets _DAF_DIR (private 0700 owner-only) and _DAF_BASE
+    _DAF_DIR=''; _DAF_BASE=''
+    _daf_p=$(dirname "$1"); _daf_b=$(basename "$1")
+    _daf_d="$_daf_p/.enodia-flock.d"
+    _daf_uid=$(id -u 2>/dev/null)
+    case "$_daf_uid" in ''|*[!0-9]*) return 1 ;; esac
+    if [ ! -e "$_daf_d" ] && [ ! -L "$_daf_d" ]; then
+        ( umask 077; mkdir "$_daf_d" ) 2>/dev/null || :
+    fi
+    [ ! -L "$_daf_d" ] && [ -d "$_daf_d" ] || return 1
+    [ "$(stat -c '%u %a' "$_daf_d" 2>/dev/null)" = "$_daf_uid 700" ] || return 1
+    _DAF_DIR=$_daf_d; _DAF_BASE=$_daf_b
+    return 0
+}
+_daemon_admit_flock_file() {   # $1 = lock dir -> sets _DAF_PATH (regular file in private 0700 dir)
+    _DAF_PATH=''
+    _daemon_admit_dir "$1" || return 1
+    _daf_f="$_DAF_DIR/$_DAF_BASE.flock"
+    if [ -e "$_daf_f" ] || [ -L "$_daf_f" ]; then
+        [ ! -L "$_daf_f" ] && [ -f "$_daf_f" ] && [ "$(stat -c '%u' "$_daf_f" 2>/dev/null)" = "$_daf_uid" ] || return 1
+    fi
+    _DAF_PATH=$_daf_f
+    return 0
+}
+_daemon_admit_mlock_take() {   # $1 = mlock dir, $2 = wait secs (0 = try once) -> 0 acquired
+    _dam_i=0
+    while ! mkdir "$1" 2>/dev/null; do
+        _dam_m=$(date -r "$1" +%s 2>/dev/null)
+        case "$_dam_m" in
+            ''|*[!0-9]*) ;;
+            *)
+                if [ $(( $(date +%s) - _dam_m )) -gt 10 ]; then   # clock-raw: meta-lock lives milliseconds
+                    mv "$1" "$1.stale.$$" 2>/dev/null && rm -rf "$1.stale.$$" 2>/dev/null
+                    mkdir "$1" 2>/dev/null && return 0
+                fi ;;
+        esac
+        [ "$_dam_i" -ge "${2:-0}" ] && return 1
+        sleep 1; _dam_i=$((_dam_i+1))
+    done
+    return 0
+}
+daemon_admit_try() {   # $1 = lock dir, $2 = holder regex, $3 = generation token, [$4 = nosleep] -> 0 acquired, 1 busy/error
+    _dat_tok=$(printf '%s' "$3" | tr -cd 'A-Za-z0-9._-')
+    [ -n "$_dat_tok" ] || _dat_tok="$$"
+    (
+        _dat_ml=''
+        if command -v flock >/dev/null 2>&1; then
+            _daemon_admit_flock_file "$1" || exit 1
+            ( umask 077; [ -e "$_DAF_PATH" ] || : >> "$_DAF_PATH" ) 2>/dev/null || exit 1
+            [ ! -L "$_DAF_PATH" ] && [ -f "$_DAF_PATH" ] || exit 1
+            exec 9>>"$_DAF_PATH" || exit 1
+            flock -x -n 9 || exit 1
+        else
+            _daemon_admit_dir "$1" || exit 1
+            _dat_ml="$_DAF_DIR/$_DAF_BASE.mlock"
+            _daemon_admit_mlock_take "$_dat_ml" 0 || exit 1
+            trap 'rmdir "$_dat_ml" 2>/dev/null' EXIT
+            trap 'exit 1' INT TERM HUP PIPE
+        fi
+        if [ -d "$1" ]; then
+            _dat_live=1
+            # Check supervisor and xray child PIDs first (zero sleep): an empty $1/pid during
+            # publication or a dead CGI with live sup.pid/xray.pid stays busy immediately (R6-M4).
+            if [ -f "$1/sup.pid" ]; then
+                _dat_sp=$(cat "$1/sup.pid" 2>/dev/null | tr -cd '0-9')
+                [ -n "$_dat_sp" ] && pid_runs "$_dat_sp" "$2|sh|ash|bash" && _dat_live=0
+            fi
+            if [ "$_dat_live" != 0 ] && [ -f "$1/xray.pid" ]; then
+                _dat_xp=$(cat "$1/xray.pid" 2>/dev/null | tr -cd '0-9')
+                [ -n "$_dat_xp" ] && pid_runs "$_dat_xp" 'xray' && _dat_live=0
+            fi
+            if [ "$_dat_live" != 0 ]; then
+                _dat_p=$(cat "$1/pid" 2>/dev/null | tr -cd '0-9')
+                if [ -n "$_dat_p" ]; then
+                    pid_runs "$_dat_p" "$2" && _dat_live=0
+                elif [ "${4:-}" = nosleep ]; then
+                    # Budget exhausted: do not sleep 1s waiting for PID publication; stay conservatively busy.
+                    exit 1
+                elif command -v lbl_lock_live >/dev/null 2>&1; then
+                    lbl_lock_live "$1" "$2" && _dat_live=0
+                else
+                    sleep 1
+                    _dat_p=$(cat "$1/pid" 2>/dev/null | tr -cd '0-9')
+                    [ -n "$_dat_p" ] && pid_runs "$_dat_p" "$2" && _dat_live=0
+                fi
+            fi
+            [ "$_dat_live" != 0 ] || exit 1
+            mv "$1" "$1.stale.$_dat_tok" 2>/dev/null && rm -rf "$1.stale.$_dat_tok" 2>/dev/null || exit 1
+        fi
+        _dat_created=0
+        if mkdir "$1" 2>/dev/null; then
+            _dat_created=1
+            if printf '%s\n' "$$" > "$1/pid" 2>/dev/null && printf '%s\n' "$3" > "$1/tok" 2>/dev/null; then
+                exit 0
+            fi
+        fi
+        if [ "$_dat_created" = 1 ] && [ -d "$1" ]; then
+            mv "$1" "$1.fail.$_dat_tok" 2>/dev/null && rm -rf "$1.fail.$_dat_tok" 2>/dev/null
+        fi
+        exit 1
+    )
+}
+daemon_admit_write() {   # $1 = lock dir, $2 = tok, $3 = file, $4 = val, [$5 = wait secs (default 0)]
+    [ -n "$2" ] || return 1
+    (
+        _daw_w=${5:-0}
+        _daw_ml=''
+        if command -v flock >/dev/null 2>&1; then
+            _daemon_admit_flock_file "$1" || exit 1
+            ( umask 077; [ -e "$_DAF_PATH" ] || : >> "$_DAF_PATH" ) 2>/dev/null || exit 1
+            [ ! -L "$_DAF_PATH" ] && [ -f "$_DAF_PATH" ] || exit 1
+            exec 9>>"$_DAF_PATH" || exit 1
+            _daw_i=0
+            while ! flock -x -n 9; do
+                [ "$_daw_i" -ge "$_daw_w" ] && exit 1
+                sleep 1; _daw_i=$((_daw_i+1))
+            done
+        else
+            _daemon_admit_dir "$1" || exit 1
+            _daw_ml="$_DAF_DIR/$_DAF_BASE.mlock"
+            _daemon_admit_mlock_take "$_daw_ml" "$_daw_w" || exit 1
+            trap 'rmdir "$_daw_ml" 2>/dev/null' EXIT
+            trap 'exit 1' INT TERM HUP PIPE
+        fi
+        [ -d "$1" ] && [ "$(cat "$1/tok" 2>/dev/null)" = "$2" ] || exit 1
+        printf '%s\n' "$4" > "$1/$3" 2>/dev/null
+    )
+}
+daemon_admit_drop() {   # $1 = lock dir, $2 = generation token
+    [ -n "$2" ] || return 0
+    _dad_tok=$(printf '%s' "$2" | tr -cd 'A-Za-z0-9._-')
+    [ -n "$_dad_tok" ] || _dad_tok="$$"
+    (
+        _dad_ml=''
+        if command -v flock >/dev/null 2>&1; then
+            _daemon_admit_flock_file "$1" || exit 1
+            ( umask 077; [ -e "$_DAF_PATH" ] || : >> "$_DAF_PATH" ) 2>/dev/null || exit 1
+            [ ! -L "$_DAF_PATH" ] && [ -f "$_DAF_PATH" ] || exit 1
+            exec 9>>"$_DAF_PATH" || exit 1
+            _dad_i=0
+            while ! flock -x -n 9; do
+                _dad_i=$((_dad_i+1))
+                [ "$_dad_i" -ge 5 ] && exit 1
+                sleep 1
+            done
+        else
+            _daemon_admit_dir "$1" || exit 1
+            _dad_ml="$_DAF_DIR/$_DAF_BASE.mlock"
+            _daemon_admit_mlock_take "$_dad_ml" 5 || exit 1
+            trap 'rmdir "$_dad_ml" 2>/dev/null' EXIT
+            trap 'exit 1' INT TERM HUP PIPE
+        fi
+        if [ -d "$1" ] && [ "$(cat "$1/tok" 2>/dev/null)" = "$2" ]; then
+            mv "$1" "$1.rel.$_dad_tok" 2>/dev/null && rm -rf "$1.rel.$_dad_tok" 2>/dev/null
+        fi
+        exit 0
+    )
 }
 
 # A listening SOCKS port precedes the first observatory round. Retry actual
@@ -489,14 +743,14 @@ daemon_xray_ready() {
     fi
     [ "$_dxr_end" != ready ] || return 0
     case "$_dxr_end" in ''|*[!0-9]*) return 1 ;; esac
+    command -v probe_egress_ok >/dev/null 2>&1 || probe_egress_ok() { [ -n "$(probe_ext_ip "$1" "$2")" ]; }
     daemon_step_init
     while :; do
         pid_runs "$_dxr_pid" 'xray' || { DAEMON_WAIT_WHY='xray exited during pool warm-up'; return 1; }
         _dxr_timeout=$((_dxr_end - $(uptime_s)))
         [ "$_dxr_timeout" -gt 0 ] || break
         [ "$_dxr_timeout" -le "$XRAY_EGRESS_TIMEOUT" ] || _dxr_timeout=$XRAY_EGRESS_TIMEOUT
-        _dxr_ip=$(IP_PROBE_END="$_dxr_end" probe_ext_ip "--socks5-hostname 127.0.0.1:$3" "$_dxr_timeout")
-        if [ -n "$_dxr_ip" ]; then
+        if IP_PROBE_END="$_dxr_end" probe_egress_ok "--socks5-hostname 127.0.0.1:$3" "$_dxr_timeout" "${HEALTH_ALT:-1}"; then
             lbl_commit_out "$_dxr_mark" printf '%s %s ready\n' "$_dxr_pid" "$_dxr_start" || return 1
             DAEMON_WAIT_WHY=''; return 0
         fi

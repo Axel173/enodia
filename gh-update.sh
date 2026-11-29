@@ -582,29 +582,38 @@ bin_arch() {
     case "$_class:$_machine" in
         'f0VMRgI=:twA=') echo arm64; return 0 ;;
         'f0VMRgE=:KAA=') : ;;
-        *) [ "$1" = strict ] || return 0
+        *) [ "$1" != trusttunnel-client ] || return 1
+           [ "$1" = strict ] || return 0
            echo 'soft-float: purge skipped (BusyBox ELF architecture unknown)' >&2; return 1 ;;
     esac
     _reason=cpuinfo
     if _cpu=$(cat /proc/cpuinfo 2>/dev/null); then
         _reason='cpuinfo Features'
-        _ab=$(printf '%s\n' "$_cpu" | awk '
+        _ab=$(printf '%s\n' "$_cpu" | awk -v binary="$1" '
             BEGIN { seen=0; missing=0; bad=0 }
             tolower($0) ~ /^[ \t]*features[ \t]*:/ {
                 sub(/^[^:]*:/, ""); $0=tolower($0); seen++
                 if (NF == 0) { bad=1; next }
                 fp=0
-                for (i=1; i<=NF; i++) if ($i ~ /^vfp(v3|v3d16|v4)?$/) fp=1
+                for (i=1; i<=NF; i++) {
+                    if (binary=="trusttunnel-client") {
+                        if ($i ~ /^(vfpv3|vfpv3d16|vfpv4|vfpv4d16|neon)$/) fp=1
+                    } else if ($i ~ /^vfp(v3|v3d16|v4)?$/) fp=1
+                }
                 if (!fp) missing=1
             }
             END { if (seen && !bad) print (missing ? "armv7sf" : "armv7") }
         ')
-        if [ -n "$_ab" ]; then echo "$_ab"; return 0; fi
+        if [ -n "$_ab" ]; then
+            [ "$1" != trusttunnel-client ] || [ "$_ab" = armv7 ] || return 1
+            echo "$_ab"; return 0
+        fi
     fi
     if [ "$1" = strict ]; then
         echo "soft-float: purge skipped ($_reason unavailable or incomplete)" >&2
         return 1
     fi
+    [ "$1" != trusttunnel-client ] || return 1
     echo armv7
 }
 
@@ -632,11 +641,15 @@ BM_FILE="$ENODIA_DIR/$BM_REL"
 # именно — зависит от вопроса: «сколько займёт» = MAX (гард места должен ошибаться в запас),
 # «порог обрыва закачки» = MIN (иначе 563-КБ armv7-сборка https-dns-proxy забракует законные
 # 21 КБ arm64). Одна функция, режим параметром — двух копий разбора не заводим.
+bin_arch_for() {
+    if [ "$1" != trusttunnel-client ] && [ "$BA_DONE" = 1 ]; then printf '%s\n' "$BA_VAL"
+    else bin_arch "$1"; fi
+}
 bm_field() {
     [ -s "$BM_FILE" ] || return 0
     # Арку спрашиваем ОДИН раз на срез (`bin_status` кладёт её в BA_VAL): опознание читает ELF BusyBox, а срез
     # зовёт bm_field дважды на КАЖДЫЙ бинарь. Присваивание из `$(…)` наружу не возвращается ⇒ память — в вызывающем.
-    if [ "$BA_DONE" = 1 ]; then _bf_a=$BA_VAL; else _bf_a=$(bin_arch); fi
+    _bf_a=$(bin_arch_for "$1") || return 0
     awk -F'\t' -v n="$1" -v c="$2" -v a="$_bf_a" -v m="${3:-max}" '
         $1 != n { next }
         a != "" && $2 == a { print $c; found=1; exit }
@@ -682,8 +695,8 @@ local_tag() {
 BS_CACHE="$ENODIA_STATE/.bin-sha"
 # Ключ файла «размер mtime»; пусто — файла нет. Путь — отдельным полем строки кэша.
 bs_key() { stat -c '%s %Y' "$1" 2>/dev/null; }
-# Строка кэша: имя⇥путь⇥ключ⇥sha⇥версия[⇥armv7sf] — ОДНА на имя. Атомарно, рядом + `mv`.
-# The last field records a digest verified against the soft-float manifest. It survives version changes and moves.
+# Строка кэша: имя⇥путь⇥ключ⇥sha⇥версия[⇥архитектура] — ОДНА на имя. Атомарно, рядом + `mv`.
+# The last field records a digest verified against the manifest for that binary and architecture. It survives version changes and moves.
 _bs_text() {   # the cache's new text: the other names' lines, then this name's
     if [ -f "$BS_CACHE" ]; then awk -F'\t' -v n="$1" '$1 != n' "$BS_CACHE" || return 1; fi
     _bst_arch=${6:-$(bs_arch_known "$1" "$4")}
@@ -704,10 +717,10 @@ bs_sha() {   # $1 = имя, $2 = путь
 }
 # Версия, запомненная при ЭТОМ хеше (пусто — не знаем).
 bs_ver_known() { awk -F'\t' -v n="$1" -v h="$2" '$1 == n && $4 == h { print $5; exit }' "$BS_CACHE" 2>/dev/null; }
-bs_arch_known() { awk -F'\t' -v n="$1" -v h="$2" '$1 == n && $4 == h && $6 == "armv7sf" { print $6; exit }' "$BS_CACHE" 2>/dev/null; }
+bs_arch_known() { awk -F'\t' -v n="$1" -v h="$2" '$1 == n && $4 == h { print $6; exit }' "$BS_CACHE" 2>/dev/null; }
 # Запомнить версию при хеше — только если она изменилась (иначе каждый показ экрана писал бы флеш).
 bs_ver_note() {   # $1 = имя, $2 = путь, $3 = sha, $4 = версия
-    _bvn_arch=; [ "$BA_VAL" = armv7sf ] && _bvn_arch=armv7sf
+    _bvn_arch=$(bin_arch_for "$1") || return 0
     if [ "$(bs_ver_known "$1" "$3")" = "$4" ] &&
        { [ -z "$_bvn_arch" ] || [ "$(bs_arch_known "$1" "$3")" = "$_bvn_arch" ]; }; then return 0; fi
     bs_put "$1" "$2" "$(bs_key "$2")" "$3" "$4" "$_bvn_arch"
@@ -715,14 +728,16 @@ bs_ver_note() {   # $1 = имя, $2 = путь, $3 = sha, $4 = версия
 # Версия опубликованной сборки с ЭТИМ хешем — своей арки (чужая арка у нас не исполнится); арка не опознана — любой.
 bm_ver_of() {   # $1 = имя, $2 = sha
     [ -s "$BM_FILE" ] || return 0
-    awk -F'\t' -v n="$1" -v h="$2" -v a="$BA_VAL" '$1 == n && $5 == h && $4 != "" && (a == "" || $2 == a) { print $4; exit }' "$BM_FILE"
+    _bvo_arch=$(bin_arch_for "$1") || return 0
+    awk -F'\t' -v n="$1" -v h="$2" -v a="$_bvo_arch" '$1 == n && $5 == h && $4 != "" && (a == "" || $2 == a) { print $4; exit }' "$BM_FILE"
 }
 # 0 = approved bytes, 1 = incompatible, 2 = hash unavailable. Never use the
 # size/mtime cache to decide removal. The tagged cache field proves a past digest.
 bin_sf_keep() {
     _sf_hash=$(file_sha256 "$2")
     [ -n "$_sf_hash" ] || return 2
-    [ -n "$(bm_ver_of "$1" "$_sf_hash")" ] || [ "$(bs_arch_known "$1" "$_sf_hash")" = armv7sf ]
+    _sf_arch=$(bin_arch_for "$1") && [ -n "$_sf_arch" ] || return 1
+    [ -n "$(bm_ver_of "$1" "$_sf_hash")" ] || [ "$(bs_arch_known "$1" "$_sf_hash")" = "$_sf_arch" ]
 }
 
 bin_sf_names() {
@@ -765,6 +780,7 @@ bin_stage_guard() {
 bin_purge() {
     BA_VAL=$(bin_arch strict) || return 0
     [ "$BA_VAL" = armv7sf ] || return 0
+    BA_DONE=1
     _sf_names=$(bin_sf_names) || return 1
     [ -f "$ENODIA_DIR/store-lib.sh" ] || { log 'soft-float: purge skipped (store-lib.sh unavailable)'; return 1; }
     . "$ENODIA_DIR/store-lib.sh"
@@ -869,7 +885,7 @@ bs_seed() {   # $1 = имя, $2 = куда легло, $3 = путь по реп
     _bsh=$4; [ -n "$_bsh" ] || _bsh=$(file_sha256 "$2"); [ -n "$_bsh" ] || return 0
     _bsa=""; case "$3" in bin/*/*) _bsa=${3#bin/}; _bsa=${_bsa%%/*} ;; esac
     _bsv=""; [ -s "$BM_FILE" ] && _bsv=$(awk -F'\t' -v n="$1" -v h="$_bsh" -v a="$_bsa" '$1 == n && $5 == h && $4 != "" && (a == "" || $2 == a) { print $4; exit }' "$BM_FILE")
-    _bs_as=""; [ "$_bsa" = armv7sf ] && [ -n "$_bsv" ] && _bs_as=armv7sf
+    _bs_as=""; [ -n "$_bsv" ] && _bs_as=$_bsa
     bs_put "$1" "$2" "$(bs_key "$2")" "$_bsh" "$_bsv" "$_bs_as"
 }
 
@@ -889,6 +905,7 @@ bin_srcs() {
 }
 fetch_bin() {
     name="$1"; dst="$2"; minsz="$3"
+    FB_ARCH=$(bin_arch "$name") || { log 'TrustTunnel requires ARM64 or ARMv7 VFPv3'; return 1; }
     case "$minsz" in ''|*[!0-9]*|0) minsz="" ;; esac
     # Файл, загруженный с компьютера (bin-stage), — первым: человек положил его именно потому, что GitHub недоступен. Затем — скачанный
     # заранее движком (bin-prefetch). Чужой каталог — мимо, не трогая его файлов (разбор у bstage_ok). Закачка заранее сама локальные
@@ -897,16 +914,15 @@ fetch_bin() {
         if bstage_ok && [ -f "$BIN_STAGE/$name" ] && fetch_bin_staged "$name" "$dst"; then return 0; fi
         if bstage_ok "$BIN_PREFETCH" && [ -f "$BIN_PREFETCH/$name" ] && fetch_bin_staged "$name" "$dst" "$BIN_PREFETCH"; then return 0; fi
     fi
-    BA_VAL=$(bin_arch); BA_DONE=1
-    if [ -z "$BA_VAL" ]; then log "[fetch-bin] FAIL: архитектуру роутера опознать не вышло — какую сборку $name ставить, неизвестно"; return 1; fi
-    _fbl=$(bm_line "$name"); FB_WANT=${_fbl#* }; FB_SIZE=${_fbl%% *}
+    if [ -z "$FB_ARCH" ]; then log "[fetch-bin] FAIL: архитектуру роутера опознать не вышло — какую сборку $name ставить, неизвестно"; return 1; fi
+    _fbl=$(bm_line "$name" "$FB_ARCH"); FB_WANT=${_fbl#* }; FB_SIZE=${_fbl%% *}
     if [ "${#FB_WANT}" != 64 ]; then
-        if [ -s "$BM_FILE" ]; then log "[fetch-bin] FAIL: «$name» ($BA_VAL) нет в манифесте бинарей установленной версии — ставить нечего"
+        if [ -s "$BM_FILE" ]; then log "[fetch-bin] FAIL: «$name» ($FB_ARCH) нет в манифесте бинарей установленной версии — ставить нечего"
         else log "[fetch-bin] FAIL: в установленном коде нет манифеста бинарей ($BM_REL) — сверить сборку не с чем; обновите систему"; fi
         return 1
     fi
     case "$FB_SIZE" in ''|*[!0-9]*) FB_SIZE="" ;; esac
-    _rel="bin/$BA_VAL/$name.user"
+    _rel="bin/$FB_ARCH/$name.user"
     # ИТОГ — ПЕРВАЯ причина, которая не «файла нет» (404) и не «другая сборка»: поверх настоящего «накопитель без exec» или
     # «не ELF» последней строкой FAIL (её берут движок компонентов и Zapret) выходило бы «на GitHub нет файла по этому пути» от
     # резервного канала (ревью шага 6c, круг 3). И только ДО первой «другой сборки»: адрес с другой сборкой уже сказал, что GitHub
@@ -926,7 +942,7 @@ fetch_bin() {
     if [ -n "$_fbw" ]; then log "[fetch-bin] FAIL: $_fbw"
     # Дорога — та, что есть ВСЕГДА (ревью ветки, круг 2): экран «Обновление» бывает скрыт (канал заморожен), а файл из архива
     # установщика ЭТОЙ версии — ровно та сборка, что знает её манифест.
-    elif [ "$_fbo" = 1 ]; then _fbv=$(local_name); log "[fetch-bin] FAIL: на GitHub лежит другая сборка $name, чем та, что знает установленная версия — обновите систему или загрузите bin/$BA_VAL/$name.user из архива установщика${_fbv:+ $_fbv} («Файлы с компьютера»)"
+    elif [ "$_fbo" = 1 ]; then _fbv=$(local_name); log "[fetch-bin] FAIL: на GitHub лежит другая сборка $name, чем та, что знает установленная версия — обновите систему или загрузите bin/$FB_ARCH/$name.user из архива установщика${_fbv:+ $_fbv} («Файлы с компьютера»)"
     else log "[fetch-bin] FAIL: на GitHub нет $_rel ни на теге релиза, ни в ветке $GH_REF"; fi
     return 1
 }
@@ -974,7 +990,7 @@ bstage_dir() {   # [$1 = каталог]
 # не исполнится). Сеть не нужна — манифест лежит в каталоге кода.
 bm_line() {
     [ -s "$BM_FILE" ] || return 0
-    if [ "$BA_DONE" = 1 ]; then _bla=$BA_VAL; else _bla=$(bin_arch); fi
+    _bla=$2; [ -n "$_bla" ] || _bla=$(bin_arch_for "$1") || return 0
     [ -n "$_bla" ] || return 0
     awk -F'\t' -v n="$1" -v a="$_bla" '$1 == n && $2 == a { print $3 " " $5; exit }' "$BM_FILE"
 }
@@ -983,10 +999,11 @@ bm_line() {
 # своё действие человека.
 cmd_bin_stage() {
     _sn="$1"; _sf="$2"
+    _stage_arch=$(bin_arch "$_sn") || { echo 'FAIL: TrustTunnel requires ARM64 or ARMv7 VFPv3'; return 1; }
     case "$_sn" in ''|*[!a-z0-9-]*) rm -f "$_sf"; echo "FAIL: имя компонента не по форме"; return 1 ;; esac
     [ -f "$_sf" ] || { echo "FAIL: файл не получен"; return 1; }
     bstage_dir || { rm -f "$_sf"; echo "FAIL: не завести своё хранилище в /tmp (место в ОЗУ?)"; return 1; }
-    _sl=$(bm_line "$_sn")
+    _sl=$(bm_line "$_sn" "$_stage_arch")
     if [ -z "$_sl" ]; then
         rm -f "$_sf"; echo "FAIL: «$_sn» нет в манифесте бинарей для этого роутера — это не файл проекта (или архитектура роутера не опознана)"; return 1
     fi
@@ -1002,8 +1019,8 @@ cmd_bin_stage() {
         rm -f "$_sf"
         # Самый частый случай с подписанным манифестом — файл из архива ДРУГОЙ версии (ревью ветки, круг 1): называем версию,
         # которую знает стоящий код, — её архив и нужен.
-        if [ -n "$_soa" ]; then echo "FAIL: это «$_sn» для другой архитектуры ($_soa), а роутеру нужна $(bin_arch) — возьмите bin/$(bin_arch)/$_sn.user"
-        else _slv=$(local_name); echo "FAIL: это не та сборка «$_sn», что знает установленная версия${_slv:+ $_slv} — файл из архива другой версии или оборван (у своей $_ssz байт, у этого $_sgot); возьмите bin/$(bin_arch)/$_sn.user из архива${_slv:+ $_slv}"; fi
+        if [ -n "$_soa" ]; then echo "FAIL: это «$_sn» для другой архитектуры ($_soa), а роутеру нужна $_stage_arch — возьмите bin/$_stage_arch/$_sn.user"
+        else _slv=$(local_name); echo "FAIL: это не та сборка «$_sn», что знает установленная версия${_slv:+ $_slv} — файл из архива другой версии или оборван (у своей $_ssz байт, у этого $_sgot); возьмите bin/$_stage_arch/$_sn.user из архива${_slv:+ $_slv}"; fi
         return 1
     fi
     # Уже стоит ЭТА сборка — принимать нечего: перечень убрал бы файл тут же, а «принят — его поставит установка» было бы неправдой
@@ -1065,7 +1082,7 @@ fetch_bin_staged() {   # $1 = имя, $2 = куда, [$3 = каталог-ист
     _fsn="$1"; _fsd="$2"; _fsc=${3:-$BIN_STAGE}
     if [ "$_fsc" = "$BIN_PREFETCH" ]; then _fsw="скачанный заранее"; log "[fetch-bin] $_fsn <- скачан заранее (ОЗУ)"
     else _fsw="загруженный"; log "[fetch-bin] $_fsn <- файл, загруженный с компьютера"; fi
-    _fsl=$(bm_line "$_fsn"); _fss=${_fsl#* }
+    _fsl=$(bm_line "$_fsn" "$FB_ARCH"); _fss=${_fsl#* }
     [ "${#_fss}" = 64 ] || { rm -f "$_fsc/$_fsn" "$_fsc/$_fsn.sha"; fb_fail "$_fsn: в манифесте нет суммы — $_fsw файл не проверить"; return 1; }
     GH_BGDL="$_fsd.dl"   # уборка выхода (gh_bg_stop) снимает копию, не доехавшую до `mv`
     cp "$_fsc/$_fsn" "$_fsd.dl" 2>/dev/null || { rm -f "$_fsd.dl"; fb_fail "не скопировать $_fsw $_fsn (место?)"; return 1; }
@@ -1074,7 +1091,7 @@ fetch_bin_staged() {   # $1 = имя, $2 = куда, [$3 = каталог-ист
     if ! elf_ok "$_fsd.dl"; then rm -f "$_fsd.dl" "$_fsc/$_fsn" "$_fsc/$_fsn.sha"; fb_fail "$_fsw $_fsn не ELF (не бинарь)"; return 1; fi
     fetch_bin_publish "$_fsn" "$_fsd" || return 1
     rm -f "$_fsc/$_fsn" "$_fsc/$_fsn.sha"
-    bs_seed "$_fsn" "$_fsd" "bin/$(bin_arch)/$_fsn.user" "$_fsh"
+    bs_seed "$_fsn" "$_fsd" "bin/$FB_ARCH/$_fsn.user" "$_fsh"
     if [ "$_fsc" = "$BIN_PREFETCH" ]; then log "[fetch-bin] OK: $_fsn (скачан заранее) -> $_fsd"
     else log "[fetch-bin] OK: $_fsn (загружен с компьютера) -> $_fsd"; fi
 }
@@ -1308,12 +1325,19 @@ cmd_check() {
 # установщик ИЗ ПАКЕТА. Всё до последнего шага ничего на роутере не меняет.
 pkg_cleanup() { if [ -n "$PKG_TMP" ]; then rm -rf "$PKG_TMP" 2>/dev/null; fi; PKG_TMP=""; }
 pkg_handoff() (
+    _tt_hand=''; _hand=''
+    trap '[ -z "$_tt_hand" ] || lbl_lock_drop "$_tt_hand"; [ -z "$_hand" ] || lbl_lock_drop "$_hand"' EXIT
+    if [ "$REL_CODE" -le "$lc" ] && grep -q '^    owned)' "$ENODIA_DIR/transport-trusttunnel.sh" 2>/dev/null &&
+       ! grep -q '^    owned)' "$PKG_TMP/root/transport-trusttunnel.sh" 2>/dev/null; then
+        lbl_lock_take /tmp/enodia-tt-downgrade.lock '(gh-update|pkg-install)\.sh' || return 1
+        _tt_hand=/tmp/enodia-tt-downgrade.lock
+        tt_retire_native || { log '[apply] не удалось снять интерфейсы TrustTunnel — обновление отменено'; return 1; }
+    fi
     if [ "$REL_CODE" -le "$lc" ] && grep -q '^    downgrade-fallbacks)' "$ENODIA_DIR/slots.sh" 2>/dev/null &&
        ! grep -q '^    slot-plan)' "$PKG_TMP/root/slots.sh" 2>/dev/null; then
         # The old installer takes switching itself. Close admission before normalisation, across that handoff.
+        lbl_lock_take /tmp/enodia-fallback-handover.lock '(gh-update|pkg-install)\.sh' || return 1
         _hand=/tmp/enodia-fallback-handover.lock
-        lbl_lock_take "$_hand" '(gh-update|pkg-install)\.sh' || return 1
-        trap 'lbl_lock_drop "$_hand"' EXIT
         sh "$ENODIA_DIR/slots.sh" downgrade-fallbacks || { log '[apply] не удалось убрать цепочки запасных выходов'; return 1; }
     fi
     ENODIA_DIR="$ENODIA_DIR" ENODIA_STATE="$ENODIA_STATE" ENODIA_BIN="$ENODIA_BIN" ENODIA_BOOT="$ENODIA_BOOT" PKG_NEED_PRIOR=1 \
@@ -1451,6 +1475,9 @@ pkg_bin_guard() {                 # $1 = unpacked code, $2 = operation for the l
 
 rb_guard() {
     pkg_bin_guard "$1" rollback || return 1
+    if [ -s "$ENODIA_STATE/.transport" ] || [ -s "$ENODIA_STATE/.slots" ]; then
+        sh "$ENODIA_DIR/transport.sh" rollback-guard "$1/update-manifest.txt" || return 1
+    fi
     # ОТКАТ ЧЕРЕЗ ГРАНИЦУ ФОРМЫ ВХОДА ЗАПРЕЩЁН. Снимок, снятый ДО 03.09.2026, несёт totp.sh, который
     # ещё не знает пароля (`pw_verify` в нём нет), и CGI, у которых гейт был пропуском. Живой uhttpd
     # при этом уже поднят БЕЗ `-c` — то есть сразу после такого отката панель со всеми ДЕЙСТВИЯМИ
@@ -1543,7 +1570,7 @@ PKG_SUMS="$ENODIA_DIR/.pkg-sums"
 vs_reset() { : > "$1.diff"; : > "$1.miss"; : > "$1.old"; nsame=0; ndiff=0; nmiss=0; nold=0; }
 verify_scan() {   # $1 = префикс файлов-списков · $2 = подстрока пути (пусто = всё) · $3 = файл сумм · $4 = all|bin (только бинари)
     only="$2"; _vo="$1"; _vw="${4:-all}"
-    _arch=$(bin_arch)
+    BA_VAL=$(bin_arch); BA_DONE=1
     while read -r _h _p; do
         case "$_h" in ''|\#*) continue ;; esac
         [ "${#_h}" = 64 ] || continue
@@ -1557,11 +1584,13 @@ verify_scan() {   # $1 = префикс файлов-списков · $2 = по
         case "$_p" in
             bin/*/*.user)
                 _pa=${_p#bin/}; _pa=${_pa%%/*}
+                _n=${_p##*/}; _arch=$(bin_arch_for "${_n%.user}") || continue
                 [ -z "$_arch" ] || [ "$_pa" = "$_arch" ] || continue
-                _n=${_p##*/}; _l=$(bin_file_at "${_n%.user}"); [ -f "$_l" ] || continue ;;
+                _l=$(bin_file_at "${_n%.user}"); [ -f "$_l" ] || continue ;;
             bin/*.user)
+                _n=${_p##*/}; _arch=$(bin_arch_for "${_n%.user}") || continue
                 [ -z "$_arch" ] || continue
-                _n=${_p##*/}; _l=$(bin_file_at "${_n%.user}"); [ -f "$_l" ] || continue ;;
+                _l=$(bin_file_at "${_n%.user}"); [ -f "$_l" ] || continue ;;
             *) _l="$ENODIA_DIR/$_p" ;;
         esac
         if [ ! -f "$_l" ]; then printf '%s\n' "$_p" >> "$_vo.miss"; nmiss=$((nmiss+1)); continue; fi
@@ -1587,7 +1616,7 @@ verify_bins() {   # $1 = префикс · $2 = подстрока пути
     [ -s "$BM_FILE" ] || return 0
     _vba=$(bin_arch); [ -n "$_vba" ] || return 0
     VS_BINS=1
-    awk -F'\t' -v a="$_vba" '$1 !~ /^#/ && $2 == a && length($5) == 64 { print $5 "  bin/" a "/" $1 ".user" }' "$BM_FILE" > "$1.bm" 2>/dev/null
+    awk -F'\t' '$1 !~ /^#/ && length($5) == 64 { print $5 "  bin/" $2 "/" $1 ".user" }' "$BM_FILE" > "$1.bm" 2>/dev/null
     verify_scan "$1" "$2" "$1.bm" bin
     rm -f "$1.bm"
 }
@@ -1754,7 +1783,7 @@ case "$1" in
     bin-stage)     cmd_bin_stage "$2" "$3" ;;
     bin-staged)    cmd_bin_staged ;;
     bin-unstage)   cmd_bin_unstage ;;
-    bin-arch)      bin_arch ;;
+    bin-arch)      bin_arch "$2" ;;
     bin-purge)     bin_purge_report "$2" "$3" ;;
     bin-stage-guard) bin_stage_guard ;;
     check)         cmd_check ;;

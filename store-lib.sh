@@ -87,12 +87,11 @@ STORE_MNT_OLD=/mnt/be7000-usb
 # Неснижаемый резерв /data. Живёт тут по той же причине: его сторожат ОБЕ стороны — packages.sh
 # (план установки) и usb-offload.sh (возврат бинарей с накопителя), и разъехавшись, они начали
 # бы спорить о том, влезет ли.
-# 2.5 МБ (было 3) — РЕШЕНИЕ ПОЛЬЗОВАТЕЛЯ 18.08.2026 после жалобы «раньше xray+awg+zapret+byedpi
-# вставали, теперь никак». Своего замера под это НЕТ: цифра и раньше бралась с запасом, а не из
-# эксперимента, — резерв держится под ПИК установки (UBIFS пишет лениво, в момент `mv` файл живёт
-# в двух местах, плюс журнал ФС), и полмегабайта из трёх этот пик не меняют. Ниже 2 МБ не опускать
-# без замера: там начинается ENOSPC при живом df, ради чего резерв и заводили.
-DATA_RESERVE_B=2621440                  # 2.5 МБ
+# AX3600 UBIFS, 28.11.2026: starting from 1180 KiB free, separate 64 and 512 KiB incompressible
+# writes succeeded and left 1152 and 724 KiB free, respectively. UBIFS stored the 2205 KiB
+# panel.js in 1252 KiB. Keep 1 MiB free for writes and filesystem overhead.
+DATA_RESERVE_B=1048576                  # 1 MiB
+DATA_TIGHT_B=41943040                   # 40 MiB snapshot policy ceiling for resident flash
 
 # --- ПРАВА НА НАШИ КАТАЛОГИ: ВОССТАНАВЛИВАЕМ, А НЕ НАСЛЕДУЕМ ------------------------------
 # ЕДИНСТВЕННЫЙ владелец ответа «какие права у наших каталогов»: зовут его установщик (на каждом
@@ -236,13 +235,13 @@ fs_same_volume() {
     [ -n "$_fsv" ] && [ "$_fsv" = "$(fs_mount "$2")" ]
 }
 
-# A resident volume with at most sixteen maintenance reserves, or below its reserve, is tight.
+# A resident volume of at most 40 MiB, or below its free-space reserve, is tight.
 # State on a drive and unknown df data keep the normal rotation.
 data_flash_tight() {
     _dft=$(fs_total_b "$ENODIA_BOOT")
     [ "$_dft" -gt 0 ] || return 1
     fs_same_volume "$1" "$ENODIA_BOOT" || return 1
-    [ "$_dft" -le $((DATA_RESERVE_B * 16)) ] || [ "$(fs_free_b "$ENODIA_BOOT")" -lt "$DATA_RESERVE_B" ]
+    [ "$_dft" -le "$DATA_TIGHT_B" ] || [ "$(fs_free_b "$ENODIA_BOOT")" -lt "$DATA_RESERVE_B" ]
 }
 
 # Раскладка хранилища: <store>/.enodia-bin-store (сентинел) + <store>/bin/<имя>.
@@ -369,7 +368,7 @@ path_on_store() {
 #   * https-dns-proxy/dot-proxy — 0.90 МБ на двоих (arm64 подорожал 0.02 → 0.58 МБ, когда ушёл
 #     на статик): всё равно 6% набора, а лишняя точка отказа на пути DNS не нужна даже при том,
 #     что doh_apply_dns умеет откатываться.
-STORE_MOVABLE="xray hysteria hev byedpi nfqws"
+STORE_MOVABLE="xray hysteria trusttunnel-client hev byedpi nfqws"
 
 store_movable() { case " $STORE_MOVABLE " in *" $1 "*) return 0 ;; esac; return 1; }
 

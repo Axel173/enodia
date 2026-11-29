@@ -31,7 +31,7 @@
 <!-- ?v= обязателен и здесь: icons.css — единственный подресурс, который был ВНЕ инварианта
      кэш-бастера (и вне проверки build-dev-archive.ps1), хотя кэшируется браузером ровно так же.
      Цена всплыла на этой же правке: добавьте в него класс — и правка часами не доезжает. -->
-<link rel="stylesheet" href="assets/icons.css?v=100119">
+<link rel="stylesheet" href="assets/icons.css?v=100133">
 <script>
   /* Тема из localStorage-кэша — ДО первого кадра (в <head>, не в общем скрипте внизу):
      истина живёт на роутере (.prefs theme), но её fetch асинхронный, и страница успела бы
@@ -42,6 +42,13 @@
      заставке (её строка «грузится дольше обычного») и читалке язык нужен с первого кадра.
      `lang` на <html> потом держит applyLang (истина — на роутере, .prefs lang). */
   try{ if(localStorage.getItem('enodia_lang')==='en') document.documentElement.setAttribute('lang','en'); }catch(e){}
+  /* The splash needs the winter logo before panel.js can apply the snow preference. */
+  (function(){
+    var snow, now=new Date(), m=now.getMonth(), d=now.getDate();
+    try{ snow=localStorage.getItem('enodia_snow'); }catch(e){}
+    if(snow!=='off' && ((m===11 && d>=1) || (m===0 && d<=15)))
+      document.documentElement.setAttribute('data-winter','1');
+  })();
   /* ТРИ ШИРИНЫ КАРКАСА — классом на <html>, и ставится он ЗДЕСЬ, до первой отрисовки:
      сделайте это в panel.js внизу страницы — и панель успеет мигнуть десктопной раскладкой
      на телефоне. Пороги: телефон < 760 (сайдбар не влезает вовсе), планшет < 1280 (сайдбар
@@ -60,7 +67,7 @@
      (~10% возраста файла) и после деплоя способен часами держать СТАРЫЙ panel.js рядом с
      новым index.html = «панель сломалась на ровном месте». Смена ?v= рвёт этот кэш.
      Бампится вместе с CODE (build-dev-archive.ps1 синкает и проверяет). -->
-<link rel="stylesheet" href="assets/panel.css?v=100119">
+<link rel="stylesheet" href="assets/panel.css?v=100133">
 <!-- БЕЗ JAVASCRIPT ПАНЕЛИ НЕТ ВОВСЕ: заставку снимает скрипт, и она висела бы вечно, а её строка через
      10 с просила бы «обновить страницу» — неправда (независимое ревью шага 2k, круг 5). Каркас без
      скрипта — кости, которые никто не снимет. Показываем одно: что нужно включить (плашка в <body>). -->
@@ -76,6 +83,7 @@
      Корень НЕ display:none, а нулевой по размеру: в скрытом через display:none SVG
      Chrome не применяет МАСКУ к группе с фильтром (замер), и знак теряет плетение. -->
 <svg aria-hidden="true" style="position:absolute;width:0;height:0;overflow:hidden">
+  <defs><linearGradient id="lg-hat-red" x1="1" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#F04438"/><stop offset="60%" stop-color="#D62828"/><stop offset="100%" stop-color="#991B1B"/></linearGradient></defs>
   <symbol id="i-grid" viewBox="0 0 24 24"><rect x="4" y="4" width="7" height="7" rx="2"/><rect x="13" y="4" width="7" height="7" rx="2"/><rect x="4" y="13" width="7" height="7" rx="2"/><rect x="13" y="13" width="7" height="7" rx="2"/></symbol>
   <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a15 15 0 0 1 0 18a15 15 0 0 1 0-18"/></symbol>
   <symbol id="i-route" viewBox="0 0 24 24"><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="5" r="2.5"/><path d="M8.5 19H14a3.5 3.5 0 0 0 0-7h-4a3.5 3.5 0 0 1 0-7h5.5"/></symbol>
@@ -132,6 +140,8 @@
        растягивает кривую, `vector-effect` держит толщину 1,1 px при любом растяжении.
        Y в высотах ПРОПИСНОЙ вниз от базовой: от 0,327 до 0,582 и вверх до −0,455. Числа сверяет C45. -->
   <symbol id="lg-uline" viewBox="0 -.455 1 1.037" preserveAspectRatio="none" overflow="visible"><path d="M0 .327C.33333 .668 .66667 .875 1 -.455" fill="none" stroke="#F5B300" stroke-width="1.1" stroke-linecap="round" vector-effect="non-scaling-stroke"/></symbol>
+  <symbol id="lg-hat" viewBox="0 0 38 30" overflow="visible"><g transform="rotate(-24 20 20)"><path d="M29 19 C26 7, 16 4, 8 11 C13 11, 15 14, 10 19 Z" fill="url(#lg-hat-red)"/><path d="M25.5 15.5 C23.5 10, 18.5 8, 13.5 9.5" fill="none" stroke="#FCA5A5" stroke-width="1.4" stroke-linecap="round" opacity=".55"/><circle cx="6.8" cy="12.2" r="3.5" fill="#F8FAFC" stroke="#CBD5E1" stroke-width=".65"/><circle cx="6" cy="11.3" r="1.4" fill="#FFFFFF"/><path d="M9.5 19.2 C13.5 16.4, 26.5 16.4, 30.5 19.2 C31.6 20.5, 30.4 22.8, 28.2 22.6 C22.5 21.8, 17.5 21.8, 11.8 22.6 C9.6 22.8, 8.4 20.5, 9.5 19.2 Z" fill="#F8FAFC" stroke="#CBD5E1" stroke-width=".65"/><path d="M12.2 18.6 C17 17.4, 23 17.4, 27.8 18.6" fill="none" stroke="#FFFFFF" stroke-width="1.4" stroke-linecap="round"/></g></symbol>
+  <symbol id="lg-spruce" viewBox="0 0 124 28" overflow="visible"><g stroke="#154D32" stroke-width="1.65" stroke-linecap="round" fill="none"><path d="M6 17.5 l6 -3.8 M6 17.5 l7 2.8 M11 18.2 l6.5 -4.2 M11 18.2 l7.5 3.1"/><path d="M17 19 l7 -4.6 M17 19 l8 3.2 M23 19.8 l7.5 -4.8 M23 19.8 l8 3.3"/><path d="M30 20.4 l7.5 -5 M30 20.4 l8 3.2 M37 20.8 l7.5 -5.1 M37 20.8 l8 3.1"/><path d="M44 21 l7.5 -5.2 M44 21 l8 2.9 M51 21 l7.5 -5.3 M51 21 l8 2.7"/><path d="M58 20.7 l7.5 -5.4 M58 20.7 l8 2.4 M65 20.1 l7.5 -5.5 M65 20.1 l8 2.1"/><path d="M72 19.2 l7.2 -5.6 M72 19.2 l8 1.7 M79 18 l7 -5.7 M79 18 l7.8 1.3"/><path d="M86 16.5 l6.8 -5.7 M86 16.5 l7.6 0.9 M93 14.6 l6.5 -5.6 M93 14.6 l7.4 0.5"/><path d="M100 12.2 l6.2 -5.4 M100 12.2 l7 0.1 M107 9.4 l5.8 -4.8 M107 9.4 l6.6 -0.6"/><path d="M113 6.6 l5.2 -3.8 M113 6.6 l5.8 -1.4"/></g><g stroke="#247A4E" stroke-width="1.4" stroke-linecap="round" fill="none"><path d="M8 17.8 l5.5 -2.6 M9 18 l6.5 1.8 M15 18.7 l6.2 -3 M15 18.7 l7 2"/><path d="M21 19.5 l6.5 -3.3 M21 19.5 l7.2 2.1 M28 20.2 l6.8 -3.5 M28 20.2 l7.4 2.1"/><path d="M35 20.7 l7 -3.7 M35 20.7 l7.5 2 M42 21 l7 -3.8 M42 21 l7.5 1.8"/><path d="M49 21 l7 -3.9 M49 21 l7.5 1.6 M56 20.8 l7 -4 M56 20.8 l7.4 1.3"/><path d="M63 20.3 l6.8 -4.2 M63 20.3 l7.3 1 M70 19.4 l6.6 -4.3 M70 19.4 l7.2 0.7"/><path d="M77 18.3 l6.4 -4.5 M77 18.3 l7 0.3 M84 16.9 l6.2 -4.6 M84 16.9 l6.8 -0.1"/><path d="M91 15.1 l6 -4.6 M91 15.1 l6.6 -0.5 M98 12.9 l5.8 -4.5 M98 12.9 l6.4 -0.9"/><path d="M105 10.2 l5.5 -4.2 M105 10.2 l6 -1.3 M111 7.6 l5 -3.6 M111 7.6 l5.8 -1.8"/></g><path d="M4 17.4 C38 22.8, 78 22.4, 118 5.2" fill="none" stroke="#6B442E" stroke-width="1.35" stroke-linecap="round" opacity=".9"/><g stroke="#52B788" stroke-width="1.15" stroke-linecap="round" fill="none" opacity=".9"><path d="M13 17 l4.5 -2.2 M26 18.6 l5 -2.5 M40 19.4 l5 -2.6 M54 19.4 l5 -2.7 M68 18.4 l5 -2.9 M82 16.2 l4.8 -3.1 M96 12.8 l4.6 -3.1 M109 8 l4.4 -2.8"/></g><g fill="#F8FAFC" stroke="#CBD5E1" stroke-width=".45" opacity=".96"><path d="M13 14.8 C17.5 13.1, 24.5 13.7, 29 15.6 C25.2 16.9, 17.5 16.7, 13 14.8 Z"/><path d="M38 16.2 C44.5 14.1, 55 14.4, 60.5 16.4 C54.5 17.9, 44 17.9, 38 16.2 Z"/><path d="M69 14.8 C75.5 12.4, 85 10.8, 90.5 12.4 C84.5 14.7, 74.8 16.1, 69 14.8 Z"/><path d="M99 8.8 C104 6.2, 111.5 4.2, 116.5 5.1 C112.2 7.6, 104.5 9.7, 99 8.8 Z"/></g><g fill="#FFFFFF" opacity=".92"><circle cx="8.5" cy="14.6" r=".95"/><circle cx="33.5" cy="15.8" r="1.1"/><circle cx="64.8" cy="15.5" r="1.05"/><circle cx="94.5" cy="10.5" r="1"/><circle cx="119.5" cy="3.8" r=".9"/></g><g><circle cx="27" cy="19.6" r="2.15" fill="#DC2626"/><circle cx="26.3" cy="18.9" r=".65" fill="#FCA5A5"/><circle cx="30.2" cy="20.6" r="1.5" fill="#B91C1C"/><circle cx="61.5" cy="19.8" r="2.25" fill="#F5B300"/><circle cx="60.8" cy="19.1" r=".75" fill="#FEF08A"/><circle cx="91.5" cy="14.9" r="2.15" fill="#DC2626"/><circle cx="90.8" cy="14.2" r=".65" fill="#FCA5A5"/><circle cx="94.7" cy="15.6" r="1.5" fill="#B91C1C"/></g></symbol>
 </svg>
 
 <!-- ЗАСТАВКА (шаг 2k переноса). СТАТИКОЙ, а не из panel.js, — и в этом весь её смысл: пока
@@ -149,7 +159,7 @@
      (`aria-hidden` у бренда), а строка — нет: до 10 с она скрыта и не читается, после — это
      единственный совет, и прятать его от читалки нельзя (независимое ревью, круг 2). -->
 <div class="splash" id="splash">
-  <div class="brand" aria-hidden="true"><svg class="mark" viewBox="0 0 64 64"><use href="#lg-mark"/></svg><span class="bname">ENODIA<svg class="uline"><use href="#lg-uline"/></svg></span></div>
+  <div class="brand" aria-hidden="true"><span class="mbox"><svg class="mark" viewBox="0 0 64 64"><use href="#lg-mark"/></svg><svg class="lhat" viewBox="0 0 38 30" aria-hidden="true"><use href="#lg-hat"/></svg></span><span class="bname">ENODIA<svg class="uline"><use href="#lg-uline"/></svg><svg class="lspruce" viewBox="0 0 124 28" aria-hidden="true"><use href="#lg-spruce"/></svg></span></div>
   <div class="sp-slow" lang="ru">Панель грузится дольше обычного. Если так и останется — обновите страницу.</div>
   <div class="sp-slow" lang="en">The panel is taking longer than usual. If it stays like this, reload the page.</div>
 </div>
@@ -172,7 +182,7 @@
          Знак — ССЫЛКА НА «ОБЗОР» (просьба человека 25.09.2026: логотип в углу ведёт на главную — так устроен почти любой сайт,
          и рука тянется к нему с любого экрана). Ссылкой, а не кнопкой: Enter и «открыть в новой вкладке» даёт сам браузер,
          а переход ведёт общий обработчик `data-go` (wireNav) — адрес и история те же, что у пункта «Обзор». -->
-    <a class="brand glow" href="#ov" data-go="ov" title="На главную"><div class="brow"><svg class="mark" width="26" height="26" viewBox="0 0 64 64" aria-hidden="true"><use href="#lg-icon"/></svg><div class="wm2"><span class="bname">ENODIA<svg class="uline" aria-hidden="true"><use href="#lg-uline"/></svg></span></div></div></a>
+    <a class="brand glow" href="#ov" data-go="ov" title="На главную"><div class="brow"><span class="mbox"><svg class="mark" width="26" height="26" viewBox="0 0 64 64" aria-hidden="true"><use href="#lg-icon"/></svg><svg class="lhat" viewBox="0 0 38 30" aria-hidden="true"><use href="#lg-hat"/></svg></span><div class="wm2"><span class="bname">ENODIA<svg class="uline" aria-hidden="true"><use href="#lg-uline"/></svg><svg class="lspruce" viewBox="0 0 124 28" aria-hidden="true"><use href="#lg-spruce"/></svg></span></div></div></a>
       <div class="snav" data-go="ov" data-c="0"><span class="sq" style="background:var(--ink3)"><svg class="ic s" aria-hidden="true"><use href="#i-grid"/></svg></span>Обзор</div>
       <div class="snav" data-go="cn" data-c="1"><span class="sq" style="background:var(--g1)"><svg class="ic s" aria-hidden="true"><use href="#i-globe"/></svg></span>Соединение</div>
       <div class="snav" data-go="rt" data-c="2"><span class="sq" style="background:var(--g2)"><svg class="ic s" aria-hidden="true"><use href="#i-route"/></svg></span>Маршрутизация</div>
@@ -200,7 +210,7 @@
     <div id="mixwarn" role="alert" style="display:none;margin:0 auto 12px;padding:10px 14px;border-radius:10px;font-size:13px;line-height:1.5;background:var(--warn-soft,#faeeda);color:var(--warn,#8a5a12)"></div>
     <!-- ТЕЛЕФОННАЯ ШАПКА: на телефоне сайдбара нет, и знак должен быть виден в обеих ширинах. Знак 22 px (макет: brandHtml(22)) —
          соседи бренда в одной строке с ним: кольца ресурсов, «глаз» и колокольчик. Та же ссылка на «Обзор», что в сайдбаре. -->
-    <div class="phead" id="phead"><a class="brand glow" href="#ov" data-go="ov" title="На главную"><div class="brow"><svg class="mark" width="22" height="22" viewBox="0 0 64 64" aria-hidden="true"><use href="#lg-icon"/></svg><div class="wm2"><span class="bname">ENODIA<svg class="uline" aria-hidden="true"><use href="#lg-uline"/></svg></span></div></div></a><div class="grow"></div></div>
+    <div class="phead" id="phead"><a class="brand glow" href="#ov" data-go="ov" title="На главную"><div class="brow"><span class="mbox"><svg class="mark" width="22" height="22" viewBox="0 0 64 64" aria-hidden="true"><use href="#lg-icon"/></svg><svg class="lhat" viewBox="0 0 38 30" aria-hidden="true"><use href="#lg-hat"/></svg></span><div class="wm2"><span class="bname">ENODIA<svg class="uline" aria-hidden="true"><use href="#lg-uline"/></svg><svg class="lspruce" viewBox="0 0 124 28" aria-hidden="true"><use href="#lg-spruce"/></svg></span></div></div></a><div class="grow"></div></div>
     <!-- id=topbar сохранён НАМЕРЕННО: по нему panel.js находит саму строку раздела (заголовок,
          переезд шапки на телефон в placeChrome). А вот меры ресурсов ищутся по `.badges` БЕЗ
          этого якоря: на телефоне их узел переезжает в `#phead`, и селектор с `#topbar`
@@ -329,6 +339,8 @@
        настроек (`techSettle`; рисует кости CSS, разметки у них нет). Без них лента появлялась через
        секунду после шапки и сдвигала всю колоду вниз на свою высоту. -->
   <div class="techbar skl" id="techbar" aria-busy="true"></div>
+
+  <button type="button" id="release-notice" hidden></button>
 
   <div id="mcards">
   <!-- «Куда идёт трафик» — первая карточка колоды: вопрос «через кого я сейчас хожу» человек
@@ -459,7 +471,7 @@
     <div class="door" id="card-byedpi" role="button" tabindex="0" style="display:none"><span class="bar" style="background:var(--g4)"></span><span class="sq" style="background:var(--g4)"><svg class="ic" aria-hidden="true"><use href="#i-zap"/></svg></span><div class="grow"><div class="nm">ByeDPI</div><div class="ds">десинк через socks · стратегии и проверка</div></div><svg class="ic s chev" aria-hidden="true"><use href="#i-chev"/></svg></div>
     <div class="door" id="card-zapret" role="button" tabindex="0"><span class="bar" style="background:var(--g4)"></span><span class="sq" style="background:var(--g4)"><svg class="ic" aria-hidden="true"><use href="#i-zap"/></svg></span><div class="grow"><div class="nm">Zapret</div><div class="ds">десинк напрямую · nfqws · пулы категорий</div></div><svg class="ic s chev" aria-hidden="true"><use href="#i-chev"/></svg></div>
     <div class="door" id="card-blocking" role="button" tabindex="0"><span class="bar" style="background:var(--g3)"></span><span class="sq" style="background:var(--g3)"><svg class="ic" aria-hidden="true"><use href="#i-ban"/></svg></span><div class="grow"><div class="nm">Блокировка</div><div class="ds">реклама и трекеры · вредоносные адреса</div></div><span class="chip" id="card-blocking-chip" style="display:none"></span><svg class="ic s chev" aria-hidden="true"><use href="#i-chev"/></svg></div>
-    <div class="door" id="card-tune" role="button" tabindex="0"><span class="bar" style="background:var(--g3)"></span><span class="sq" style="background:var(--g3)"><svg class="ic" aria-hidden="true"><use href="#i-sliders"/></svg></span><div class="grow"><div class="nm">Параметры сети</div><div class="ds">IPv6, MTU туннеля, память туннеля</div></div><svg class="ic s chev" aria-hidden="true"><use href="#i-chev"/></svg></div>
+    <div class="door" id="card-tune" role="button" tabindex="0"><span class="bar" style="background:var(--g3)"></span><span class="sq" style="background:var(--g3)"><svg class="ic" aria-hidden="true"><use href="#i-sliders"/></svg></span><div class="grow"><div class="nm">Параметры сети</div><div class="ds">IPv6, MTU, память, ускорение Xray</div></div><svg class="ic s chev" aria-hidden="true"><use href="#i-chev"/></svg></div>
     <div class="door" id="card-backup" role="button" tabindex="0"><span class="bar" style="background:var(--g4)"></span><span class="sq" style="background:var(--g4)"><svg class="ic" aria-hidden="true"><use href="#i-disk"/></svg></span><div class="grow"><div class="nm">Бэкап настроек</div><div class="ds">выгрузить и восстановить</div></div><svg class="ic s chev" aria-hidden="true"><use href="#i-chev"/></svg></div>
     <div class="door" id="card-diag" role="button" tabindex="0"><span class="bar" style="background:var(--g4)"></span><span class="sq" style="background:var(--g4)"><svg class="ic" aria-hidden="true"><use href="#i-dl"/></svg></span><div class="grow"><div class="nm">Диагностика</div><div class="ds">архив состояния и логов для разбора</div></div><svg class="ic s chev" aria-hidden="true"><use href="#i-chev"/></svg></div>
     <div class="door" id="card-support" role="button" tabindex="0"><span class="bar" style="background:var(--g4)"></span><span class="sq" style="background:var(--g4)"><svg class="ic" aria-hidden="true"><use href="#i-life"/></svg></span><div class="grow"><div class="nm">Режим поддержки</div><div class="ds">временный доступ разработчику</div></div><span class="chip" id="card-support-chip" style="display:none"></span><svg class="ic s chev" aria-hidden="true"><use href="#i-chev"/></svg></div>
@@ -507,7 +519,7 @@
 <div id="toast" role="status" aria-live="polite"><span id="toast-sp" class="sp"></span><span id="toast-msg"></span></div>
 
 
-<script src="assets/panel.js?v=100119"></script>
+<script src="assets/panel.js?v=100133"></script>
 <!-- СТРАХОВКА ОТ СМЕШАННОГО НАБОРА ФАЙЛОВ (шаг 2k, найдено независимым ревью, круг 4). Этот скрипт
      исполняется СТРОГО после panel.js (скрипты без async идут по порядку) и смотрит на его маркер.
      Маркера нет — скрипт панели не пришёл, не разобрался или ОСТАЛСЯ ОТ ПРОШЛОЙ ВЕРСИИ (обновление

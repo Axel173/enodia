@@ -13,6 +13,7 @@ fav_exists() {
         awg/*) [ -f "$ENODIA_STATE/configs/${1#*/}.conf" ] ;;
         xray/*) [ -f "$ENODIA_STATE/xray-configs/${1#*/}.json" ] ;;
         hy2/*) [ -f "$ENODIA_STATE/hy2-configs/${1#*/}.yaml" ] ;;
+        trusttunnel/*) [ -f "$ENODIA_STATE/trusttunnel-configs/${1#*/}.toml" ] ;;
         *) return 1 ;;
     esac
 }

@@ -120,6 +120,7 @@ SETTINGS="$SETTINGS .stocklogs-mode"                                            
 # EXCLUDE: .sub-fallbacks — obsolete derived diagnostics from earlier importers
 # EXCLUDE: .slots-unapplied — outstanding rule publication on this router; restore replays the imported exit settings
 # EXCLUDE: .vpn-deactivated — full deactivation belongs to this router, like its suspended schedules
+# EXCLUDE: .xray-tcp-redirect — TCP ingress is enabled on each router after checking that firmware's firewall
 # EXCLUDE: .stock-backup-off — the stock settings backup turned off on THIS router (stock-backup.sh): a fact about this router's
 #          flash and its stock flag; carried to another router it would make heal turn off a copy nobody there chose to lose
 # EXCLUDE: .stocklogs-original — this firmware's exact rotation rule, retained locally for restore
@@ -192,7 +193,7 @@ SETTINGS="$SETTINGS .stocklogs-mode"                                            
 # taking a second one (its key is in `.subs`, a secret too).
 # .sub-client = how each subscription presents itself to its provider (subs-lib.sh): the app and its HWID — a device identity the
 # provider counts (a restore keeps the router's place instead of taking another slot), so a secret, next to `.subs`.
-SECRETS="awg.conf amnezia_for_awg.conf awg0.conf notify.conf xray.json hysteria.yaml .active .xray-active .hy2-active .transport .subs .sub-names .sub-client .cfg-names .server-favs .cfg-via .warp-reg .sub-picks configs xray-configs hy2-configs server panel-cert.pem panel-key.pem premium"
+SECRETS="awg.conf amnezia_for_awg.conf awg0.conf notify.conf xray.json hysteria.yaml .trusttunnel-active trusttunnel-configs .active .xray-active .hy2-active .transport .subs .sub-names .sub-client .cfg-names .server-favs .cfg-via .warp-reg .sub-picks configs xray-configs hy2-configs server panel-cert.pem panel-key.pem premium"
 
 # Both directions share a bounded workspace in /tmp on 128 MiB routers. Count the expanded
 # stream without staging a second tar file.
@@ -380,7 +381,7 @@ if [ "$REQUEST_METHOD" = "POST" ]; then
 	fi
 	# Restore uses the config deletion lock order. The road and registry
 	# owners pass the subscription lease back to this CGI for the file copy.
-	for _rf in .slots .cfg-via configs xray-configs hy2-configs .subs .sub-names .sub-client .active .xray-active .hy2-active .transport .vpn-off .failover-home .byedpi-args .byedpi-args-s[2-7] .zapret-args awg.conf awg0.conf amnezia_for_awg.conf xray.json hysteria.yaml; do
+	for _rf in .slots .cfg-via configs xray-configs hy2-configs trusttunnel-configs .trusttunnel-active .subs .sub-names .sub-client .active .xray-active .hy2-active .transport .vpn-off .failover-home .byedpi-args .byedpi-args-s[2-7] .zapret-args awg.conf awg0.conf amnezia_for_awg.conf xray.json hysteria.yaml; do
 		[ -e "$tmp/$_rf" ] || continue
 		if command -v switch_hold >/dev/null 2>&1; then
 			switch_hold "$_restore_switch" 3 || fail 'Идёт смена транспорта или сервера — повторите восстановление.'
@@ -393,7 +394,7 @@ if [ "$REQUEST_METHOD" = "POST" ]; then
 	_off_before=0; [ ! -f "$ENODIA_STATE/.vpn-off" ] || _off_before=1
 	if [ -f "$ENODIA_DIR/road.sh" ]; then
 		# A target router's saved exits do not make an unrelated archive an exit restore.
-		for _road_item in "$tmp"/.slots "$tmp"/.cfg-via "$tmp"/configs/*.conf "$tmp"/xray-configs/*.json "$tmp"/hy2-configs/*.yaml \
+		for _road_item in "$tmp"/.slots "$tmp"/.cfg-via "$tmp"/configs/*.conf "$tmp"/xray-configs/*.json "$tmp"/hy2-configs/*.yaml "$tmp"/trusttunnel-configs/*.toml \
 		    "$tmp"/.byedpi-args "$tmp"/.byedpi-args-s[2-7] "$tmp"/.zapret-args; do
 			[ -f "$_road_item" ] || continue
 			_restore_roads=1
@@ -444,7 +445,7 @@ if [ "$REQUEST_METHOD" = "POST" ]; then
 			continue
 		fi
 		case "$f:$_profiles_restored" in
-			configs:1|xray-configs:1|hy2-configs:1|.vpn-off:1|.byedpi-args:1|.byedpi-args-s[2-7]:1|.zapret-args:1)
+			configs:1|xray-configs:1|hy2-configs:1|trusttunnel-configs:1|.vpn-off:1|.byedpi-args:1|.byedpi-args-s[2-7]:1|.zapret-args:1)
 				restored=$((restored+1)); continue ;;
 		esac
 		if [ -d "$tmp/$f" ]; then
@@ -493,11 +494,11 @@ if [ "$REQUEST_METHOD" = "POST" ]; then
 	# ИМЕНА КОНФИГОВ — у владельца (cfg-names.sh import), после вливания каталогов: архивное имя побеждает у своего ключа, имена
 	# конфигов, которых в архиве нет, остаются, а у конфига, который архив ПРИВЁЗ без строки имени, локальный показ снимается — он про
 	# прежний сервер с тем же файлом (ревью с.96, круг 2). Архив без конфигов и без имён («без ключей») — не трогаем ничего.
-	if [ -f "$ENODIA_DIR/cfg-names.sh" ] && { [ -f "$tmp/.cfg-names" ] || [ -d "$tmp/configs" ] || [ -d "$tmp/xray-configs" ] || [ -d "$tmp/hy2-configs" ]; }; then
+	if [ -f "$ENODIA_DIR/cfg-names.sh" ] && { [ -f "$tmp/.cfg-names" ] || [ -d "$tmp/configs" ] || [ -d "$tmp/xray-configs" ] || [ -d "$tmp/hy2-configs" ] || [ -d "$tmp/trusttunnel-configs" ]; }; then
 		sh "$ENODIA_DIR/cfg-names.sh" import "$tmp/.cfg-names" "$tmp" >/dev/null 2>&1 && [ -f "$tmp/.cfg-names" ] && restored=$((restored+1))
 	fi
 	_fav_restore_error=''
-	if [ -f "$tmp/.server-favs" ] || [ -d "$tmp/configs" ] || [ -d "$tmp/xray-configs" ] || [ -d "$tmp/hy2-configs" ]; then
+	if [ -f "$tmp/.server-favs" ] || [ -d "$tmp/configs" ] || [ -d "$tmp/xray-configs" ] || [ -d "$tmp/hy2-configs" ] || [ -d "$tmp/trusttunnel-configs" ]; then
 		if [ -f "$ENODIA_DIR/server-favs.sh" ] && sh "$ENODIA_DIR/server-favs.sh" import "$tmp/.server-favs" "$tmp" >/dev/null 2>&1; then
 			[ ! -f "$tmp/.server-favs" ] || restored=$((restored+1))
 		else
@@ -535,7 +536,7 @@ if [ "$REQUEST_METHOD" = "POST" ]; then
 	# и гейт «выбран ли транспорт вообще» у них общий с ядром — см. цепочку ниже.
 	chmod 600 "$ENODIA_STATE"/*.conf "$ENODIA_STATE"/xray.json "$ENODIA_STATE"/hysteria.yaml 2>/dev/null
 	chmod 600 "$ENODIA_STATE"/.subs "$ENODIA_STATE"/.sub-client 2>/dev/null   # links and HWIDs: `cp -p` took the archive's modes (review s.171 r2)
-	chmod 600 "$ENODIA_STATE"/configs/* "$ENODIA_STATE"/xray-configs/* "$ENODIA_STATE"/hy2-configs/* 2>/dev/null
+	chmod 600 "$ENODIA_STATE"/configs/* "$ENODIA_STATE"/xray-configs/* "$ENODIA_STATE"/hy2-configs/* "$ENODIA_STATE"/trusttunnel-configs/* 2>/dev/null
 	# Ключи «доступа домой» (server/) — распакованы правами архива; выставляем свои.
 	# Флаг server/.on намеренно НЕ восстанавливается — исключение НАЗВАНО в цикле копирования выше
 	# (раньше оно держалось на побочке busybox-глоба, что то же самое ровно до первого нового

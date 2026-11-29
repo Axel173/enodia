@@ -38,6 +38,7 @@
 # прежний путь байт-в-байт.
 if [ -f "$ENODIA_DIR/ipt-lib.sh" ]; then . "$ENODIA_DIR/ipt-lib.sh"; fi
 # Нет ipt-lib.sh с `ipt_top` (частичное обновление) ⇒ прежнее «первым в цепочку», байт-в-байт.
+command -v daemon_exec_nofile >/dev/null 2>&1 || daemon_exec_nofile() { "$@"; }
 command -v ipt_top >/dev/null 2>&1 || ipt_top() { _itc=$1; shift; iptables -C "$_itc" "$@" 2>/dev/null || iptables -I "$_itc" 1 "$@"; }
 
 : "${ENODIA_STATE:=/data/usr/app/enodia-state}"
@@ -120,7 +121,17 @@ slot_socks_is_ours() {   # $1 = port ; $2 = свой пидфайл
     _own=$(cat "$2" 2>/dev/null | tr -d ' \r\n')
     [ -n "$_own" ] || return 1
     _holder=$(netstat -ltnp 2>/dev/null | grep "$SOCKS_ADDR:$1 " | awk '{print $NF}' | cut -d/ -f1 | head -n1)
-    case "$_holder" in ''|*[!0-9]*) return 0 ;; esac
+    case "$_holder" in ''|*[!0-9]*)
+        [ "${3:-}" = strict ] || return 0
+        # Some BusyBox builds omit netstat -p. Match the listening inode to
+        # the expected process instead of accepting an unidentified listener.
+        _sino=$(awk -v a="0100007F:$(printf '%04X' "$1")" '$2==a && $4=="0A"{print $10; exit}' /proc/net/tcp)
+        [ -n "$_sino" ] || return 1
+        for _sfd in /proc/"$_own"/fd/*; do
+            [ "$(readlink "$_sfd" 2>/dev/null)" != "socket:[$_sino]" ] || return 0
+        done
+        return 1 ;;
+    esac
     [ "$_holder" = "$_own" ]
 }
 
@@ -132,9 +143,13 @@ slot_hev_up() {   # $1 = id
     slot_write_hev_yaml "$_id"
     if ! proc_alive "$(slot_hev_pid "$_id")"; then
         log "слот №$_id: запускаю hev (tun2socks -> $_tun)…"
-        start-stop-daemon -S -b -m -p "$(slot_hev_pid "$_id")" -x "$HEV" -- "$(slot_hev_yaml "$_id")"
+        if command -v xray_hev_start >/dev/null 2>&1; then
+            xray_hev_start "$_id" "$(slot_hev_pid "$_id")" "$(slot_hev_yaml "$_id")" "$_tun" || return 1
+        else
+            daemon_exec_nofile start-stop-daemon -S -b -m -p "$(slot_hev_pid "$_id")" -x "$HEV" -- "$(slot_hev_yaml "$_id")"
+        fi
     fi
-    daemon_wait_dev "$(slot_hev_pid "$_id")" hev 6 "$_tun" || {
+    daemon_wait_dev "$(slot_hev_pid "$_id")" hev 6 "$_tun" "${2:-daemon_dev_exists}" || {
         log "слот №$_id: tun $_tun не создан ($DAEMON_WAIT_WHY). Лог hev:"; tail -n 15 "$(slot_hev_log "$_id")" 2>/dev/null; return 1; }
     return 0
 }
@@ -149,8 +164,12 @@ hev_stop() {   # $1 = пидфайл
     _hvp=$(cat "$1" 2>/dev/null | tr -d ' \r\n')
     start-stop-daemon -K -p "$1" >/dev/null 2>&1
     if command -v daemon_wait_gone >/dev/null 2>&1 && [ -n "$_hvp" ] && ! daemon_wait_gone "$_hvp" 5; then
-        { ! command -v pid_runs >/dev/null 2>&1 || pid_runs "$_hvp" hev; } && { kill -9 "$_hvp" 2>/dev/null; daemon_wait_gone "$_hvp" 3; }
+        if ! command -v pid_runs >/dev/null 2>&1 || pid_runs "$_hvp" hev; then
+            kill -9 "$_hvp" 2>/dev/null
+        fi
+        daemon_wait_gone "$_hvp" 3 || return 1
     fi
+    if command -v xray_hev_after_stop >/dev/null 2>&1; then xray_hev_after_stop "$1" || return 1; fi
     rm -f "$1" 2>/dev/null
 }
 
@@ -158,29 +177,50 @@ hev_stop() {   # $1 = пидфайл
 # остаётся — добиваем явным del.
 slot_hev_down() {   # $1 = id
     _id="$1"; _tun=$(slot_tun "$_id")
-    hev_stop "$(slot_hev_pid "$_id")"
-    _i=0
+    hev_stop "$(slot_hev_pid "$_id")" || return 1
+    hev_remove_tun "$_tun"
+}
+hev_remove_tun() {
+    _tun=$1; _i=0
     while ip link show "$_tun" >/dev/null 2>&1 && [ "$_i" -lt 6 ]; do
         ip link del "$_tun" 2>/dev/null
         ip link show "$_tun" >/dev/null 2>&1 || break
         sleep 1; _i=$((_i+1))
     done
+    ! ip link show "$_tun" >/dev/null 2>&1 && ip link show >/dev/null 2>&1
 }
 
 # Карриер-часть слота: default dev xtunN в table 100N + FORWARD ACCEPT (у fw3 policy FORWARD=DROP).
 # БЕЗ MASQUERADE (см. шапку). ip rule ставит mark-core — тут только своя таблица и своё устройство.
 slot_apply_routing() {   # $1 = id
     _id="$1"; _tun=$(slot_tun "$_id"); _tab=$(slot_table "$_id")
-    ip link set "$_tun" up 2>/dev/null
-    ipt_top FORWARD -o "$_tun" -j ACCEPT
-    ipt_top FORWARD -i "$_tun" -j ACCEPT
-    ip route replace default dev "$_tun" table "$_tab"
+    tun_apply_routing "$_tun" "$_tab"
+}
+tun_apply_routing() {   # device, table
+    ip link set "$1" up 2>/dev/null || return 1
+    ipt_top FORWARD -o "$1" -j ACCEPT || return 1
+    ipt_top FORWARD -i "$1" -j ACCEPT || return 1
+    ip route replace default dev "$1" table "$2"
 }
 slot_remove_routing() {   # $1 = id
     _id="$1"; _tun=$(slot_tun "$_id"); _tab=$(slot_table "$_id")
-    ip route flush table "$_tab" 2>/dev/null || true
-    iptables -D FORWARD -o "$_tun" -j ACCEPT 2>/dev/null
-    iptables -D FORWARD -i "$_tun" -j ACCEPT 2>/dev/null
+    tun_remove_routing "$_tun" "$_tab"
+}
+tun_remove_routing() {
+    _tun=$1; _srr=0
+    if ! ip route flush table "$2" 2>/dev/null; then
+        # iproute2 can report an already absent table during a repeated down.
+        _routes=$(LC_ALL=C ip route show table "$2" 2>&1)
+        case "$?:$_routes" in 0:|*:*'FIB table does not exist'*) ;; *) _srr=1 ;; esac
+    fi
+    for _dir in -o -i; do
+        iptables -D FORWARD "$_dir" "$_tun" -j ACCEPT 2>/dev/null && continue
+        # An absent rule returns 1 for -C. Check the chain as well: a
+        # missing table/chain or unavailable firewall is a teardown error.
+        if iptables -C FORWARD "$_dir" "$_tun" -j ACCEPT 2>/dev/null || [ "$?" != 1 ] ||
+            ! iptables -nL FORWARD >/dev/null 2>&1; then _srr=1; fi
+    done
+    return "$_srr"
 }
 
 # ===== ЗАЛИПШИЙ hev: путь клиентов TUN → hev → socks (общий слой: hev у трёх плагинов, и у основной несущей, и у выходов) =====
@@ -224,7 +264,8 @@ command -v up_age >/dev/null 2>&1 || up_age() { echo 999999; }
 # плагина: судим по разнице «socks — да, TUN — нет», и более строгая проба через TUN сама рождала бы залипание из ничего (ревью с.93:
 # у ByeDPI socks-проба — любой код от 1.1.1.1 ИЛИ 8.8.8.8, и он переопределяет эту функцию своей). По умолчанию — проба выхода
 # probe_ext_ip (её же берёт socks-проба xray/hy2).
-hev_tun_ok() { [ -n "$(probe_ext_ip "--interface $1" 8)" ]; }
+command -v probe_egress_ok >/dev/null 2>&1 || probe_egress_ok() { [ -n "$(probe_ext_ip "$1" "$2")" ]; }
+hev_tun_ok() { probe_egress_ok "--interface $1" 8 "${HEALTH_ALT:-1}" "${PROBE_EGRESS_HINT:-}"; }
 
 # hev_write_flood <лог hev> <метка: main | s<N>> — 0 и описание в stdout, если hev сыплет ошибками записи HEV_WERR_WINDOWS окон
 # подряд; 1 — нет (или судить пока нечем). Состояние «<байт прочитано> <отметка аптайма> <окон подряд>» — в /tmp/enodia-hev-werr.<метка>:
@@ -329,9 +370,10 @@ hev_path_check() {   # $1 = функция маршрута плагина
            hev_dead_mark main
            return 1 ;;
     esac
+    if [ "${HEV_NO_RESTART:-}" = 1 ]; then return 1; fi
     hev_lock_take || { log "health: $_hpw — но идёт смена транспорта (лок): hev не трогаю"; return 0; }
     log "health: $_hpw — hev залип → перезапускаю hev на месте"
-    hev_stop "$HEV_PID"      # и дождаться смерти: иначе `start_daemons` поднял бы ВТОРОЙ hev рядом с сиротой (ревью с.93)
+    hev_stop "$HEV_PID" || { hev_lock_drop; return 1; }      # и дождаться смерти: иначе `start_daemons` поднял бы ВТОРОЙ hev рядом с сиротой (ревью с.93)
     hev_log_trim "$HEV_LOG"
     ip link del "$TUN" 2>/dev/null
     _hpo=fail
@@ -370,13 +412,17 @@ slot_hev_path_check() {   # $1 = id
     # мёртвом пути — ревью с.93, круг 3), а «не судили» — код 4: сторож выход не трогает и вердикта не пишет, следующий тик спросит снова.
     hev_lock_take || { log "слот №$_shid health: $_shw — но идёт смена транспорта (лок): hev выхода не трогаю, вердикт — следующим тиком"; return 4; }
     log "слот №$_shid health: $_shw — hev залип → перезапускаю hev выхода на месте"
-    slot_hev_down "$_shid"
+    slot_hev_down "$_shid" || { hev_lock_drop; return 5; }
     hev_log_trim "$(slot_hev_log "$_shid")"
     _sho=fail
-    if slot_hev_up "$_shid"; then
-        slot_apply_routing "$_shid"
-        ct_flush_slot "$_shid"   # only this exit's flows (ct-lib.sh)
-        hev_tun_ok "$_shtun" && _sho=ok
+    # Some carriers must record the replacement PID before a path probe can fail.
+    if "${2:-slot_hev_up}" "$_shid"; then
+        if slot_apply_routing "$_shid"; then
+            ct_flush_slot "$_shid"   # only this exit's flows (ct-lib.sh)
+            hev_tun_ok "$_shtun" && _sho=ok
+        else
+            slot_hev_down "$_shid" && slot_remove_routing "$_shid"
+        fi
     fi
     hev_lock_drop
     hev_restart_note "s$_shid" "$_shw" "$_sho"

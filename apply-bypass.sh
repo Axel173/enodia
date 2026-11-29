@@ -558,8 +558,9 @@ if_change_live() {
     printf '%s\n' "$_icd" | grep -v -e '--physdev-in' -e ' -j RETURN' -e '^-N ' -e " -j $ENDPOINT_CHAIN" | grep -q .
 }
 guest_rule_add() {
-    ip rule show | grep -q "from $GUEST_SUBNET lookup main" || \
-        ip rule add from "$GUEST_SUBNET" lookup main pref $GUEST_PREF
+    ip rule show | grep -q "from $GUEST_SUBNET lookup main" && return 0
+    set -- ip rule add from "$GUEST_SUBNET" lookup main pref "$GUEST_PREF"
+    if command -v xrd_route_run >/dev/null 2>&1; then xrd_route_run guest "$GUEST_SUBNET" "$@"; else "$@"; fi
 }
 guest_rule_del() { ip rule del from "$GUEST_SUBNET" lookup main pref $GUEST_PREF 2>/dev/null; }
 
@@ -894,7 +895,7 @@ force_store_del() {   # $1 = IP (обе формы строки)
 # после ЛЮБОГО iptables-изменения для УЖЕ установленных соединений conntrack обязателен).
 # Сам сброс делает ct-lib.sh (единственный владелец: где-то есть утилита, где-то только ручка
 # ускорителя) — здесь остаётся ИМЯ, которым эту причину зовут вырезы и force-семьи.
-conntrack_flush() { ct_flush; }
+conntrack_flush() { [ "$defer_peer_flush" = 1 ] || ct_flush; }
 
 # --- правила по портам (VPN_PORTS): разбор хранилища -> iptables --------------------
 # Формат строки и семантика — в шапке блока PORTS_CHAIN выше.
@@ -1251,7 +1252,7 @@ apply_all() {
         done < "$STORE_VPN_DST"
         ensure_vpn_dst_mark
     fi
-    [ -f "$STORE_GUEST" ] && { guest_rule_add; g=on; }
+    [ ! -f "$STORE_GUEST" ] || { guest_rule_add || return 1; g=on; }
     # Сеты «мимо VPN» (группы groups.sh + одиночные домены domain.sh): по одному правилу на сет.
     # Здесь — только ПРОВОДКА; наполнение сетов переигрывают сами groups.sh apply / domain.sh apply
     # (их зовёт heal.sh на буте).
@@ -1281,6 +1282,13 @@ apply_all() {
     return "$_apply_endpoint"
 }
 
+# The VPN server holds the peer registry lock. It flushes this IP after setconf
+# unloads the key. Ordinary routing edits still apply to established flows here.
+defer_peer_flush=0
+if [ "$1" = --defer-peer-flush ]; then
+    shift
+    case "$1" in del-ip|force-del-ip|add-ip|force-add-ip) defer_peer_flush=1 ;; *) exit 1 ;; esac
+fi
 case "$1" in
     apply)     apply_all ;;
     slot-check) VPN_POLICY_OP=-C; rebuild_force "$2" && rebuild_ports "$2" && rebuild_dev "$2" ;;
@@ -1324,7 +1332,7 @@ case "$1" in
     del-if)    [ -z "$2" ] && { echo "нужен iface"; exit 1; }
         _ifk=$(if_store_key "$2"); store_del "$STORE_IFS" "$_ifk"; store_del "$STORE_IFS" "$2"
         rule_del_if "$_ifk"; rule_del_if "$2"; conntrack_flush; echo "сеть «$_ifk» убрана из хранилища" ;;
-    guest-on)  ensure_chain; touch "$STORE_GUEST"; guest_rule_add; conntrack_flush; echo "гостевая сеть → мимо VPN" ;;
+    guest-on)  ensure_chain; touch "$STORE_GUEST"; guest_rule_add || exit 1; conntrack_flush; echo "гостевая сеть → мимо VPN" ;;
     guest-off) rm -f "$STORE_GUEST"; guest_rule_del; conntrack_flush; echo "гостевая сеть → по правилам" ;;
     # --- «целиком через VPN» (force). Меняем хранилище -> пересобираем VPN_FORCE
     #     -> сбрасываем conntrack, чтобы применилось к текущим соединениям сразу.

@@ -136,7 +136,7 @@ SET_PREFIXES="enodia_ iplist_ grp_ geo_ zapret_ blocklist_ xiaomi_"
 # переживший демон будет уже нечем.
 DAEMON_DIRS="$ENODIA_DIR $ENODIA_BIN"
 [ "${BIN_DIR:-$ENODIA_BIN}" != "$ENODIA_BIN" ] && DAEMON_DIRS="$DAEMON_DIRS $BIN_DIR"
-DAEMONS="amneziawg-go xray hysteria byedpi hev nfqws https-dns-proxy dot-proxy quic-dns-proxy dnsq dns-filter"
+DAEMONS="amneziawg-go xray hysteria trusttunnel-client byedpi hev nfqws https-dns-proxy dot-proxy quic-dns-proxy dnsq dns-filter"
 # panel-tls — инфраструктура ПАНЕЛИ, а не VPN. `deactivate` обещает «панель работает», а вход в
 # неё мог идти по HTTPS: убив терминатор, мы рвём сессию человеку ровно в тот момент, когда он
 # нажал кнопку, и вернёт его только cron `web-ui.sh start` (до 5 минут). На `purge` панель и так
@@ -400,7 +400,8 @@ sweep_run() {        # $1 = count|del ; $2 = keep → цепочки ПАНЕЛ�
     # set, interface or chain of ours to know it by, and it outlived the removal (review s.152 r1 B-L2). Only a DNAT from the guest
     # subnet to port 53 matches — nothing of the stock's own.
     # The conntrack save and temporary GitHub fetch rules carry exact ownership comments.
-    _our="match-set ($_sp)|-[io] ($_if)|-j ($_jump)|^-A PREROUTING -s 192\\.168\\.33\\.0/24 .*--dport 53 -j DNAT |--comment enodia-(ctmark|byedpi-fetch)( |\$)"
+    _uc='enodia-(ctmark|byedpi-fetch|xray-guard|xray-reply)'
+    _our="match-set ($_sp)|-[io] ($_if)|-j ($_jump)|^-A PREROUTING -s 192\\.168\\.33\\.0/24 .*--dport 53 -j DNAT |--comment ($_uc|\"$_uc\")( |\$)"
     # Цепочки-родители перечислены явно: `-S` без имени отдаёт и наши собственные цепочки, а их
     # содержимое снимается вместе с ними ниже — считать его дважды значит соврать в плане.
     for _pr in "mangle PREROUTING" "mangle OUTPUT" "mangle POSTROUTING" "nat PREROUTING" \
@@ -560,6 +561,14 @@ step_jobs() {
 #    демона, а осиротевший xtun/awg0 с default в table 1000 блэкхолит трафик.
 step_daemons() {      # $1 = дополнительные демоны (только purge, см. DAEMONS_PURGE)
     log "Гашу демоны…"
+    # TrustTunnel owns its staging child even before a persistent link exists.
+    if [ -f "$ENODIA_DIR/transport-trusttunnel.sh" ]; then
+        for _tt_un in 0 2 3 4 5 6 7; do
+            sh "$ENODIA_DIR/transport-trusttunnel.sh" owned "${_tt_un#0}" || continue
+            if [ "$_tt_un" = 0 ]; then run transport-trusttunnel.sh down
+            else run transport-trusttunnel.sh slot-down "$_tt_un"; fi
+        done
+    fi
     _extra="$1"
     _n=0
     for _pid in $(daemons_pids "$_extra"); do kill "$_pid" 2>/dev/null; _n=$((_n+1)); done
@@ -1044,6 +1053,15 @@ step_verify() {      # $1 = дополнительные демоны (как у
     # `_dl`, а НЕ `_dp`: этим именем крутит цикл внутри daemons_pids. Подстановка команды бежит в
     # субшелле и нас бы не задела, но имя, совпадающее с внутренним у callee, — та самая мина,
     # которую в busybox sh (нет `local`) уже подрывали в srv_rules.
+    _tt_left=""
+    if [ -f "$ENODIA_DIR/transport-trusttunnel.sh" ]; then
+        for _tt_un in 0 2 3 4 5 6 7; do
+            if sh "$ENODIA_DIR/transport-trusttunnel.sh" owned "${_tt_un#0}"; then
+                _left="$_left iface/tt$_tt_un"
+                _tt_left="$_tt_left tt$_tt_un"
+            fi
+        done
+    fi
     _dl=$(daemons_pids "$1")
     [ -n "$_dl" ] && _left="$_left демоны($(echo "$_dl" | tr '\n' ',' | sed 's/,$//'))"
     # Строку панели, оставленную намеренно, считать «не снятым» нельзя: иначе честная деактивация
@@ -1244,6 +1262,11 @@ cmd_purge() {
     _vr=0
     step_verify "$DAEMONS_PURGE" || { _vr=1; set_state FAIL; }
     fwzone_reload       # ПОСЛЕ вердикта: reload смывает iptables и сделал бы его слепым
+    if [ -n "$_tt_left" ]; then
+        log "Интерфейсы TrustTunnel${_tt_left} остались в системе. Повторите удаление."
+        set_state FAIL
+        return 1
+    fi
     step_panel
     step_hotplug
     # ВТОРОЙ проход по фоновым заданиям — и он не дубль. Первый бежит ДО снятия правил, но панель

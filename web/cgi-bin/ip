@@ -80,7 +80,7 @@ EGRESS=$(grep '^egress_url=' "$DS/.prefs" 2>/dev/null | head -1 | cut -d= -f2-)
 echo "$EGRESS" | grep -qE '^https://[A-Za-z0-9._~-]+(/[A-Za-z0-9._~/-]*)?$' || EGRESS=""
 
 # Имя WAN — у владельца (ip-lib.sh::wan_iface, сорсится выше; следит C81); шим = прежняя строка.
-command -v wan_iface >/dev/null 2>&1 || wan_iface() { ip route show default 2>/dev/null | awk '/^default/{d=""; for(i=1;i<=NF;i++) if($i=="dev") d=$(i+1); if(d!="" && d !~ /^(awg|xtun)/){print d; exit}}'; }
+command -v wan_iface >/dev/null 2>&1 || wan_iface() { ip route show default 2>/dev/null | awk '/^default/{d=""; for(i=1;i<=NF;i++) if($i=="dev") d=$(i+1); if(d!="" && d !~ /^(awg|xtun|tt[0-9])/){print d; exit}}'; }
 wan_if=$(wan_iface)
 wan_local=""
 [ -n "$wan_if" ] && wan_local=$(ip -4 addr show dev "$wan_if" 2>/dev/null | awk '/inet /{print $2}' | cut -d/ -f1 | head -1)
@@ -91,6 +91,7 @@ case "$t" in
 	awg)  cfg=$(cat "$DS/.active" 2>/dev/null | tr -d ' \r\n') ;;
 	xray) cfg=$(cat "$DS/.xray-active" 2>/dev/null | tr -d ' \r\n') ;;
 	hy2)  cfg=$(cat "$DS/.hy2-active" 2>/dev/null | tr -d ' \r\n') ;;
+	trusttunnel) cfg=$(cat "$DS/.trusttunnel-active" 2>/dev/null | tr -d ' \r\n') ;;
 	*)    cfg="-" ;;
 esac
 CACHE=/tmp/.enodia-ipcache       # /tmp: сеть спрашиваем часто, флеш этого не заслужил. Имя НЕСЁТ
@@ -127,6 +128,7 @@ case "$t" in
 	# zapret — десинк-direct: туннеля/socks нет, «зарубежного выхода» нет by design.
 	zapret) v_bind=""; v_to=0 ;;
 	awg)    v_bind="--interface awg0"; v_to=7 ;;
+	trusttunnel) v_bind="--interface tt0"; v_to=7 ;;
 	*)      v_bind="--socks5-hostname 127.0.0.1:10808"; v_to=9 ;;
 esac
 if [ -n "$v_bind" ] && stale "$v_age"; then need_v=1; fi

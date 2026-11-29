@@ -64,7 +64,7 @@ xp_object() {
 
 # jsonfilter parses JSON first. The scanner copies whole values outside the
 # router-owned boundary, including unknown provider extensions.
-xp_sanitize() {   # <owned error path> [SOCKS port] [emit geo status] [test log level]; JSON on stdin
+xp_sanitize_base() {   # <owned error path> [SOCKS port] [emit geo status] [test log level]; JSON on stdin
     xp_scan '
     function geo_ref(s) {
         sub(/^([[:space:]]|\\[trnf])+/, "", s)
@@ -235,9 +235,197 @@ xp_sanitize() {   # <owned error path> [SOCKS port] [emit geo status] [test log 
     }' -v error="$1" -v port="$2" -v status="${3:-}" -v test_level="${4:-}"
 }
 
-xp_runtime() {   # <file> [owned SOCKS port] [owned error log] [emit geo status] [test log level]
+xp_add_redirect() {   # TCP port, LAN address, guest address, LAN interface; sanitized production JSON on stdin
+    xp_scan '
+    function reserve(tag) {
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", tag)
+        reserved["\"" tag "\""]=1
+    }
+    function inbound_tags(a,b,    i,j,s,match_tag,nitems,items) {
+        if(part(a,b)=="null") return "null"
+        if(token[a]=="[") {
+            for(i=a+1;i<b;i+=2) {
+                if(token[i]!~/^"/ || index(token[i],"\\")) refused=1
+                if(collect) reserve(substr(token[i],2,length(token[i])-2))
+                if(token[i]==socks) match_tag=1
+            }
+            s=part(a,b-1)
+        } else if(token[a]~/^"/ && !index(token[a],"\\")) {
+            nitems=split(substr(token[a],2,length(token[a])-2),items,",")
+            s="["
+            for(j=1;j<=nitems;j++) {
+                if(collect) reserve(items[j])
+                if("\"" items[j] "\""==socks) match_tag=1
+                if(j>1) s=s ","
+                s=s "\"" items[j] "\""
+            }
+        } else { refused=1; return part(a,b) }
+        if(collect || !match_tag) return part(a,b)
+        if(lan!="") s=s "," ltag
+        if(guest!="") s=s "," gtag
+        return s "]"
+    }
+    function check_outbounds(a,b,    i,e,j,k,v) {
+        if(token[a]!="[") return
+        for(i=a+1;i<b;i=e+2) {
+            e=value_end(i)
+            if(token[i]!="{") continue
+            for(j=i+1;j<e;j=k+2) {
+                k=value_end(j+2)
+                if(index(key_at(j),"\\")) refused=1
+                if(key_at(j)!="\"sendthrough\"") continue
+                v=tolower(part(j+2,k))
+                if(v=="\"srcip\"" || v=="\"origin\"" || index(v,"\\")) refused=1
+            }
+        }
+    }
+    function rule(a,b,    i,j,k,s,v) {
+        if(token[a]!="{") { refused=1; return "" }
+        s="{"
+        for(i=a+1;i<b;i=j+2) {
+            j=value_end(i+2); k=key_at(i); v=part(i+2,j)
+            # SOCKS sees loopback and its own port. These conditions can change
+            # their verdict when a client connects to dokodemo directly.
+            if(k ~ /^"(source|sourceip|sourceport|localip|localport|process|localos|attrs)"$/ && v!="null") refused=1
+            if(index(k,"\\")) refused=1
+            if(k=="\"inboundtag\"") v=inbound_tags(i+2,j)
+            if(i>a+1) s=s ","
+            s=s part(i,i+1) v
+        }
+        return s "}"
+    }
+    function route(a,b,    i,j,r,e,k,s,v,hadrules) {
+        if(token[a]!="{") {
+            if(part(a,b)!="null") refused=1
+            return collect ? part(a,b) : "{\"rules\":[" guard "]}"
+        }
+        s="{"
+        for(i=a+1;i<b;i=j+2) {
+            j=value_end(i+2); k=key_at(i); v=part(i+2,j)
+            if(index(k,"\\") || k=="\"script\"" && v!="\"\"" && v!="null") refused=1
+            if(k=="\"rules\"") {
+                hadrules=1
+                if(token[i+2]=="[") {
+                    v="[" guard
+                    for(r=i+3;r<j;r=e+2) {
+                        e=value_end(r)
+                        if(!collect || r>i+3) v=v ","
+                        v=v rule(r,e)
+                    }
+                    v=v "]"
+                } else if(!collect) {
+                    if(v!="null") refused=1
+                    v="[" guard "]"
+                }
+            }
+            if(i>a+1) s=s ","
+            s=s part(i,i+1) v
+        }
+        if(!collect && !hadrules) {
+            if(s!="{") s=s ","
+            s=s "\"rules\":[" guard "]"
+        }
+        return s "}"
+    }
+    function selector(a,b,    i,j,s,nitems,items) {
+        if(part(a,b)=="null") return
+        if(token[a]=="[") {
+            for(i=a+1;i<b;i+=2) {
+                s=token[i]
+                if(s !~ /^"/ || index(s,"\\") || index(block_name,substr(s,2,length(s)-2))==1 || s=="\"\"") refused=1
+            }
+        } else if(token[a]~/^"/ && !index(token[a],"\\")) {
+            s=substr(token[a],2,length(token[a])-2)
+            nitems=split(s,items,",")
+            if(s=="") refused=1
+            for(j=1;j<=nitems;j++) if(items[j]=="" || index(block_name,items[j])==1) refused=1
+        } else refused=1
+    }
+    function door(tag,addr,iface) {
+        return ",{\"tag\":" tag ",\"listen\":\"" addr "\",\"port\":" rp ",\"protocol\":\"dokodemo-door\"," \
+            "\"settings\":{\"network\":\"tcp\",\"followRedirect\":true},\"streamSettings\":{\"sockopt\":{\"tproxy\":\"redirect\"," \
+            "\"customSockopt\":[{\"system\":\"linux\",\"level\":\"1\",\"opt\":\"25\",\"type\":\"str\",\"value\":\"" iface "\"}]}}" sniff "}"
+    }
+    END {
+        scan()
+        if(rp !~ /^1090[1-7]$/ || lan=="" && guest=="" || lan ~ /[^0-9.]/ || guest ~ /[^0-9.]/) exit 1
+        if(lan!="" && (lanif=="" || lanif ~ /[^A-Za-z0-9_.-]/)) exit 1
+        for(k=2;k<n;k=last+2) {
+            last=value_end(k+2)
+            if(key_at(k)=="\"inbounds\"") ib=k+2
+        }
+        if(token[ib]!="[" || token[ib+1]!="{" || closing[ib]!=closing[ib+1]+1) exit 1
+        for(k=ib+2;k<closing[ib+1];k=last+2) {
+            last=value_end(k+2)
+            if(key_at(k)=="\"tag\"") socks=token[k+2]
+            if(key_at(k)=="\"sniffing\"") sniff="," part(k,last)
+        }
+        if(socks !~ /^"/ || index(socks,"\\")) exit 1
+        reserved[socks]=1
+        block_name="enodia-redir-block"
+        block="\"" block_name "\""
+        # Outbound selection is by prefix. Avoid adding a blackhole to a user pool.
+        for(k=2;k<n;k++) {
+            if(token[k]==block) refused=1
+            if(token[k+1]!=":") continue
+            key=key_at(k)
+            if(key ~ /^"(selector|subjectselector)"$/) selector(k+2,value_end(k+2))
+            if(key ~ /^"(tag|outboundtag|fallbacktag)"$/ && index(token[k+2],"\\")) refused=1
+        }
+        collect=1
+        for(k=2;k<n;k=last+2) {
+            last=value_end(k+2); key=key_at(k)
+            if(key=="\"routing\"") route(k+2,last)
+            if(key=="\"outbounds\"") check_outbounds(k+2,last)
+        }
+        collect=0
+        # Choose names outside the profile, including unused inboundTag rules.
+        suffix=0
+        do {
+            tail=suffix++ "\""
+            ltag="\"enodia-redir-lan-" tail; gtag="\"enodia-redir-guest-" tail
+        } while(ltag in reserved || gtag in reserved)
+        tags=""; addresses="\"127.0.0.0/8\",\"0.0.0.0/8\",\"169.254.0.0/16\""
+        if(lan!="") { tags=ltag; addresses=addresses ",\"" lan "/32\"" }
+        if(guest!="") { if(tags!="") tags=tags ","; tags=tags gtag; addresses=addresses ",\"" guest "/32\"" }
+        guard_head="{\"type\":\"field\",\"inboundTag\":[" tags "],"
+        guard=guard_head "\"port\":\"" rp "\",\"outboundTag\":" block "}," \
+            guard_head "\"ip\":[" addresses "],\"outboundTag\":" block "}"
+        out="{"
+        for(k=2;k<n;k=last+2) {
+            last=value_end(k+2); value=part(k+2,last); key=key_at(k)
+            if(index(key,"\\")) refused=1
+            if(key=="\"routing\"") { value=route(k+2,last); hasroute=1 }
+            if(key=="\"outbounds\"") {
+                if(token[k+2]!="[" || last<=k+3) exit 1
+                value=part(k+2,last-1) ",{\"tag\":" block ",\"protocol\":\"blackhole\"}]"
+                hasout=1
+            }
+            if(k+2==ib) {
+                value=part(ib,last-1)
+                if(lan!="") value=value door(ltag,lan,lanif)
+                if(guest!="") value=value door(gtag,guest,"br-guest")
+                value=value "]"
+            }
+            if(k>2) out=out ","
+            out=out part(k,k+1) value
+        }
+        if(refused || !hasout) exit 1
+        if(!hasroute) out=out ",\"routing\":{\"rules\":[" guard "]}"
+        print out "}"
+    }' -v rp="$1" -v lan="$2" -v guest="$3" -v lanif="$4"
+}
+
+xp_sanitize() {   # base arguments, then [redirect port, LAN address, guest address, LAN interface]; JSON on stdin
+    if [ -z "${5:-}" ]; then xp_sanitize_base "$@"; return; fi
+    [ -z "${3:-}" ] || return 1
+    _xprs_base=$(xp_sanitize_base "$1" "$2" '' "${4:-}") || return 1
+    printf '%s\n' "$_xprs_base" | xp_add_redirect "$5" "${6:-}" "${7:-}" "${8:-}"
+}
+
+xp_runtime() {   # <file> [SOCKS port] [error log] [geo status] [test level] [redirect port, addresses, LAN interface]
     _xpr_doc=$(xp_get "$1" '@') || return 1
-    printf '%s\n' "$_xpr_doc" | xp_sanitize "${3:-/tmp/xray.log}" "${2:-}" "${4:-}" "${5:-}"
+    printf '%s\n' "$_xpr_doc" | xp_sanitize "${3:-/tmp/xray.log}" "${2:-}" "${4:-}" "${5:-}" "${6:-}" "${7:-}" "${8:-}" "${9:-}"
 }
 
 xp_reality_class() {
@@ -357,7 +545,7 @@ xp_endpoints() {
 
 # Every member of a provider profile, independent of outbound and account
 # order. Transport tuning and the provider's display name can change in place.
-xp_subscription_ids() {
+xp_subscription_rows() {
     xp_read "$(xp_object "$(xp_get "$1" '@')")" '@.outbounds[*]' | while IFS= read -r _xsi_ob; do
         _xsi_doc=$(xp_object "$_xsi_ob")
         _xsi_proto=$(xp_read "$_xsi_doc" '@.protocol' | xp_dialer_types) || continue
@@ -377,11 +565,17 @@ xp_subscription_ids() {
                         for _xsi_key in id uuid auth password username; do
                             xp_read "$_xsi_server" "@.$_xsi_key"
                         done ;;
-                esac | LC_ALL=C sort -u | sha256sum | cut -d' ' -f1
-            )
+                esac | LC_ALL=C sort -u | lbl_sha256
+            ) || exit 2
             printf '%s\t%s\t%s\n' "$_xsi_proto" "$(printf '%s' "$_xsi_ep" | tr 'A-Z' 'a-z')" "$_xsi_ids"
-        done
-    done | LC_ALL=C sort -u
+        done || exit 2
+    done
+}
+xp_subscription_ids() {
+    # A subset of the members can identify a different saved profile.
+    _xsi_rows=$(xp_subscription_rows "$1") || return 2
+    [ -n "$_xsi_rows" ] || return 0
+    printf '%s\n' "$_xsi_rows" | LC_ALL=C sort -u || return 2
 }
 # Count raw outbounds separately from the endpoint set: distinct paths may
 # dial the same host. Auxiliary outbounds without servers do not count.
@@ -707,11 +901,417 @@ xp_meta_rows() {   # <file>… (none — the cache goes too: it holds what the d
 
 # Check the exact sanitized file with the installed engine. Its failure
 # output can echo provider secrets, so report a fixed reason to the caller.
+# Serialized through the shared xray-test admission lock and daemon_ram_room so
+# low-RAM routers (e.g. AX3600 with live xray at ~75 MB available) never spawn
+# a second UPX-packed xray into SIGSEGV/OOM; confirmed engine crashes also fall
+# back to structural validation while normal rejections stay fail-closed.
 xp_geo_notice() { printf '%s\n' 'правила провайдера по geosite/geoip не применяются — разделение делает роутер'; }
+xp_test_skip_notice() {
+    case "${1:-${XP_SKIP_REASON:-ram}}" in
+        oom)   printf '%s\n' 'проверка Xray (run -test) прервана из-за нехватки памяти (OOM) — конфиг проверен структурно' ;;
+        busy)  printf '%s\n' 'проверка Xray (run -test) пропущена — движок занят другой задачей; конфиг проверен структурно' ;;
+        crash) printf '%s\n' 'проверка Xray (run -test) завершилась аварийно — конфиг проверен структурно' ;;
+        nobin) printf '%s\n' 'проверка Xray (run -test) пропущена — бинарь Xray не найден; конфиг проверен структурно' ;;
+        *)     printf '%s\n' 'проверка Xray (run -test) пропущена из-за нехватки памяти — конфиг проверен структурно' ;;
+    esac
+}
 xp_asset_dir() { dirname "$1"; }
+XP_ADMIT_DIR=${XP_ADMIT_DIR:-/tmp/enodia-xray-test.admit}
+XP_ADMIT_HOLDERS=${XP_ADMIT_HOLDERS:-'xray-test|packages\.sh|subs-import|subs-update|cgi-bin/action'}
+XP_ADMIT_WAIT=${XP_ADMIT_WAIT:-15}
+XP_TEST_TIMEOUT=${XP_TEST_TIMEOUT:-15}
+XP_VERIFIED_DIR=${XP_VERIFIED_DIR:-/tmp/enodia-xray-verified.d}
+XP_VERIFIED_CACHE=${XP_VERIFIED_CACHE:-$XP_VERIFIED_DIR/cache}
+_XP_ADMIT_MINE=0
+_XP_ADMIT_SEQ=0
+_XP_ADMIT_TOK=''
+_XP_STAMP_KEY=''
+_XP_STAMP_VAL=''
+_xp_load_daemon_lib() {
+    if ! command -v daemon_admit_try >/dev/null 2>&1 && [ -f "${ENODIA_DIR:-/data/usr/app/enodia}/daemon-lib.sh" ]; then
+        . "${ENODIA_DIR:-/data/usr/app/enodia}/daemon-lib.sh"
+    fi
+}
+xp_ram_room() {   # -> 0 room for a second xray, 1 low RAM
+    _xp_load_daemon_lib
+    if command -v daemon_ram_room >/dev/null 2>&1; then
+        daemon_ram_room "${DAEMON_GO_NEED_KB:-40960}"
+        return $?
+    fi
+    _xrr_kb=$(LC_ALL=C awk '
+        /^MemAvailable:/ && $2 ~ /^[0-9]+$/ { a = $2; ha = 1; exit }
+        /^MemFree:/ && $2 ~ /^[0-9]+$/ { f = $2; hf = 1 }
+        END { if (ha) print a; else if (hf) print f; else exit 1 }
+    ' "${MEMINFO:-/proc/meminfo}" 2>/dev/null) || return 0
+    case "$_xrr_kb" in ''|*[!0-9]*) return 0 ;; esac
+    [ "$_xrr_kb" -ge $(( ${DAEMON_GO_NEED_KB:-40960} + ${DAEMON_RAM_RESERVE_KB:-49152} )) ]
+}
+xp_admit_drop() {
+    [ "${_XP_ADMIT_MINE:-0}" = 1 ] || return 0
+    _XP_ADMIT_MINE=0
+    _xp_load_daemon_lib
+    if command -v daemon_admit_drop >/dev/null 2>&1; then
+        daemon_admit_drop "$XP_ADMIT_DIR" "$_XP_ADMIT_TOK"
+    elif [ -d "$XP_ADMIT_DIR" ] && [ "$(cat "$XP_ADMIT_DIR/tok" 2>/dev/null)" = "$_XP_ADMIT_TOK" ]; then
+        _XP_ADMIT_SEQ=$((${_XP_ADMIT_SEQ:-0}+1))
+        _xad_rel="$XP_ADMIT_DIR.rel.$$.$_XP_ADMIT_SEQ"
+        mv "$XP_ADMIT_DIR" "$_xad_rel" 2>/dev/null && rm -rf "$_xad_rel" 2>/dev/null
+    fi
+    _XP_ADMIT_TOK=''
+    return 0
+}
+xp_admit_take() {   # -> 0 acquired, 2 admission busy/unavailable; sets _XP_ADMIT_SLEPT
+    _xp_load_daemon_lib
+    _xat_i=0
+    _XP_ADMIT_SLEPT=0
+    _xat_max=$XP_ADMIT_WAIT
+    case "$_xat_max" in ''|*[!0-9]*) _xat_max=15 ;; esac
+    _XP_ADMIT_SEQ=$((${_XP_ADMIT_SEQ:-0}+1))
+    _xat_tok="$$:$_XP_ADMIT_SEQ"
+    while :; do
+        _xat_ns=''; [ "$_xat_max" -gt 0 ] || _xat_ns=nosleep
+        if command -v daemon_admit_try >/dev/null 2>&1; then
+            if daemon_admit_try "$XP_ADMIT_DIR" "$XP_ADMIT_HOLDERS" "$_xat_tok" "$_xat_ns"; then
+                _XP_ADMIT_MINE=1; _XP_ADMIT_TOK=$_xat_tok; _XP_ADMIT_SLEPT=$_xat_i
+                return 0
+            fi
+        else
+            if mkdir "$XP_ADMIT_DIR" 2>/dev/null; then
+                if printf '%s\n' "$$" > "$XP_ADMIT_DIR/pid" 2>/dev/null && printf '%s\n' "$_xat_tok" > "$XP_ADMIT_DIR/tok" 2>/dev/null; then
+                    _XP_ADMIT_MINE=1; _XP_ADMIT_TOK=$_xat_tok; _XP_ADMIT_SLEPT=$_xat_i
+                    return 0
+                fi
+                _XP_ADMIT_SEQ=$((${_XP_ADMIT_SEQ:-0}+1))
+                _xat_fl="$XP_ADMIT_DIR.fail.$$.$_XP_ADMIT_SEQ"
+                mv "$XP_ADMIT_DIR" "$_xat_fl" 2>/dev/null && rm -rf "$_xat_fl" 2>/dev/null
+            fi
+        fi
+        if [ "$_xat_i" -ge "$_xat_max" ]; then _XP_ADMIT_SLEPT=$_xat_i; return 2; fi
+        sleep 1
+        _xat_i=$((_xat_i+1))
+    done
+}
+_xp_file_md5() {   # <path> -> exact 32-hex md5 on stdout; non-zero on read/hash failure
+    _xfm_out=$(md5sum < "$1" 2>/dev/null) || return 1
+    _xfm_h=${_xfm_out%% *}
+    case "$_xfm_h" in
+        [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f])
+            printf '%s\n' "$_xfm_h"; return 0 ;;
+    esac
+    return 1
+}
+_xp_stat_sig() {   # <path> -> dev:ino:size:mtime:ctime if older than racy current second, else empty (force fresh hash)
+    _xss_s=$(stat -L -c '%d:%i:%s:%Y:%Z' "$1" 2>/dev/null) || return 1
+    _xss_now=$(date +%s 2>/dev/null)
+    case "$_xss_now" in ''|*[!0-9]*) return 1 ;; esac
+    _xss_c=${_xss_s##*:}
+    _xss_r=${_xss_s%:*}
+    _xss_m=${_xss_r##*:}
+    case "$_xss_m:$_xss_c" in *[!0-9:]*) return 1 ;; esac
+    # Racy-second guard: files modified in the current/previous second can change content with
+    # identical 1s mtime/ctime and size, so bypass memoization and re-hash.
+    [ "$_xss_m" -lt $((_xss_now - 1)) ] && [ "$_xss_c" -lt $((_xss_now - 1)) ] || return 1
+    printf '%s\n' "$_xss_s"
+}
+_xp_engine_stamp_set() {   # <pinned binary path> [fresh] -> sets _XP_STAMP_OUT; memoized in caller shell
+    _XP_STAMP_OUT=''
+    [ -x "$1" ] || return 1
+    _xes_dir=$(xp_asset_dir "$1")
+    _xes_skey=''
+    if [ "${2:-}" != fresh ]; then
+        _xes_sb=$(_xp_stat_sig "$1")
+        if [ -n "$_xes_sb" ]; then
+            _xes_skey="$1|$_xes_sb"
+            for _xes_a in "$_xes_dir"/geoip.dat "$_xes_dir"/geosite.dat; do
+                if [ -f "$_xes_a" ]; then
+                    _xes_sa=$(_xp_stat_sig "$_xes_a")
+                    [ -n "$_xes_sa" ] || { _xes_skey=''; break; }
+                    _xes_skey="$_xes_skey|$_xes_sa"
+                else
+                    _xes_skey="$_xes_skey|absent"
+                fi
+            done
+        fi
+        if [ -n "$_xes_skey" ] && [ "$_xes_skey" = "$_XP_STAMP_KEY" ] && [ -n "$_XP_STAMP_VAL" ]; then
+            _XP_STAMP_OUT=$_XP_STAMP_VAL
+            return 0
+        fi
+    fi
+    _xes_bh=$(_xp_file_md5 "$1") || return 1
+    _xes_acc="bin	$_xes_bh"
+    for _xes_a in "$_xes_dir"/geoip.dat "$_xes_dir"/geosite.dat; do
+        if [ -f "$_xes_a" ]; then
+            _xes_ah=$(_xp_file_md5 "$_xes_a") || return 1
+            _xes_acc="$_xes_acc
+${_xes_a##*/}	$_xes_ah"
+        else
+            _xes_acc="$_xes_acc
+${_xes_a##*/}	absent"
+        fi
+    done
+    _xes_out=$(printf '%s\n' "$_xes_acc" | md5sum 2>/dev/null) || return 1
+    _xes_h=${_xes_out%% *}
+    case "$_xes_h" in
+        [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f])
+            _XP_STAMP_KEY=$_xes_skey; _XP_STAMP_VAL=$_xes_h; _XP_STAMP_OUT=$_xes_h
+            return 0 ;;
+    esac
+    return 1
+}
+xp_engine_stamp() {   # <pinned binary path> [fresh] -> digest of binary + asset files in its dir
+    _xp_engine_stamp_set "$@" && printf '%s\n' "$_XP_STAMP_OUT"
+}
+_xp_cache_private() {   # check|create — private owner-only (700) directory, matching xray-transport.sh::xray_redir_private
+    _xcp_dir=$(dirname "$XP_VERIFIED_CACHE")
+    _xcp_uid=${XP_CACHE_UID:-$(id -u 2>/dev/null)}
+    case "$_xcp_uid" in ''|*[!0-9]*) return 1 ;; esac
+    if [ "$1" = create ] && [ ! -e "$_xcp_dir" ]; then
+        ( umask 077; mkdir "$_xcp_dir" ) 2>/dev/null || return 1
+    fi
+    [ ! -L "$_xcp_dir" ] && [ -d "$_xcp_dir" ] && [ "$(stat -c '%u %a' "$_xcp_dir" 2>/dev/null)" = "$_xcp_uid 700" ]
+}
+xp_verified_has() {   # <engine-stamp> <profile-md5>
+    [ -n "$1" ] && [ -n "$2" ] || return 1
+    _xp_cache_private check || return 1
+    _xvh_uid=${XP_CACHE_UID:-$(id -u 2>/dev/null)}
+    [ ! -L "$XP_VERIFIED_CACHE" ] && [ -f "$XP_VERIFIED_CACHE" ] && [ "$(stat -c '%u' "$XP_VERIFIED_CACHE" 2>/dev/null)" = "$_xvh_uid" ] || return 1
+    grep -qxF "$1	$2" "$XP_VERIFIED_CACHE" 2>/dev/null
+}
+xp_verified_put() {   # <engine-stamp> <profile-md5> (called while holding XP_ADMIT_DIR)
+    [ -n "$1" ] && [ -n "$2" ] || return 0
+    _xp_cache_private create || return 0
+    xp_verified_has "$1" "$2" && return 0
+    _xvp_uid=${XP_CACHE_UID:-$(id -u 2>/dev/null)}
+    _xvp_entry="$1	$2"
+    _xvp_next=$(
+        if [ ! -L "$XP_VERIFIED_CACHE" ] && [ -f "$XP_VERIFIED_CACHE" ] && [ "$(stat -c '%u' "$XP_VERIFIED_CACHE" 2>/dev/null)" = "$_xvp_uid" ]; then
+            grep -E "^$1	[0-9a-f]{32}\$" "$XP_VERIFIED_CACHE" 2>/dev/null | tail -n 511
+        fi
+        printf '%s\n' "$_xvp_entry"
+    )
+    if command -v lbl_commit >/dev/null 2>&1; then
+        ( umask 077; lbl_commit "$XP_VERIFIED_CACHE" "$_xvp_next" ) 2>/dev/null || :
+    else
+        ( umask 077; printf '%s\n' "$_xvp_next" > "$XP_VERIFIED_CACHE.new.$$" && mv -f "$XP_VERIFIED_CACHE.new.$$" "$XP_VERIFIED_CACHE" ) 2>/dev/null || :   # write-blind: fallback when label-lib is absent
+    fi
+}
+_xp_oom_match() {
+    printf '%s\n' "$1" | grep -qE '^(fatal error: (runtime: )?out of memory|fatal error: cannot allocate memory|runtime: out of memory:)([[:space:]]|$)'
+}
+_xp_scan_oom() {   # stdin = fixed-chunk scan for Go runtime OOM headers -> 0 found, 1 not found
+    _xso_nl='
+'
+    _xso_bol=1; _xso_carry=''; _xso_found=1
+    while :; do
+        _xso_chunk=$(dd bs=4096 count=1 2>/dev/null | tr '\000' ' '; printf x)
+        _xso_chunk=${_xso_chunk%x}
+        [ -n "$_xso_chunk" ] || break
+        [ "$_xso_found" != 0 ] || continue
+        if [ "$_xso_bol" = 0 ]; then
+            case "$_xso_chunk" in
+                *"$_xso_nl"*) _xso_chunk=${_xso_chunk#*"$_xso_nl"}; _xso_bol=1; _xso_carry='' ;;
+                *) continue ;;
+            esac
+        fi
+        _xso_buf="$_xso_carry$_xso_chunk"
+        case "$_xso_buf" in
+            *"$_xso_nl"*)
+                _xso_head=${_xso_buf%"$_xso_nl"*}
+                _xso_tail=${_xso_buf##*"$_xso_nl"}
+                if [ -n "$_xso_head" ] && _xp_oom_match "$_xso_head"; then _xso_found=0; continue; fi
+                if [ "${#_xso_tail}" -le 128 ]; then
+                    _xso_carry=$_xso_tail; _xso_bol=1
+                else
+                    if _xp_oom_match "$_xso_tail"; then _xso_found=0; fi
+                    _xso_carry=''; _xso_bol=0
+                fi ;;
+            *)
+                if [ "${#_xso_buf}" -le 128 ]; then
+                    _xso_carry=$_xso_buf; _xso_bol=1
+                else
+                    if _xp_oom_match "$_xso_buf"; then _xso_found=0; fi
+                    _xso_carry=''; _xso_bol=0
+                fi ;;
+        esac
+    done
+    if [ "$_xso_found" != 0 ] && [ "$_xso_bol" = 1 ] && [ -n "$_xso_carry" ]; then
+        if _xp_oom_match "$_xso_carry"; then _xso_found=0; fi
+    fi
+    return "$_xso_found"
+}
+xp_engine_crashed() {   # <exit-code> <oom-flag 0|1>
+    case "$1" in 134|135|137|138|139) return 0 ;; esac
+    [ "$1" = 2 ] && [ "${2:-0}" = 1 ]
+}
+_xp_admit_mark_sup() {   # <dir> <tok> <sup-pid> -> 0 published under flock/mlock for this exact generation
+    _xp_load_daemon_lib
+    if command -v daemon_admit_write >/dev/null 2>&1; then
+        daemon_admit_write "$1" "$2" sup.pid "$3" 5
+        return $?
+    fi
+    [ -d "$1" ] && [ "$(cat "$1/tok" 2>/dev/null)" = "$2" ] || return 1
+    printf '%s\n' "$3" > "$1/sup.pid" 2>/dev/null
+}
+_xp_admit_write_if_tok() {   # <dir> <tok> <file> <val>
+    _xp_load_daemon_lib
+    if command -v daemon_admit_write >/dev/null 2>&1; then
+        daemon_admit_write "$1" "$2" "$3" "$4" 0
+        return $?
+    fi
+    [ -d "$1" ] && [ "$(cat "$1/tok" 2>/dev/null)" = "$2" ] || return 1
+    printf '%s\n' "$4" > "$1/$3" 2>/dev/null
+}
+_xp_run_engine() {   # <bin> [args...] -> sets _XPR_RC, _XPR_OOM (separate FD 3; bounded time & stderr; ash-safe)
+    _xpr_bin=$1; shift
+    _xpr_dir=$(xp_asset_dir "$_xpr_bin")
+    _xpr_lim=${XP_TEST_TIMEOUT:-15}
+    case "$_xpr_lim" in ''|*[!0-9]*|0) _xpr_lim=15 ;; esac
+    _xpr_tok=${_XP_ADMIT_TOK:-}
+    _xpr_tok_s=$(printf '%s' "$_xpr_tok" | tr -cd 'A-Za-z0-9._-')
+    _xpr_admit=''; _xpr_done=''
+    if [ -n "$_xpr_tok" ] && [ -d "$XP_ADMIT_DIR" ]; then
+        _xpr_admit=$XP_ADMIT_DIR
+        _xpr_done="$XP_ADMIT_DIR/done.$_xpr_tok_s"
+    fi
+    _XPR_RC=1; _XPR_OOM=0
+    _xpr_res=$(
+        {
+            {
+                _xpr_pid=''; _xpr_tpid=''
+                trap '[ -z "$_xpr_pid" ] || { if command -v proc_tree_kill >/dev/null 2>&1; then proc_tree_kill "$_xpr_pid" 1; else kill -KILL "$_xpr_pid" 2>/dev/null; fi; }; [ -z "$_xpr_tpid" ] || kill "$_xpr_tpid" 2>/dev/null; if [ -n "$_xpr_admit" ]; then _xp_admit_write_if_tok "$_xpr_admit" "$_xpr_tok" xray.pid ""; _xp_admit_write_if_tok "$_xpr_admit" "$_xpr_tok" sup.pid ""; fi' EXIT
+                trap 'exit 1' TERM INT HUP PIPE
+                # Hand admission retention to this supervisor BEFORE spawning xray so a dying CGI never
+                # opens a race window before xray.pid is published.
+                if [ -n "$_xpr_admit" ]; then
+                    _xpr_sup=$(exec sh -c 'echo $PPID' 2>/dev/null)
+                    case "$_xpr_sup" in ''|*[!0-9]*) _xpr_sup='' ;; esac
+                    if [ -z "$_xpr_sup" ] || ! _xp_admit_mark_sup "$_xpr_admit" "$_xpr_tok" "$_xpr_sup"; then
+                        printf 'supfail=1\n' >&3
+                        exit 1
+                    fi
+                fi
+                # Close FD 3 in the child so neither xray nor any descendant can write to the status channel.
+                ( XRAY_LOCATION_ASSET="$_xpr_dir" exec "$_xpr_bin" "$@" </dev/null >/dev/null ) 3>&- &
+                _xpr_pid=$!
+                if [ -n "$_xpr_admit" ]; then
+                    _xp_admit_write_if_tok "$_xpr_admit" "$_xpr_tok" xray.pid "$_xpr_pid" || :
+                fi
+                (
+                    _ts=''; _tw=0
+                    trap '[ -z "$_ts" ] || kill "$_ts" 2>/dev/null' EXIT
+                    trap 'exit 0' TERM INT
+                    while [ "$_tw" -lt "$_xpr_lim" ]; do
+                        kill -0 "$_xpr_pid" 2>/dev/null || exit 0
+                        sleep 1 3>&- &
+                        _ts=$!
+                        wait "$_ts" 2>/dev/null || exit 0
+                        _ts=''
+                        _tw=$((_tw+1))
+                    done
+                    kill -0 "$_xpr_pid" 2>/dev/null || exit 0
+                    # Ignore TERM once timeout has fired so parent's kill cannot interrupt proc_tree_kill;
+                    # zero filesystem writes here so EROFS/ENOSPC can never abort timeout enforcement.
+                    trap '' TERM
+                    printf 'timeout=1\n' >&3
+                    if command -v proc_tree_kill >/dev/null 2>&1; then
+                        proc_tree_kill "$_xpr_pid" 1 3>&-
+                    else
+                        kill -KILL "$_xpr_pid" 2>/dev/null
+                    fi
+                ) </dev/null >/dev/null 2>&1 &
+                _xpr_tpid=$!
+                wait "$_xpr_pid" 2>/dev/null; _xpr_c=$?
+                _xpr_pid=''
+                kill "$_xpr_tpid" 2>/dev/null || :
+                wait "$_xpr_tpid" 2>/dev/null || :
+                _xpr_tpid=''
+                if [ -n "$_xpr_admit" ]; then
+                    _xp_admit_write_if_tok "$_xpr_admit" "$_xpr_tok" xray.pid "" || :
+                    _xp_admit_write_if_tok "$_xpr_admit" "$_xpr_tok" "done.$_xpr_tok_s" "1" || :
+                    _xp_admit_write_if_tok "$_xpr_admit" "$_xpr_tok" sup.pid "" || :
+                fi
+                printf 'rc=%s\n' "$_xpr_c" >&3
+            } 2>&1 | {
+                # Preserve the pipe read end on FD 4 and explicitly pass <&4 to the background scanner:
+                # POSIX / BusyBox ash redirects stdin of `cmd &` to /dev/null unless explicitly redirected.
+                {
+                    _xp_scan_oom <&4 4<&- &
+                    _xpr_spid=$!
+                    (
+                        _ss=''
+                        trap '[ -z "$_ss" ] || kill "$_ss" 2>/dev/null' EXIT
+                        trap 'exit 0' TERM INT
+                        _sw=0
+                        while [ "$_sw" -lt $(( _xpr_lim + 2 )) ]; do
+                            sleep 1 &
+                            _ss=$!
+                            wait "$_ss" 2>/dev/null || exit 0
+                            _ss=''
+                            _sw=$((_sw+1))
+                            if [ -n "$_xpr_done" ] && [ -f "$_xpr_done" ]; then break; fi
+                        done
+                        if command -v proc_tree_kill >/dev/null 2>&1; then
+                            proc_tree_kill "$_xpr_spid" 1
+                        else
+                            kill -KILL "$_xpr_spid" 2>/dev/null
+                        fi
+                    ) </dev/null >/dev/null 2>&1 3>&- 4<&- &
+                    _xpr_stpid=$!
+                    wait "$_xpr_spid" 2>/dev/null; _xpr_so=$?
+                    kill "$_xpr_stpid" 2>/dev/null || :
+                    wait "$_xpr_stpid" 2>/dev/null || :
+                    printf 'oom=%s\n' "$_xpr_so" >&3
+                } 4<&0
+            } >/dev/null
+        } 3>&1
+    )
+    _xpr_rc=''; _xpr_oom=1; _xpr_to=0; _xpr_sf=0
+    for _xpr_line in $_xpr_res; do
+        case "$_xpr_line" in
+            supfail=1) _xpr_sf=1 ;;
+            timeout=1) _xpr_to=1 ;;
+            rc=[0-9]*) _xpr_rc=${_xpr_line#rc=} ;;
+            oom=0)     _xpr_oom=0 ;;
+        esac
+    done
+    _xpr_res=
+    if [ "$_xpr_sf" = 1 ]; then
+        _XPR_RC=125; _XPR_OOM=0
+    elif [ "$_xpr_to" = 1 ]; then
+        _XPR_RC=124; _XPR_OOM=0
+    else
+        case "$_xpr_rc" in ''|*[!0-9]*) _XPR_RC=1 ;; *) _XPR_RC=$_xpr_rc ;; esac
+        if [ "$_xpr_oom" = 0 ]; then _XPR_OOM=1; else _XPR_OOM=0; fi
+    fi
+}
+xp_verify_file() {   # <pinned binary path> <already-sanitized .json> [keep] -> 0 verified by current engine, 1 not verified/unavailable
+    [ -x "$1" ] && [ -f "$2" ] || return 1
+    _xvf_md5=$(_xp_file_md5 "$2") || return 1
+    xp_admit_take || return 1
+    if [ ! -x "$1" ]; then xp_admit_drop; return 1; fi
+    _xvf_stamp=''; if _xp_engine_stamp_set "$1"; then _xvf_stamp=$_XP_STAMP_OUT; fi
+    if [ -n "$_xvf_stamp" ] && xp_verified_has "$_xvf_stamp" "$_xvf_md5"; then
+        [ "${3:-}" = keep ] || xp_admit_drop
+        return 0
+    fi
+    if ! xp_ram_room; then xp_admit_drop; return 1; fi
+    _xp_run_engine "$1" run -test -c "$2"
+    _xvf_stamp2=''; if _xp_engine_stamp_set "$1" fresh; then _xvf_stamp2=$_XP_STAMP_OUT; fi
+    if [ "$_XPR_RC" = 0 ] && [ -n "$_xvf_stamp" ] && [ "$_xvf_stamp" = "$_xvf_stamp2" ]; then
+        xp_verified_put "$_xvf_stamp" "$_xvf_md5"
+        [ "${3:-}" = keep ] || xp_admit_drop
+        return 0
+    fi
+    xp_admit_drop; return 1
+}
 xp_prepare() {   # <source> <private .json destination> <pinned binary path>
     XP_REASON='невалидный JSON (проверьте скобки и запятые)'
     XP_GEO_REMOVED=0
+    XP_TEST_SKIPPED=0
+    XP_SKIP_REASON=''
+    XP_TIMED_OUT=0
+    XP_ENGINE_STAMP=''
+    _XP_ADMIT_SLEPT=0
     _xpp_doc=$(xp_runtime "$1" 10808 '' geo) || return 1
     _xpp_nl='
 '
@@ -720,7 +1320,63 @@ xp_prepare() {   # <source> <private .json destination> <pinned binary path>
     [ -n "$(xp_endpoints "$2")" ] || return 1
     XP_REASON='Xray отклонил конфиг (run -test)'
     if [ -x "$3" ]; then
-        XRAY_LOCATION_ASSET="$(xp_asset_dir "$3")" "$3" run -test -c "$2" >/dev/null 2>&1 || return 1
+        _xpp_md5=$(_xp_file_md5 "$2") || _xpp_md5=''
+        if ! xp_admit_take; then
+            XP_TEST_SKIPPED=1
+            XP_SKIP_REASON='busy'
+        elif [ ! -x "$3" ]; then
+            xp_admit_drop
+            XP_TEST_SKIPPED=1
+            XP_SKIP_REASON='nobin'
+        else
+            _xpp_stamp=''; if _xp_engine_stamp_set "$3"; then _xpp_stamp=$_XP_STAMP_OUT; fi
+            if [ -n "$_xpp_stamp" ] && [ -n "$_xpp_md5" ] && xp_verified_has "$_xpp_stamp" "$_xpp_md5"; then
+                XP_ENGINE_STAMP=$_xpp_stamp
+                xp_admit_drop
+            elif [ "${XP_NO_SPAWN:-0}" = 1 ]; then
+                xp_admit_drop
+                XP_TEST_SKIPPED=1
+                XP_SKIP_REASON=${XP_NO_SPAWN_REASON:-ram}
+            elif ! xp_ram_room; then
+                xp_admit_drop
+                XP_TEST_SKIPPED=1
+                XP_SKIP_REASON='ram'
+            else
+                _xp_run_engine "$3" run -test -c "$2"
+                if [ "$_XPR_RC" = 125 ]; then
+                    xp_admit_drop
+                    XP_TEST_SKIPPED=1
+                    XP_SKIP_REASON='busy'
+                else
+                    _xpp_stamp2=''; if _xp_engine_stamp_set "$3" fresh; then _xpp_stamp2=$_XP_STAMP_OUT; fi
+                    if [ -z "$_xpp_stamp" ] || [ "$_xpp_stamp" != "$_xpp_stamp2" ]; then
+                        xp_admit_drop
+                        XP_TEST_SKIPPED=1
+                        if [ ! -x "$3" ]; then XP_SKIP_REASON='nobin'; else XP_SKIP_REASON='busy'; fi
+                    elif [ "$_XPR_RC" = 0 ]; then
+                        [ -z "$_xpp_md5" ] || xp_verified_put "$_xpp_stamp" "$_xpp_md5"
+                        XP_ENGINE_STAMP=$_xpp_stamp
+                        xp_admit_drop
+                    elif xp_engine_crashed "$_XPR_RC" "$_XPR_OOM"; then
+                        xp_admit_drop
+                        XP_TEST_SKIPPED=1
+                        if [ "$_XPR_RC" = 2 ] && [ "$_XPR_OOM" = 1 ]; then XP_SKIP_REASON='oom'
+                        else XP_SKIP_REASON='crash'; fi
+                    elif [ "$_XPR_RC" = 124 ]; then
+                        xp_admit_drop
+                        XP_TIMED_OUT=1
+                        XP_REASON='тайм-аут проверки Xray (run -test)'
+                        return 1
+                    else
+                        xp_admit_drop
+                        return 1
+                    fi
+                fi
+            fi
+        fi
+    else
+        XP_TEST_SKIPPED=1
+        XP_SKIP_REASON='nobin'
     fi
     XP_GEO_REMOVED=${_xpp_doc%%"$_xpp_nl"*}
     XP_REASON=''

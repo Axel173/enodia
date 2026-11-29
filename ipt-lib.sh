@@ -168,6 +168,474 @@ ipt_delete_all() {
 	done
 }
 
+# Xray's IPv4 ingress is downstream of the existing mangle classifier. One
+# port and two chains per carrier keep publication and teardown independent.
+xrd_port() { case "$1" in [1-7]) printf '1090%s\n' "$1" ;; *) return 1 ;; esac; }
+xrd_requested() { [ -f "${1:-$ENODIA_STATE}/.xray-tcp-redirect" ]; }
+xrd_live() { iptables -t nat -C PREROUTING -j "VPN_XRN$1" 2>/dev/null; }
+xrd_active_ids() {
+    _xraid_rules=$(iptables -t nat -S PREROUTING 2>/dev/null) || return 1
+    printf '%s\n' "$_xraid_rules" | sed -n 's/^-A PREROUTING -j VPN_XRN\([1-7]\)$/\1/p'
+}
+XRD_RUNTIME_DIR=/tmp/enodia-xray-redir.d
+XRD_LEGACY_PREFIX=/tmp/enodia-xray-redir-
+xrd_runtime_file() { printf '%s/%s.json\n' "$XRD_RUNTIME_DIR" "$1"; }
+xrd_listener_ids() {
+    _xrli_sockets=$(netstat -ltn 2>/dev/null) || return 1
+    printf '%s\n' "$_xrli_sockets" | awk '$4 ~ /:1090[1-7]$/ {print substr($4,length($4),1)}'
+}
+# A failed teardown may consume the NAT jump before it reaches the filter
+# rules or listener. Check all of them, including the guard left for cached NAT.
+xrd_state_ids() {
+    _xrsi_nat=$(iptables -t nat -S 2>/dev/null) || return 1
+    _xrsi_filter=$(iptables -t filter -S 2>/dev/null) || return 1
+    _xrsi_reply=$(iptables -t mangle -S OUTPUT 2>/dev/null) || return 1
+    # The runtime profile is kept until the listener closes. A foreign service
+    # on a reserved port prevents a new REDIRECT but must not block fail-open.
+    _xrsi_profiles=' '; _xrsi_listeners=''
+    for _xrsi_id in 1 2 3 4 5 6 7; do
+        if [ -s "$XRD_RUNTIME_DIR/$_xrsi_id.json" ] || [ -f "$XRD_LEGACY_PREFIX$_xrsi_id.json" ]; then
+            _xrsi_profiles="$_xrsi_profiles$_xrsi_id "
+        fi
+    done
+    if [ "$_xrsi_profiles" != ' ' ]; then _xrsi_listeners=$(xrd_listener_ids) || return 1; fi
+    printf '%s\n' "$_xrsi_nat" "$_xrsi_filter" "$_xrsi_reply" "$_xrsi_listeners" | awk -v profiles="$_xrsi_profiles" '
+        /^[1-7]$/ && index(profiles," " $1 " ") {ids[$1]=1}
+        # Detached INPUT/OUTPUT counters have no packet path and may await a write retry.
+        /^-N VPN_XRN[1-7]$/ || / -[jg] VPN_XR[NIO][1-7]$/ {ids[substr($NF,8)]=1}
+        / --comment "?enodia-xray-(guard|reply)"? / {
+            for(i=2;i<NF;i++)
+                if($i ~ /^--[ds]port$/ && $(i+1) ~ /^1090[1-7]$/) ids[substr($(i+1),5)]=1
+        }
+        END {for(i=1;i<=7;i++) if(ids[i]) print i}'
+}
+xrd_absent() {   # 0 absent, 1 teardown needed, 2 unreadable state
+    _xrma_ids=$(xrd_state_ids) || return 2
+    if printf '%s\n' "$_xrma_ids" | grep -qxF "$1"; then return 1; fi
+}
+xrd_main_absent() { xrd_absent 1; }
+xrd_chain_drop() {   # table, parent, child, optional jump match
+    _xrcd_t=$1; _xrcd_p=$2; _xrcd_c=$3; shift 3
+    _xrcd_rules=$(iptables -t "$_xrcd_t" -S 2>/dev/null) || return 1
+    printf '%s\n' "$_xrcd_rules" | grep -qxF -- "-N $_xrcd_c" || return 0
+    ipt_delete_all "$_xrcd_t" "$_xrcd_p" "$@" -j "$_xrcd_c" &&
+        iptables -t "$_xrcd_t" -F "$_xrcd_c" && iptables -t "$_xrcd_t" -X "$_xrcd_c"
+}
+xrd_disarm() {   # retain the per-port reject for a listener or a cached NAT tuple
+    _xrdi_port=$(xrd_port "$1") || return 1
+    xrd_nat_off "$1" && xrd_filter_off "$@" &&
+        ipt_delete_all mangle OUTPUT -p tcp --sport "$_xrdi_port" -m conntrack --ctstate DNAT --ctdir REPLY \
+            -m comment --comment enodia-xray-reply -j ACCEPT
+}
+xrd_nat_off() { xrd_chain_drop nat PREROUTING "VPN_XRN$1"; }
+xrd_filter_off() {
+    _xrfo_port=$(xrd_port "$1") || return 1
+    _xrfo_rules=$(iptables -S 2>/dev/null) || return 1
+    _xrfo_input=0; _xrfo_output=0
+    if printf '%s\n' "$_xrfo_rules" | grep -qxF -- "-N VPN_XRI$1"; then
+        ipt_delete_all filter INPUT -p tcp --dport "$_xrfo_port" -j "VPN_XRI$1" || return 1
+        _xrfo_input=1
+    fi
+    if printf '%s\n' "$_xrfo_rules" | grep -qxF -- "-N VPN_XRO$1"; then
+        ipt_delete_all filter OUTPUT -p tcp --sport "$_xrfo_port" -j "VPN_XRO$1" || return 1
+        _xrfo_output=1
+    fi
+    # Detached chains are frozen. Preserve the final sample before replacing them.
+    if { [ "$_xrfo_input:$_xrfo_output" = 1:1 ] || [ -n "${2:-}" ]; } && [ -f "$ENODIA_DIR/traffic-acct.sh" ]; then
+        # A failed write leaves both chains for cron or the next arm to sample.
+        # The hooks are already gone, so the carrier can be released immediately.
+        sh "$ENODIA_DIR/traffic-acct.sh" xray-final "$@" </dev/null >/dev/null 2>&1 || return 0
+    fi
+    [ "$_xrfo_input" = 0 ] || { iptables -F "VPN_XRI$1" && iptables -X "VPN_XRI$1"; } || return 1
+    [ "$_xrfo_output" = 0 ] || { iptables -F "VPN_XRO$1" && iptables -X "VPN_XRO$1"; }
+}
+xrd_reply_rule() {
+    # The client-facing reply is local OUTPUT. Do not classify it by client IP.
+    iptables -t mangle "$1" OUTPUT ${2:+$2} -p tcp --sport "$3" -m conntrack --ctstate DNAT --ctdir REPLY \
+        -m comment --comment enodia-xray-reply -j ACCEPT
+}
+xrd_drop_rule() {
+    iptables "$1" INPUT ${2:+$2} -p tcp --dport "$3" -m comment --comment "enodia-xray-guard" -j REJECT --reject-with tcp-reset
+}
+xrd_unguard() {
+    _xru_port=$(xrd_port "$1") || return 1
+    ipt_delete_all filter INPUT -p tcp --dport "$_xru_port" -m comment --comment "enodia-xray-guard" -j REJECT --reject-with tcp-reset
+}
+xrd_guard() {
+    _xrg_port=$(xrd_port "$1") || return 1
+    xrd_input_order "$1" guard || { xrd_drop_rule -I 1 "$_xrg_port" && xrd_input_order "$1" guard; }
+}
+xrd_input_order() {   # id, guard|active
+    iptables -S INPUT 2>/dev/null | awk -v id="$1" -v want="$2" '
+        /^-A / {
+            gsub(/ -m tcp /," "); gsub(/"/,"")
+            if($0 !~ /^-A INPUT -p tcp --dport 1090[1-7] /) exit
+            p=substr($6,5,1)
+            permit=($0=="-A INPUT -p tcp --dport 1090" p " -j VPN_XRI" p)
+            guard=($0=="-A INPUT -p tcp --dport 1090" p " -m comment --comment enodia-xray-guard -j REJECT --reject-with tcp-reset")
+            if(!permit && !guard) exit
+            if(p!=id) next
+            if(permit) allowed=1
+            if(guard) {ok=(want=="guard" || allowed); exit}
+        }
+        END {exit !ok}'
+}
+xrd_locked() (
+    # Shared with the route and FORWARD policy owners. Do not call them from an arm callback.
+    [ -f "$ENODIA_DIR/label-lib.sh" ] && [ -f "$ENODIA_DIR/daemon-lib.sh" ] || exit 1
+    command -v lbl_lock_take >/dev/null 2>&1 || . "$ENODIA_DIR/label-lib.sh"
+    command -v pid_runs >/dev/null 2>&1 || . "$ENODIA_DIR/daemon-lib.sh"
+    _xrl_lock=${XRD_LOCK:-/tmp/enodia-xray-redir.lock}
+    lbl_lock_take "$_xrl_lock" '(xray-transport|xray-redirect-test|apply-bypass|road|access-sched|lists-update|geo|net-tune)\.sh' || exit "${XRD_LOCK_BUSY:-1}"
+    trap 'lbl_lock_drop "$_xrl_lock"' EXIT
+    trap 'exit 1' HUP INT TERM PIPE
+    "$@"
+)
+xrd_suspend() {
+    _xrs_nat=$(iptables -t nat -S 2>/dev/null) || return 1
+    _xrs_in=$(iptables -t filter -S 2>/dev/null) || return 1
+    for _xrs_id in $(printf '%s\n' "$_xrs_nat" "$_xrs_in" | sed -n 's/^-N VPN_XR[NIO]\([1-7]\)$/\1/p' | sort -u); do
+        xrd_guard "$_xrs_id" && xrd_disarm "$_xrs_id" || return 1
+    done
+}
+xrd_policy_impl() {
+    if xrd_requested; then xrd_suspend || return 1; fi
+    "$@"
+}
+xrd_policy_run() {
+    # Serialize even the first opt-in with a publisher already on its way.
+    if ! xrd_requested && { [ ! -f "$ENODIA_DIR/label-lib.sh" ] || [ ! -f "$ENODIA_DIR/daemon-lib.sh" ]; }; then
+        "$@"; return
+    fi
+    xrd_locked xrd_policy_impl "$@"
+}
+xrd_forward_clear() {   # filter snapshot on stdin; LAN interface, carrier, bridge prefixes, redirect port
+    awk -v lan="$1" -v carrier="$2" -v lan_net="$3" -v guest_net="$4" -v port="$5" '
+        function stock_tail(c,    i,r,bridge) {
+            if(!known[c]) return 0
+            bridge=(c ~ /^zone_lan_/ ? lan : "br-guest")
+            for(i=1;i<=num[c];i++) {
+                r=rows[c,i]
+                if(r!="-o " bridge " -j reject" && r!="-o " bridge " -j DROP") return 0
+            }
+            return 1
+        }
+        function ingress_if(r,    a,n,j,neg) {
+            n=split(r,a," ")
+            j=1
+            while(j<=n) {
+                neg=0
+                if(a[j]=="!") { neg=1; j++ }
+                if(j>n || a[j] ~ /["\047\\]/) break
+                if(a[j]=="-i") {
+                    if(!neg && j<n && a[j+1] ~ /^[A-Za-z0-9][A-Za-z0-9_.-]*$/) return a[j+1]
+                    return ""
+                }
+                if(a[j]=="-s" || a[j]=="-d" || a[j]=="-o" || a[j]=="-p") {
+                    if(j>=n || a[j+1] ~ /["\047\\]/) break
+                    j+=2; continue
+                }
+                if(a[j]=="-f") { j++; continue }
+                break
+            }
+            return ""
+        }
+        function inspect(c,outbound,    i,r,t,scoped,iif) {
+            if(seen[c,outbound]) return 1
+            seen[c,outbound]=1
+            if(!known[c]) return 0
+            for(i=1;i<=num[c];i++) {
+                r=rows[c,i]; t=r
+                # Only an exact non-negated ingress match can exclude both bridges and the return path.
+                iif=ingress_if(r)
+                if(iif!="" && iif!=lan && iif!="br-guest" && iif!=carrier) continue
+                if(t !~ /(^| )-[jg] /) continue
+                sub(/^.*(^| )-[jg] /,"",t); sub(/ .*/,"",t)
+                if(t=="ACCEPT" || t=="RETURN" || t=="LOG") continue
+                if(r ~ /^(-o [A-Za-z0-9_.+-]+ )?-m conntrack --ctstate INVALID -j DROP$/) continue
+                if(c=="FORWARD") {
+                    if(r=="-j reject" && (std[c,i] || i==num[c])) continue
+                    if(t ~ /^(ENODIA_SCHED|ENODIA_BLK|ENODIA_GEOBLK)$/) continue
+                    if(r ~ /^-m conntrack --ctstate[ ](RELATED,ESTABLISHED|ESTABLISHED,RELATED) -j FLOWOFFLOAD( --hw)?$/) continue
+                }
+                scoped=(outbound || carrier!=lan && index(r,"-i " lan " ")==1 ||
+                        carrier!="br-guest" && index(r,"-i br-guest ")==1)
+                if(scoped && c ~ /^zone_(lan|guest)_forward$/ &&
+                   r ~ /^-j zone_(lan|guest)_dest_(REJECT|DROP)$/ && stock_tail(t)) continue
+                if(!inspect(t,scoped)) return 0
+            }
+            return 1
+        }
+        function general(r,in_if,out_if,reply,    a,n,i) {
+            n=split(r,a," ")
+            if(a[n-1]!="-j" || a[n]!="ACCEPT" || n%2) return 0
+            for(i=1;i<n-1;i+=2) {
+                if(a[i]=="-i" && a[i+1]==in_if || a[i]=="-o" && a[i+1]==out_if ||
+                   (a[i]=="-p" || a[i]=="-m") && a[i+1]=="tcp") continue
+                if(reply && (a[i]=="-m" && a[i+1]=="conntrack" ||
+                   a[i]=="--ctstate" && a[i+1] ~ /^(RELATED,ESTABLISHED|ESTABLISHED,RELATED|ESTABLISHED)$/)) continue
+                return 0
+            }
+            return 1
+        }
+        function permitted(in_if,out_if,reply,    i,r) {
+            for(i=1;i<=num["FORWARD"];i++) {
+                r=rows["FORWARD",i]
+                if(r=="-j reject") return 0
+                if(policy=="DROP" && r ~ /(^| )-j RETURN$|(^| )-g /) return 0
+                if(general(r,in_if,out_if,reply)) return 1
+            }
+            return policy=="ACCEPT"
+        }
+        function ipnum(ip,    a,n,i,v) {
+            n=split(ip,a,".")
+            if(n!=4) return -1
+            for(i=1;i<=4;i++) {
+                if(a[i] !~ /^[0-9]+$/ || a[i]>255) return -1
+                v=v*256+a[i]
+            }
+            return v
+        }
+        # Return 0 for disjoint prefixes, 1 for containment, 2 for overlap or unknown.
+        function netmatch(rule,traffic,    a,b,n,m,x,y,sx,sy) {
+            n=split(rule,a,"/"); m=split(traffic,b,"/")
+            x=ipnum(a[1]); y=ipnum(b[1])
+            if(n==1) a[2]=32
+            if(m==1) b[2]=32
+            if(x<0 || y<0 || n>2 || m>2 || a[2]!~/^[0-9]+$/ || b[2]!~/^[0-9]+$/ || a[2]>32 || b[2]>32) return 2
+            sx=2^(32-a[2]); sy=2^(32-b[2])
+            x=int(x/sx)*sx; y=int(y/sy)*sy
+            if(x+sx<=y || y+sy<=x) return 0
+            return x<=y && x+sx>=y+sy ? 1 : 2
+        }
+        function output_match(opt,v,bridge,net,    addr) {
+            if(opt=="-o") {
+                if(v ~ /^[A-Za-z0-9_.-]+\+$/) return index(bridge,substr(v,1,length(v)-1))==1
+                if(v ~ /^[A-Za-z0-9_.-]+$/) return v==bridge
+            }
+            if(opt=="-s") { addr=net; sub(/\/.*/,"",addr); return netmatch(v,addr) }
+            if(opt=="-d") return netmatch(v,net)
+            if(opt=="-p" && v ~ /^[a-z0-9]+$/) return v=="tcp" || v=="6" || v=="all" || v=="0"
+            if(opt=="--sport" && v ~ /^[0-9]+$/) return v==port
+            if(opt=="-m" && v ~ /^(tcp|conntrack|state)$/) return 1
+            if((opt=="--ctstate" || opt=="--state") && v ~ /^[A-Z,]+$/)
+                return v ~ /(^|,)ESTABLISHED(,|$)/ || opt=="--ctstate" && v ~ /(^|,)DNAT(,|$)/
+            if(opt=="--ctdir" && v ~ /^(REPLY|ORIGINAL)$/) return v=="REPLY"
+            return 2
+        }
+        function output_verdict(c,bridge,net,    i,j,r,a,n,target,matchall,hit,neg,t,op,verdict) {
+            if(!known[c] || stack[c]) return "unknown"
+            stack[c]=1; verdict="RETURN"
+            for(i=1;i<=num[c];i++) {
+                r=rows[c,i]
+                # A quoted argument can itself contain what looks like a jump.
+                if(r ~ /["\047\\]/) { verdict="unknown"; break }
+                n=split(r,a," "); matchall=1; neg=0
+                for(target=1;target<=n;target++) if(a[target]=="-j" || a[target]=="-g") break
+                if(target>=n) continue
+                op=a[target]; t=a[target+1]
+                for(j=1;j<target;j++) {
+                    if(a[j]=="!") { neg=1; continue }
+                    hit=output_match(a[j],a[j+1],bridge,net); j++
+                    if(neg && hit!=2) hit=!hit
+                    neg=0
+                    if(hit==0) { matchall=0; break }
+                    if(hit==2) { matchall=2; break }
+                }
+                if(matchall==0 || t=="LOG" || t=="NFLOG") continue
+                if(op=="-g") { verdict="unknown"; break }
+                if(t=="ACCEPT") {
+                    if(matchall==1) { verdict=t; break }
+                    continue
+                }
+                if(t=="RETURN") {
+                    if(matchall!=1) verdict="unknown"
+                    break
+                }
+                hit=output_verdict(t,bridge,net)
+                if(hit=="RETURN") continue
+                if(hit=="ACCEPT" && matchall!=1) continue
+                verdict=hit; break
+            }
+            stack[c]=0
+            return verdict
+        }
+        function bridge_ok(bridge,net,    verdict) {
+            if(net=="" || !permitted(bridge,carrier,0) || !permitted(carrier,bridge,1)) return 0
+            verdict=output_verdict("OUTPUT",bridge,net)
+            return verdict=="ACCEPT" || verdict=="RETURN" && output_policy=="ACCEPT"
+        }
+        $1=="-P" && $2=="FORWARD" {policy=$3}
+        $1=="-P" && $2=="OUTPUT" {output_policy=$3}
+        $1=="-N" || $1=="-P" { known[$2]=1 }
+        $1=="-A" {
+            c=$2; known[c]=1
+            std[c,num[c]+1]=($0 ~ / --comment[ ]("!fw3"|!fw3)( |$)/)
+            sub(/^-A [^ ]+ /,"")
+            # Strip the comment as one xtables field, independent of its placement.
+            sub(/(^| )-m comment --comment "([^"\\]|\\.)*"/,"")
+            sub(/(^| )-m comment --comment [^ ]+/,"")
+            sub(/^ /,"")
+            rows[c,++num[c]]=$0
+        }
+        END {
+            if(lan=="" || carrier=="" || policy!~/^(ACCEPT|DROP)$/ ||
+               output_policy!~/^(ACCEPT|DROP)$/ || !inspect("FORWARD",0)) exit 1
+            if(bridge_ok(lan,lan_net)) {print lan; allowed=1}
+            if(bridge_ok("br-guest",guest_net)) {print "br-guest"; allowed=1}
+            exit !allowed
+        } '
+}
+xrd_policy_clear() {
+    _xrpc_snapshot=$(iptables -S 2>/dev/null) || return 2
+    _xrpc_permits=$(printf '%s\n' "$_xrpc_snapshot" | xrd_forward_clear "$@") || return 1
+    _xrpc_filter=$(printf '%s\n' "$_xrpc_snapshot" | sed -n '/^-A FORWARD /p')
+    case "$_xrpc_filter" in *ENODIA_BLK*|*ENODIA_GEOBLK*) return 1 ;; esac
+    case "$_xrpc_filter" in *ENODIA_SCHED*)
+        printf '%s\n' "$_xrpc_snapshot" | grep -qxF -- '-N ENODIA_SCHED' || return 1
+        _xrpc_sched=$(printf '%s\n' "$_xrpc_snapshot" | sed -n '/^-A ENODIA_SCHED /p')
+        # Only the owner's home RETURN and safe-search TCP/UDP 853 rules are harmless here.
+        printf '%s\n' "$_xrpc_sched" | awk '
+            $0=="-A ENODIA_SCHED -o br+ -j RETURN" {next}
+            {if(!sub(/ -m mac --mac-source [0-9a-fA-F:]+/,"")) bad=1}
+            $0 !~ /^-A ENODIA_SCHED -p[ ](tcp|udp)( -m[ ](tcp|udp))? --dport 853 -j REJECT( --reject-with[ ](tcp-reset|icmp-port-unreachable))?$/ {bad=1}
+            END {exit bad}' || return 1 ;;
+    esac
+    # The jumps may be absent during a firewall reload. Ask the desired-state owners too.
+    _xrpc_owner=$(sh "$ENODIA_DIR/lists-update.sh" xray-forward-policy ipblock </dev/null 2>/dev/null) && [ "$_xrpc_owner" = clear ] || return 1
+    _xrpc_owner=$(sh "$ENODIA_DIR/geo.sh" xray-forward-policy </dev/null 2>/dev/null) && [ "$_xrpc_owner" = clear ] || return 1
+    _xrpc_owner=$(sh "$ENODIA_DIR/access-sched.sh" xray-forward-policy </dev/null 2>/dev/null) && [ "$_xrpc_owner" = clear ] || return 1
+    printf '%s\n' "$_xrpc_permits"
+}
+xrd_exclusions() {
+    _xre_rules=$(ip -4 rule show 2>/dev/null) || return 1
+    printf '%s\n' "$_xre_rules" | awk '
+        # Older probes may leave a pref 51 without the local-ingress selector.
+        ($1 ~ /^8[2-7]:$/ || $1=="51:" && !($6=="iif" && $7=="lo")) &&
+            $2=="from" && $3=="all" && $4=="to" && $5~/^[0-9.]+(\/32)?$/ {print "road",$5}
+        $1=="90:" && $2=="from" && $3~/^[0-9.]+\/[0-9]+$/ && $4=="lookup" && $5=="main" {print "guest",$3}
+    ' | sort -u
+}
+xrd_scope_rule() {   # operation, position, id, kind, address
+    _xrsr_op=$1; _xrsr_pos=$2; _xrsr_id=$3
+    case "$4" in
+        road) set -- -d "$5" _ --ctorigdst "$5" ;;
+        guest) set -- -s "$5" _ --ctorigsrc "$5" ;;
+        *) return 1 ;;
+    esac
+    iptables -t nat "$_xrsr_op" "VPN_XRN$_xrsr_id" ${_xrsr_pos:+$_xrsr_pos} "$1" "$2" -m comment --comment enodia-xray-scope -j RETURN &&
+        iptables "$_xrsr_op" "VPN_XRI$_xrsr_id" ${_xrsr_pos:+$_xrsr_pos} -m conntrack "$4" "$5" -m comment --comment enodia-xray-scope -j RETURN
+}
+xrd_route_impl() {
+    _xrri_kind=$1; _xrri_net=$2; shift 2
+    if ! xrd_requested; then "$@"; return; fi
+    _xrri_ids=$(xrd_active_ids) || return 1
+    for _xrri_id in $_xrri_ids; do
+        if ! xrd_scope_rule -C '' "$_xrri_id" "$_xrri_kind" "$_xrri_net" 2>/dev/null; then
+            xrd_scope_rule -I 1 "$_xrri_id" "$_xrri_kind" "$_xrri_net" || return 1
+        fi
+    done
+    "$@"
+}
+xrd_route_run() {
+    if ! xrd_requested && { [ ! -f "$ENODIA_DIR/label-lib.sh" ] || [ ! -f "$ENODIA_DIR/daemon-lib.sh" ]; }; then
+        shift 2; "$@"; return
+    fi
+    xrd_locked xrd_route_impl "$@"
+}
+xrd_ingress_rule() {   # operation, carrier id, interface, address/prefix
+    _xrir_op=$1; _xrir_id=$2; _xrir_if=$3; _xrir_net=$4; _xrir_port=$(xrd_port "$2") || return 1
+    # The OUTPUT proof covers this client prefix. Other addresses on the bridge use hev.
+    set -- -i "$_xrir_if" -s "$_xrir_net" -d "${_xrir_net%/*}" -p tcp -m mark --mark "0x$_xrir_id" -m conntrack --ctstate DNAT --ctdir ORIGINAL
+    ct_redirect_save "$_xrir_op" "VPN_XRI$_xrir_id" "$@" &&
+        iptables "$_xrir_op" "VPN_XRI$_xrir_id" "$@" -m comment --comment "xray-tx-$_xrir_id-$_xra_gen" -j ACCEPT &&
+        iptables "$_xrir_op" "VPN_XRO$_xrir_id" -o "$_xrir_if" -s "${_xrir_net%/*}" -p tcp \
+            -m conntrack --ctstate DNAT --ctdir REPLY -m comment --comment "xray-rx-$_xrir_id-$_xra_gen" &&
+        iptables -t nat "$_xrir_op" "VPN_XRN$_xrir_id" -i "$_xrir_if" -s "$_xrir_net" -p tcp -m multiport ! --dports "53,853,$_xrir_port" \
+            -m addrtype --dst-type UNICAST -m mark --mark "0x$_xrir_id" -m conntrack --ctstate NEW --ctdir ORIGINAL \
+            -j REDIRECT --to-ports "$_xrir_port"
+}
+xrd_rules() {   # -C or -A, carrier id, LAN interface, LAN prefix, guest prefix
+    while read -r _xrr_kind _xrr_addr; do
+        [ -n "$_xrr_kind" ] || continue
+        xrd_scope_rule "$1" '' "$2" "$_xrr_kind" "$_xrr_addr" || return 1
+    done <<EOF
+$_xra_exclusions
+EOF
+    for _xrr_net in "$4" "$5"; do
+        [ -z "$_xrr_net" ] || iptables -t nat "$1" "VPN_XRN$2" -d "$_xrr_net" -j RETURN || return 1
+    done
+    [ "$_xra_lan" = 0 ] || xrd_ingress_rule "$1" "$2" "$3" "$4" || return 1
+    [ "$_xra_guest" = 0 ] || xrd_ingress_rule "$1" "$2" br-guest "$5" || return 1
+    return 0
+}
+xrd_arm() {   # locked; listener ownership and live carrier verified by caller
+    _xra_port=$(xrd_port "$1") || return 1
+    xrd_guard "$1" || return 1
+    if ! xrd_requested || ! _xra_bridges=$(xrd_policy_clear "$2" "$5" "$3" "$4" "$_xra_port"); then xrd_disarm "$1"; return 1; fi
+    _xra_lan=0; _xra_guest=0
+    [ -z "$3" ] || ! printf '%s\n' "$_xra_bridges" | grep -qxF "$2" || _xra_lan=1
+    [ -z "$4" ] || ! printf '%s\n' "$_xra_bridges" | grep -qxF br-guest || _xra_guest=1
+    [ "$_xra_lan:$_xra_guest" != 0:0 ] || { xrd_disarm "$1"; return 1; }
+    _xra_exclusions=$(xrd_exclusions) || { xrd_disarm "$1"; return 1; }
+    if xrd_live "$1"; then
+        _xra_gen=$(iptables -S "VPN_XRI$1" 2>/dev/null | sed -n "s/.*--comment \"\{0,1\}xray-tx-$1-\([0-9a-f-]*\)\"\{0,1\} .*/\1/p" | head -n 1)
+        _xra_have=$(iptables -t nat -S "VPN_XRN$1" 2>/dev/null) || _xra_have=''
+        _xra_rules=$(printf '%s\n' "$_xra_exclusions" | grep -c .)
+        [ -z "$3" ] || _xra_rules=$((_xra_rules + 1))
+        [ -z "$4" ] || _xra_rules=$((_xra_rules + 1))
+        _xra_rules=$((_xra_rules + _xra_lan + _xra_guest))
+        if [ -n "$_xra_gen" ] && xrd_input_order "$1" active &&
+            [ "$(printf '%s\n' "$_xra_have" | grep -c '^-A ')" = "$_xra_rules" ] &&
+            xrd_reply_rule -C '' "$_xra_port" &&
+            iptables -C INPUT -p tcp --dport "$_xra_port" -j "VPN_XRI$1" &&
+            iptables -C OUTPUT -p tcp --sport "$_xra_port" -j "VPN_XRO$1" &&
+            xrd_rules -C "$@" 2>/dev/null; then return 0; fi
+    fi
+    _xra_gen=$(cat /proc/sys/kernel/random/uuid 2>/dev/null) || return 1
+    case "$_xra_gen" in ''|*[!0-9a-f-]*) return 1 ;; esac
+    if xrd_disarm "$1" && xrd_guard "$1" && iptables -N "VPN_XRI$1" &&
+        iptables -N "VPN_XRO$1" && iptables -t nat -N "VPN_XRN$1" && xrd_rules -A "$@" &&
+        iptables -I INPUT 1 -p tcp --dport "$_xra_port" -j "VPN_XRI$1" &&
+        iptables -I OUTPUT 1 -p tcp --sport "$_xra_port" -j "VPN_XRO$1" &&
+        xrd_reply_rule -I 1 "$_xra_port" &&
+        iptables -t nat -A PREROUTING -j "VPN_XRN$1"; then return 0; fi
+    xrd_disarm "$1"
+    return 1
+}
+
+# The local TCP halves never pass through xtun. Sample INPUT/OUTPUT byte
+# counters, since the NAT rule counts only the first packet of each flow.
+xrd_usage() {   # previous .traffic-last; rows: x<ID> generation RX TX deltaRX deltaTX
+    _xus_rules=$(iptables -t filter -L -nvx 2>/dev/null) || return 1
+    _xus_old=$(sed -n 's/^x\([1-7] \)/old \1/p' "$1") || return 1
+    printf '%s\n' "$_xus_old" "$_xus_rules" | awk '
+        $1=="old" && NF==5 && $3 ~ /^[0-9a-f-]+$/ && $4 ~ /^[0-9]+$/ && $5 ~ /^[0-9]+$/ {
+            old[$2]=$3; lr[$2]=$4; lt[$2]=$5; next
+        }
+        $2 ~ /^[0-9]+$/ {
+            for(i=3;i<=NF;i++) if($i ~ /^xray-[rt]x-[1-7]-[0-9a-f-]+$/) {
+                id=substr($i,9,1); g=substr($i,11)
+                if(gen[id]!="" && gen[id]!=g) bad[id]=1
+                gen[id]=g
+                if(substr($i,6,1)=="r") { r[id]+=$2; seen_r[id]=1 }
+                else { t[id]+=$2; seen_t[id]=1 }
+            }
+        }
+        END {
+            for(id=1;id<=7;id++) if(!bad[id] && seen_r[id] && seen_t[id]) {
+                dr=(gen[id]==old[id] && r[id]>=lr[id] ? r[id]-lr[id] : r[id])
+                dt=(gen[id]==old[id] && t[id]>=lt[id] ? t[id]-lt[id] : t[id])
+                printf "x%s %s %.0f %.0f %.0f %.0f\n",id,gen[id],r[id],t[id],dr,dt
+            }
+        }'
+}
+xrd_add_bytes() {   # sample rows, id, raw|delta, existing RX, existing TX
+    printf '%s\n' "$1" | awk -v k="x$2" -v mode="$3" -v r="$4" -v t="$5" '
+        $1==k { if(mode=="raw") { r+=$3; t+=$4 } else { r+=$5; t+=$6 } }
+        END { printf "%.0f %.0f\n",r,t }'
+}
+
 # mss_clamp <iface> / mss_unclamp <iface> — THE MSS OF TCP LEAVING THROUGH A CARRIER, one owner (BE7000 10.10.2026).
 # The router's OWN connection that goes into a tunnel by MARK is routed twice: first without the mark — to the ISP's interface, and TCP
 # writes the MSS of THAT interface (1460) into its SYN, — then mangle OUTPUT marks it and it leaves through the carrier. The far side

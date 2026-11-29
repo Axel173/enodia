@@ -18,7 +18,7 @@
 # Registry TSV: id<TAB>name_b64<TAB>transport<TAB>config<TAB>fallback<TAB>on|off[<TAB>keep_when_off=1]
 #   name_b64 — имя слота в base64 (кириллица/пробелы/эмодзи; JSON/TSV-эскейпа на busybox нет —
 #   тот же паттерн, что title/text в events.sh);
-#   transport — из SELECTABLE transport.sh (awg|xray|hy2|byedpi|zapret);
+#   transport — из SELECTABLE transport.sh (awg|xray|hy2|trusttunnel|byedpi|zapret);
 #   config    — имя конфига несущей (для awg: configs/<имя>.conf; для xray: xray-configs/<имя>;
 #               для byedpi/zapret: '-' — конфига нет, стратегия своя);
 #   fallback  — main (default), direct, or a tunnel exit ID (2..7, tunnel sources only).
@@ -83,8 +83,19 @@ command -v slot_socks_port >/dev/null 2>&1 || slot_socks_port() { echo $((10830 
 if [ -f "$ENODIA_DIR/label-lib.sh" ]; then . "$ENODIA_DIR/label-lib.sh"; fi   # lbl_commit_out: a file replaced whole or not at all
 command -v lbl_commit_out_as >/dev/null 2>&1 || { lbl_commit_out_as() { _lct=$1; _lcf=$2; shift 2; "$@" > "$_lct" && mv -f "$_lct" "$_lcf" && return 0; rm -f "$_lct"; return 1; }; lbl_commit_out() { _lcf=$1; shift; lbl_commit_out_as "$_lcf.$$.new" "$_lcf" "$@"; }; lbl_grep() { grep "$@" || [ "$?" -le 1 ]; }; lbl_without() { if [ -f "$1" ]; then lbl_grep -v -- "$2" "$1" || return 1; fi; [ -z "${3:-}" ] || printf '%s\n' "$3"; }; }   # write-blind: the shim of a missing library is the old line
 
-b64e() { printf '%s' "$1" | base64 | tr -d '\n'; }
+b64e() {
+    local _encoded
+    _encoded=$(printf '%s' "$1" | base64) || return 1
+    _encoded=$(printf '%s' "$_encoded" | tr -d '\r\n') || return 1
+    [ -n "$_encoded" ] && printf '%s' "$_encoded"
+}
 b64d() { printf '%s' "$1" | base64 -d 2>/dev/null; }
+
+slot_name_text() { LC_ALL=C tr '\000-\037\177' ' '; }
+valid_slot_name() {
+    [ -n "$1" ] || { echo "[slots] имя обязательно"; return 1; }
+    [ "$(printf '%s' "$1" | slot_name_text)" = "$1" ] || { echo "[slots] недопустимое имя выхода (управляющие символы)"; return 1; }
+}
 
 valid_id() { case "$1" in [0-9]) [ "$1" -ge "$MIN_ID" ] && [ "$1" -le "$MAX_ID" ] ;; *) return 1 ;; esac; }
 
@@ -97,13 +108,28 @@ valid_id() { case "$1" in [0-9]) [ "$1" -ge "$MIN_ID" ] && [ "$1" -le "$MAX_ID" 
 valid_transport() {
     _known=""
     [ -f "$ENODIA_DIR/transport.sh" ] && _known=$(sh "$ENODIA_DIR/transport.sh" names 2>/dev/null)
-    case "$_known" in ''|*usage*) _known="awg xray hy2 byedpi zapret" ;; esac
+    case "$_known" in ''|*usage*) _known="awg xray hy2 byedpi zapret trusttunnel" ;; esac
     for _kt in $_known; do [ "$1" = "$_kt" ] && return 0; done
     return 1
 }
 
 slot_line() { grep "^$1$TAB" "$SLOTS_FILE" 2>/dev/null | head -n1; }
-slot_tunnel() { case "$1" in awg|xray|hy2|byedpi) return 0 ;; *) return 1 ;; esac; }
+slot_default_name_b64() { b64e "выход $1"; }
+
+# A tab is IFS whitespace. Consume one literal delimiter per destination so an empty
+# field stays in its column, including in legacy rows without a final newline.
+slot_read_row() {
+    local _srow _sfield
+    IFS= read -r _srow || [ -n "$_srow" ] || return 1
+    _srow=$_srow$TAB
+    for _sfield do
+        IFS= read -r "$_sfield" <<EOF
+${_srow%%"$TAB"*}
+EOF
+        _srow=${_srow#*"$TAB"}
+    done
+}
+slot_tunnel() { case "$1" in awg|xray|hy2|trusttunnel|byedpi) return 0 ;; *) return 1 ;; esac; }
 
 SWITCH_LOCK=/tmp/enodia-switching.lock
 FALLBACK_HANDOVER=/tmp/enodia-fallback-handover.lock
@@ -125,7 +151,7 @@ cmd_slot_plan() {
         fi
     done)
     _sp_plan=$(awk -F "$TAB" -v lo="$MIN_ID" -v hi="$MAX_ID" -v legacy="$_sp_legacy" -v off="$_sp_off" -v targets="$_sp_targets" -v admitted_ids=" $_sp_admitted" '
-        function tunnel(i) { return kind[i] ~ /^(awg|xray|hy2|byedpi)$/ }
+        function tunnel(i) { return kind[i] ~ /^(awg|xray|hy2|trusttunnel|byedpi)$/ }
         $1 ~ /^[0-9]$/ && $1>=lo && $1<=hi && !($1 in kind) {
             kind[$1]=$3; edge[$1]=$5; admitted[$1]=index(admitted_ids," " $1 " ")
         }
@@ -192,7 +218,7 @@ slots_lock_take() {   # $1 = сколько секунд ждать (деф. 10)
         _li=$((_li+1)); [ "$_li" -ge "$_lw" ] && return 1
         sleep 1
     done
-    if echo $$ > "$SLOTS_LOCK/pid" 2>/dev/null; then
+    if echo "${2:-$$}" > "$SLOTS_LOCK/pid" 2>/dev/null; then
         ENODIA_SLOTS_OWNER=$$; export ENODIA_SLOTS_OWNER
         return 0
     fi
@@ -200,7 +226,7 @@ slots_lock_take() {   # $1 = сколько секунд ждать (деф. 10)
 }
 slots_lock_drop() { rm -rf "$SLOTS_LOCK" 2>/dev/null; }
 slots_mutate() {
-    slots_lock_take || { echo '[slots] реестр занят другой операцией — повторите'; return 1; }
+    slots_lock_take || { echo '[slots] реестр занят другой операцией — повторите'; return "${SLOTS_BUSY_RC:-1}"; }
     trap 'slots_lock_drop' EXIT
     trap 'exit 1' HUP INT TERM
     "$@"
@@ -217,6 +243,8 @@ slot_dispatch_carrier() {
 # «создан» and absent from the registry is what the code used to answer a full partition with (review s.127).
 SLOTS_NOWRITE="[slots] реестр выходов не записался (нет места на разделе настроек?) — изменение не сохранено"
 _slots_write() {   # $1 = id ; [$2..$7 = name_b64 transport config fallback en keep-token]
+    # A failed name encoder must never publish adjacent tabs. A one-argument call removes the row.
+    [ "$#" -eq 1 ] || [ -n "$2" ] || return 1
     _wln=""; [ "$#" -le 1 ] || _wln="$1$TAB$2$TAB$3$TAB$4$TAB$5$TAB$6"
     [ -z "${7:-}" ] || _wln="$_wln$TAB$7"
     lbl_commit_out "$SLOTS_FILE" lbl_without "$SLOTS_FILE" "^$1$TAB" "$_wln" || return 1
@@ -225,6 +253,7 @@ _slots_write() {   # $1 = id ; [$2..$7 = name_b64 transport config fallback en k
 
 cmd_validate_registry() {
     [ -f "$1" ] && awk -F "$TAB" '
+        $3 == "" || $4 == "" || $5 == "" {exit 1}
         $1 !~ /^[2-7]$/ || seen[$1]++ || $6 !~ /^(on|off)$/ {exit 1}
         NF!=6 && !(NF==7 && $7=="keep_when_off=1") {exit 1}
     ' "$1" || {
@@ -232,12 +261,29 @@ cmd_validate_registry() {
     }
 }
 
+# A profile-only archive has no registry to publish. Repair legacy names only in staged rows.
+publish_restored_registry() {
+    local _reg=$1 _ids _id _name
+    [ "$_reg" = "$SLOTS_FILE" ] && return 0
+    _ids=$(awk -F "$TAB" '$2 == "" {print $1}' "$_reg") || return 1
+    if [ -z "$_ids" ]; then
+        lbl_commit_out "$SLOTS_FILE" cat "$_reg"
+        return $?
+    fi
+    set --
+    for _id in $_ids; do
+        _name=$(slot_default_name_b64 "$_id") && [ -n "$_name" ] || return 1
+        set -- "$@" -e "s|^${_id}$TAB$TAB|${_id}$TAB${_name}$TAB|"
+    done
+    lbl_commit_out "$SLOTS_FILE" sed "$@" "$_reg"
+}
+
 # Profile and strategy publication share the dispatcher lock. Publish each Off profile whole
 # so a failed copy leaves a usable file for the next watchdog tick.
 import_exit_files() (
     [ -n "$1" ] || exit 0
     umask 077
-    for _ip_dir in configs xray-configs hy2-configs; do
+    for _ip_dir in configs xray-configs hy2-configs trusttunnel-configs; do
         [ -d "$1/$_ip_dir" ] || continue
         mkdir -p "$ENODIA_STATE/$_ip_dir" || exit 1
         if [ "$_srr_off" = 0 ]; then
@@ -299,7 +345,7 @@ cmd_restore_registry() {   # staged registry, previous contents, [staged off int
         if retire_import_carriers "$_srr_registry" &&
            import_exit_files "$_srr_archive" &&
            { [ ! -f "${3:-}" ] || [ -f "$ENODIA_STATE/.vpn-off" ] || : > "$ENODIA_STATE/.vpn-off"; } &&
-           { [ "$_srr_registry" = "$SLOTS_FILE" ] || lbl_commit_out "$SLOTS_FILE" cat "$_srr_registry"; }; then
+           publish_restored_registry "$_srr_registry"; then
             _srr_rc=0
         elif [ "$_srr_off" = 0 ]; then
             for _srr_id in $_srr_retired; do slot_restore_carrier "$_srr_id"; done
@@ -320,15 +366,18 @@ cmd_carriers() { [ -s "$SLOTS_FILE" ] || return 0; cut -f3 "$SLOTS_FILE" 2>/dev/
 # are compared AS TEXT (`x ""`): awk takes a `-v` value that looks like a number for one, and config «01» was shown the exits of «1».
 cmd_holders() {
     [ -s "$SLOTS_FILE" ] || return 0
-    awk -F"$TAB" -v t="$1" -v n="$2" -v o="${3:-}" \
-        '($3 "") == (t "") && ($4 "") == (n "") && (o != "on" || $6 == "on") { printf "%s%s", (c++ ? "," : ""), $1 }' "$SLOTS_FILE" 2>/dev/null | tr -cd '0-9,'
+    _ch_out=$(awk -F"$TAB" -v t="$1" -v n="$2" -v o="${3:-}" \
+        '($3 "") == (t "") && ($4 "") == (n "") && (o != "on" || $6 == "on") { printf "%s%s", (c++ ? "," : ""), $1 }' "$SLOTS_FILE" 2>/dev/null) || return $?
+    printf '%s' "$_ch_out" | tr -cd '0-9,'
 }
 
 cmd_list() {
     [ -s "$SLOTS_FILE" ] || return 0
-    while IFS="$TAB" read -r id nb t cfg fb en keep || [ -n "$id" ]; do
+    while slot_read_row id nb t cfg fb en keep; do
         [ -n "$id" ] || continue
-        printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$(b64d "$nb")" "$t" "$cfg" "$fb" "$en"
+        [ -n "$nb" ] || nb=$(slot_default_name_b64 "$id") || return 1
+        # Older registries can contain controls in the encoded name. Keep the list one TSV row per slot.
+        printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$(b64d "$nb" | slot_name_text)" "$t" "$cfg" "$fb" "$en"
     done < "$SLOTS_FILE"
 }
 
@@ -405,7 +454,7 @@ cmd_domains() {
         # Транспорт учитываем, только если zapret и правда активен (иначе его сеты не в игре).
         [ "$(cat "$ENODIA_STATE/.transport" 2>/dev/null)" = zapret ] && collect_domains 0
         if [ -s "$SLOTS_FILE" ]; then
-            while IFS="$TAB" read -r _zi _zn _zt _zc _zf _ze _zk; do
+            while slot_read_row _zi _zn _zt _zc _zf _ze _zk; do
                 [ "$_ze" = on ] && [ "$_zt" = zapret ] && collect_domains "$_zi"
             done < "$SLOTS_FILE"
         fi
@@ -457,7 +506,7 @@ slot_route_sets() {   # <id|0|zapret> -> сеты, попадание в кот�
             _rs=""
             [ "$(cat "$ENODIA_STATE/.transport" 2>/dev/null)" = zapret ] && _rs="zapret_set zapret_cidr zapret_dom geo_zapret"
             if [ -s "$SLOTS_FILE" ]; then
-                while IFS="$TAB" read -r _zi _zn _zt _zc _zf _ze _zk; do
+                while slot_read_row _zi _zn _zt _zc _zf _ze _zk; do
                     [ "$_ze" = on ] && [ "$_zt" = zapret ] && _rs="$_rs grp_vpn_s$_zi geo_vpn_s$_zi"
                 done < "$SLOTS_FILE"
             fi
@@ -501,7 +550,7 @@ cmd_route() {   # <id|0|zapret> <домен>
 # после fw3-reload. Панель рисовала зелёную точку прямо по строке реестра — тот же класс вранья,
 # что «шапка врёт про протокол». Читаем ФАКТЫ ЯДРА, дёшево и БЕЗ egress-проб (блок выходов
 # рисуется синхронно, а `transport.sh slot-health` у xray/hy2 — проба на секунды):
-#   карриер (awg/xray/hy2/byedpi): есть ip rule метки 0x<id> + default в table 100<id>;
+#   carrier: the mark's rule and selected default route, plus the local liveness check.
 #   zapret:                        марки нет вовсе (mark-core его пропускает) — судим по ОБЩЕМУ
 #                                  nfqws + scoped NFQUEUE на сетах слота.
 # Ответы: up (несёт свой трафик) · fallback (трафик идёт через запасной выход или основной туннель) ·
@@ -520,12 +569,19 @@ slot_report() {   # id, transport, enabled
     [ -n "$_srl" ] || { printf 'down\tunavailable\n'; return; }
     _srt=$(printf '%s\n' "$_srl" | slot_rule_path)
     case "$_srt" in
-        1000) if [ -f "$ENODIA_STATE/.vpn-off" ]; then printf 'direct\tdirect\n'; else printf 'fallback\tmain\n'; fi ;;
+        1000)
+            if [ -f "$ENODIA_STATE/.vpn-off" ]; then printf 'direct\tdirect\n'
+            elif [ "$(tr -d ' \r\n' 2>/dev/null < "$ENODIA_STATE/.transport")" = trusttunnel ] &&
+                 ! sh "$ENODIA_DIR/transport-trusttunnel.sh" running >/dev/null 2>&1; then printf 'dead\tmain\n'
+            else printf 'fallback\tmain\n'; fi ;;
         100[2-7])
             _target=${_srt#100}
             if [ "$_target" = "$1" ]; then _path=self; _health=up; _type=$2
             else _path=$_target; _health=fallback; _type=$(slot_line "$_target" | cut -f3); fi
             case "$_type" in
+                trusttunnel)
+                    slot_owned_default "$_target" trusttunnel &&
+                        sh "$ENODIA_DIR/transport-trusttunnel.sh" slot-running "$_target" >/dev/null 2>&1 || _health=dead ;;
                 xray|hy2|byedpi)
                     netstat -ltn 2>/dev/null | grep -q "127\.0\.0\.1:$(slot_socks_port "$_target")[[:space:]]" || _health=dead ;;
             esac
@@ -539,7 +595,7 @@ slot_report() {   # id, transport, enabled
 # cgi-bin/status (индикатор «выход не работает» в шапке) и диагностика.
 cmd_state() {
     [ -s "$SLOTS_FILE" ] || return 0
-    while IFS="$TAB" read -r id nb t cfg fb en keep || [ -n "$id" ]; do
+    while slot_read_row id nb t cfg fb en keep; do
         [ -n "$id" ] || continue
         valid_id "$id" || continue
         printf '%s%s%s\n' "$id" "$TAB" "$(slot_report "$id" "$t" "$en")"
@@ -577,8 +633,9 @@ cmd_list_json() {
     _wpl=''; if [ -f "$ENODIA_DIR/warp.sh" ]; then _wpl=$(sh "$ENODIA_DIR/warp.sh" list 2>/dev/null | cut -f1); fi
     printf '{"slots":['
     if [ -s "$SLOTS_FILE" ]; then
-        while IFS="$TAB" read -r id nb t cfg fb en keep || [ -n "$id" ]; do
+        while slot_read_row id nb t cfg fb en keep; do
             valid_id "$id" || continue
+            [ -n "$nb" ] || nb=$(slot_default_name_b64 "$id") || return 1
             _n=$((_n+1))
             [ "$_first" = 1 ] || printf ','
             _first=0
@@ -780,7 +837,7 @@ key_rows() {
     [ "$_rmode" = enabled ] || key_main_rows
     [ -s "$SLOTS_FILE" ] || return 0
     # `|| [ -n ]` — последняя строка без перевода строки не теряется (busybox read).
-    while IFS="$TAB" read -r _ri _rn _rt _rc _rf _re _rk || [ -n "$_ri" ]; do
+    while slot_read_row _ri _rn _rt _rc _rf _re _rk; do
         [ "$_rt" = awg ] || continue
         case "$_rmode" in
             intent)  _rk=$(awg_key_file "$AWG_CONFIGS/$_rc.conf") ;;
@@ -883,10 +940,14 @@ slot_key_guard() {
 # down with it (BE6500 tester, OOM 24.10.2026). Created or switched on only while there is room (daemon-lib.sh::daemon_ram_room);
 # AmneziaWG, ByeDPI and Zapret are light and pass. The person's action is asked, not the watchdog's re-raise of a running exit.
 slot_ram_guard() {   # $1 = transport
-    case "$1" in xray|hy2) ;; *) return 0 ;; esac
+    case "$1" in
+        xray) _srg=Xray; _need_kb=$DAEMON_GO_NEED_KB ;;
+        hy2) _srg=Hysteria2; _need_kb=$DAEMON_GO_NEED_KB ;;
+        trusttunnel) _srg=TrustTunnel; _need_kb=$DAEMON_TT_NEED_KB ;;
+        *) return 0 ;;
+    esac
     command -v daemon_ram_room >/dev/null 2>&1 || return 0
-    daemon_ram_room "$DAEMON_GO_NEED_KB" && return 0
-    if [ "$1" = xray ]; then _srg=Xray; else _srg=Hysteria2; fi
+    daemon_ram_room "$_need_kb" && return 0
     echo "[slots] мало свободной памяти для ещё одного $_srg ($DAEMON_RAM_WHY) — выход не поднимаю: он уронил бы основной туннель"
     return 1
 }
@@ -926,6 +987,7 @@ slot_config_present() {
         awg/*) [ -f "$AWG_CONFIGS/$2.conf" ] ;;
         xray/*) [ -f "$ENODIA_STATE/xray-configs/$2.json" ] ;;
         hy2/*) [ -f "$ENODIA_STATE/hy2-configs/$2.yaml" ] ;;
+        trusttunnel/*) [ -f "$ENODIA_STATE/trusttunnel-configs/$2.toml" ] ;;
         *) return 0 ;;
     esac && return 0
     echo 'Конфиг для выхода не найден — выберите сервер.'
@@ -933,16 +995,18 @@ slot_config_present() {
 }
 
 cmd_add() {
+    local _name_b64
     name="$1"; t="$2"; cfg="${3:--}"; fb="${4:-main}"
     keep=$(keep_token "${5:-0}") || { echo '[slots] keep_when_off = 0|1'; return 1; }
-    [ -n "$name" ] || { echo "[slots] имя обязательно"; return 1; }
-    valid_transport "$t" || { echo "[slots] неизвестный транспорт '$t' (awg|xray|hy2|byedpi|zapret)"; return 1; }
+    valid_slot_name "$name" || return 1
+    valid_transport "$t" || { echo "[slots] неизвестный транспорт '$t' (awg|xray|hy2|trusttunnel|byedpi|zapret)"; return 1; }
     valid_config "$cfg" || { echo "[slots] недопустимое имя конфига (буквы, цифры, . _ - или '-')"; return 1; }
     slot_config_present "$t" "$cfg" && slot_key_guard "$t" "$cfg" new || return 1
     slot_ram_guard "$t" || return 1
     id=$(slot_free_id) || { echo "$SLOTS_FULL"; return 1; }
     fallback_guard "$id" "$fb" "$t" || return 1
-    _slots_write "$id" "$(b64e "$name")" "$t" "$cfg" "$fb" on "$keep" || { echo "$SLOTS_NOWRITE"; return 1; }
+    _name_b64=$(b64e "$name") || { echo "$SLOTS_NOWRITE"; return 1; }
+    _slots_write "$id" "$_name_b64" "$t" "$cfg" "$fb" on "$keep" || { echo "$SLOTS_NOWRITE"; return 1; }
     # Строка пишется сразу en=on ⇒ выход ОБЯЗАН начать работать здесь же, а не через тик
     # watchdog: поднимаем несущую и переигрываем владельцев (ровно как enable) — см. slot_activate.
     slot_apply "$id" slot_rebind || return 1
@@ -961,31 +1025,29 @@ cmd_rename_config() {
     { [ "$old" != '-' ] && valid_config "$old" && [ "$new" != '-' ] && valid_config "$new"; } \
         || { echo "[slots] недопустимое имя конфига"; return 1; }
     [ -f "$SLOTS_FILE" ] || { echo 0; return 0; }
-    slots_lock_take || { echo "[slots] реестр занят другой операцией — повторите"; return 1; }
     # Новое имя уже указано у выхода (его сервер удалили, а ссылка осталась) — переименование ТИХО привязало бы этот выход к
     # переименованному серверу. Отказ словами. Откат (обратное переименование, когда `mv` файла не удался) проходит ту же проверку,
     # но старого имени у выходов после прямого прохода уже нет — отказа не будет.
     # The name is compared AS TEXT (`x ""`): awk takes a `-v` value that looks like a number for one, and «01» was «1» — a rename
     # to «01» was refused while an exit named config «1».
     _rdup=$(awk -F"$TAB" -v t="$t" -v n="$new" '$3==t && ($4 "") == (n "") { print $1; exit }' "$SLOTS_FILE" 2>/dev/null)
-    if [ -n "$_rdup" ]; then slots_lock_drop; echo "[slots] имя «$new» уже указано у выхода №$_rdup — выберите другое"; return 1; fi
+    if [ -n "$_rdup" ]; then echo "[slots] имя «$new» уже указано у выхода №$_rdup — выберите другое"; return 1; fi
     # How many exits name the old config — asked FIRST: the rewrite itself runs as lbl_commit_out's producer, in a subshell.
     _rn=$(_slots_renamed "$t" "$old" "$new" count) \
-        || { slots_lock_drop; echo "[slots] реестр выходов не читается — переименование не выполнено"; return 1; }
+        || { echo "[slots] реестр выходов не читается — переименование не выполнено"; return 1; }
     case "$_rn" in ''|*[!0-9]*) _rn=0 ;; esac
     # Whole or not at all (label-lib.sh). The registry was built by `printf >> temp` in a loop with nobody asking the codes, then
     # `mv` — on a full partition a stump replaced it (review s.127, round 2; the last registry writer outside _slots_write).
     if [ "$_rn" -gt 0 ] && ! lbl_commit_out "$SLOTS_FILE" _slots_renamed "$t" "$old" "$new"; then
-        slots_lock_drop; echo "$SLOTS_NOWRITE"; return 1
+        echo "$SLOTS_NOWRITE"; return 1
     fi
-    slots_lock_drop
     echo "$_rn"
 }
 # The registry with config $2 of transport $1 renamed to $3 — to stdout; $4 = count — only the number of lines that changes.
 # `|| [ -n ]` — последняя строка без перевода строки не теряется (busybox read).
 _slots_renamed() {
     _rnn=0
-    while IFS="$TAB" read -r _i _nb _t _c _f _e _k || [ -n "$_i" ]; do
+    while slot_read_row _i _nb _t _c _f _e _k; do
         [ -n "$_i" ] || continue
         if [ "$_t" = "$1" ] && [ "$_c" = "$2" ]; then _c="$3"; _rnn=$((_rnn+1)); fi
         if [ "${4:-}" != count ]; then
@@ -999,6 +1061,16 @@ _slots_renamed() {
 
 keep_token() { case "$1" in 0) return 0 ;; 1) printf 'keep_when_off=1' ;; *) return 1 ;; esac; }
 
+field_updated_phrase() {
+    case "$1" in
+        name) printf 'имя обновлено' ;;
+        transport) printf 'протокол обновлён' ;;
+        config) printf 'сервер обновлён' ;;
+        fallback) printf 'запасной путь обновлён' ;;
+        keep_when_off) printf 'режим при выключенном VPN обновлён' ;;
+    esac
+}
+
 # Переписать одно поле строки id. Правка через временный файл + mv (атомарно на /data,
 # как весь персист проекта) — sed по TSV с base64 внутри хрупок, собираем строку заново.
 cmd_set() {
@@ -1006,11 +1078,14 @@ cmd_set() {
     valid_id "$id" || { echo "[slots] id = $MIN_ID..$MAX_ID"; return 1; }
     line=$(slot_line "$id"); [ -n "$line" ] || { echo "[slots] нет слота №$id"; return 1; }
     old_nb=$(echo "$line" | cut -f2); old_t=$(echo "$line" | cut -f3)
+    [ "$field" = name ] || [ -n "$old_nb" ] || old_nb=$(slot_default_name_b64 "$id") || { echo "$SLOTS_NOWRITE"; return 1; }
     old_cfg=$(echo "$line" | cut -f4); old_fb=$(echo "$line" | cut -f5); old_en=$(echo "$line" | cut -f6)
     old_keep=$(printf '%s\n' "$line" | cut -f7)
+    updated=$(field_updated_phrase "$field")
     reup=0
     case "$field" in
-        name)      old_nb=$(b64e "$val") ;;
+        name)      valid_slot_name "$val" || return 1
+                   old_nb=$(b64e "$val") || { echo "$SLOTS_NOWRITE"; return 1; } ;;
         transport) valid_transport "$val" || { echo "[slots] неизвестный транспорт '$val'"; return 1; }
                    if [ "$val" = zapret ] && [ -n "$(fallback_dependants "$id")" ]; then
                        echo 'Запасным может быть только туннельный выход'; return 1
@@ -1027,7 +1102,7 @@ cmd_set() {
             if [ "$old_en" = on ] && [ -f "$ENODIA_STATE/.vpn-off" ] && [ "$old_keep" != "$new_keep" ]; then
                 if [ -z "$new_keep" ]; then
                     slot_disable "$id" _slots_write "$id" "$old_nb" "$old_t" "$old_cfg" "$old_fb" "$old_en" '' || return 1
-                    echo "[slots] слот №$id: $field обновлён"
+                    echo "[slots] слот №$id: $updated"
                     return 0
                 fi
                 slot_ram_guard "$old_t" || return 1
@@ -1075,9 +1150,9 @@ cmd_set() {
             return 1
         fi
         case "$_cs_state" in
-            up) echo "[slots] слот №$id: $field обновлён, несущая перезапущена" ;;
-            off) echo "[slots] слот №$id: $field обновлён; VPN выключен вручную — выход поднимется при включении" ;;
-            *) echo "[slots] слот №$id: $field обновлён, но несущая не поднялась — выход идёт по запасному пути" ;;
+            up) echo "[slots] слот №$id: $updated, несущая перезапущена" ;;
+            off) echo "[slots] слот №$id: $updated; VPN выключен вручную — выход поднимется при включении" ;;
+            *) echo "[slots] слот №$id: $updated, но несущая не поднялась — выход идёт по запасному пути" ;;
         esac
         return 0
     fi
@@ -1086,14 +1161,17 @@ cmd_set() {
     if [ "$field" = fallback ] || { [ -f "$ENODIA_STATE/.vpn-off" ] && [ -z "$(cmd_list_admitted)" ]; }; then
         slot_apply "$id" slot_reconcile || return 1
     fi
-    echo "[slots] слот №$id: $field обновлён"
+    echo "[slots] слот №$id: $updated"
 }
 
 # Переписать поле en (6-е) строки слота id: под локом, атомарно tmp+mv (как cmd_set).
 write_en() {
+    local old_nb
     line=$(slot_line "$1")
     [ -n "$line" ] || return 1
-    _slots_write "$1" "$(printf '%s' "$line" | cut -f2)" "$(printf '%s' "$line" | cut -f3)" \
+    old_nb=$(printf '%s' "$line" | cut -f2)
+    [ -n "$old_nb" ] || old_nb=$(slot_default_name_b64 "$1") || { echo "$SLOTS_NOWRITE"; return 1; }
+    _slots_write "$1" "$old_nb" "$(printf '%s' "$line" | cut -f3)" \
                  "$(printf '%s' "$line" | cut -f4)" "$(printf '%s' "$line" | cut -f5)" "$2" "$(printf '%s' "$line" | cut -f7)" \
         || { echo "$SLOTS_NOWRITE"; return 1; }
 }
@@ -1317,12 +1395,25 @@ case "$1" in
     retry)        slots_mutate slot_retry "$2" && echo 'Настройки выхода применены' ;;
     retry-pending) cmd_retry_pending ;;
     slot-plan)    cmd_slot_plan "$2" ;;
-    downgrade-fallbacks) slots_mutate cmd_downgrade_fallbacks ;;
+    downgrade-fallbacks)
+        if [ "$PPID" = "$(cat "$SLOTS_LOCK/pid" 2>/dev/null)" ] && [ "$PPID" = "$(cat "$SWITCH_LOCK" 2>/dev/null)" ]; then
+            cmd_downgrade_fallbacks
+        else slots_mutate cmd_downgrade_fallbacks; fi ;;
+    hold-registry)
+        # The switch owner keeps the registry stable through a multi-step operation.
+        _registry_pid=${3:-$2}
+        case "$_registry_pid" in ''|*[!0-9]*) exit 2 ;; esac
+        [ -n "$2" ] && [ "$2" = "$(cat "$SWITCH_LOCK" 2>/dev/null)" ] &&
+            slots_lock_take 10 "$_registry_pid" && printf '%s\n' "$SLOTS_LOCK" ;;
     carriers)     cmd_carriers ;;
     configs)      cmd_configs "$2" ;;
     show)         slot_line "$2" ;;
     restore-registry) shift; cmd_restore_registry "$@" ;;
-    dispatch-carrier) shift; slots_mutate slot_dispatch_carrier "$@" ;;
+    dispatch-carrier)
+        shift
+        # Accounting must distinguish contention from a slot without an interface.
+        if [ "$1" = slot-iface ]; then SLOTS_BUSY_RC=3 slots_mutate slot_dispatch_carrier "$@"
+        else slots_mutate slot_dispatch_carrier "$@"; fi ;;
     domains)      cmd_domains "$2" "$3" ;;
     route)        cmd_route "$2" "$3" ;;
     add)          slots_mutate cmd_add "$2" "$3" "$4" "$5" "$6" ;;
@@ -1332,7 +1423,10 @@ case "$1" in
     disable)      slots_mutate cmd_toggle "$2" off ;;
     del)          slots_mutate cmd_del "$2" ;;
     unwire)       cmd_unwire "$2" ;;
-    rename-config) cmd_rename_config "$2" "$3" "$4" ;;
+    rename-config)
+        if [ -n "$ENODIA_SLOTS_OWNER" ] && [ "$ENODIA_SLOTS_OWNER" = "$(cat "$SLOTS_LOCK/pid" 2>/dev/null)" ]; then
+            cmd_rename_config "$2" "$3" "$4"
+        else slots_mutate cmd_rename_config "$2" "$3" "$4"; fi ;;
     key-holder)   cmd_key_holder "$2" "$3" "$4" "$5" ;;
     live-awg-keys) cmd_live_awg_keys ;;
     # Switch → road map → registry (here) → subscription.

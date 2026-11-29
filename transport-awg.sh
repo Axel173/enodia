@@ -90,6 +90,7 @@ command -v uptime_s >/dev/null 2>&1 || uptime_s() { _cl_u=$(awk '{print int($1)}
 # «VPN выключен вручную — несущую не берёт никто» (daemon-lib.sh: carrier_barred/carrier_run, разбор там). Нет библиотеки —
 # шимы дают прежний путь байт-в-байт.
 if [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi
+command -v daemon_exec_nofile >/dev/null 2>&1 || daemon_exec_nofile() { "$@"; }
 command -v go_quiet >/dev/null 2>&1 || go_quiet() { "$@"; }   # the shim of a missing library: the launch as it was, with the banner
 command -v carrier_barred >/dev/null 2>&1 || carrier_barred() { return 1; }
 command -v carrier_run >/dev/null 2>&1 || carrier_run() { [ "$1" != -s ] || shift 2; shift; "$@"; }
@@ -286,13 +287,8 @@ replay_fw3() {
 # awg0 + маршрут к VPN_DNS. Это КАРРИЕР-часть split-route.sh (mark-core/ip rule —
 # отдельно, тут не трогаем). Идемпотентно.
 apply_awg_routing() {
-    ip link set "$IFACE" up 2>/dev/null
-    # FORWARD ACCEPT (fw3 policy FORWARD=DROP -> без этого LAN-трафик в awg0 дропается)
-    ipt_top FORWARD -o "$IFACE" -j ACCEPT
-    ipt_top FORWARD -i "$IFACE" -j ACCEPT
-    # NAT для исходящего через awg0 (у tun2socks/xtun этого НЕ нужно — он терминирует)
-    iptables -t nat -C POSTROUTING -o "$IFACE" -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -o "$IFACE" -j MASQUERADE
-    mss_clamp "$IFACE"                          # the router's own TCP into the carrier — by ITS MTU (ipt-lib.sh)
+    ip link set "$IFACE" up 2>/dev/null || return 1
+    awg_firewall "$IFACE" || return 1
     # СВАП дефолта в боевой таблице на awg0 (маркировку/ip rule mark-core НЕ трогаем)
     ip route replace default dev "$IFACE" table "$TABLE"
 }
@@ -448,7 +444,7 @@ slot_carrier_up() {   # $1 = id ; $2 = cfg ; SLOT_FRESH=1 — the daemon was sta
     _id="$1"; _cfg="$2"; _if=$(slot_iface "$_id"); SLOT_FRESH=0
     if ip link show "$_if" >/dev/null 2>&1; then
         if awg_peers_match "$(wg_bin)" "$_if" "$(slot_src "$_cfg")"; then
-            ip link set "$_if" up 2>/dev/null
+            ip link set "$_if" up 2>/dev/null || return 1
             slot_keepalive "$_if"
             slot_exclude_endpoint "$_id" "$_cfg"
             return 0
@@ -489,7 +485,7 @@ awg_if_start() {   # $1 = iface ; $2 = ifconf ; $3 = "ADDRESS<TAB>MTU" ; $4 = к
     # же демон, как awg0: без потолка его куча растёт по трафику, а на тесной модели их несколько.
     # grep по ФОРМЕ — гард на рассинхрон версий: старый net-tune.sh печатает на этот верб `usage: …`
     # в stdout, и оно стало бы первым аргументом env (демон не стартует). См. шапку net-tune.sh.
-    go_quiet env $(sh "$ENODIA_DIR/net-tune.sh" memlimit-env 2>/dev/null | grep -E '^GOMEMLIMIT=[0-9]+MiB$') "$ENODIA_BIN/amneziawg-go" "$_if" || { log "$_wh: amneziawg-go $_if не стартовал"; return 1; }
+    go_quiet daemon_exec_nofile env $(sh "$ENODIA_DIR/net-tune.sh" memlimit-env 2>/dev/null | grep -E '^GOMEMLIMIT=[0-9]+MiB$') "$ENODIA_BIN/amneziawg-go" "$_if" || { log "$_wh: amneziawg-go $_if не стартовал"; return 1; }
     _i=0; while ! ip link show "$_if" >/dev/null 2>&1 && [ "$_i" -lt 10 ]; do sleep 1; _i=$((_i+1)); done
     ip link show "$_if" >/dev/null 2>&1 || { log "$_wh: $_if не появился"; awg_kill_daemon "$_if"; return 1; }
     # setconf rejects a config WHOLE (wg-quick lines, a name in Endpoint, empty I1..I5) — the interface would stay without a peer: an
@@ -498,8 +494,7 @@ awg_if_start() {   # $1 = iface ; $2 = ifconf ; $3 = "ADDRESS<TAB>MTU" ; $4 = к
     slot_keepalive "$_if"
     ip a add "$_addr" dev "$_if" 2>/dev/null
     ip link set dev "$_if" mtu "${_mtu:-$AWG_MTU_DEFAULT}" 2>/dev/null
-    ip link set up "$_if"
-    return 0
+    ip link set up "$_if" || { awg_kill_daemon "$_if"; ip link del "$_if" 2>/dev/null; return 1; }
 }
 
 # The Endpoint host from a GENERATED ifconf (slot_gen_conf already put the IP in place of a name), port cut. Exits and the probe — one
@@ -519,18 +514,18 @@ slot_exclude_endpoint() {   # $1 = id, $2 = config
     fi
 }
 
-slot_firewall() {
-    ipt_top FORWARD -o "$1" -j ACCEPT
-    ipt_top FORWARD -i "$1" -j ACCEPT
-    iptables -t nat -C POSTROUTING -o "$1" -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -o "$1" -j MASQUERADE
+awg_firewall() {
+    ipt_top FORWARD -o "$1" -j ACCEPT || return 1
+    ipt_top FORWARD -i "$1" -j ACCEPT || return 1
+    iptables -t nat -C POSTROUTING -o "$1" -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -o "$1" -j MASQUERADE || return 1
     mss_clamp "$1"
 }
 
 # The carrier installs its route. mark-core owns the fwmark rules.
 slot_apply_routing() {   # $1 = id
     _id="$1"; _if=$(slot_iface "$_id"); _tab=$(slot_table "$_id")
-    ip link set "$_if" up 2>/dev/null
-    slot_firewall "$_if"
+    ip link set "$_if" up 2>/dev/null || return 1
+    awg_firewall "$_if" || return 1
     ip route replace default dev "$_if" table "$_tab"
 }
 slot_remove_routing() {   # $1 = id
@@ -594,7 +589,7 @@ cmd_slot_up() {   # $1 = id, $2 = cfg
         log "слот №$_id: несущая awg не поднялась → выход живёт по fallback-политике (mark-core)"
         return 1
     fi
-    slot_apply_routing "$_id"
+    slot_apply_routing "$_id" || { cmd_slot_down "$_id"; return 1; }
     # The road's MTU ceiling (road.sh): mtu-fix ran at the anti-loop — BEFORE the interface; an exit that itself rides a road would
     # keep its MTU above the road's ceiling. The return probe has the same line.
     slot_road_wire >/dev/null 2>&1
@@ -652,7 +647,7 @@ cmd_slot_probe() {   # $1 = id, $2 = cfg
     _am=$(slot_carrier_conf "$_id" "$_cfg") || return 4
     slot_reg_is "$_id" "$_cfg" || return 6       # выключили/сменили, пока тик шёл к нам — ничего не поднимаем
     slot_exclude_endpoint "$_id" "$_cfg"                # проба: анти-петля ДО первого пакета (см. шапку)
-    _spr=4; _spp=""
+    _spr=4; _spp=""; _spr_route=0
     # Пока собирали конфиг (резолв Endpoint — секунды), выход могла поднять панель: slot_carrier_start первым делом гасит демон на
     # awgN — чужой, — так что ещё раз спрашиваем, прежде чем стартовать (ревью с.96, круг 3).
     if ip link show "$_if" >/dev/null 2>&1; then log "слот №$_id: пока собирали конфиг, выход поднял кто-то другой — пробу не начинаю"; return 5; fi
@@ -673,7 +668,8 @@ cmd_slot_probe() {   # $1 = id, $2 = cfg
             if [ "${_hs:-0}" -gt 0 ]; then
                 # Последняя сверка перед маршрутом: выход выключили или сменили за эти секунды — маршрут не ставим, поднятое снимаем.
                 if ! slot_reg_is "$_id" "$_cfg"; then _spr=6; break; fi
-                slot_apply_routing "$_id"
+                _spr_route=1
+                slot_apply_routing "$_id" || { _spr=4; break; }
                 # Потолок MTU дороги (road.sh): mtu-fix бежал при анти-петле — ДО интерфейса, и вернувшийся выход ехал бы по WARP 1280
                 # со своими 1376 (ревью с.118, круг 2). slot-up does the same: its anti-loop also goes in before the first packet.
                 slot_road_wire >/dev/null 2>&1
@@ -704,6 +700,7 @@ cmd_slot_probe() {   # $1 = id, $2 = cfg
         log "слот №$_id: пока шла проба, выход достроил кто-то другой (slot-up) — его не трогаю"
         return 5
     fi
+    [ "$_spr_route" = 0 ] || slot_remove_routing "$_id"
     awg_kill_daemon "$_if"
     ip link del "$_if" 2>/dev/null
     carrier_endpoint "$_id" ""   # withdraw the failed return probe publication
@@ -733,10 +730,13 @@ TRY_PREF=51
 # s.118). RAM, 700, removed by the cleanup.
 TRY_DIR=/tmp/enodia-awg-try.d
 TRY_CONF="$TRY_DIR/conf"
+try_rule_drop() {
+    [ -z "$_tep" ] || ip rule del to "$_tep" iif lo lookup "${_ttab:-main}" pref "$TRY_PREF" 2>/dev/null
+}
 try_clean() {
     awg_kill_daemon "$TRY_IF"
     ip link del "$TRY_IF" 2>/dev/null
-    [ -n "$_tep" ] && ip rule del to "$_tep" lookup "${_ttab:-main}" pref "$TRY_PREF" 2>/dev/null
+    try_rule_drop
     [ "${_tdir:-0}" = 1 ] && rm -rf "$TRY_DIR"
     lbl_lock_drop "$TRY_LOCK"
 }
@@ -768,7 +768,8 @@ try_request() {
 try_rules_sweep() { _trs=0; while [ "$_trs" -lt 64 ] && ip rule del pref "$TRY_PREF" 2>/dev/null; do _trs=$((_trs + 1)); done; }
 # The probe's rule to its server $_tep by table $_ttab. A refusal clears _tep: the cleanup has no rule of ours to remove.
 try_rule_put() {
-    ip rule add to "$_tep" lookup "$_ttab" pref "$TRY_PREF" 2>/dev/null || { _tep=""; log >&2 "проба: правило к серверу не встало"; return 1; }
+    # Only the router's probe and its local handshake use this route.
+    ip rule add to "$_tep" iif lo lookup "$_ttab" pref "$TRY_PREF" 2>/dev/null || { _tep=""; log >&2 "проба: правило к серверу не встало"; return 1; }
 }
 cmd_try() {   # $1 = путь конфига ; $2 = URL ; $3 = потолок запроса, с (по умолчанию 10)
     [ -f "$1" ] && [ -n "$2" ] || { log >&2 "проба: нужны конфиг и URL"; return 4; }
@@ -876,7 +877,7 @@ cmd_try_each() {   # $1 = URL ; $2 = потолок запроса, с ; $3 = st
             printf '=%s\t-\t-\n' "$_tn"; continue      # no Address, or a server that is not IPv4: NOT ASKED (not «no handshake»)
         fi
         if [ "$_tnep" != "$_tep" ]; then
-            [ -z "$_tep" ] || ip rule del to "$_tep" lookup "$_ttab" pref "$TRY_PREF" 2>/dev/null
+            try_rule_drop || return 4
             _tep=$_tnep; _ttab=main; try_road_tab "$_tep"
             try_rule_put || return 4
         fi
@@ -933,9 +934,9 @@ cmd_up() {
         return 1
     fi
     exclude_endpoint        # анти-петля: endpoint мимо маркировки ДО постановки default->awg0
-    apply_awg_routing
+    apply_awg_routing || { cmd_down; replay_fw3 rules; return 1; }
     restore_vpn_dns
-    echo awg > "$TRANSPORT_FLAG"
+    [ "$(cat "$TRANSPORT_FLAG" 2>/dev/null | tr -d ' \r\n')" = awg ] || echo awg > "$TRANSPORT_FLAG"
     replay_fw3 repair       # только ПОСЛЕ записи флага: repair поднимает несущую по .transport
     # Ручная/оркестраторная смена транспорта = новый «эпизод» для авто-failover.
     rm -f /tmp/enodia-watchdog.xstate /tmp/enodia-failover-episode 2>/dev/null
@@ -1093,7 +1094,7 @@ case "$1" in
     dns)      if carrier_barred; then set_public_dns; else restore_vpn_dns; fi ;;
     slot-up)   carrier_run -s awg cmd_slot_down cmd_slot_up "$2" "$3" ;;   # доп-выход (Ф2): поднять awgN в table 100N
     slot-down) cmd_slot_down "$2" ;;      # доп-выход: снять awgN (-> fallback-политика mark-core)
-    slot-firewall) case "$2" in [2-7]) slot_firewall "$(slot_iface "$2")" ;; *) exit 2 ;; esac ;;
+    slot-firewall) case "$2" in [2-7]) awg_firewall "$(slot_iface "$2")" ;; *) exit 2 ;; esac ;;
     slot-probe) carrier_run -s awg cmd_slot_down cmd_slot_probe "$2" "$3" ;;   # снятый выход: проба сервера без перепроводки, жив — вернуть
     # ИМЯ НЕСУЩЕЙ СЛОТА — ТОЛЬКО ОТСЮДА. Спрашивает учёт трафика (traffic-acct.sh через
     # transport.sh slot-iface): «сколько прошло через выход №N» считается по счётчикам ЕГО

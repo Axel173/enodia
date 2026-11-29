@@ -87,6 +87,8 @@ doh-lib.sh
 slot-tun-lib.sh
 xray-transport.sh
 transport-hy2.sh
+transport-trusttunnel.sh
+trusttunnel-profile.sh
 transport-byedpi.sh
 byedpi-test.sh
 xray-test.sh

@@ -84,8 +84,7 @@ fi
 # бы «наших файлов на флеше нет», хотя они есть, и он же не попал бы в обход «не нашего».
 # Сам $ENODIA_BOOT объявлен ВЫШЕ — там, где у него первый потребитель (разбор путей бутстрапа).
 OUR_DIRS="$ENODIA_DIR $ENODIA_STATE $ENODIA_BIN $ENODIA_BOOT"
-# «Жив ли процесс» (daemon-lib.sh::pid_runs) — чтобы не снести `.dl` идущей закачки (junk_targets). У инструмента тестера
-# (`base64 -d | sh`) библиотеки может не быть — тогда `.dl` просто не считаем мусором.
+# Check writers with daemon-lib.sh::pid_runs before classifying downloads or space probes as junk.
 if [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi
 DRY=0
 MODE=text
@@ -184,16 +183,23 @@ junk_targets() {
     for _d in $OUR_DIRS; do
         for _t in "$_d"/*.dl "$_d"/.*.dl; do [ -f "$_t" ] && _dls="$_dls $_t"; done
     done
-    if [ -n "$_dls" ] && ! dl_writer_alive; then
+    if [ -n "$_dls" ] && ! junk_writer_alive 'gh-update\.sh'; then
         for _t in $_dls; do echo "$_t"; done
+    fi
+    # A power cut can strand the synchronized flash probe before the installer unlinks it.
+    set --
+    for _t in "$ENODIA_DIR"/.enodia-space-probe.*; do
+        [ -f "$_t" ] && set -- "$@" "$_t"
+    done
+    if [ "$#" -gt 0 ] && ! junk_writer_alive '(^|[ /])pkg-install\.sh( |$)'; then
+        printf '%s\n' "$@"
     fi
     return 0
 }
-# Жив ли писатель `.dl` (gh-update.sh в любом из его вербов). Процесс — по argv через daemon-lib.sh::pid_runs (C115: сырой
-# cmdline показывает только argv[0], а у скрипта это `sh`). Нет библиотеки — «жив»: не знаем, значит не трогаем.
-dl_writer_alive() {
+# Match the script in argv through pid_runs. If the library is absent, preserve the candidates.
+junk_writer_alive() {
     command -v pid_runs >/dev/null 2>&1 || return 0
-    for _p in /proc/[0-9]*; do pid_runs "${_p#/proc/}" 'gh-update\.sh' && return 0; done
+    for _p in /proc/[0-9]*; do pid_runs "${_p#/proc/}" "$1" && return 0; done
     return 1
 }
 

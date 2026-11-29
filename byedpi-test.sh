@@ -58,6 +58,7 @@ command -v bin_path >/dev/null 2>&1 || bin_path() { printf '%s' "$ENODIA_BIN/$1"
 # накопителя, а не от сервера (замер 448 КБ/с ⇒ 8-МБ xray читается 18 с при пороге 8).
 # Нет файла (частичный apply-scripts) — шим повторяет ПРЕЖНИЙ путь: фиксированный срок.
 if [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi
+command -v daemon_exec_nofile >/dev/null 2>&1 || daemon_exec_nofile() { "$@"; }
 command -v daemon_wait_port >/dev/null 2>&1 || daemon_wait_port() {
     DAEMON_WAIT_WHY=''; _dwi=0; while [ "$_dwi" -lt "$3" ]; do netstat -ltn 2>/dev/null | grep -q "$4:$5 " && return 0; sleep 1; _dwi=$((_dwi+1)); done
     netstat -ltn 2>/dev/null | grep -q "$4:$5 " && return 0
@@ -173,7 +174,7 @@ json_escape() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 # поднять кандидата ciadpi на тест-порту с данными args ($1). 0 = слушает, 1 = не поднялся.
 spawn() {
     start-stop-daemon -K -p "$PIDF" 2>/dev/null; sleep 1
-    start-stop-daemon -S -b -c nobody -m -p "$PIDF" -x /bin/sh -- -c "exec '$CIADPI' -i $SOCKS -p $TEST_PORT $1 >/dev/null 2>&1"
+    daemon_exec_nofile start-stop-daemon -S -b -c nobody -m -p "$PIDF" -x /bin/sh -- -c "exec '$CIADPI' -i $SOCKS -p $TEST_PORT $1 >/dev/null 2>&1"
     # Ждём порт, пока жив процесс (daemon-lib.sh): тот же владелец, что у боевого плагина.
     daemon_wait_port "$PIDF" byedpi 8 "$SOCKS" "$TEST_PORT"
 }

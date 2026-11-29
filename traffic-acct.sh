@@ -35,6 +35,11 @@ KEEP=400                           # сколько последних дней 
 # пустой файл навсегда, и учёт трафика молча умирал до ребута — панель показывала бы «за сегодня»
 # на момент смерти. Протухший лок перехватываем (то же сделано в watchdog.sh).
 LOCK_STALE=${LOCK_STALE:-3600}
+XRAY_FINAL=''; XRAY_FINAL_TUN=''
+if [ "$1" = xray-final ]; then
+    case "$2" in [1-7]) XRAY_FINAL=$2 ;; *) exit 2 ;; esac
+    XRAY_FINAL_TUN=${3:-}
+fi
 # Возраст лока — через age_since (clock-lib.sh): лок в /tmp рождается после загрузки, а часы без RTC
 # прыгают вперёд через ~13 мин ⇒ голая разность объявляет живой лок протухшим и пускает второй тик
 # считать те же дельты. Шим = прежнее поведение. [[watchdog-clock-step-false-death]]
@@ -44,28 +49,98 @@ if [ -f "$ENODIA_DIR/clock-lib.sh" ]; then . "$ENODIA_DIR/clock-lib.sh"; fi
 command -v clock_sane >/dev/null 2>&1 || clock_sane() { _csn=${1:-$(date +%s 2>/dev/null)}; case "$_csn" in ''|*[!0-9]*) return 1 ;; esac; [ "$_csn" -gt 1700000000 ] 2>/dev/null && [ "$_csn" -lt 4102444800 ] 2>/dev/null; }
 # Имя WAN-интерфейса — у владельца (ip-lib.sh::wan_iface, следит C81); шим = прежняя строка.
 if [ -f "$ENODIA_DIR/ip-lib.sh" ]; then . "$ENODIA_DIR/ip-lib.sh"; fi
-command -v wan_iface >/dev/null 2>&1 || wan_iface() { ip route show default 2>/dev/null | awk '/^default/{d=""; for(i=1;i<=NF;i++) if($i=="dev") d=$(i+1); if(d!="" && d !~ /^(awg|xtun)/){print d; exit}}'; }
+command -v wan_iface >/dev/null 2>&1 || wan_iface() { ip route show default 2>/dev/null | awk '/^default/{d=""; for(i=1;i<=NF;i++) if($i=="dev") d=$(i+1); if(d!="" && d !~ /^(awg|xtun|tt[0-9])/){print d; exit}}'; }
 command -v age_since >/dev/null 2>&1 || age_since() {
     case "$1" in ''|*[!0-9]*) echo 999999; return ;; esac
     [ "$1" -gt 0 ] && echo $(( $(date +%s) - $1 )) || echo 999999
 }
-if [ -e "$LOCK" ]; then
-    _lt=$(cat "$LOCK" 2>/dev/null); case "$_lt" in ''|*[!0-9]*) _lt=0 ;; esac
-    [ "$(age_since "$_lt")" -lt "$LOCK_STALE" ] && exit 0
+SLOTS_FILE="$ENODIA_STATE/.slots"
+TAB=$(printf '\t')
+# Exit ids = slots.sh MIN_ID..MAX_ID (C130 checks this list). Per-exit state lives in variables NAMED by the id
+# (sif<k>, s<k>rx, ls<k>if …): `eval` only ever sees our own names and a digit from this list or a `[2-7]` case.
+SLOT_IDS="2 3 4 5 6 7"
+for _k in $SLOT_IDS; do eval "sif$_k=''; s${_k}rx=0; s${_k}tx=0; ls${_k}if=''; ls${_k}rx=0; ls${_k}tx=0"; _kmax=$_k; done
+# Slot teardown holds the registry lock before taking the accounting lock.
+# Query the registry first and skip the sample if a live writer blocks the read.
+ta_slots_snapshot() {
+    if [ -e "$SLOTS_FILE" ]; then cat "$SLOTS_FILE"; fi
+}
+if [ -z "$XRAY_FINAL" ]; then
+    _ta_slots_before=$(ta_slots_snapshot) || exit 1
+    if [ -n "$_ta_slots_before" ] && [ -f "$ENODIA_DIR/transport.sh" ]; then
+        while IFS= read -r _srow; do
+            # A legacy empty name still occupies column two. Take the ID and move to column six.
+            _srow=$_srow$TAB
+            _sid=${_srow%%"$TAB"*}
+            for _col in 1 2 3 4 5; do _srow=${_srow#*"$TAB"}; done
+            _sen=${_srow%%"$TAB"*}
+            case "$_sid:$_sen" in [2-7]:on) ;; *) continue ;; esac
+            _sif=$(sh "$ENODIA_DIR/transport.sh" slot-iface "$_sid" </dev/null 2>/dev/null)
+            case "$?" in
+                0) eval "sif$_sid=\$_sif" ;;
+                1|2) ;;   # disabled, barred or transport with no interface
+                *) exit 1 ;;
+            esac
+        done <<EOF
+$_ta_slots_before
+EOF
+    fi
 fi
-date +%s > "$LOCK"; trap 'rm -f "$LOCK"' EXIT; trap 'exit 1' INT TERM HUP PIPE
+_ta_xlock=''; _ta_owns_lock=0; _ta_stage=''
+_ta_pending="$LAST.pending"
+ta_unlock() {
+    if [ -n "$_ta_stage" ]; then
+        rm -f "$_ta_stage/last" "$_ta_stage/daily"
+        rmdir "$_ta_stage" 2>/dev/null
+    fi
+    [ "$_ta_owns_lock" = 0 ] || rm -f "$LOCK"
+    [ -z "$_ta_xlock" ] || lbl_lock_drop "$_ta_xlock"
+}
+trap 'ta_unlock' EXIT
+trap 'exit 1' INT TERM HUP PIPE
+if command -v lbl_lock_take >/dev/null 2>&1 && [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then
+    . "$ENODIA_DIR/daemon-lib.sh"
+    lbl_lock_take "$LOCK.xray" 'traffic-acct\.sh' || { [ -z "$XRAY_FINAL" ]; exit $?; }
+    _ta_xlock="$LOCK.xray"
+fi
+_ta_wait=0
+while [ -e "$LOCK" ]; do
+    _lt=0; _lp=''; read -r _lt _lp 2>/dev/null < "$LOCK"
+    case "$_lt" in ''|*[!0-9]*) _lt=0 ;; esac
+    case "$_lp" in ''|*[!0-9]*|0|1) ;; *) kill -0 "$_lp" 2>/dev/null || break ;; esac
+    [ "$(age_since "$_lt")" -lt "$LOCK_STALE" ] || break
+    [ -n "$XRAY_FINAL" ] || exit 0
+    [ "$_ta_wait" -lt 5 ] || exit 1
+    sleep 1; _ta_wait=$((_ta_wait + 1))
+done
+printf '%s %s\n' "$(date +%s)" "$$" > "$LOCK" || exit 1
+_ta_owns_lock=1
+
+# A prepared sample contains both replacement files. Each successful
+# atomic rename consumes its source, so retries only publish the missing half.
+ta_finish_sample() {
+    [ -d "$_ta_pending" ] || return 0
+    [ ! -d "$DAILY" ] && [ ! -d "$LAST" ] || return 1
+    [ ! -f "$_ta_pending/daily" ] || mv -f "$_ta_pending/daily" "$DAILY" || return 1
+    [ ! -f "$_ta_pending/last" ] || mv -f "$_ta_pending/last" "$LAST" || return 1
+    rmdir "$_ta_pending"
+}
+if [ -z "$XRAY_FINAL" ]; then
+    _ta_slots_after=$(ta_slots_snapshot) && [ "$_ta_slots_before" = "$_ta_slots_after" ] || exit 1
+fi
+ta_finish_sample || exit 1
 
 # Часы ещё не выставлены? У BE7000 НЕТ RTC — после холодного ребута время неверно,
 # пока не отработает ntpsetclock (cron */15). Пропускаем тик, иначе записали бы дельту
 # с битой датой (напр. 1970-01-01) — осиротевшая строка в истории. Следующий тик после
 # синхронизации часов учтёт накопленный трафик (дельта считается от .traffic-last).
 # Порог — у владельца (clock-lib.sh::clock_sane, следит C82).
-clock_sane || exit 0
+clock_sane || { [ -z "$XRAY_FINAL" ]; exit $?; }
 
 # Traffic BY DEVICE rides this cron line and this lock (one schedule, no second writer of its files): its own step, its own
 # state (traffic-dev.sh). Here, before the interface accounting's early exits — its first run must not wait for theirs.
 # `</dev/null`: nothing below reads stdin, but the child must not either. The script gates on the synced clock itself.
-if [ -f "$ENODIA_DIR/traffic-dev.sh" ]; then sh "$ENODIA_DIR/traffic-dev.sh" tick </dev/null >/dev/null 2>&1; fi
+if [ -z "$XRAY_FINAL" ] && [ -f "$ENODIA_DIR/traffic-dev.sh" ]; then sh "$ENODIA_DIR/traffic-dev.sh" tick </dev/null >/dev/null 2>&1; fi
 
 # trim + дефолт: `cat || echo awg` НЕ ловит пустой-но-существующий .transport (t="" → vif=xtun, и
 # трафик awg0 молча считался бы нулём). Зеркало той же строки в cgi-bin/traffic — читатель эту
@@ -87,7 +162,8 @@ fi
 # `*)` записывал бы счётчики несуществующего xtun. Ту же вилку держит web/cgi-bin/traffic —
 # правя одну, правь обе (у него ветка та же, но пишет он "" вместо "-": читателю пустое поле
 # не мешает, а нам сдвинуло бы все остальные при `read`).
-case "$t" in none|zapret) vif="-" ;; awg) vif=awg0 ;; *) vif=xtun ;; esac
+case "$t" in none|zapret) vif="-" ;; awg) vif=awg0 ;; trusttunnel) vif=tt0 ;; *) vif=xtun ;; esac
+if [ "$XRAY_FINAL" = 1 ] && [ -n "$XRAY_FINAL_TUN" ]; then vif=$XRAY_FINAL_TUN; fi
 wan_if=$(wan_iface)   # владелец имени — ip-lib.sh (та же строка у читателя cgi-bin/traffic)
 
 # "rx tx" по имени iface; нет iface → "0 0". sed снимает двоеточие (счётчик может
@@ -109,25 +185,16 @@ set -- $(devbytes "${wan_if:-_}");  wrx=${1:-0}; wtx=${2:-0}
 # напрямую, только марки), у выключенного выхода правил нет, а старые скрипты верба не знают.
 # Во всех трёх случаях выход НЕ СЧИТАЕТСЯ ВОВСЕ — и это принципиально: ноль сказал бы «через этот
 # выход не прошло ничего», а правда — «этот выход считать нечем». Разводит их читатель (панель).
-SLOTS_FILE="$ENODIA_STATE/.slots"
-TAB=$(printf '\t')
-# Exit ids = slots.sh MIN_ID..MAX_ID (C130 checks this list). Per-exit state lives in variables NAMED by the id
-# (sif<k>, s<k>rx, ls<k>if …): `eval` only ever sees our own names and a digit from this list or a `[2-7]` case.
-SLOT_IDS="2 3 4 5 6 7"
-for _k in $SLOT_IDS; do eval "sif$_k=''; s${_k}rx=0; s${_k}tx=0; ls${_k}if=''; ls${_k}rx=0; ls${_k}tx=0"; _kmax=$_k; done
-if [ -s "$SLOTS_FILE" ] && [ -f "$ENODIA_DIR/transport.sh" ]; then
-    # Поля реестра: id⇥имя(b64)⇥транспорт⇥конфиг⇥fallback⇥on|off. Спрашиваем только ВКЛЮЧЁННЫЕ:
-    # у выключенного несущей нет, а `slot-iface` на нём и так ответит отказом — экономим форк.
-    while IFS="$TAB" read -r _sid _snb _stp _scfg _sfb _sen _sk; do
-        [ "$_sen" = on ] || continue
-        # `</dev/null` ОБЯЗАТЕЛЕН: stdin этого цикла — САМ РЕЕСТР, и всё, что мы отсюда зовём,
-        # его наследует. Прочитай оркестратор (или любой плагин по дороге) хоть строку со входа —
-        # цикл молча потеряет выход, а понять это по результату будет нельзя: просто «выход №3
-        # не считается». Гард стоит ноль, а закрывает целый класс.
-        _sif=$(sh "$ENODIA_DIR/transport.sh" slot-iface "$_sid" </dev/null 2>/dev/null) || _sif=""
-        [ -n "$_sif" ] || continue
-        case "$_sid" in [2-7]) eval "sif$_sid=\$_sif" ;; esac
-    done < "$SLOTS_FILE"
+if [ -n "$XRAY_FINAL" ]; then
+    # The caller can hold the slot registry's lock. Reuse the previous interface identities.
+    if [ -f "$LAST" ]; then
+        while read -r _ts _ti _tr _tt; do
+            case "$_ts:$_ti" in s[2-7]:xtun[2-7]|s[2-7]:awg[2-7]|s[2-7]:tt[2-7]) eval "sif${_ts#s}=\$_ti" ;; esac
+        done < "$LAST"
+    fi
+    case "$XRAY_FINAL:$XRAY_FINAL_TUN" in
+        [2-7]:?*) eval "sif$XRAY_FINAL=\$XRAY_FINAL_TUN" ;;
+    esac
 fi
 for _k in $SLOT_IDS; do
     eval "_sif=\$sif$_k"; [ -n "$_sif" ] || continue
@@ -138,6 +205,10 @@ done
 lvif=""; lvrx=0; lvtx=0; lwrx=0; lwtx=0; lwif=""
 [ -f "$LAST" ] && read lvif lvrx lvtx lwrx lwtx lwif < "$LAST"
 for n in lvrx lvtx lwrx lwtx; do eval "x=\$$n"; case "$x" in ''|*[!0-9]*) eval "$n=0";; esac; done
+# A retiring TUN with no matching baseline has been counting since its creation.
+if [ "$XRAY_FINAL" = 1 ] && [ -n "$XRAY_FINAL_TUN" ] && [ "$vif" != "$lvif" ]; then
+    lvif=$vif; lvrx=0; lvtx=0
+fi
 # ...и прошлый замер доп-выходов — СТРОКАМИ "s<id> <iface> <rx> <tx>" ниже первой. Первую строку
 # цикл видит тоже, но её первое поле — имя несущей (awg0/xtun), в `case` оно не попадает.
 if [ -f "$LAST" ]; then
@@ -160,7 +231,24 @@ if [ -z "$wan_if" ]; then
     wan_if="$lwif"; wrx=$lwrx; wtx=$lwtx
 fi
 
-had_last=0; [ -f "$LAST" ] && had_last=1
+baseline=/dev/null
+if [ -f "$LAST" ]; then baseline="$LAST"; else lwif="?"; fi
+xray_bytes=''
+xray_saved=''
+xray_ids=''
+if { [ -n "$XRAY_FINAL" ] || [ -f "$ENODIA_STATE/.xray-tcp-redirect" ]; } && [ -f "$ENODIA_DIR/ipt-lib.sh" ]; then
+    . "$ENODIA_DIR/ipt-lib.sh"
+    if command -v xrd_usage >/dev/null 2>&1 && xray_bytes=$(xrd_usage "$baseline"); then
+        xray_saved=$(printf '%s\n' "$xray_bytes" | cut -d ' ' -f1-4)
+        xray_ids=$(printf '%s\n' "$xray_bytes" | awk 'NF {printf "%s ", substr($1,2)}')
+    else
+        [ -z "$XRAY_FINAL" ] || exit 1
+        xray_saved=$(sed -n '/^x[1-7] /p' "$LAST" 2>/dev/null)
+    fi
+elif [ -f "$LAST" ]; then
+    # Off can leave a detached generation after a failed final write.
+    xray_saved=$(sed -n '/^x[1-7] /p' "$LAST")
+fi
 ta_last_text() {                                           # для следующей дельты
     printf '%s %s %s %s %s %s\n' "$vif" "$vrx" "$vtx" "$wrx" "$wtx" "${wan_if:-?}"
     # Строку выхода пишем ТОЛЬКО когда несущая у него есть: её ОТСУТСТВИЕ и есть признак «считать
@@ -170,17 +258,23 @@ ta_last_text() {                                           # для следую
         eval "_sif=\$sif$_k; _r=\$s${_k}rx; _t=\$s${_k}tx"
         [ -n "$_sif" ] && printf 's%s %s %s %s\n' "$_k" "$_sif" "$_r" "$_t"
     done
+    # Separate baselines retain the interface counters and detect firewall rebuilds.
+    if [ -n "$xray_saved" ]; then printf '%s\n' "$xray_saved"; fi
     :          # функция не кончается на `[ ] && …`: rc-страж, а не украшение (класс Б5-9)
 }
-lbl_commit_out "$LAST" ta_last_text
 # ЧЕРЕЗ ВРЕМЕННЫЙ ФАЙЛ, как и посуточный рядом (и целиком либо никак — label-lib.sh::lbl_commit_out: записалось ли, говорит
 # не код писателя, а приёмник). `> "$LAST"` СНАЧАЛА обрезает файл, и всё это время
 # читатель (панель дёргает CGI раз в пять секунд) может застать его пустым или в половину строки:
 # тогда шестое поле не разберётся, файл сойдёт за «старого формата», и «незаписанной дельтой»
 # окажется весь кумулятивный счётчик WAN — на экране это скачок в десятки гигабайт. Раньше окно
 # было в одну строку, со строками выходов стало шире; `mv` в пределах одной ФС атомарен.
-# Первый запуск (нет прошлого замера) — НЕ вкидываем «всё с буста» в сегодня.
-[ "$had_last" = 0 ] && exit 0
+# The first ordinary tick establishes a baseline. A retiring generation must
+# be counted even before that tick, since its counters are about to disappear.
+# Journal both replacements so an interrupted rename cannot apply a delta twice.
+if [ "$baseline" = /dev/null ] && [ -z "$XRAY_FINAL" ]; then lbl_commit_out "$LAST" ta_last_text; exit $?; fi
+_ta_stage="$LAST.$$.prepare"
+( umask 077; mkdir "$_ta_stage" ) || exit 1
+lbl_commit_out "$_ta_stage/last" ta_last_text || exit 1
 
 # Дельты через awk (double, точно до 2^53 ≈ 9 ПБ) — НЕ через $(()) (busybox-арифметика
 # может быть 32-битной, а eth0-счётчик уже >2^31). Детект обнуления/смены несущей.
@@ -211,6 +305,10 @@ deltas=$(awk -v vif="$vif" -v lvif="$lvif" -v vrx="$vrx" -v vtx="$vtx" -v wrx="$
     printf "%.0f %.0f %.0f %.0f", dvrx,dvtx,dwrx,dwtx
 }')
 set -- $deltas; dvrx=${1:-0}; dvtx=${2:-0}; dwrx=${3:-0}; dwtx=${4:-0}
+# A generation identifies the carrier counters independently of any interface row.
+case " $xray_ids" in
+    *" 1 "*) set -- $(xrd_add_bytes "$xray_bytes" 1 delta "$dvrx" "$dvtx"); dvrx=$1; dvtx=$2 ;;
+esac
 
 # Дельта ОДНОГО доп-выхода — ТА ЖЕ ЛЕСТНИЦА, что у несущей выше (`dvrx`), слово в слово: имя то же
 # и счётчик вырос ⇒ разность · имя то же, счётчик УПАЛ ⇒ интерфейс пересоздали, отсчёт от нуля ⇒
@@ -235,12 +333,20 @@ slot_delta() {   # <iface> <rx> <tx> <прошлый iface> <прошлый rx> 
 nslot=0
 for _k in $SLOT_IDS; do
     eval "_i=\$sif$_k; _r=\$s${_k}rx; _t=\$s${_k}tx; _li=\$ls${_k}if; _lr=\$ls${_k}rx; _lt=\$ls${_k}tx"
+    if [ "$XRAY_FINAL" = "$_k" ] && [ -n "$XRAY_FINAL_TUN" ] && [ "$_i" != "$_li" ]; then
+        _li=$_i; _lr=0; _lt=0
+    fi
     _d="0 0"; [ -n "$_i" ] && { _d=$(slot_delta "$_i" "$_r" "$_t" "$_li" "$_lr" "$_lt"); nslot=1; }
+    case " $xray_ids" in
+        *" $_k "*)
+            set -- $_d; _d=$(xrd_add_bytes "$xray_bytes" "$_k" delta "$1" "$2")
+            nslot=1 ;;
+    esac
     set -- $_d; export "TA_D${_k}R=${1:-0}" "TA_D${_k}T=${2:-0}"
 done
 
 now=$(date +%s); today=$(date +%F)
-[ -f "$DAILY" ] || : > "$DAILY"
+_ta_src="$DAILY"; [ -f "$_ta_src" ] || _ta_src=/dev/null
 # Прибавить дельты к сегодняшней строке (или создать). CONVFMT=%.0f — иначе awk при
 # пересборке $0 отформатировал бы большие числа как "1.23e+09" и побил бы значения.
 # ХВОСТ ДОП-ВЫХОДОВ — ПОЗИЦИОННЫЙ, по НОМЕРУ выхода, а не
@@ -249,7 +355,7 @@ now=$(date +%s); today=$(date +%F)
 # $0 через OFS/CONVFMT — оба заданы), поэтому день, начавшийся без выходов, дописывается сам.
 # Exit k sits at $(2k+3)/$(2k+4): the first three exits keep $7..$12 as before 05.10.2026, exits 5..7 appended at $13..$18,
 # so a 12-field day of the old format simply grows (the readers take a missing field as zero).
-lbl_commit_out "$DAILY" awk -v today="$today" -v now="$now" -v a="$dvrx" -v b="$dvtx" -v c="$dwrx" -v d="$dwtx" -v ns="$nslot" \
+lbl_commit_out "$_ta_stage/daily" awk -v today="$today" -v now="$now" -v a="$dvrx" -v b="$dvtx" -v c="$dwrx" -v d="$dwtx" -v ns="$nslot" \
     -v km="$_kmax" 'BEGIN{OFMT="%.0f";CONVFMT="%.0f"}
   $2==today { $3+=a; $4+=b; $5+=c; $6+=d
               if(ns) for(k=2;k<=km;k++){ f=2*k+3; $f+=ENVIRON["TA_D" k "R"]; $(f+1)+=ENVIRON["TA_D" k "T"] }
@@ -258,9 +364,12 @@ lbl_commit_out "$DAILY" awk -v today="$today" -v now="$now" -v a="$dvrx" -v b="$
   END { if(!seen){ printf "%.0f %s %.0f %.0f %.0f %.0f", now, today, a, b, c, d
                    if(ns) for(k=2;k<=km;k++) printf " %.0f %.0f", ENVIRON["TA_D" k "R"]+0, ENVIRON["TA_D" k "T"]+0
                    printf "\n" } }
-' "$DAILY"
+' "$_ta_src" || exit 1
+mv "$_ta_stage" "$_ta_pending" || exit 1
+_ta_stage=''
+ta_finish_sample || exit 1
 
 # подрезать историю до KEEP последних дней
 lines=$(wc -l < "$DAILY" 2>/dev/null); case "$lines" in ''|*[!0-9]*) lines=0;; esac
-[ "$lines" -gt "$KEEP" ] && { tail -n "$KEEP" "$DAILY" > "$DAILY.tmp" && mv "$DAILY.tmp" "$DAILY"; }
+[ "$lines" -gt "$KEEP" ] && lbl_commit_out "$DAILY" tail -n "$KEEP" "$DAILY"
 exit 0

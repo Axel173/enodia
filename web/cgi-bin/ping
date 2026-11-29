@@ -71,7 +71,7 @@ if [ -f "$D/server-checks-lib.sh" ]; then . "$D/server-checks-lib.sh"; fi
 # --interface забиндить пробу в САМ туннель (иначе ложно ~0мс). Свои несущие исключает владелец
 # ответа — ip-lib.sh::wan_iface (следит C81); шим = прежние строки.
 if [ -f "$D/ip-lib.sh" ]; then . "$D/ip-lib.sh"; fi
-command -v wan_iface >/dev/null 2>&1 || wan_iface() { ip route show default 2>/dev/null | awk '/^default/{d=""; for(i=1;i<=NF;i++) if($i=="dev") d=$(i+1); if(d!="" && d !~ /^(awg|xtun)/){print d; exit}}'; }
+command -v wan_iface >/dev/null 2>&1 || wan_iface() { ip route show default 2>/dev/null | awk '/^default/{d=""; for(i=1;i<=NF;i++) if($i=="dev") d=$(i+1); if(d!="" && d !~ /^(awg|xtun|tt[0-9])/){print d; exit}}'; }
 WAN=$(wan_iface)
 # Возраст отметки времени с защитой от скачка часов (рукопожатия несущих — tunnels). Шим = прежнее поведение.
 if [ -f "$D/clock-lib.sh" ]; then . "$D/clock-lib.sh"; fi
@@ -358,6 +358,7 @@ single_endpoint() {
 				key=token
 			}
 		} END { exit ambiguous || n != 1 }' "${2:-$DS/xray.json}" 2>/dev/null ;;
+		trusttunnel) [ "$(sh "$D/trusttunnel-profile.sh" addresses "$2" | wc -l)" -eq 1 ] ;;
 		hy2) [ "$(grep -oE '(^|[{,])[[:space:]]*(server|"server"|'\''server'\'')[[:space:]]*:' "${2:-$DS/hysteria.yaml}" 2>/dev/null | grep -c .)" = 1 ] ;;
 		awg) awk -v host="$3" '{
 			$0=tolower($0)
@@ -402,7 +403,7 @@ case "$QUERY_STRING" in *tpt=*) gtpt=$(printf '%s' "$QUERY_STRING" | sed 's/.*tp
 echo "$gtag" | grep -qE '^[a-z0-9-]{1,16}$' || gtag=""
 # Форма имени — как у чтения и удаления конфига: потолок 80 уводил длинное имя в ветку шапки, и пинг отвечал про АКТИВНЫЙ сервер.
 echo "$gone" | grep -qE '^[A-Za-z0-9._-]+$' || gone=""
-case "$gtpt" in awg|xray|hy2) : ;; *) gtpt="" ;; esac
+case "$gtpt" in awg|xray|hy2|trusttunnel) : ;; *) gtpt="" ;; esac
 
 if [ "$QUERY_STRING" = "all=1" ] || [ "${QUERY_STRING#*all=1}" != "$QUERY_STRING" ] || [ -n "$gtag" ] || [ -n "$gone" ]; then
 	aw_active=$(cat "$DS/.active"      2>/dev/null | tr -d ' \r\n"\\')
@@ -544,6 +545,18 @@ if [ "$QUERY_STRING" = "all=1" ] || [ "${QUERY_STRING#*all=1}" != "$QUERY_STRING
 		emit hy2 "$name" "$EH" "$EP" udp "$a" "$cf" "$_ping_rev"
 	done
 	fi
+	if { [ -z "$gtag" ] && [ -z "$gone" ]; } || { [ -n "$gone" ] && [ "$gtpt" = trusttunnel ]; }; then
+	for cf in "$DS"/trusttunnel-configs/*.toml; do
+		[ -f "$cf" ] || continue
+		name=$(basename "$cf" .toml)
+		if [ -n "$gone" ]; then [ "$name" = "$gone" ] || continue; fi
+		_ping_rev=$(sc_rev "$cf" 2>/dev/null)
+		sv=$(sh "$D/trusttunnel-profile.sh" addresses "$cf" | head -n1)
+		split_hp "$sv"
+		a=$([ "$name" = "$(cat "$DS/.trusttunnel-active" 2>/dev/null)" ] && echo true || echo false)
+		emit trusttunnel "$name" "$EH" "$EP" tcp "$a" "$cf" "$_ping_rev"
+	done
+	fi
 	printf ']}\n'
 	exit 0
 fi
@@ -553,6 +566,8 @@ t=$(cat "$DS/.transport" 2>/dev/null | tr -d ' \r\n'); [ -n "$t" ] || t=awg
 host=""; port=""; pr=udp
 case "$t" in
 	awg)  ep=$("$DB/awg" show awg0 endpoints 2>/dev/null | awk 'NR==1{print $2}'); split_hp "$ep"; host=$EH; port=$EP; pr=udp ;;
+	trusttunnel) _ttn=$(head -n1 "$DS/.trusttunnel-active" 2>/dev/null)
+		case "$_ttn" in ""|*[!A-Za-z0-9_.-]*) ;; *) sv=$(sh "$D/trusttunnel-profile.sh" addresses "$DS/trusttunnel-configs/$_ttn.toml" | head -n1); split_hp "$sv"; host=$EH; port=$EP; pr=tcp ;; esac ;;
 	hy2)  sv=$(sed -n 's/^[[:space:]]*server:[[:space:]]*//p' "$DS/hysteria.yaml" 2>/dev/null | head -1); split_hp "$sv"; host=$EH; port=$EP; pr=udp ;;
 	xray) if ! xp_pool "$DS/xray.json"; then
 	      _pcm=$(xp_first "$DS/xray.json")

@@ -74,7 +74,7 @@ command -v bin_check_exec >/dev/null 2>&1 || bin_check_exec() { [ -x "$2" ]; }
 # надёжная база первой). xray и hy2 на флеше взаимоисключающи (см. transport_ready). byedpi
 # (локальный DPI-десинк без VPS) — ПОСЛЕДНИЙ в cross: дешёвый fallback, но покрытие частичное
 # (ISP-зависимое), потому VPS-транспорты пробуем раньше, byedpi — перед уходом в прямой режим.
-REGISTRY="awg xray hy2 byedpi"
+REGISTRY="awg xray hy2 byedpi trusttunnel"
 
 # СЕЛЕКТОР (что показывать/переключать вручную) = реестр + zapret. zapret (nfqws-десинк
 # направо БЕЗ VPS) — ПСЕВДО-транспорт: он не socks и НЕ участвует в авто-cross/failover (его
@@ -94,7 +94,7 @@ SELECTABLE="$REGISTRY zapret"
 # про ПОРЯДОК cross-перебора, а этот — про способ доставки трафика; совпадение двух смыслов
 # не делает их одним. Держать копию у каждого рассуждающего нельзя: шестой транспорт допишут
 # в одном месте и забудут в двух.
-MARKING="awg xray hy2 byedpi"
+MARKING="awg xray hy2 byedpi trusttunnel"
 cmd_marking() {
     [ -n "$1" ] || return 1
     for _mk in $MARKING; do [ "$_mk" = "$1" ] && return 0; done
@@ -117,6 +117,7 @@ plugin_for() {
         awg)    echo "$ENODIA_DIR/transport-awg.sh" ;;
         xray)   echo "$ENODIA_DIR/xray-transport.sh" ;;
         hy2)    echo "$ENODIA_DIR/transport-hy2.sh" ;;
+        trusttunnel)    echo "$ENODIA_DIR/transport-trusttunnel.sh" ;;
         byedpi) echo "$ENODIA_DIR/transport-byedpi.sh" ;;
         # zapret — псевдо-транспорт: сам zapret.sh несёт контракт up|down|health|failover
         # (адаптеры над on/off/apply + прямой DNS). См. zapret.sh «транспорт-адаптер».
@@ -124,6 +125,31 @@ plugin_for() {
         *)      echo "" ;;
     esac
 }
+
+# The target manifest determines which installed plugins the swap retires.
+cmd_rollback_guard() (
+    selected=$(active)
+    carriers=
+    if [ -s "$ENODIA_STATE/.slots" ]; then
+        carriers=$(sh "$SLOTS_SH" carriers) || return 1
+    fi
+    for kind in $selected $carriers; do
+        [ "$kind" != none ] || continue
+        plugin=$(plugin_for "$kind")
+        if [ -z "$plugin" ] || ! awk -v file="${plugin##*/}" '
+            {gsub(/^[[:space:]]+|[[:space:]]+$/, ""); if ($0==file) found=1}
+            END {exit !found}' "$1"; then
+            if [ -f "$ENODIA_DIR/nf-i18n.sh" ]; then . "$ENODIA_DIR/nf-i18n.sh"; fi
+            if command -v nf_lang >/dev/null 2>&1 && [ "$(nf_lang)" = en ]; then
+                echo "[rollback] STOP: The snapshot lacks $kind. Select a supported main transport and remove the exits using $kind before rollback."
+            else
+                echo "[rollback] СТОП: снимок не поддерживает $kind. Выберите поддерживаемый основной транспорт и удалите выходы с $kind перед откатом."
+            fi
+            return 1
+        fi
+    done
+    return 0
+)
 
 # Готов ли транспорт к подъёму: плагин установлен + есть его секрет-конфиг.
 transport_ready() {
@@ -136,6 +162,7 @@ transport_ready() {
         # транспорт за готовый, а бинарь без конфига — тем более.
         xray) [ -s "$ENODIA_STATE/xray.json" ] ;;
         hy2)  [ -s "$ENODIA_STATE/hysteria.yaml" ] ;;
+        trusttunnel) cmd_require_config trusttunnel >/dev/null ;;
         # byedpi — БЕЗ секрет-конфига (нет VPS): десинк локальный, бинарей достаточно.
         # Десинк-аргументы опциональны (.byedpi-args или дефолт).
         byedpi) bin_check_exec byedpi "$(bin_path byedpi)" ;;
@@ -172,6 +199,7 @@ transport_installed() {
         # ответ, и это правильно: и там, и там подниматься нечем.
         xray)   [ -x "$(bin_path xray)" ] ;;
         hy2)    [ -x "$(bin_path hysteria)" ] ;;
+        trusttunnel)    [ -x "$(bin_path trusttunnel-client)" ] ;;
         # byedpi несёт трафик через общий hev (tun2socks-слой) — без него он не транспорт.
         byedpi) [ -x "$(bin_path byedpi)" ] && [ -x "$(bin_path hev)" ] ;;
         # zapret работает на форварде через NFQUEUE, а не через socks ⇒ hev ему не нужен.
@@ -198,6 +226,10 @@ cmd_require_config() {
         awg) _rca=.active; _rcd=configs; _rce=conf; _rcl=awg.conf; _rcn=AmneziaWG ;;
         xray) _rca=.xray-active; _rcd=xray-configs; _rce=json; _rcl=xray.json; _rcn=Xray ;;
         hy2) _rca=.hy2-active; _rcd=hy2-configs; _rce=yaml; _rcl=hysteria.yaml; _rcn=Hysteria2 ;;
+        trusttunnel)
+            _ttn=$(head -n1 "$ENODIA_STATE/.trusttunnel-active" 2>/dev/null)
+            case "$_ttn" in ""|*[!A-Za-z0-9_.-]*) return 1 ;; esac
+            [ -s "$ENODIA_STATE/trusttunnel-configs/$_ttn.toml" ]; return $? ;;
         *) return 0 ;;
     esac
     _r_name=$(head -n 1 "$ENODIA_STATE/$_rca" 2>/dev/null | tr -d ' \r\n')
@@ -256,7 +288,7 @@ cmd_list() { for t in $SELECTABLE; do transport_ready "$t" && echo "$t"; done; r
 # идентификатор там, где вопрос перед ним звал протокол «AmneziaWG» (ревью, круг 1). Неизвестное — как есть.
 cmd_label() {
     case "$1" in
-        awg) echo AmneziaWG ;; xray) echo Xray ;; hy2) echo Hysteria2 ;; byedpi) echo ByeDPI ;; zapret) echo Zapret ;;
+        awg) echo AmneziaWG ;; xray) echo Xray ;; hy2) echo Hysteria2 ;; trusttunnel) echo TrustTunnel ;; byedpi) echo ByeDPI ;; zapret) echo Zapret ;;
         *) echo "$1" ;;
     esac
 }
@@ -285,7 +317,7 @@ cmd_names() { for t in $SELECTABLE; do echo "$t"; done; }
 # не попал бы вовсе — фича выглядела бы «не работает».
 # Условие: плагин умеет слоты (список ниже = зеркало реализованных slot-up/slot-down) +
 # бинарь + для конфиг-зависимых хотя бы один конфиг в каталоге.
-SLOT_CAPABLE="zapret awg byedpi xray hy2"
+SLOT_CAPABLE="zapret awg byedpi xray hy2 trusttunnel"
 slot_ready() {
     case " $SLOT_CAPABLE " in *" $1 "*) ;; *) return 1 ;; esac
     p=$(plugin_for "$1"); [ -n "$p" ] && [ -f "$p" ] || return 1
@@ -293,6 +325,7 @@ slot_ready() {
         awg)    [ -x "$ENODIA_BIN/amneziawg-go" ] && [ -x "$ENODIA_BIN/awg" ] && ls "$ENODIA_STATE"/configs/*.conf     >/dev/null 2>&1 ;;
         xray)   [ -x "$(bin_path xray)" ]     && [ -x "$(bin_path hev)" ] && ls "$ENODIA_STATE"/xray-configs/*.json >/dev/null 2>&1 ;;
         hy2)    [ -x "$(bin_path hysteria)" ] && [ -x "$(bin_path hev)" ] && ls "$ENODIA_STATE"/hy2-configs/*.yaml  >/dev/null 2>&1 ;;
+        trusttunnel)    [ -x "$(bin_path trusttunnel-client)" ] && ls "$ENODIA_STATE"/trusttunnel-configs/*.toml  >/dev/null 2>&1 ;;
         byedpi) transport_installed byedpi && bin_check_exec byedpi "$(bin_path byedpi)" ;;
         # zapret — десинк без несущей, но одного бинаря МАЛО: нужен ЯДЕРНЫЙ NFQUEUE. Вопрос тот
         # же, что у transport_ready, а ответ был свой — по бинарю, — и на ядре 4.4 (AX3600/BE3600,
@@ -432,7 +465,13 @@ cmd_switch() {
     fi
     take_switch_lock         # сторож/heal на время переключения не вмешиваются (см. SWITCH_LOCK)
     cmd_require_config "$new" || return 1
-    cur=$(active)
+    set --
+    if [ "$new" = trusttunnel ] && [ "$_home_pick" = 1 ]; then
+        set -- verify
+        cur=$(implied)
+    else
+        cur=$(active)
+    fi
     # SWITCH_RESTART (verb `restart`): the same transport goes down too, and COLD — its daemon is then started afresh from the
     # installed file. `down` alone is not enough: AmneziaWG keeps its daemon as a warm reserve there (only `cold` kills it; the
     # alts kill theirs in `down`, their `cold` is a no-op), and `up` over a live carrier is a no-op (ensure_carrier keeps a
@@ -473,10 +512,12 @@ cmd_switch() {
     _redeact=0; [ -s "$ENODIA_STATE/.cron-saved" ] && _redeact=1
     if [ -f "$ENODIA_DIR/uninstall.sh" ]; then sh "$ENODIA_DIR/uninstall.sh" cron-restore >/dev/null 2>&1 || true; fi
     apply_marking            # гарантируем ядро (на случай прихода из safety_off, где маркировка снята)
-    echo "$new" > "$TRANSPORT_FLAG"
+    [ "$1" = verify ] || echo "$new" > "$TRANSPORT_FLAG"
     np=$(plugin_for "$new"); [ -f "$np" ] || { echo "[transport] нет плагина для '$new'"; return 1; }
     main_road_before_alt "$new"
-    if sh "$np" up; then
+    _restore_pick=0; [ "$1" != verify ] || _restore_pick=1
+    _down_ok=1
+    if sh "$np" up "$@"; then
         vpn_off_won "$new" && return 1
         # «ДОМАШНИЙ ТРАНСПОРТ» ЗАПИСЫВАЕМ ТОЛЬКО ПОСЛЕ УСПЕШНОГО ПОДЪЁМА. Иначе неудачный ручной
         # выбор (сервер не резолвится, демон не встал) назначил бы домом транспорт, который здесь
@@ -484,10 +525,17 @@ cmd_switch() {
         # До 03.09.2026 этот файл не писал НИКТО: ветка возврата в стороже была, включать её было
         # нечем, и на уровне транспортов режим `home` не отличался от `sticky` (жалоба тестера
         # 01.09.2026 — «резерв+возврат не работает», и он был прав).
-        [ "$_home_pick" = 1 ] && echo "$new" > "$ENODIA_STATE/.transport-home"
-        [ "$_redeact" = 1 ] || geo_first_up
-        redeact_replay
-        return 0
+        if [ "$_home_pick" != 1 ] || {
+            . "$ENODIA_DIR/label-lib.sh" && lbl_commit "$ENODIA_STATE/.transport-home" "$new" &&
+                [ "$(cat "$ENODIA_STATE/.transport-home")" = "$new" ]
+        }; then
+            [ "$_redeact" = 1 ] || geo_first_up
+            redeact_replay
+            return 0
+        fi
+        _restore_pick=1
+        echo "[transport] не удалось сохранить домашний транспорт '$new'"
+        if [ "$cur" != "$new" ]; then sh "$np" down || _down_ok=0; fi
     fi
     # up НЕ удался (сервер по имени не резолвится / кривой конфиг / демон не встал). Без
     # отката .transport ЗАЛИП бы на дохлом транспорте: heal/watchdog на КАЖДОМ буте поднимали
@@ -495,8 +543,11 @@ cmd_switch() {
     # возвращаем флаг на прежний транспорт и поднимаем его обратно (best-effort). Возврат 1 —
     # вызывающий (watchdog/proto-install) видит провал и эскалирует штатно.
     echo "[transport] '$new' up НЕ удался → откат на '${cur:-—}'"
-    if [ -n "$cur" ] && [ "$cur" != "$new" ] && transport_ready "$cur"; then
-        echo "$cur" > "$TRANSPORT_FLAG"
+    if [ "$_restore_pick" = 1 ] && [ "$cur" != "$new" ] && [ "$(implied)" != "$cur" ]; then
+        . "$ENODIA_DIR/label-lib.sh" && lbl_commit "$TRANSPORT_FLAG" "$cur" || return 1
+    fi
+    if [ -n "$cur" ] && [ "$cur" != "$new" ] && [ "$_down_ok" = 1 ] && transport_ready "$cur"; then
+        [ "$_restore_pick" = 1 ] || [ "$(implied)" = "$cur" ] || echo "$cur" > "$TRANSPORT_FLAG"
         # Выключили, пока шёл подъём, — прежнюю не поднимаем вовсе: флаг вернули (намерение для `on`), несущая остаётся снятой.
         if [ ! -f "$ENODIA_STATE/.vpn-off" ]; then
             main_road_before_alt "$cur"
@@ -543,13 +594,16 @@ cmd_down()     { t="${1:-$(active)}"; p=$(plugin_for "$t"); [ -f "$p" ] && sh "$
 # Идемпотентен: гасить нечего ⇒ ничего не делаем. Маршруты/DNS не трогаем — их отпустил `down`.
 cmd_cold() {
     if [ -n "${1:-}" ]; then
-        p=$(plugin_for "$1"); [ -f "$p" ] && sh "$p" cold
+        p=$(plugin_for "$1")
+        if [ -f "$p" ]; then sh "$p" cold; return $?; fi
         return 0
     fi
+    _tc_rc=0
     for t in $REGISTRY; do
-        p=$(plugin_for "$t"); [ -f "$p" ] && sh "$p" cold
+        p=$(plugin_for "$t")
+        if [ -f "$p" ]; then sh "$p" cold || _tc_rc=1; fi
     done
-    return 0
+    return "$_tc_rc"
 }
 # ЖИВО ЛИ ХОТЬ ЧТО-ТО ИЗ ТОГО, ЧТО СНИМАЕТ «Отключить VPN» (0 да · 1 нет · 2 старая копия). Спрашивает доводчик выключения
 # (`vpn-toggle.sh off-settle`): повторять снятие ему нужно, ТОЛЬКО если что-то вернулось, — повтор стоит второго сброса conntrack
@@ -558,6 +612,12 @@ cmd_cold() {
 # флаг «несёт весь дом»), тёплый резерв awg0 (его гасит `cold`). Своей копии «как выключить» тут нет — только «осталось ли».
 cmd_live() {
     # For keepers the settler checks lookups and roads with their owners (slot-off-clean, off-clean).
+    if command -v xrd_state_ids >/dev/null 2>&1; then
+        _lxids=$(xrd_state_ids) || return 0
+        for _lxi in $_lxids; do
+            slot_kept "$_lxi" xray || return 0
+        done
+    fi
     if [ -z "$(sh "$SLOTS_SH" list-admitted off 2>/dev/null)" ]; then
         slot_rules_show | grep -qE 'fwmark 0x[1-7] lookup (1000|100[2-7])' && return 0
         ip rule show 2>/dev/null | grep -qE '^8[2-7]:' && return 0
@@ -571,6 +631,11 @@ cmd_live() {
         return 0
     done
     ip link show awg0 >/dev/null 2>&1 && return 0
+    for _lid in 0 2 3 4 5 6 7; do
+        slot_kept "$_lid" trusttunnel && continue
+        [ -f "$ENODIA_DIR/transport-trusttunnel.sh" ] &&
+            sh "$(plugin_for trusttunnel)" owned "${_lid#0}" && return 0
+    done
     [ -f "$ENODIA_STATE/.zapret-on" ] && return 0
     return 1
 }
@@ -627,7 +692,7 @@ TAB=$(printf '\t')
 
 main_road_before_alt() {
     case "$1" in
-        xray|hy2) [ ! -s "$ENODIA_STATE/.cfg-via" ] || road_before_alt "$1" "$(head -n1 "$ENODIA_STATE/.$1-active" 2>/dev/null)" ;;
+        xray|hy2|trusttunnel) [ ! -s "$ENODIA_STATE/.cfg-via" ] || road_before_alt "$1" "$(head -n1 "$ENODIA_STATE/.$1-active" 2>/dev/null)" ;;
     esac
 }
 road_before_alt() (   # only an enabled AWG road, and only when its table is empty
@@ -667,7 +732,7 @@ _slot_dispatch_locked() {
         slot-down) ;;
         *) slot_admitted "$sid" "$st" || return 1 ;;
     esac
-    case "$sverb:$st" in slot-up:xray|slot-up:hy2) road_before_alt "$st" "$scfg" "$sid" ;; esac
+    case "$sverb:$st" in slot-up:xray|slot-up:hy2|slot-up:trusttunnel) road_before_alt "$st" "$scfg" "$sid" ;; esac
     sp=$(plugin_for "$st")
     if [ ! -f "$sp" ]; then
         echo "[transport] нет плагина для '$st'"
@@ -716,10 +781,10 @@ cmd_slot_health() { _slot_dispatch slot-health "$1"; }
 # занят · 4 несущая не встала (сервер не судили) · 5 несущая уже есть · 6 выход сменили по ходу · 2 не умеет (альты, старый плагин).
 cmd_slot_probe() { _slot_dispatch slot-probe "$1"; src=$?; [ "$src" != 0 ] || apply_slot_marking; return $src; }
 
-# ИМЯ НЕСУЩЕЙ ДОП-ВЫХОДА (`awgN` у awg, `xtunN` у альтов, ПУСТО у zapret — своей несущей у десинка
+# ИМЯ НЕСУЩЕЙ ДОП-ВЫХОДА (`awgN` у AWG, `ttN` у TrustTunnel, `xtunN` у SOCKS-транспортов, ПУСТО у zapret — своей несущей у десинка
 # нет вовсе). Спрашивает УЧЁТ ТРАФИКА: «сколько прошло через выход №N» считается по счётчикам его
 # интерфейса, и формула «id -> имя» обязана иметь одного владельца на транспорт (у awg — slot_iface,
-# у трёх альтов — slot_tun в slot-tun-lib.sh). Третья копия в traffic-acct.sh разъехалась бы молча:
+# у SOCKS-транспортов — slot_tun в slot-tun-lib.sh). Третья копия в traffic-acct.sh разъехалась бы молча:
 # счётчики читались бы у несуществующего имени, а карточка вечно показывала бы ноль.
 # ТИХИЙ ВЕРБ: на кодах 1/2 (`нет слота`, `выключен`, `плагин не умеет слоты`) НЕ печатаем ничего —
 # _slot_dispatch в этих случаях объясняется словами, а нам нужно ИМЯ или пустота. Читатель зовёт нас
@@ -808,6 +873,7 @@ case "$1" in
     slot-reload) _slot_dispatch "$1" "$2" ;;
     dispatch-held) [ -n "$ENODIA_SLOTS_OWNER" ] || exit 1; shift; _slot_dispatch_locked "$@" ;;
     active)   active; echo ;;
+    rollback-guard) cmd_rollback_guard "$2" ;;
     configured) cmd_configured ;;
     require-config) cmd_require_config "$2" ;;
     ready)    cmd_ready "$2" ;;

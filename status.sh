@@ -23,7 +23,7 @@ IPLIST_NAME="iplist_set"
 # ядре 4.4 (hostname api.ipify.org там молча пустел). Шим на случай частичной установки без lib.
 if [ -f "$ENODIA_DIR/ip-lib.sh" ]; then . "$ENODIA_DIR/ip-lib.sh"; fi
 command -v probe_ext_ip >/dev/null 2>&1 || probe_ext_ip() { curl -s $1 --max-time "${2:-7}" https://api.ipify.org 2>/dev/null; }
-command -v wan_iface >/dev/null 2>&1 || wan_iface() { ip route show default 2>/dev/null | awk '/^default/{d=""; for(i=1;i<=NF;i++) if($i=="dev") d=$(i+1); if(d!="" && d !~ /^(awg|xtun)/){print d; exit}}'; }
+command -v wan_iface >/dev/null 2>&1 || wan_iface() { ip route show default 2>/dev/null | awk '/^default/{d=""; for(i=1;i<=NF;i++) if($i=="dev") d=$(i+1); if(d!="" && d !~ /^(awg|xtun|tt[0-9])/){print d; exit}}'; }
 command -v carrier_iface >/dev/null 2>&1 || carrier_iface() { ip route show table "100${1:-0}" 2>/dev/null | awk '/^default/{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}'; }
 
 # Возраст рукопожатия считаем через age_since (clock-lib.sh): после скачка часов голая разность
@@ -122,6 +122,7 @@ fi
 # уверенного «Активный протокол: AmneziaWG (awg0)» при мёртвом awg0. Класс «код забывает альт».
 case "$TRANSPORT" in
     hy2)     status "Активный протокол:" "Hysteria2 (через xtun)" "$GREEN" ;;
+    trusttunnel)     status "Активный протокол:" "TrustTunnel (tt0)" "$GREEN" ;;
     byedpi)  status "Активный протокол:" "ByeDPI — десинк через локальный socks, VPS не участвует" "$GREEN" ;;
     zapret)  status "Активный протокол:" "Zapret — десинк напрямую (nfqws/NFQUEUE), туннеля нет" "$GREEN"
              # Пид-файл, а не `pidof nfqws`: имя демона в проекте не считается признаком (инстанс
@@ -183,6 +184,12 @@ else
     # который уже чинили в шапке («статус врал о стоке»): красное = сломалось, а тут ничего не
     # ломалось. Заодно исчезает 8-секундная проба несуществующего socks.
     case "$TRANSPORT" in
+        trusttunnel)
+            sh "$ENODIA_DIR/transport-trusttunnel.sh" status
+            ip_alt=$(probe_ext_ip "--interface tt0" 8)
+            if [ -n "$ip_alt" ]; then status "Выходной IP (tt0):" "$ip_alt" "$GREEN"
+            else status "Выходной IP (tt0):" "недоступен" "$RED"; fi
+            ;;
         hy2|byedpi)
             if ip link show xtun >/dev/null 2>&1; then status "Интерфейс xtun:" "поднят" "$GREEN"
             else status "Интерфейс xtun:" "НЕ создан" "$RED"; fi

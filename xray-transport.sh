@@ -37,6 +37,7 @@ if [ -f "$ENODIA_DIR/ct-lib.sh" ]; then . "$ENODIA_DIR/ct-lib.sh"; fi
 # Ожидание xtables-лока: ipt-lib.sh подменяет команду `iptables` и добавляет `-w`. Лок занят
 # чужим кроном ⇒ без ожидания правило МОЛЧА не встаёт. Нет файла — прежний путь байт-в-байт.
 if [ -f "$ENODIA_DIR/ipt-lib.sh" ]; then . "$ENODIA_DIR/ipt-lib.sh"; fi
+if [ -f "$ENODIA_DIR/router-lib.sh" ]; then . "$ENODIA_DIR/router-lib.sh"; fi
 # Нет ipt-lib.sh с `ipt_top` (частичное обновление) ⇒ прежнее «первым в цепочку», байт-в-байт.
 command -v ipt_top >/dev/null 2>&1 || ipt_top() { _itc=$1; shift; iptables -C "$_itc" "$@" 2>/dev/null || iptables -I "$_itc" 1 "$@"; }
 command -v ct_flush >/dev/null 2>&1 || ct_flush()      { conntrack -F >/dev/null 2>&1 || true; }
@@ -53,6 +54,8 @@ command -v bin_path >/dev/null 2>&1 || bin_path() { printf '%s' "$ENODIA_BIN/$1"
 # Нет файла (частичный apply-scripts) — шим повторяет ПРЕЖНИЙ путь: фиксированный срок и никакого
 # различения «умер»/«жив, но не готов».
 if [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi
+command -v daemon_exec_nofile >/dev/null 2>&1 || daemon_exec_nofile() { "$@"; }
+command -v daemon_raise_nofile >/dev/null 2>&1 || daemon_raise_nofile() { :; }
 # lbl_commit_out — a config is replaced whole or not at all (access_off; C135): `cat tmp > config` truncated the config FIRST, and
 # a full partition left the server's config empty (review s.136, L9).
 if [ -f "$ENODIA_DIR/label-lib.sh" ]; then . "$ENODIA_DIR/label-lib.sh"; fi
@@ -133,6 +136,7 @@ command -v doh_apply_dns >/dev/null 2>&1 || doh_apply_dns() { return 1; }
 # Наш upstream dnsmasq пишет ОДИН владелец (doh-lib.sh, разбор там). Нет библиотеки — прежняя пара «записать + рестарт».
 command -v dns_upstream_put >/dev/null 2>&1 || dns_upstream_put() { mkdir -p /etc/dnsmasq.d; { echo no-resolv; for _dus in "$@"; do echo "server=$_dus"; done; } > /etc/dnsmasq.d/00-upstream.conf; /etc/init.d/dnsmasq restart >/dev/null 2>&1 || killall -HUP dnsmasq 2>/dev/null; }
 command -v probe_ext_ip >/dev/null 2>&1 || probe_ext_ip() { curl -s $1 --max-time "${2:-7}" https://api.ipify.org 2>/dev/null; }
+command -v probe_egress_ok >/dev/null 2>&1 || probe_egress_ok() { [ -n "$(probe_ext_ip "$1" "$2")" ]; }
 # Язык письма/события о xray-failover — панельный pref lang (деф. ru). Шим на случай установки без файла.
 if [ -f "$ENODIA_DIR/nf-i18n.sh" ]; then . "$ENODIA_DIR/nf-i18n.sh"; fi
 command -v nf_lang >/dev/null 2>&1 || nf_lang() { echo ru; }
@@ -294,6 +298,8 @@ xray_endpoint_run() {   # <slot> <stop function> <start function> [args...]
     _xer_config=${3:-}
     xray_endpoints begin "$_xer_slot" || return 1
     "$@"; _xer_rc=$?
+    # A busy launch never acquired ownership of the running instance.
+    [ "$_xer_rc" != 2 ] || return 2
     if [ "$_xer_rc" = 0 ]; then
         xray_endpoints ready "$_xer_slot" && return 0
         _xer_rc=1
@@ -302,13 +308,314 @@ xray_endpoint_run() {   # <slot> <stop function> <start function> [args...]
     xray_endpoints abort "$_xer_slot"
     return "$_xer_rc"
 }
+
+xray_redir_private() {
+    [ -n "${XRD_RUNTIME_DIR:-}" ] || return 1
+    if [ "$1" = create ] && [ ! -e "$XRD_RUNTIME_DIR" ]; then ( umask 077; mkdir "$XRD_RUNTIME_DIR" ) || return 1; fi
+    [ ! -L "$XRD_RUNTIME_DIR" ] && [ -d "$XRD_RUNTIME_DIR" ] && [ "$(stat -c '%u %a' "$XRD_RUNTIME_DIR" 2>/dev/null)" = '0 700' ]
+}
+xray_redir_has() {
+    { xray_redir_private check && [ -s "$(xrd_runtime_file "$1")" ]; } ||
+        { [ -n "${XRD_LEGACY_PREFIX:-}" ] && [ -f "$XRD_LEGACY_PREFIX$1.json" ]; }
+}
+xray_redir_pid() { if [ "$1" = 1 ]; then printf '%s\n' "$XRAY_PID"; else slot_xray_pid "$1"; fi; }
+xray_redir_process() { pid_runs "$2" "xray.*enodia-xray-redir(\\.d/|-)$1\\.json([[:space:]]|$)"; }
+
+# An optional supervised TUN persists only until its NAT selector is withdrawn.
+# The pidfile still belongs to the actual hev process, as in the original path.
+xray_hev_paths() {
+    _xh_ref="$XRD_RUNTIME_DIR/hev-$1.ref"
+    _xh_super="$XRD_RUNTIME_DIR/hev-$1.pid"
+    if [ "$1" = 1 ]; then
+        _xh_tun=$TUN; _xh_pid=$HEV_PID; _xh_yaml=$HEV_YAML
+    else
+        _xh_tun=$(slot_tun "$1"); _xh_pid=$(slot_hev_pid "$1"); _xh_yaml=$(slot_hev_yaml "$1")
+    fi
+}
+xray_hev_index() {
+    _xhi_index=''; read -r _xhi_index < "/sys/class/net/$1/ifindex" 2>/dev/null || return 1
+    case "$_xhi_index" in ''|*[!0-9]*) return 1 ;; esac
+    printf '%s\n' "$_xhi_index"
+}
+xray_hev_ready() {   # use the attachment state, since the persistent link exists before hev opens it
+    xray_hev_paths "$1"
+    read -r _xhr_owned 2>/dev/null < "$_xh_ref" || return 1
+    [ "$_xhr_owned" = "$(xray_hev_index "$_xh_tun")" ] || return 1
+    _xhr_pid=$(cat "$_xh_pid" 2>/dev/null)
+    _xhr_super=$(cat "$_xh_super" 2>/dev/null)
+    pid_runs "$_xhr_super" "xray-transport\\.sh redir-hev $1([[:space:]]|$)" && pid_runs "$_xhr_pid" 'hev' || return 1
+    _xhr_carrier=''; read -r _xhr_carrier 2>/dev/null < "/sys/class/net/$_xh_tun/carrier" && [ "$_xhr_carrier" = 1 ]   # not-wan: supervised TUN attachment
+}
+xray_hev_reap() {   # locked; id and original ifindex, optionally the original child pid
+    xray_hev_paths "$1"
+    [ -f "$_xh_ref" ] || return 0
+    read -r _xhr_index < "$_xh_ref" || return 1
+    [ "$_xhr_index" = "$2" ] || return 0
+    [ "$(xray_hev_index "$_xh_tun")" = "$2" ] || return 0
+    # Freeze and sample the REDIRECT and TUN counters while the link still exists.
+    if xray_redir_has "$1" || ! xray_redir_port_free "$1"; then xrd_guard "$1" || return 1; fi
+    xrd_disarm "$1" "$_xh_tun" || return 1
+    ip tuntap del dev "$_xh_tun" mode tun || return 1
+    if [ -n "${3:-}" ] && [ "$(cat "$_xh_pid" 2>/dev/null)" = "$3" ]; then
+        rm -f "$_xh_pid"
+    fi
+    rm -f "$_xh_ref"
+}
+xray_hev_create() {   # locked; returns the newly published ifindex
+    if [ "$1" = 1 ]; then ! carrier_barred || return 1; else slot_admitted "$1" xray || return 1; fi
+    xray_redir_private check && xray_redir_has "$1" || return 1
+    xray_hev_paths "$1"
+    [ ! -f "$_xh_ref" ] && ! ip link show dev "$_xh_tun" >/dev/null 2>&1 || return 1
+    ip tuntap add dev "$_xh_tun" mode tun vnet_hdr || return 1
+    _xhf_index=$(xray_hev_index "$_xh_tun")
+    if [ -z "$_xhf_index" ] || ! lbl_commit_out "$_xh_ref" printf '%s\n' "$_xhf_index"; then
+        ip tuntap del dev "$_xh_tun" mode tun
+        return 1
+    fi
+    printf '%s\n' "$_xhf_index"
+}
+xray_hev_foreground() {
+    _xhf_index=$(xrd_locked xray_hev_create "$1") || return 1
+    xray_hev_paths "$1"
+    ( daemon_raise_nofile; exec "$HEV" "$_xh_yaml" ) &
+    _xhf_child=$!
+    _xhf_start=$(proc_start_id "$_xhf_child")
+    trap 'xray_hev_finish "$1" "$_xhf_index"' EXIT
+    trap 'exit 1' HUP INT TERM PIPE
+    if ! printf '%s\n' "$_xhf_child" > "$_xh_pid"; then
+        kill "$_xhf_child" 2>/dev/null
+    fi
+    wait "$_xhf_child"
+    trap - EXIT HUP INT TERM PIPE
+    xray_hev_finish "$1" "$_xhf_index"
+}
+xray_hev_finish() {
+    if proc_ref_alive "$_xhf_child" "$_xhf_start"; then
+        proc_ref_tree_kill "$_xhf_child" "$_xhf_start"
+        daemon_wait_gone "$_xhf_child" || return 1
+    fi
+    for _xhf_attempt in 1 2 3; do
+        xrd_locked xray_hev_reap "$1" "$2" "$_xhf_child" && break
+    done
+}
+xray_hev_after_stop() {   # callback from the shared hev owner
+    _xhas_pidfile=$1
+    case "$1" in
+        "$HEV_PID") set -- 1 ;;
+        *-s[2-7].pid) set -- "${1##*-s}"; set -- "${1%.pid}" ;;
+        *) return 0 ;;
+    esac
+    xray_redir_private check || return 0
+    xray_hev_paths "$1"
+    [ -f "$_xh_ref" ] || return 0
+    read -r _xhas_index 2>/dev/null < "$_xh_ref" || return 1
+    _xhas_child=$(cat "$_xhas_pidfile" 2>/dev/null)
+    ! pid_runs "$_xhas_child" hev || return 1
+    xrd_locked xray_hev_stop_owned "$1" "$_xhas_index"
+}
+xray_hev_stop_owned() {
+    xray_hev_paths "$1"
+    read -r _xhso_ref 2>/dev/null < "$_xh_ref" || return 0
+    [ "$_xhso_ref" = "$2" ] || return 1
+    if _xhso_index=$(xray_hev_index "$_xh_tun"); then
+        [ "$_xhso_index" = "$2" ] || return 1
+        xray_hev_reap "$1" "$2"
+    elif ! ip link show dev "$_xh_tun" >/dev/null 2>&1; then
+        # An explicit stop also recovers a device deleted outside the supervisor.
+        xrd_disarm "$1" && rm -f "$_xh_ref"
+    else
+        return 1
+    fi
+}
+xray_hev_start() {   # id, actual pidfile, yaml, interface; owns readiness for both forms
+    if xray_redir_private check && xray_redir_has "$1"; then
+        xray_hev_paths "$1"
+        _xhs_super=$_xh_super
+        if [ ! -f "$_xh_ref" ] && ! ip link show dev "$4" >/dev/null 2>&1; then
+            daemon_exec_nofile start-stop-daemon -S -b -m -p "$_xhs_super" -x /bin/sh -- "$ENODIA_DIR/xray-transport.sh" redir-hev "$1"
+            if _daemon_wait "$_xhs_super" hev 6 "$4 attached" xray_hev_ready "$1"; then return 0; fi
+            _xhs_pid=$(cat "$_xhs_super" 2>/dev/null)
+            if pid_runs "$_xhs_pid" "xray-transport\\.sh redir-hev $1([[:space:]]|$)"; then
+                start-stop-daemon -K -p "$_xhs_super" >/dev/null 2>&1
+                daemon_wait_gone "$_xhs_pid" || return 1
+            fi
+        fi
+        xray_hev_after_stop "$2" || return 1
+        rm -f "$_xhs_super" "$2"
+    fi
+    daemon_exec_nofile start-stop-daemon -S -b -m -p "$2" -x "$HEV" -- "$3"
+    daemon_wait_dev "$2" hev 6 "$4"
+}
+xray_redir_lan() {
+    command -v lan_if >/dev/null 2>&1 || return 1
+    _xrl_if=$(lan_if) || return 1
+    case "$_xrl_if" in ''|*[!a-zA-Z0-9_.-]*|br-guest) return 1 ;; esac
+    [ -d "/sys/class/net/$_xrl_if/bridge" ] && printf '%s\n' "$_xrl_if"
+}
+xray_bridge_prefix() {
+    ip -4 addr show dev "$1" scope global 2>/dev/null |
+        awk '$1=="inet" && $2 ~ /^[0-9.]+\/[0-9]+$/ && $0 !~ / secondary / {print $2; exit}'
+}
+xray_redir_prepare() {   # under the firewall lock, before the private config can be started
+    xrd_requested && xray_redir_port_free "$1" && xrd_disarm "$1" && xrd_guard "$1"
+}
+xray_redir_port_free() {
+    _xrp_listeners=$(xrd_listener_ids) || return 1
+    ! printf '%s\n' "$_xrp_listeners" | grep -qxF "$1"
+}
+xray_redir_listeners() {   # pid file, port, LAN prefix, guest prefix
+    [ -n "$3$4" ] || return 1
+    [ -z "$3" ] || daemon_owns_tcp "$1" "${3%/*}" "$2" || return 1
+    [ -z "$4" ] || daemon_owns_tcp "$1" "${4%/*}" "$2" || return 1
+    return 0
+}
+xray_launch_redirect() {   # id, sanitized source, PID file, log, SOCKS port
+    if ! command -v xrd_locked >/dev/null 2>&1 || ! xrd_requested ||
+        [ ! -f "$ENODIA_DIR/label-lib.sh" ] || [ ! -f "$ENODIA_DIR/daemon-lib.sh" ]; then
+        xray_launch_socks "$@"
+        return
+    fi
+    XRD_LOCK_BUSY=2 xrd_locked xray_launch_locked "$@"
+}
+xray_launch_socks() {   # same arguments as xray_launch_redirect
+    daemon_exec_nofile start-stop-daemon -S -b -m -p "$3" -x /bin/sh -- -c "XRAY_LOCATION_ASSET='$(xp_asset_dir "$XRAY")' exec $(xray_go_cap)'$XRAY' run -c '$2' >>'$4' 2>&1" || return 1
+}
+xray_launch_locked() {
+    xray_launch_redirect_locked "$@"
+    case "$?" in 0) return 0 ;; 2) return 2 ;; esac
+    # Keep admission until the background SOCKS launch has registered its PID and listener.
+    [ ! -e "$(xrd_runtime_file "$1").stopping" ] || return 2
+    pid_runs "$(cat "$3" 2>/dev/null)" xray && return 2
+    xray_launch_socks "$@" && daemon_wait_port "$3" xray 8 "$SOCKS_ADDR" "$5" || return 1
+}
+xray_launch_redirect_locked() {
+    xrd_requested || return 1
+    xray_redir_private create || return 1
+    _xlr_port=$(xrd_port "$1") || return 1
+    _xlr_lanif=$(xray_redir_lan) || return 1
+    _xlr_lan=$(xray_bridge_prefix "$_xlr_lanif"); _xlr_guest=$(xray_bridge_prefix br-guest)
+    [ -n "$_xlr_lan$_xlr_guest" ] || return 1
+    _xlr_runtime=$(xrd_runtime_file "$1")
+    [ ! -e "$_xlr_runtime.stopping" ] || return 2
+    _xlr_owner=$(cat "$3" 2>/dev/null)
+    if [ -s "$_xlr_runtime" ] && xray_redir_process "$1" "$_xlr_owner"; then
+        xray_redir_listeners "$3" "$_xlr_port" "$_xlr_lan" "$_xlr_guest" && return 0
+        return 2
+    fi
+    pid_runs "$_xlr_owner" xray && return 2
+    if ! xray_redir_port_free "$1"; then
+        [ ! -s "$_xlr_runtime" ] && return 1
+        return 2
+    fi
+    _xlr_stage="$_xlr_runtime.launch.$$"
+    ( umask 077; lbl_commit_out "$_xlr_stage" xp_runtime "$2" "$5" "$4" '' '' "$_xlr_port" "${_xlr_lan%/*}" "${_xlr_guest%/*}" "$_xlr_lanif" ) || return 1
+    if ! xray_redir_prepare "$1" || ! mv -f "$_xlr_stage" "$_xlr_runtime"; then
+        rm -f "$_xlr_stage"
+        return 1
+    fi
+    if daemon_exec_nofile start-stop-daemon -S -b -m -p "$3" -x /bin/sh -- -c "XRAY_LOCATION_ASSET='$(xp_asset_dir "$XRAY")' exec $(xray_go_cap)'$XRAY' run -c '$_xlr_runtime' >>'$4' 2>&1" &&
+        daemon_wait_port "$3" xray 8 "$SOCKS_ADDR" "$5" &&
+        xray_redir_listeners "$3" "$_xlr_port" "$_xlr_lan" "$_xlr_guest"; then return 0; fi
+    log "TCP REDIRECT listener unavailable, using hev"
+    _xlr_pid=$(cat "$3" 2>/dev/null)
+    start-stop-daemon -K -p "$3" >/dev/null 2>&1
+    daemon_wait_gone "$_xlr_pid" && xray_redir_release "$1" || return 2
+    rm -f "$3"
+    return 1
+}
+xray_redir_detach() {
+    if xray_redir_private check; then : > "$(xrd_runtime_file "$1").stopping" || return 1; fi
+    xrd_guard "$1" && xrd_disarm "$1"
+}
+xray_redir_stop() {
+    command -v xrd_absent >/dev/null 2>&1 || return 0
+    xrd_absent "$1"
+    case "$?" in
+        0) xray_redir_has "$1" || return 0 ;;
+        1) ;;
+        *) return 1 ;;
+    esac
+    xrd_locked xray_redir_detach "$1"
+}
+xray_redir_closed() {   # release the reserved port only after the listener exits
+    command -v xrd_port >/dev/null 2>&1 || return 0
+    _xrc_port=$(xrd_port "$1") || return 1
+    xray_redir_has "$1" || xrd_drop_rule -C '' "$_xrc_port" 2>/dev/null || return 0
+    if [ -n "$2" ] && ! daemon_wait_gone "$2"; then
+        xrd_locked xrd_guard "$1"
+        return 1
+    fi
+    xrd_locked xray_redir_release "$1"
+}
+xray_redir_release() {
+    xray_redir_port_free "$1" && xrd_disarm "$1" && xrd_unguard "$1" || return 1
+    if xray_redir_private check; then
+        _xrl_file=$(xrd_runtime_file "$1")
+        rm -f "$_xrl_file" "$_xrl_file.stopping" || return 1
+    fi
+    rm -f "$XRD_LEGACY_PREFIX$1.json"
+}
+xray_redir_update() {   # under the same lock as teardown and native ACL publication
+    _xru_pidfile=$(xray_redir_pid "$1")
+    if ! xrd_guard "$1"; then
+        xrd_nat_off "$1"
+        if [ "${XRD_NO_KILL:-0}" = 1 ]; then return 1; fi
+        _xru_pid=$(cat "$_xru_pidfile" 2>/dev/null)
+        if xray_redir_process "$1" "$_xru_pid"; then
+            _xru_ref=$(proc_start_id "$_xru_pid")
+            proc_ref_tree_kill "$_xru_pid" "$_xru_ref"
+        fi
+        xrd_disarm "$1"
+        return 1
+    fi
+    [ ! -f "$(xrd_runtime_file "$1").stopping" ] || { xrd_disarm "$1"; return 1; }
+    xray_hev_ready "$1" || { xrd_disarm "$1"; return 1; }
+    if [ "$1" = 1 ]; then
+        ! carrier_barred && [ "$(carrier_iface)" = "$TUN" ] &&
+            slot_rules_show | grep -qE '^99:.*fwmark 0x1 lookup 1000( |$)' || { xrd_disarm "$1"; return 1; }
+        set -- "$1" "$XRAY_PID"
+        _xru_tun=$TUN
+    else
+        slot_admitted "$1" xray && slot_owned_default "$1" xray &&
+            slot_rules_show | slot_rule_rows "$1" | grep -qxF "9$1 100$1" || { xrd_disarm "$1"; return 1; }
+        set -- "$1" "$(slot_xray_pid "$1")"
+        _xru_tun=$(slot_tun "$1")
+    fi
+    _xru_lanif=$(xray_redir_lan) || { xrd_disarm "$1"; return 1; }
+    _xru_lan=$(xray_bridge_prefix "$_xru_lanif"); _xru_guest=$(xray_bridge_prefix br-guest)
+    if [ -s "$(xrd_runtime_file "$1")" ] &&
+        xray_redir_listeners "$2" "$(xrd_port "$1")" "$_xru_lan" "$_xru_guest"; then
+        xrd_arm "$1" "$_xru_lanif" "$_xru_lan" "$_xru_guest" "$_xru_tun"
+    else
+        xrd_disarm "$1"
+    fi
+}
+xray_redir_refresh() {
+    command -v xrd_locked >/dev/null 2>&1 || return 0
+    xray_redir_has "$1" || return 0
+    xrd_locked xray_redir_update "$1" >/dev/null 2>&1 || true
+}
+xray_cold() {
+    _xco_pid=$(cat "$XRAY_PID" 2>/dev/null)
+    _xco_ours=0
+    xray_redir_process 1 "$_xco_pid" && _xco_ours=1
+    xray_redir_stop 1 || return 1
+    if [ "$_xco_ours" = 1 ]; then
+        start-stop-daemon -K -p "$XRAY_PID" >/dev/null 2>&1
+        xray_redir_closed 1 "$_xco_pid" || return 1
+        rm -f "$XRAY_PID" "$XRAY_PID.pool-ready"
+    elif ! proc_alive "$XRAY_PID" && command -v xrd_port >/dev/null 2>&1; then
+        xray_redir_closed 1 ''
+    fi
+}
+
 spawn_xray() {
     daemon_log_fresh "$XRAY_LOG"
     access_off "$XRAY_JSON" "$SOCKS_PORT" || return 1
     XRAY_OWNS_SEED=1
     [ "${1:-}" = seeded ] || seed_server_dns || return 1
     xray_endpoints stage '' || return 1
-    start-stop-daemon -S -b -m -p "$XRAY_PID" -x /bin/sh -- -c "XRAY_LOCATION_ASSET='$(xp_asset_dir "$XRAY")' exec $(xray_go_cap)'$XRAY' run -c '$XRAY_JSON' >>'$XRAY_LOG' 2>&1"
+    xray_launch_redirect 1 "$XRAY_JSON" "$XRAY_PID" "$XRAY_LOG" "$SOCKS_PORT"
 }
 
 # Освободить socks-порт, если его держит ЧУЖОЙ процесс. ЗАЧЕМ: xray и hysteria
@@ -339,7 +646,10 @@ start_daemons_impl() {
     free_foreign_socks   # выгнать оставшийся hysteria/чужой демон с порта 10808
     if ! proc_alive "$XRAY_PID"; then
         log "запускаю xray…"
-        spawn_xray || { log "xray не запущен: не удалось зарезолвить server-host. Лог:"; tail -n 15 "$XRAY_LOG" 2>/dev/null; return 1; }
+        spawn_xray || {
+            [ "$?" != 2 ] || return 2
+            log "xray не запущен. Лог:"; tail -n 15 "$XRAY_LOG" 2>/dev/null; return 1
+        }
     fi
     # Ждём порт, ПОКА ЖИВ ПРОЦЕСС (daemon-lib.sh): 8 с — срок для флеша, на накопителе владелец
     # поднимет потолок сам. Труп же не ждём вовсе — отказ приходит сразу и НАЗЫВАЕТ причину.
@@ -352,38 +662,56 @@ start_daemons_impl() {
     access_retire_after_start
     if ! proc_alive "$HEV_PID"; then
         log "запускаю hev (tun2socks)…"
-        start-stop-daemon -S -b -m -p "$HEV_PID" -x "$HEV" -- "$HEV_YAML"
+        if command -v xray_hev_start >/dev/null 2>&1; then
+            xray_hev_start 1 "$HEV_PID" "$HEV_YAML" "$TUN" || return 1
+        else
+            daemon_exec_nofile start-stop-daemon -S -b -m -p "$HEV_PID" -x "$HEV" -- "$HEV_YAML"
+        fi
     fi
     daemon_wait_dev "$HEV_PID" hev 6 "$TUN" || {
         log "tun $TUN не создан: $DAEMON_WAIT_WHY. Лог hev:"; tail -n 15 "$HEV_LOG" 2>/dev/null; return 1; }
     return 0
 }
 stop_xray() {
+    if command -v xray_redir_stop >/dev/null 2>&1; then xray_redir_stop 1 || return 1; fi
+    _xst_pid=$(cat "$XRAY_PID" 2>/dev/null)
     start-stop-daemon -K -p "$XRAY_PID" 2>/dev/null
+    if command -v xray_redir_closed >/dev/null 2>&1; then xray_redir_closed 1 "$_xst_pid" || return 1; fi
     rm -f "$XRAY_PID" "$XRAY_PID.pool-ready" 2>/dev/null
     seed_host_retire "$SEED_CONF" "${_xfr_retire:-}"
     xray_endpoints clear ''
 }
 stop_daemons() {
+    _xst_rc=0
+    if command -v xray_redir_stop >/dev/null 2>&1; then xray_redir_stop 1 || return 1; fi
+    _xst_pid=$(cat "$XRAY_PID" 2>/dev/null)
     # hev — с ожиданием смерти (slot-tun-lib.sh::hev_stop): за `down` в смене транспорта и в перезапуске сразу идёт `up` с новым hev
     # на тот же TUN. Нет слоя — прежний путь.
     if command -v hev_stop >/dev/null 2>&1; then hev_stop "$HEV_PID"; else start-stop-daemon -K -p "$HEV_PID" 2>/dev/null; fi
+    _xst_hev=$?
     start-stop-daemon -K -p "$XRAY_PID" 2>/dev/null
-    ip link del "$TUN" 2>/dev/null
+    if command -v xray_redir_closed >/dev/null 2>&1 && ! xray_redir_closed 1 "$_xst_pid"; then
+        _xst_rc=1
+    else
+        rm -f "$XRAY_PID" "$XRAY_PID.pool-ready" 2>/dev/null
+    fi
+    if [ "$_xst_hev" = 0 ]; then ip link del "$TUN" 2>/dev/null; else _xst_rc=1; fi
     # Пидфайлы чистим СРАЗУ (как slot_stop_daemons/slot_hev_down): busybox start-stop-daemon -K
     # их не убирает, а по stale-пидфайлу proc_alive рано или поздно попадёт в ПЕРЕИСПОЛЬЗОВАННЫЙ
     # системой pid и решит «демон жив» — start_daemons его тогда не поднимет, а несущей нет.
-    rm -f "$HEV_PID" "$XRAY_PID" "$XRAY_PID.pool-ready" 2>/dev/null
+    [ "$_xst_hev" != 0 ] || rm -f "$HEV_PID" 2>/dev/null
     if [ "${XRAY_OWNS_SEED:-}" = 1 ] || [ "$(cat "$TRANSPORT_FLAG" 2>/dev/null)" = xray ] || [ "${1:-}" = defer ]; then
         seed_host_retire "$SEED_CONF" "${1:-}"
     fi
     xray_endpoints clear ''
+    return "$_xst_rc"
 }
 
 # Перезапустить ТОЛЬКО xray с текущим $XRAY_JSON (hev/xtun не трогаем — тот же
 # socks-порт). Для перебора xray-резервов: меняем конфиг и поднимаем xray заново.
 # Возврат: 0 — socks снова слушает; 1 — не поднялся; 2 — server-host НЕ РЕЗОЛВИТСЯ (несущую при
 # этом НЕ трогали, см. ниже) — код нужен cmd_failover, чтобы отличить «сервер мёртв» от «DNS мёртв».
+# 3 means another Xray launch is in progress. Defer the failover attempt.
 restart_xray() {   # [config, name (empty if restored), seed retire mode]
     # Resolve the candidate without changing the live road inputs. Publish
     # the resolved rows only after the old daemon has stopped.
@@ -399,6 +727,7 @@ restart_xray() {   # [config, name (empty if restored), seed retire mode]
         return 2
     }
     xray_endpoint_run '' stop_xray restart_xray_impl "$@" "$_xfr_rows"
+    case "$?" in 0) return 0 ;; 2) return 3 ;; *) return 1 ;; esac
 }
 restart_xray_impl() {
     # ГОНКА РЕСТАРТА (поймана на ciadpi слота, dev43; здесь ТОТ ЖЕ класс). Демон умирает по
@@ -410,8 +739,11 @@ restart_xray_impl() {
     # через ещё живого предшественника — а через миг транспорта нет вовсе (до тика сторожа).
     # Порядок как в restart_byedpi: ждём РЕАЛЬНОЙ смерти, убираем пидфайл, добиваем держателя
     # порта (своего пидфайла уже нет ⇒ он «чужой»), спавним, успех = «слушает И это НАШ pid».
+    if command -v xray_redir_stop >/dev/null 2>&1; then xray_redir_stop 1 || return 1; fi
+    _xst_pid=$(cat "$XRAY_PID" 2>/dev/null)
     start-stop-daemon -K -p "$XRAY_PID" 2>/dev/null
     i=0; while [ $i -lt 6 ] && proc_alive "$XRAY_PID"; do sleep 1; i=$((i+1)); done
+    if command -v xray_redir_closed >/dev/null 2>&1; then xray_redir_closed 1 "$_xst_pid" || return 1; fi
     rm -f "$XRAY_PID" "$XRAY_PID.pool-ready" 2>/dev/null
     free_foreign_socks
     if [ "$#" -eq 3 ]; then
@@ -421,10 +753,14 @@ restart_xray_impl() {
         fi
         seed_server_dns "$XRAY_JSON" "$SEED_CONF" "$3" || return 1
     fi
-    spawn_xray seeded || { log "restart_xray: резолв server-host не удался"; return 1; }
+    spawn_xray seeded || {
+        [ "$?" != 2 ] || return 2
+        log "restart_xray: xray не запущен"; return 1
+    }
     daemon_wait_port "$XRAY_PID" xray 8 "$SOCKS_ADDR" "$SOCKS_PORT" || { log "restart_xray: $DAEMON_WAIT_WHY"; return 1; }
     daemon_xray_ready "$XRAY_PID" "$XRAY_JSON" "$SOCKS_PORT" || return 1
     socks_ours || return 1
+    if command -v xray_redir_refresh >/dev/null 2>&1; then xray_redir_refresh 1; fi
     access_retire_after_start
 }
 
@@ -456,6 +792,7 @@ health_warm() {
 # Возврат: 0 — встали на рабочий xray-резерв (.xray-active обновлён); 1 — ни один не
 # поднялся (вызывающий watchdog эскалирует: cross→awg или прямой режим).
 cmd_failover() {
+    local HEALTH_ALT=1
     [ -e "$SWITCH_LOCK" ] && { log "xray-failover: идёт ручной switch (lock) — не перебираю"; return 1; }
     # Путь клиентов через hev мёртв, и перезапуск hev не помог (slot-tun-lib.sh::hev_path_dead) — сменой сервера его не вылечить, а
     # «уже здоров» ниже (socks-проба) крутило бы лестницу по кругу, не доходя до cross и прямого режима (ревью с.93, круг 2).
@@ -495,12 +832,14 @@ cmd_failover() {
         log "xray-failover: несущая (xray/hev/socks) мертва → ЧИНЮ на месте, серверы НЕ перебираю"
         proc_alive "$HEV_PID" || { start-stop-daemon -K -p "$HEV_PID" 2>/dev/null; ip link del "$TUN" 2>/dev/null; }
         if start_daemons; then
-            apply_xray_routing
+            xray_restore_routing || return 1
             ct_flush_route "$FWMARK" "$TABLE"   # the server changed, the transport did not: only the flows riding table $TABLE (ct-lib.sh)
             if health_warm; then
                 log "xray-failover: несущая восстановлена на текущем сервере ${cur:-?} — перебор серверов не понадобился"
                 return 0
             fi
+        else
+            [ "$?" != 2 ] || return 1
         fi
         log "xray-failover: починка несущей не помогла — перехожу к перебору серверов"
     fi
@@ -538,10 +877,11 @@ cmd_failover() {
             continue
         fi
         log "xray-failover: пробую $name…"
-        restart_xray "$f" "$name" defer; rc=$?
+        HEALTH_ALT=0 restart_xray "$f" "$name" defer; rc=$?
+        [ "$rc" != 3 ] || return 1
         [ "$rc" = 2 ] || _xfr_touched=1
         [ "$rc" = 2 ] && { dns_dead=1; log "xray-failover: $name не резолвится — DNS мёртв (upstream заперт в несущей)"; }
-        if [ "$rc" = 0 ] && health_warm; then
+        if [ "$rc" = 0 ] && HEALTH_ALT=0 health_warm; then
             seed_dns_reload_pending   # A literal winner can have no new seed to publish.
             ct_flush_route "$FWMARK" "$TABLE"
             ip=$(probe_ext_ip "--socks5-hostname $SOCKS_ADDR:$SOCKS_PORT" "$XRAY_EGRESS_TIMEOUT")
@@ -597,12 +937,20 @@ EOF
 
 # ---- маршрутизация (xtun-слой поверх общих правил) ------------------------
 apply_xray_routing() {
-    ip link set "$TUN" up 2>/dev/null
+    ip link set "$TUN" up 2>/dev/null || return 1
     # FORWARD ACCEPT для xtun (как у awg0; filter FORWARD policy = DROP)
-    ipt_top FORWARD -o "$TUN" -j ACCEPT
-    ipt_top FORWARD -i "$TUN" -j ACCEPT
+    ipt_top FORWARD -o "$TUN" -j ACCEPT || return 1
+    ipt_top FORWARD -i "$TUN" -j ACCEPT || return 1
     # СВАП дефолта в боевой таблице: awg0 -> xtun (маркировку/ip rule НЕ трогаем)
-    ip route replace default dev "$TUN" table "$TABLE"
+    ip route replace default dev "$TUN" table "$TABLE" || return 1
+    xray_redir_refresh 1
+}
+
+xray_restore_routing() {
+    apply_xray_routing && return 0
+    log "Не удалось восстановить маршрутизацию Xray"
+    cmd_down
+    return 1
 }
 
 # ============================================================
@@ -611,9 +959,15 @@ cmd_up() {
         log "запуск не удался — остаюсь на awg"
         return 1
     fi
-    apply_xray_routing
+    if ! apply_xray_routing; then
+        log "Не удалось настроить маршрутизацию Xray"
+        stop_daemons || return 1
+        xray_remove_forward
+        ip route del default dev "$TUN" table "$TABLE" 2>/dev/null
+        return 1
+    fi
     set_xray_dns
-    echo xray > "$TRANSPORT_FLAG"
+    [ "$(cat "$TRANSPORT_FLAG" 2>/dev/null | tr -d ' \r\n')" = xray ] || echo xray > "$TRANSPORT_FLAG"
     # Сброс watchdog-состояния: ручная смена транспорта = новый «эпизод» для
     # авто-failover (иначе старый XSTATE=FAILED/флаг-эпизод подавили бы перебор).
     rm -f /tmp/enodia-watchdog.xstate /tmp/enodia-failover-episode 2>/dev/null
@@ -626,20 +980,28 @@ cmd_up() {
     cmd_status
 }
 
+xray_remove_forward() {
+    iptables -D FORWARD -o "$TUN" -j ACCEPT 2>/dev/null
+    iptables -D FORWARD -i "$TUN" -j ACCEPT 2>/dev/null
+}
+
 cmd_down() {
     # ЧИСТЫЙ РЕЛИНКВИШ (симметрично transport-awg.sh down): отпускаем ТОЛЬКО свою несущую
     # (xtun) -> fail-open в прямой. НЕ решаем, что поднять следом, и НЕ трогаем .transport —
     # это забота ОРКЕСТРАТОРА (transport.sh switch <name>). stop_daemons удаляет xtun -> его
     # default в table $TABLE исчезает с устройством -> fwmark-трафик уходит в main (ПРЯМОЙ).
     # DNS -> публичный напрямую (туннеля нет). Маркировку (mark-core) НЕ трогаем — общая.
-    stop_daemons defer
-    iptables -D FORWARD -o "$TUN" -j ACCEPT 2>/dev/null
-    iptables -D FORWARD -i "$TUN" -j ACCEPT 2>/dev/null
-    ip route flush table "$TABLE" 2>/dev/null || true
+    stop_daemons defer || return 1
+    _xdown_rc=0
+    xray_remove_forward
+    ip route flush table "$TABLE" 2>/dev/null || _xdown_rc=1
     set_direct_dns
+    [ "$?" = 0 ] || _xdown_rc=1
+    [ "$_xdown_rc" = 0 ] || return "$_xdown_rc"
     rm -f /tmp/enodia-watchdog.xstate /tmp/enodia-failover-episode 2>/dev/null
     ct_flush
     log "Xray-несущая снята (релинквиш) -> прямой режим (fail-open). Следующий транспорт ставит оркестратор."
+    return 0
 }
 
 cmd_status() {
@@ -656,6 +1018,7 @@ cmd_status() {
     proc_alive "$HEV_PID"  && echo "hev:  pid $(cat $HEV_PID) жив"  || echo "hev:  не запущен"
     echo "--- tun $TUN ---"; ip -o link show "$TUN" 2>/dev/null || echo "нет"
     echo "--- socks $SOCKS_PORT ---"; netstat -ltn 2>/dev/null | grep "$SOCKS_PORT" || echo "не слушает"
+    if command -v xrd_live >/dev/null 2>&1 && xrd_live 1; then echo 'Forwarded IPv4 TCP: REDIRECT'; else echo 'Forwarded IPv4 TCP: hev'; fi
     if [ "$t" = xray ]; then
         echo "--- egress через xray socks ---"
         if daemon_xray_ready "$XRAY_PID" "$XRAY_JSON" "$SOCKS_PORT"; then
@@ -667,19 +1030,21 @@ cmd_status() {
 
 # health для watchdog: 0 = здоров ИЛИ транспорт не xray; 1 = xray нездоров.
 cmd_health() {
+    local PROBE_EGRESS_LAST=
     t=awg; [ -f "$TRANSPORT_FLAG" ] && t=$(cat "$TRANSPORT_FLAG")
     [ "$t" = xray ] || return 0
+    xray_redir_refresh 1
     proc_alive "$XRAY_PID" || { log "health: xray не жив"; return 1; }
     proc_alive "$HEV_PID"  || { log "health: hev не жив"; return 1; }
     ip link show "$TUN" >/dev/null 2>&1 || { log "health: нет $TUN"; return 1; }
     daemon_xray_ready "$XRAY_PID" "$XRAY_JSON" "$SOCKS_PORT" || return 1
     # проба реального выхода через прокси (детектит смерть VPS / блок Reality)
-    ip=$(probe_ext_ip "--socks5-hostname $SOCKS_ADDR:$SOCKS_PORT" "$XRAY_EGRESS_TIMEOUT")
-    [ -n "$ip" ] || { log "health: проба egress пуста"; return 1; }
+    probe_egress_ok "--socks5-hostname $SOCKS_ADDR:$SOCKS_PORT" "$XRAY_EGRESS_TIMEOUT" "${HEALTH_ALT:-1}" || { log "health: проба egress пуста"; return 1; }
+    # The bound TCP probe is router OUTPUT, which still traverses hev even with REDIRECT on LAN ingress.
     # Сервер жив — а путь КЛИЕНТОВ (TUN → hev → socks)? Мимо hev проба выше не видит залипшего hev (разбор и лечение —
     # slot-tun-lib.sh::hev_path_check). Нет функции (старый слой) — как раньше.
     command -v hev_path_check >/dev/null 2>&1 || return 0
-    hev_path_check apply_xray_routing
+    PROBE_EGRESS_HINT=${PROBE_EGRESS_LAST:-} hev_path_check xray_restore_routing
 }
 
 # ============================================================
@@ -747,7 +1112,7 @@ slot_start_daemons_impl() {   # $1 = id ; $2 = config name
     if ! proc_alive "$(slot_xray_pid "$_id")"; then
         log "слот №$_id: запускаю xray на socks :$_port (конфиг $2)…"
         daemon_log_fresh "$(slot_xray_log "$_id")"
-        start-stop-daemon -S -b -m -p "$(slot_xray_pid "$_id")" -x /bin/sh -- -c "XRAY_LOCATION_ASSET='$(xp_asset_dir "$XRAY")' exec $(xray_go_cap)'$XRAY' run -c '$(slot_conf "$_id")' >>'$(slot_xray_log "$_id")' 2>&1" || return 1
+        xray_launch_redirect "$_id" "$(slot_conf "$_id")" "$(slot_xray_pid "$_id")" "$(slot_xray_log "$_id")" "$_port" || return $?
     fi
     if ! slot_wait_socks "$_port" "$(slot_xray_pid "$_id")" xray; then
         log "слот №$_id: xray не слушает :$_port ($DAEMON_WAIT_WHY). Лог:"; tail -n 15 "$(slot_xray_log "$_id")" 2>/dev/null
@@ -758,11 +1123,19 @@ slot_start_daemons_impl() {   # $1 = id ; $2 = config name
 }
 slot_stop_daemons() {   # $1 = id
     _id="$1"
-    slot_hev_down "$_id"
+    _xst_rc=0
+    if command -v xray_redir_stop >/dev/null 2>&1; then xray_redir_stop "$_id" || return 1; fi
+    _xst_pid=$(cat "$(slot_xray_pid "$_id")" 2>/dev/null)
+    slot_hev_down "$_id" || _xst_rc=1
     start-stop-daemon -K -p "$(slot_xray_pid "$_id")" 2>/dev/null
-    rm -f "$(slot_xray_pid "$_id")" "$(slot_xray_pid "$_id").pool-ready" 2>/dev/null
+    if command -v xray_redir_closed >/dev/null 2>&1 && ! xray_redir_closed "$_id" "$_xst_pid"; then
+        _xst_rc=1
+    else
+        rm -f "$(slot_xray_pid "$_id")" "$(slot_xray_pid "$_id").pool-ready" 2>/dev/null
+    fi
     seed_host_retire "$(slot_seed "$_id")"
     xray_endpoints clear "$_id"
+    return "$_xst_rc"
 }
 
 # Анти-петля выхода: IP сервера слота — мимо маркировки (иначе свои же пакеты к VPS, если его
@@ -781,7 +1154,8 @@ cmd_slot_up() {   # $1 = id ; $2 = имя конфига
         log "слот №$_id: xray-несущая не поднялась -> выход живёт по fallback-политике (mark-core)"
         return 1
     fi
-    slot_apply_routing "$_id"
+    slot_apply_routing "$_id" || { cmd_slot_down "$_id"; return 1; }
+    if command -v xray_redir_refresh >/dev/null 2>&1; then xray_redir_refresh "$_id"; fi
     ct_flush_slot "$_id"   # only this exit's flows (ct-lib.sh)
     log "слот №$_id: xray-несущая $(slot_tun "$_id") в table $(slot_table "$_id") (конфиг $_cfg)"
     return 0
@@ -789,27 +1163,29 @@ cmd_slot_up() {   # $1 = id ; $2 = имя конфига
 cmd_slot_down() {   # $1 = id
     _id="$1"
     case "$_id" in [2-7]) ;; *) log "слот: id = 2..7"; return 1 ;; esac
-    slot_remove_routing "$_id"
-    slot_stop_daemons "$_id"
-    rm -f "$(slot_hev_yaml "$_id")" "$(slot_conf "$_id")" 2>/dev/null
-    ct_flush_slot "$_id"
-    log "слот №$_id: xray-несущая снята"
-    return 0
+    slot_stop_daemons "$_id" || return 1
+    _down_rc=0
+    slot_remove_routing "$_id" || _down_rc=1
+    rm -f "$(slot_hev_yaml "$_id")" "$(slot_conf "$_id")" 2>/dev/null || _down_rc=1
+    ct_flush_slot "$_id" || _down_rc=1
+    [ "$_down_rc" = 0 ] && log "слот №$_id: xray-несущая снята"
+    return "$_down_rc"
 }
 # Здоровье выхода для watchdog: 0 = жив, 1 = просел. Проба реального выхода (как у основного
 # health): смерть VPS/блок Reality процессом и tun'ом не видна — только egress-пробой.
 cmd_slot_health() {   # $1 = id
+    local PROBE_EGRESS_LAST=
     _id="$1"
     case "$_id" in [2-7]) ;; *) return 1 ;; esac
+    xray_redir_refresh "$_id"
     proc_alive "$(slot_xray_pid "$_id")" || { log "слот №$_id health: xray не жив"; return 1; }
     proc_alive "$(slot_hev_pid "$_id")"  || { log "слот №$_id health: hev не жив"; return 1; }
     ip link show "$(slot_tun "$_id")" >/dev/null 2>&1 || { log "слот №$_id health: нет $(slot_tun "$_id")"; return 1; }
     daemon_xray_ready "$(slot_xray_pid "$_id")" "$(slot_conf "$_id")" "$(slot_socks_port "$_id")" || return 1
-    _ip=$(probe_ext_ip "--socks5-hostname $SOCKS_ADDR:$(slot_socks_port "$_id")" "$XRAY_EGRESS_TIMEOUT")
-    [ -n "$_ip" ] || { log "слот №$_id health: проба egress пуста"; return 1; }
+    probe_egress_ok "--socks5-hostname $SOCKS_ADDR:$(slot_socks_port "$_id")" "$XRAY_EGRESS_TIMEOUT" "${HEALTH_ALT:-1}" || { log "слот №$_id health: проба egress пуста"; return 1; }
     # Сервер жив — а путь клиентов выхода через его hev? (slot-tun-lib.sh::slot_hev_path_check; нет функции — как раньше)
     command -v slot_hev_path_check >/dev/null 2>&1 || return 0
-    slot_hev_path_check "$_id"
+    PROBE_EGRESS_HINT=${PROBE_EGRESS_LAST:-} slot_hev_path_check "$_id"
 }
 
 case "$1" in
@@ -817,7 +1193,7 @@ case "$1" in
     # по ходу, отпускает поднятое (снятие — тот же `down`, что зовёт `vpn-toggle off`).
     up)       carrier_run cmd_down cmd_up ;;
     down)     cmd_down ;;
-    cold)     : ;;                        # тёплого резерва нет: демонов гасит сам `down` (stop_daemons)
+    cold)     xray_cold ;;                # orphaned Xray listener only; the shared hev, route and DNS belong to down
     status)   cmd_status ;;
     health)   carrier_run cmd_down cmd_health ;;   # залипший hev перезапускает на месте (hev_path_check) — берёт несущую
     failover) carrier_run cmd_down cmd_failover ;;
@@ -841,5 +1217,14 @@ case "$1" in
     slot-down)   slot_lib_ok || exit 2; cmd_slot_down "$2" ;;      # доп-выход: снять несущую слота (-> fallback-политика mark-core)
     slot-health) slot_lib_ok || exit 2; carrier_run -s xray cmd_slot_down cmd_slot_health "$2" ;;   # доп-выход: жив ли (watchdog); залипший hev выхода перезапускает — берёт несущую
     slot-iface)  slot_lib_ok || exit 2; slot_tun "$2" ;;           # имя несущей слота — учёту трафика (владелец имени один: slot-tun-lib.sh)
+    slot-firewall) case "$2" in [2-7]) xray_redir_refresh "$2" ;; *) exit 2 ;; esac ;;
+    redir-refresh)
+        _xrr_rc=0
+        for _xrr_i in 1 2 3 4 5 6 7; do
+            xray_redir_has "$_xrr_i" || continue
+            XRD_NO_KILL=1 xrd_locked xray_redir_update "$_xrr_i" >/dev/null 2>&1 || _xrr_rc=1
+        done
+        exit "$_xrr_rc" ;;
+    redir-hev) case "$2" in [1-7]) xray_hev_foreground "$2" ;; *) exit 2 ;; esac ;;
     *) echo "usage: $0 up|down|cold|status|health|failover|dns|access-purge|slot-up <id> <cfg>|slot-down <id>|slot-health <id>|slot-iface <id>"; exit 2 ;;
 esac

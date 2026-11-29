@@ -10,8 +10,7 @@
 #   ВАЖНО: набор описывает, что должно БЫТЬ установлено и активно, а НЕ «чего быть не должно».
 #   Прочие альты остаются лежать, если позволяет флеш (установлен ≠ активен — рядом легально
 #   живут «основной xray» и «byedpi как карриер выхода №2»). Прежнее безусловное «ровно один»
-#   разлучало именно такую пару при каждой смене набора. Про место судит packages.sh plan-ok —
-#   единственная арифметика с резервом 3 МБ; своей второй копии здесь нет намеренно.
+#   разлучало именно такую пару при каждой смене набора. Решение об удалении принимает packages.sh plan-ok.
 #   Штучный выбор компонентов — карточка «Компоненты» в панели (packages.sh), этот файл легаси/CLI.
 #
 # ПОРЯДОК (грабли флеша/несущей):
@@ -77,8 +76,10 @@ have_byedpi() { [ -x "$(bin_path byedpi)" ]; }
 # самым прятал второй альт от лога и от решения о чистке (ровно так панель рисовала «awg+xray» на
 # роутере, где рядом стоял ещё и byedpi).
 cur_alts()    { _l=""; have_xray && _l="$_l xray"; have_hy2 && _l="$_l hy2"; have_byedpi && _l="$_l byedpi"; echo "${_l# }"; }
-# Том — по ПУТИ каталога, не по литералу `/data`: на BE10000 это чужой том (следит C50).
-df_free_mb(){ df -k "$ENODIA_DIR" 2>/dev/null | tail -1 | awk 'NF>=5 && $(NF-4)+0>0{printf "%d",$(NF-2)/1024}'; }
+# Older installs may lack store-lib.sh. Query df on the code volume there too.
+command -v fs_free_b >/dev/null 2>&1 || fs_free_b() {
+    df -k "$1" 2>/dev/null | tail -1 | awk 'NF>=5 && $(NF-4) ~ /^[0-9]+$/ && $(NF-2) ~ /^[0-9]+$/ {printf "%.0f", $(NF-2)*1024}'
+}
 
 apply() {
     combo="$1"
@@ -87,7 +88,8 @@ apply() {
     rm -f "$ENODIA_STATE/.proto-install.plan" 2>/dev/null
     if ! parse_combo "$combo"; then : > "$LOG"; set_state FAIL; log "неизвестный набор: $combo"; return 1; fi
     : > "$LOG"; set_state RUNNING
-    free=$(df_free_mb)
+    free_b=$(fs_free_b "$ENODIA_DIR"); free=
+    [ -z "$free_b" ] || free=$((free_b / 1048576))
     log "Цель: awg=$WANT_AWG, альт=$WANT_ALT (свободно ${free:-?} МБ)"
 
     active=$(cat "$ENODIA_STATE/.transport" 2>/dev/null | tr -d ' \r\n')
@@ -194,37 +196,52 @@ apply() {
     #    после каждой пересборки/перепаковки UPX, а на 20-МБ флеше ошибка в мегабайт — это отказ.
     #    Манифеста нет (старый публичный снимок / нет сети) → гард ПРОПУСКАЕМ и говорим об этом:
     #    второй таблицы размеров в проекте быть не должно, а провал по месту поймает сама закачка.
-    need_b=0; need_unknown=0
+    need_flash_b=0; need_store_b=0; need_unknown=0; need_store_dir=
     add_need() {
         _n=$(sh "$GH" bin-size "$1" 2>/dev/null | tr -d ' \r')
         case "$_n" in ''|*[!0-9]*|0) need_unknown=1; return 0 ;; esac
-        need_b=$((need_b+_n))
+        _nd=$(bin_dest "$1")
+        if [ "$_nd" = "$ENODIA_BIN/$1" ] || fs_same_volume "${_nd%/*}" "$ENODIA_DIR"; then
+            need_flash_b=$((need_flash_b + _n))
+        else
+            need_store_b=$((need_store_b + _n))
+            need_store_dir=${_nd%/*}
+        fi
     }
-    { [ "$WANT_AWG" = 1 ] && ! have_awg; } && { add_need amneziawg-go; add_need awg; }
+    if [ "$WANT_AWG" = 1 ]; then
+        [ -x "$(bin_path amneziawg-go)" ] || add_need amneziawg-go
+        [ -x "$(bin_path awg)" ] || add_need awg
+    fi
     { [ "$WANT_ALT" = xray ]   && ! have_xray; }   && add_need xray
     { [ "$WANT_ALT" = hy2 ]    && ! have_hy2; }    && add_need hysteria
     { [ "$WANT_ALT" = byedpi ] && ! have_byedpi; } && add_need byedpi
     { [ "$WANT_ALT" != none ] && [ ! -x "$(bin_path hev)" ]; } && add_need hev   # bin_path: hev может лежать на накопителе (иначе лишняя перекачка и завышенный план места)
-    need=$(( (need_b + 1048575) / 1048576 ))   # байты → МБ ВВЕРХ
     [ "$need_unknown" = 0 ] || log "Размеры части бинарей неизвестны (нет bin-manifest.txt) — гард места неполный"
     sync 2>/dev/null   # отразить недавние rm (purge-alt): UBIFS пишет лениво, иначе df завышает «занято»
-    free=$(df_free_mb)
-    if [ "$need" -gt 0 ]; then
-        log "Нужно скачать ~${need} МБ, свободно ${free:-0} МБ"
-        # need — точная сумма байтов из манифеста, округлённая ВВЕРХ до МБ, а закачка идёт
-        # ПОСЛЕДОВАТЕЛЬНО (.dl → mv, без удвоения на флеше). Поэтому буфер +1, а не +2: иначе на
-        # тесном 20-МБ флеше (after-install ~4-5 МБ free — норма для awg+xray) гард ЛОЖНО блокировал
-        # установку при реально достаточных 10-11 МБ (free колеблется из-за ленивого UBIFS-GC).
-        if [ "${free:-0}" -lt $((need+1)) ]; then
-            set_state FAIL; log "Мало места на /data (нужно ~${need} МБ, свободно ${free:-0} МБ) — освободите флеш или перезагрузите роутер и повторите."; return 1
+    if [ "$need_flash_b" -gt 0 ]; then
+        need=$(( (need_flash_b + 1048575) / 1048576 ))
+        free_b=$(fs_free_b "$ENODIA_DIR")
+        free=$((${free_b:-0} / 1048576))
+        log "Нужно скачать ~${need} МБ, свободно ${free} МБ"
+        # Use the same byte-level reserve as plan-ok. Rounding is only for the log.
+        if [ "${free_b:-0}" -lt $((need_flash_b + ${DATA_RESERVE_B:-1048576})) ]; then
+            set_state FAIL; log "Мало места на /data (нужно ~${need} МБ, свободно ${free} МБ) — освободите флеш или перезагрузите роутер и повторите."; return 1
+        fi
+    fi
+    if [ "$need_store_b" -gt 0 ]; then
+        free_store_b=$(fs_free_b "$need_store_dir")
+        if [ "${free_store_b:-0}" -lt "$need_store_b" ]; then
+            set_state FAIL; log "Мало места на внешнем накопителе — освободите место и повторите."; return 1
         fi
     fi
 
     # 4. СКАЧИВАНИЯ недостающего.
     if [ "$WANT_AWG" = 1 ] && ! have_awg; then
         log "Скачиваю AmneziaWG-бинари…"
-        sh "$GH" fetch-bin amneziawg-go "$ENODIA_BIN/amneziawg-go" >> "$LOG" 2>&1 || { set_state FAIL; log "не скачал amneziawg-go"; return 1; }
-        sh "$GH" fetch-bin awg "$ENODIA_BIN/awg" >> "$LOG" 2>&1 || { set_state FAIL; log "не скачал awg"; return 1; }
+        for _ab in amneziawg-go awg; do
+            [ -x "$(bin_path "$_ab")" ] && continue
+            sh "$GH" fetch-bin "$_ab" "$ENODIA_BIN/$_ab" >> "$LOG" 2>&1 || { set_state FAIL; log "не скачал $_ab"; return 1; }
+        done
     fi
     # КУДА качать альт-бинари решает bin_dest (store-lib.sh), а не эти строки: при включённом
     # внешнем накопителе тяжёлое едет сразу туда. bin_prune следом убирает копию с другой

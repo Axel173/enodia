@@ -695,6 +695,7 @@ emit_update() {
 	ia=false; [ -x "$(bin_path amneziawg-go)" ] && [ -x "$(bin_path awg)" ] && ia=true
 	ix=false; [ -x "$(bin_path xray)" ]        && ix=true
 	ih=false; [ -x "$(bin_path hysteria)" ]    && ih=true
+	it=false; sh "$D/transport.sh" installed trusttunnel >/dev/null 2>&1 && it=true
 	ib=false; [ -x "$(bin_path byedpi)" ]      && ib=true
 	iz=false; sh "$D/transport.sh" installed zapret >/dev/null 2>&1 && iz=true   # zapret (ортогональный транспорт, alt-ось не занимает) — для add-on строки; binary + support package (AX3600)
 	ready=$(sh "$D/transport.sh" list 2>/dev/null); rj=""
@@ -728,8 +729,8 @@ emit_update() {
 	# Последняя строка лога фоновой установки (для polling) — JSON-эскейп.
 	# Потолок 600: итог отказа с причиной 429 весит ~330 байт (разбор у packages.sh::cmd_op_json).
 	msg=$(printf '%s' "$(tail -n 1 "$DS/.proto-install.log" 2>/dev/null)" | jesc 600)   # printf: перевод строки ушёл бы хвостовым пробелом
-	printf '{"installed":{"awg":%s,"xray":%s,"hy2":%s,"byedpi":%s},"zapret_installed":%s,"ready":[%s],"version":"%s","code":%s,"disk_free":%s,"install_state":"%s","install_rst":%s,"install_msg":"%s"}\n' \
-		"$ia" "$ix" "$ih" "$ib" "$iz" "$rj" "${vn:-?}" "$vc" "${dfree:-0}" "$st" "$irst" "$msg"
+	printf '{"installed":{"awg":%s,"xray":%s,"hy2":%s,"trusttunnel":%s,"byedpi":%s},"zapret_installed":%s,"ready":[%s],"version":"%s","code":%s,"disk_free":%s,"install_state":"%s","install_rst":%s,"install_msg":"%s"}\n' \
+		"$ia" "$ix" "$ih" "$it" "$ib" "$iz" "$rj" "${vn:-?}" "$vc" "${dfree:-0}" "$st" "$irst" "$msg"
 }
 
 # --- ByeDPI: текущие десинк-аргументы (.byedpi-args или авто-дефолт) + состояние. -----
@@ -890,7 +891,7 @@ emit_zapret() {
 	# Куда вернуть при выключении zapret — первый готовый не-zapret транспорт (приоритет list:
 	# awg→xray→hy2→byedpi). Пусто = туннелей нет (zapret был единственным обходом) → off=прямой режим.
 	back=$(sh "$D/transport.sh" list 2>/dev/null | grep -vx zapret | head -1)
-	case "$back" in awg|xray|hy2|byedpi) ;; *) back="" ;; esac
+	case "$back" in awg|xray|hy2|trusttunnel|byedpi) ;; *) back="" ;; esac
 	# выбранные категории одной строкой (ключи) — для короткой подписи в шапке блока
 	selcats=$(sh "$D/zapret.sh" categories 2>/dev/null | awk -F'|' '{printf "%s ",$1}' | sed 's/ *$//')
 	aj=$(printf '%s' "$args"   | sed 's/\\/\\\\/g; s/"/\\"/g')
@@ -929,7 +930,7 @@ EOF
 # sl_ts/sl_ok/sl_msg. ОДНА копия разбора на два потребителя (экран «Подписки» + прогресс
 # кнопки ⟳): вторая копия неизбежно разъехалась бы по эскейпу кавычек.
 read_subs_last() {
-	sl_ts=0; sl_ok=false; sl_msg=""; sl_geo=false
+	sl_ts=0; sl_ok=false; sl_msg=""; sl_geo=false; sl_skip=""; sl_skip_j=false
 	[ -s "$DS/.subs-last" ] || return 0
 	TAB=$(printf '\t')
 	sl_ts=$(cut -d"$TAB" -f1 "$DS/.subs-last" 2>/dev/null | tr -cd '0-9')
@@ -940,6 +941,8 @@ read_subs_last() {
 	# и сводка уходила бы с пробелом на конце (круг 2); хвостового пробела самого писателя нет — его снимает sub_sum_cut (круг 3).
 	sl_msg=$(cut -d"$TAB" -f3 "$DS/.subs-last" 2>/dev/null | tr -d '\n' | jtxt 1000)
 	[ "$(cut -d"$TAB" -f4 "$DS/.subs-last" 2>/dev/null)" != 1 ] || sl_geo=true
+	sl_skip=$(cut -d"$TAB" -f5 "$DS/.subs-last" 2>/dev/null | tr -cd 'a-z')
+	case "$sl_skip" in ram|oom|crash|busy|nobin) sl_skip_j=true ;; *) sl_skip=""; sl_skip_j=false ;; esac
 	[ -n "$sl_ts" ] || sl_ts=0
 	# Возраст считает РОУТЕР: обе точки отсчёта из одних часов, поэтому разность честна даже при
 	# несинхронизированных часах (RTC нет). Панель считала его от `Date.now()` браузера — при этом
@@ -968,17 +971,19 @@ emit_subs_run() {
 			done|refused|error) ;;
 			*) printf '{"error":"refresh status unavailable"}\n'; return ;;
 		esac
-		ok=false; geo=false
+		ok=false; geo=false; skip=""; skip_j=false
 		[ "$(printf '%s\n' "$row" | cut -f2)" != 1 ] || ok=true
 		[ "$(printf '%s\n' "$row" | cut -f3)" != 1 ] || geo=true
+		skip=$(cat "/tmp/enodia-subs-refresh.$job/skip" 2>/dev/null | tr -cd 'a-z')
+		case "$skip" in ram|oom|crash|busy|nobin) skip_j=true ;; *) skip=""; skip_j=false ;; esac
 		msg=$(printf '%s\n' "$row" | cut -f4- | tr -d '\n' | jtxt 1000)
-		printf '{"job":"%s","state":"%s","running":false,"ok":%s,"msg":"%s","geo_notice":%s}\n' "$job" "$state" "$ok" "$msg" "$geo"
+		printf '{"job":"%s","state":"%s","running":false,"ok":%s,"msg":"%s","geo_notice":%s,"test_skipped":%s,"test_skip_reason":"%s"}\n' "$job" "$state" "$ok" "$msg" "$geo" "$skip_j" "$skip"
 		return
 	fi
 	run=false
 	if [ -f "$D/subs-import.sh" ] && sh "$D/subs-import.sh" running >/dev/null 2>&1; then run=true; fi
 	read_subs_last
-	printf '{"running":%s,"ts":%s,"ok":%s,"msg":"%s","geo_notice":%s}\n' "$run" "${sl_ts:-0}" "$sl_ok" "$sl_msg" "$sl_geo"
+	printf '{"running":%s,"ts":%s,"ok":%s,"msg":"%s","geo_notice":%s,"test_skipped":%s,"test_skip_reason":"%s"}\n' "$run" "${sl_ts:-0}" "$sl_ok" "$sl_msg" "$sl_geo" "$sl_skip_j" "$sl_skip"
 }
 
 # --- КАРТОЧКА «ПОДПИСКИ»: сколько ещё работает каждая. Три источника в одном ответе: реестр
@@ -1030,13 +1035,14 @@ emit_subs() {
 		# `jtxt`, а не `jesc`: метка — ДАННЫЕ человека, и `jesc` вырезал бы из «Speed [50m]» «код цвета» (ревью приёмки, круг 3; тот же
 		# довод, что у читателя сводки в read_subs_last).
 		label=$(printf '%s' "$label" | jtxt 64)
-		ok=0; er=0; hv=0; up=0; dn=0; tt=0; ex=0
+		reason=""; ok=0; er=0; hv=0; up=0; dn=0; tt=0; ex=0
 		# Вложенный `while read` со СВОИМ перенаправлением: `grep | read` — подоболочка, и все
 		# семь полей умерли бы вместе с ней. Форков при этом не тратится ни одного.
 		if [ -f "$DS/.sub-info" ]; then
-			while IFS="$TAB" read -r k a1 a2 a3 a4 a5 a6 a7 || [ -n "$k" ]; do
+			while IFS="$TAB" read -r k a1 a2 a3 a4 a5 a6 a7 a8 || [ -n "$k" ]; do
 				[ "$k" = "$tag" ] || continue
 				ok=$a1; er=$a2; hv=$a3; up=$a4; dn=$a5; tt=$a6; ex=$a7
+				[ "$a8" != hwid ] || reason=',"reason":"hwid"'
 			done < "$DS/.sub-info"
 		fi
 		# Числа проходят ДВА сита. Первое — цифры: иначе поле уехало бы в JSON голым текстом и
@@ -1052,7 +1058,7 @@ emit_subs() {
 		case "$ex" in ''|*[!0-9]*) ex=0 ;; *) z=${ex%%[!0]*}; ex=${ex#$z}; [ -n "$ex" ] || ex=0 ;; esac
 		z=${n%%[!0]*}; n=${n#$z}; [ -n "$n" ] || n=0
 		case "$hv" in 1) hv=true ;; *) hv=false ;; esac
-		out="$out${out:+,}{\"tag\":\"$tag\",\"label\":\"$label\",\"kind\":\"$skind\"$sdev,\"srv\":$n$sfam,\"ok\":$ok,\"err\":$er,\"have\":$hv,\"up\":$up,\"down\":$dn,\"total\":$tt,\"expire\":$ex}"
+		out="$out${out:+,}{\"tag\":\"$tag\",\"label\":\"$label\",\"kind\":\"$skind\"$sdev,\"srv\":$n$sfam,\"ok\":$ok,\"err\":$er,\"have\":$hv,\"up\":$up,\"down\":$dn,\"total\":$tt,\"expire\":$ex$reason}"
 	done <<EOF
 $(sh "$D/subs-update.sh" list 2>/dev/null)
 EOF
@@ -1099,6 +1105,27 @@ emit_prefs() {
 	case "$gm_mode" in off|manual|auto) : ;; *) gm_mode=auto ;; esac
 	[ -n "$gm_val" ] || gm_val=0
 	[ -n "$gm_tot" ] || gm_tot=0
+	# Xray TCP REDIRECT (net-tune.sh xray-tcp status): filter output by prefix so an older net-tune.sh
+	# printing usage: falls back to off cleanly, and an intermediate net-tune.sh without state= never
+	# misreports an active exit as idle.
+	xr_req=false; xr_st=off; xr_act=0; xr_run=0
+	if [ -f "$D/net-tune.sh" ]; then
+		xr_i=$(sh "$D/net-tune.sh" xray-tcp status 2>/dev/null)
+		[ "$(printf '%s\n' "$xr_i" | grep '^requested=' | head -1 | cut -d= -f2- | tr -cd 'a-z')" = on ] && xr_req=true
+		xr_st=$(printf '%s\n' "$xr_i" | grep '^state=' | head -1 | cut -d= -f2- | tr -cd 'a-z')
+		xr_act=$(printf '%s\n' "$xr_i" | grep -c '^active=[1-7]$' 2>/dev/null) || true
+		[ -n "$xr_act" ] || xr_act=0
+		xr_run=$(printf '%s\n' "$xr_i" | grep '^running=' | head -1 | cut -d= -f2- | tr -cd '0-9')
+		[ -n "$xr_run" ] || xr_run=0
+	fi
+	case "$xr_st" in
+		active|idle|pending|policy|deferred|unknown|off) : ;;
+		*)
+			if [ "$xr_req" != true ]; then xr_st=off
+			elif [ "$xr_act" -gt 0 ]; then xr_st=active
+			else xr_st=unknown
+			fi ;;
+	esac
 	# Автопроверка серверов (интервал в минутах, 0=выкл) — чисто клиентский таймер панели, но храним
 	# в .prefs, чтобы значение переживало перезагрузку страницы и синхронизировалось между устройствами.
 	ap=$(grep '^autoping_min=' "$P" 2>/dev/null | head -1 | cut -d= -f2- | tr -cd '0-9')
@@ -1111,6 +1138,8 @@ emit_prefs() {
 	# тут, чтобы выбор ехал за юзером на все устройства (как тема). Мусор/пусто → ru (дефолт проекта).
 	lg=$(grep '^lang=' "$P" 2>/dev/null | head -1 | cut -d= -f2- | tr -cd 'a-z')
 	case "$lg" in en) : ;; *) lg=ru ;; esac
+	snow=$(sed -n 's/^snow=//p' "$P" 2>/dev/null | head -1 | tr -d '\r')
+	case "$snow" in off) : ;; *) snow=auto ;; esac
 	# Источник живой скорости в шапке (tun|direct|all) — вид, но едет за юзером, как тема.
 	# Нет ключа/мусор → tun: шапка про VPN, и первым вопросом к ней идёт «что сейчас в туннеле».
 	lv=$(grep '^live_src=' "$P" 2>/dev/null | head -1 | cut -d= -f2- | tr -cd 'a-z')
@@ -1134,7 +1163,7 @@ emit_prefs() {
 	# Есть ли вообще подписки — панель прячет блок, пока их нет (прогрессивное раскрытие).
 	sn=0; [ -s "$DS/.subs" ] && sn=$(grep -c . "$DS/.subs" 2>/dev/null); [ -n "$sn" ] || sn=0
 	eg=$(printf '%s' "$eg" | sed 's/\\/\\\\/g; s/"/\\"/g')
-	printf '{"egress_url":"%s","sort_after_test":%s,"del_dead_after_test":%s,"split_runet":%s,"tun_mtu":%s,"ipv6_block":%s,"ipv6_uplink":%s,"go_memlimit":{"mode":"%s","value":%s,"total":%s},"autoping_min":%s,"theme":"%s","lang":"%s","live_src":"%s","balancer":%s,"update_interval":"%s","subs_interval":"%s","subs_count":%s,"subs_last":{"ts":%s,"age":%s,"ok":%s,"msg":"%s"}}\n' "$eg" "$so" "$dd" "$sr" "$tm" "$i6" "$u6" "$gm_mode" "$gm_val" "$gm_tot" "$ap" "$th" "$lg" "$lv" "$bl" "$ui" "$si" "$sn" "${sl_ts:-0}" "${sl_age:--1}" "$sl_ok" "$sl_msg"
+	printf '{"egress_url":"%s","sort_after_test":%s,"del_dead_after_test":%s,"split_runet":%s,"tun_mtu":%s,"ipv6_block":%s,"ipv6_uplink":%s,"go_memlimit":{"mode":"%s","value":%s,"total":%s},"xray_tcp":{"requested":%s,"state":"%s","active":%s,"running":%s},"autoping_min":%s,"theme":"%s","lang":"%s","snow":"%s","live_src":"%s","balancer":%s,"update_interval":"%s","subs_interval":"%s","subs_count":%s,"subs_last":{"ts":%s,"age":%s,"ok":%s,"msg":"%s","geo_notice":%s,"test_skipped":%s,"test_skip_reason":"%s"}}\n' "$eg" "$so" "$dd" "$sr" "$tm" "$i6" "$u6" "$gm_mode" "$gm_val" "$gm_tot" "$xr_req" "$xr_st" "$xr_act" "$xr_run" "$ap" "$th" "$lg" "$snow" "$lv" "$bl" "$ui" "$si" "$sn" "${sl_ts:-0}" "${sl_age:--1}" "$sl_ok" "$sl_msg" "$sl_geo" "$sl_skip_j" "$sl_skip"
 }
 
 # Разбор вывода `dns_now` (doh-lib.sh): строка `ключ=значение` → значение, готовое для JSON.
@@ -1390,7 +1419,7 @@ emit_checks() {
 	        st, num($3), method, ($5==1?"true":"false"), mbps, ($7=="speed"?"speed":"ping"), num($8), num($9), ($10~/^[2-7]$/?$10:""), \
 	        num($11), chb, ($13==1?"true":"false"), (st=="inapplicable"?$14:""), $15, $16)
 	}
-	$1 ~ /^(awg|xray|hy2)\|[A-Za-z0-9_.-]+$/ && length($16)==32 && $16 !~ /[^0-9a-f]/ && ($15=="endpoint" || $15=="egress") {
+	$1 ~ /^(awg|xray|hy2|trusttunnel)\|[A-Za-z0-9_.-]+$/ && length($16)==32 && $16 !~ /[^0-9a-f]/ && ($15=="endpoint" || $15=="egress") {
 	    if ($2=="unknown" || ($2=="inapplicable" && $14!="ipv6_unreachable")) next
 	    if ($15=="endpoint") endpoints[$1]=$0
 	    rank=($15=="egress" ? 2 : 1)

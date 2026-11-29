@@ -127,15 +127,21 @@ EOF
 )
 
 slot_firewall_repair() {
-    sh "$SLOTS_SH" list-admitted | while IFS="$(printf '\t')" read -r _rp_id _rp_type _rp_cfg _rp_fb; do
-        case "$_rp_type" in awg) _rp_if=awg$_rp_id ;; xray|hy2|byedpi) _rp_if=xtun$_rp_id ;; *) continue ;; esac
+    _rp_rows=$(sh "$SLOTS_SH" list-admitted) || return 1
+    _rp_rc=0
+    while IFS="$(printf '\t')" read -r _rp_id _rp_type _rp_cfg _rp_fb; do
+        case "$_rp_type" in awg|trusttunnel) ;; xray|hy2|byedpi) _rp_if=xtun$_rp_id ;; *) continue ;; esac
         slot_owned_default "$_rp_id" "$_rp_type" || continue
-        if [ "$_rp_type" != awg ]; then
-            ipt_top FORWARD -o "$_rp_if" -j ACCEPT
-            ipt_top FORWARD -i "$_rp_if" -j ACCEPT
-        fi
-        case "$_rp_type" in awg|byedpi) sh "$ENODIA_DIR/transport.sh" slot-firewall "$_rp_id" ;; esac
-    done
+        case "$_rp_type" in xray|hy2|byedpi)
+            ipt_top FORWARD -o "$_rp_if" -j ACCEPT || _rp_rc=1
+            ipt_top FORWARD -i "$_rp_if" -j ACCEPT || _rp_rc=1
+            ;;
+        esac
+        case "$_rp_type" in awg|xray|trusttunnel|byedpi) sh "$ENODIA_DIR/transport.sh" slot-firewall "$_rp_id" || _rp_rc=1 ;; esac
+    done <<EOF
+$_rp_rows
+EOF
+    return "$_rp_rc"
 }
 
 # A late writer must not leave a lookup forbidden by the current off plan.
@@ -390,10 +396,10 @@ for set in enodia_list iplist_set grp_vpn enodia_ip_vpn geo_vpn; do
         if [ -n "$mpos" ]; then
             # ВЫШЕ miwifi: сперва ACCEPT на позицию mpos, затем MARK перед ним
             # (итог: MARK(mpos), ACCEPT(mpos+1) — оба выше инспекции Xiaomi)
-            iptables -t mangle -I PREROUTING "$mpos" -m set --match-set "$set" dst -j ACCEPT
-            iptables -t mangle -I PREROUTING "$mpos" -m set --match-set "$set" dst -j MARK --set-mark $FWMARK
+            iptables -t mangle -I PREROUTING "$mpos" -m set --match-set "$set" dst -j ACCEPT || exit 1
+            iptables -t mangle -I PREROUTING "$mpos" -m set --match-set "$set" dst -j MARK --set-mark $FWMARK || exit 1
         else
-            iptables -t mangle -A PREROUTING -m set --match-set "$set" dst -j MARK --set-mark $FWMARK
+            iptables -t mangle -A PREROUTING -m set --match-set "$set" dst -j MARK --set-mark $FWMARK || exit 1
         fi
         iptables -t mangle -A OUTPUT -m set --match-set "$set" dst -j MARK --set-mark $FWMARK
     fi

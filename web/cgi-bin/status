@@ -193,6 +193,7 @@ case "$t" in
 		xp=$(grep -oE '"protocol"[[:space:]]*:[[:space:]]*"(vless|vmess|trojan|shadowsocks)"' "$xpf" 2>/dev/null | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
 		case "$xp" in vmess) label="Xray · VMESS" ;; trojan) label="Xray · Trojan" ;; shadowsocks) label="Xray · Shadowsocks" ;; esac ;;
 	hy2)    label="Hysteria2"; cfg=$(cat "$DS/.hy2-active" 2>/dev/null) ;;
+	trusttunnel)    label="TrustTunnel"; cfg=$(cat "$DS/.trusttunnel-active" 2>/dev/null) ;;
 	# byedpi БЕЗ серверного конфига (DPI-десинк): «конфиг» = стратегия (.byedpi-args; нет → авто).
 	# Раньше byedpi проваливался в *) → шапка врала «AmneziaWG» + .active (см. seg-подсветку ByeDPI).
 	byedpi) label="ByeDPI";    [ -s "$DS/.byedpi-args" ] && cfg="своя стратегия" || cfg="авто" ;;
@@ -207,9 +208,9 @@ esac
 #     снимает ИМЕННО это правило (default в table 1000 и бэкенд при этом остаются),
 #     и marked-трафик идёт напрямую = VPN выключен. Без проверки п.1 тумблер врал
 #     «включён» после выключения VPN.
-#  2) в table 1000 есть default (несущая awg0/xtun);
+#  2) в table 1000 есть default (несущая awg0/xtun/tt0);
 #  3) бэкенд активного транспорта жив (awg → свежий handshake awg0 <180с; альт →
-#     socks 10808 слушается = QUIC/Reality-сессия установлена).
+#     socks 10808 слушается, TrustTunnel → клиент подключён к своей несущей tt0).
 # Бэкенд активного транспорта (НЕЗАВИСИМО от ip rule — чтобы «рукопожатие» в шапке
 # показывалось и при выключенном VPN): awg → возраст рукопожатия awg0 (сек); альт →
 # слушается ли socks 10808 (= QUIC/Reality-сессия установлена). hs_age=-1 → н/д
@@ -228,6 +229,8 @@ case "$t" in
 	zapret)
 		zp=$(cat /tmp/enodia-zapret-nfqws.pid 2>/dev/null | tr -d ' \r\n')
 		{ [ -n "$zp" ] && kill -0 "$zp" 2>/dev/null; } && backend=1 ;;
+	trusttunnel)
+		sh "$D/transport-trusttunnel.sh" running >/dev/null 2>&1 && backend=1 ;;
 	*)
 		netstat -ltn 2>/dev/null | grep -q '127.0.0.1:10808' && backend=1 ;;
 esac
@@ -314,7 +317,7 @@ if [ "$sub_fam" = 1 ] && [ -n "$cfg" ] && [ -f "$DS/.sub-names" ]; then
 fi
 # Конфиг, добавленный руками (vpn://, файл, ссылка): настоящее имя — у cfg-names.sh («Frankfurt 🇩🇪 vps» вместо файла
 # Frankfurt-DE-vps). Спрашиваем ВЛАДЕЛЬЦА, ключ — вид и файл; не знает — остаётся то, что было.
-case "$t" in awg|xray|hy2)
+case "$t" in awg|xray|hy2|trusttunnel)
 	# Файла имён нет — и спрашивать некого: status зовут раз в 10 с, а запуск владельца — это разбор ~37 КБ шелла (ревью с.95).
 	if [ -n "$cfg_file" ] && [ -s "$DS/.cfg-names" ] && [ -f "$D/cfg-names.sh" ]; then
 		fr=$(sh "$D/cfg-names.sh" get "$t" "$cfg_file" 2>/dev/null)
@@ -424,7 +427,7 @@ if [ -f "$D/watchdog.sh" ] && grep -q '^\[ "\$1" = standing \]' "$D/watchdog.sh"
 			# back_why при back=none (стенд сверяет, что оба белых списка не разъехались).
 			home_why) case "$v" in mode|noprog|pair|not_ready|blind|gone|no_orc|no_switch) fo_hw=$v ;; '') ;; *) fo_hw=unknown ;; esac ;;
 			# «Куда уведёт падение» — имя транспорта; список тот же, что у SELECTABLE оркестратора.
-			back_on_fail) case "$v" in awg|xray|hy2|byedpi|zapret) fo_of=$v ;; esac ;;
+			back_on_fail) case "$v" in awg|xray|hy2|trusttunnel|byedpi|zapret) fo_of=$v ;; esac ;;
 			# КОГДА случится переход по падению: сразу (режим «Выкл») или после перебора серверов.
 			back_on_fail_at) case "$v" in now|pool) fo_ofa=$v ;; esac ;;
 		esac

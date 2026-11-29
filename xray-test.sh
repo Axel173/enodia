@@ -25,6 +25,7 @@ command -v bin_path >/dev/null 2>&1 || bin_path() { printf '%s' "$ENODIA_BIN/$1"
 # накопителя, а не от сервера (замер 448 КБ/с ⇒ 8-МБ xray читается 18 с при пороге 8).
 # Нет файла (частичный apply-scripts) — шим повторяет ПРЕЖНИЙ путь: фиксированный срок.
 if [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi
+command -v daemon_exec_nofile >/dev/null 2>&1 || daemon_exec_nofile() { "$@"; }
 command -v daemon_wait_port >/dev/null 2>&1 || daemon_wait_port() {
     DAEMON_WAIT_WHY=''; _dwi=0; while [ "$_dwi" -lt "$3" ]; do netstat -ltn 2>/dev/null | grep -q "$4:$5 " && return 0; sleep 1; _dwi=$((_dwi+1)); done
     netstat -ltn 2>/dev/null | grep -q "$4:$5 " && return 0
@@ -86,12 +87,65 @@ _lk=0
 # ждём его секунду, а не уводим. Увод мёртвого — ПЕРЕИМЕНОВАНИЕМ (атомарно: из двух одновременных уводов удаётся один), а не `rm`,
 # который снёс бы замок, только что взятый соседом (ревью пачки 2, круг 3).
 command -v pid_runs >/dev/null 2>&1 || pid_runs() { [ -n "$1" ] && [ -r "/proc/$1/cmdline" ] && tr '\000' ' ' 2>/dev/null < "/proc/$1/cmdline" | grep -qE "$2"; }
+_xt_tok=''
+_xt_seq=0
 xt_lock() {   # $1 = lock dir, $2 = who may hold it alive (regex, default a test run) → 0 taken (our pid in it); 1 held by a live run
-	mkdir "$1" 2>/dev/null && { echo $$ > "$1/pid"; return 0; }
-	command -v lbl_lock_live >/dev/null 2>&1 || return 1
-	lbl_lock_live "$1" "${2:-xray-test}" && return 1
-	mv "$1" "$1.stale.$$" 2>/dev/null && rm -rf "$1.stale.$$" 2>/dev/null
-	mkdir "$1" 2>/dev/null && { echo $$ > "$1/pid"; return 0; }
+	_xt_seq=$((_xt_seq+1))
+	_xt_t="$$:$_xt_seq"
+	if (
+		_xt_fd="$(dirname "$1")/.enodia-flock.d"; _xt_fb=$(basename "$1")
+		_xt_fu=$(id -u 2>/dev/null)
+		case "$_xt_fu" in ''|*[!0-9]*) exit 1 ;; esac
+		if [ ! -e "$_xt_fd" ] && [ ! -L "$_xt_fd" ]; then ( umask 077; mkdir "$_xt_fd" ) 2>/dev/null || :; fi
+		[ ! -L "$_xt_fd" ] && [ -d "$_xt_fd" ] && [ "$(stat -c '%u %a' "$_xt_fd" 2>/dev/null)" = "$_xt_fu 700" ] || exit 1
+		if command -v flock >/dev/null 2>&1; then
+			_xt_ff="$_xt_fd/$_xt_fb.flock"
+			if [ -e "$_xt_ff" ] || [ -L "$_xt_ff" ]; then
+				[ ! -L "$_xt_ff" ] && [ -f "$_xt_ff" ] && [ "$(stat -c '%u' "$_xt_ff" 2>/dev/null)" = "$_xt_fu" ] || exit 1
+			fi
+			( umask 077; [ -e "$_xt_ff" ] || : >> "$_xt_ff" ) 2>/dev/null || exit 1
+			[ ! -L "$_xt_ff" ] && [ -f "$_xt_ff" ] || exit 1
+			exec 9>>"$_xt_ff" || exit 1
+			flock -x -n 9 || exit 1
+		else
+			_xt_ml="$_xt_fd/$_xt_fb.mlock"
+			if ! mkdir "$_xt_ml" 2>/dev/null; then
+				_xt_mm=$(date -r "$_xt_ml" +%s 2>/dev/null)
+				case "$_xt_mm" in ''|*[!0-9]*) exit 1 ;; esac
+				[ $(( $(date +%s) - _xt_mm )) -gt 10 ] || exit 1   # clock-raw: meta-lock lives milliseconds
+				mv "$_xt_ml" "$_xt_ml.stale.$$" 2>/dev/null && rm -rf "$_xt_ml.stale.$$" 2>/dev/null
+				mkdir "$_xt_ml" 2>/dev/null || exit 1
+			fi
+			trap 'rmdir "$_xt_ml" 2>/dev/null' EXIT
+			trap 'exit 1' INT TERM HUP PIPE
+		fi
+		if [ -d "$1" ]; then
+			if ! command -v lbl_lock_live >/dev/null 2>&1 || lbl_lock_live "$1" "${2:-xray-test}"; then
+				exit 1
+			fi
+			if [ -f "$1/sup.pid" ]; then
+				_xt_sp=$(cat "$1/sup.pid" 2>/dev/null | tr -cd '0-9')
+				[ -n "$_xt_sp" ] && pid_runs "$_xt_sp" "${2:-xray-test}|sh|ash|bash" && exit 1
+			fi
+			if [ -f "$1/xray.pid" ]; then
+				_xt_xp=$(cat "$1/xray.pid" 2>/dev/null | tr -cd '0-9')
+				[ -n "$_xt_xp" ] && pid_runs "$_xt_xp" 'xray' && exit 1
+			fi
+			mv "$1" "$1.stale.$$" 2>/dev/null && rm -rf "$1.stale.$$" 2>/dev/null || exit 1
+		fi
+		_xt_created=0
+		if mkdir "$1" 2>/dev/null; then
+			_xt_created=1
+			if printf '%s\n' "$$" > "$1/pid" 2>/dev/null && printf '%s\n' "$_xt_t" > "$1/tok" 2>/dev/null; then
+				exit 0
+			fi
+		fi
+		[ "$_xt_created" != 1 ] || [ ! -d "$1" ] || rm -rf "$1" 2>/dev/null
+		exit 1
+	); then
+		_xt_tok=$_xt_t
+		return 0
+	fi
 	return 1
 }
 xt_road_sweep() { lbl_rule_sweep 88 iif lo; }
@@ -149,7 +203,7 @@ _adm=0; XT_ADMIT_WHY=''; XT_ADMIT_MEM=0
 # The admission is also held by a tight-flash update swapping xray in place (packages.sh::inpl_admit): its holder is the ENGINE, and
 # read as a dead test it was taken from under the swap by a test already queued here — one that passed the swap marker before it
 # existed started xray mid-swap (review s.166 r2).
-XT_ADMIT_HOLDERS='xray-test|packages\.sh'
+XT_ADMIT_HOLDERS='xray-test|packages\.sh|subs-import|subs-update|cgi-bin/action'
 # Waited for is a test whose XRAY runs (its memory comes back when it ends) — not one waiting for the admission like us: counted, the
 # waiters all waited for each other the full minute and refused «идут другие проверки» where the truth was «мало памяти» (review
 # s.166 r1).
@@ -161,13 +215,14 @@ xt_others() {   # another run's test xray is alive → 0
 	done
 	return 1
 }
+_adm_tok=''
 xt_admit() {
 	_xai=0
 	while :; do
 		if xt_lock "$XT_ADMIT" "$XT_ADMIT_HOLDERS"; then
-			_adm=1
+			_adm=1; _adm_tok=$_xt_tok
 			daemon_ram_room "$DAEMON_GO_NEED_KB" && return 0
-			rm -rf "$XT_ADMIT" 2>/dev/null; _adm=0; XT_ADMIT_MEM=1
+			xt_admit_drop; XT_ADMIT_MEM=1
 			xt_others || { XT_ADMIT_WHY="мало свободной памяти ($DAEMON_RAM_WHY): ещё один xray уронил бы туннель — проверка не начата"; return 1; }
 		fi
 		# «Short of memory» (`mem`) only when memory WAS the reason: a run that never got the admission within the minute waited for
@@ -180,7 +235,17 @@ xt_admit() {
 		sleep 1; _xai=$((_xai + 1))
 	done
 }
-xt_admit_drop() { [ "$_adm" = 1 ] && rm -rf "$XT_ADMIT" 2>/dev/null; _adm=0; return 0; }
+xt_admit_drop() {
+	[ "$_adm" = 1 ] || return 0
+	_adm=0
+	if command -v daemon_admit_drop >/dev/null 2>&1 && [ -n "$_adm_tok" ]; then
+		daemon_admit_drop "$XT_ADMIT" "$_adm_tok"
+	elif [ -z "$_adm_tok" ] || [ "$(cat "$XT_ADMIT/tok" 2>/dev/null)" = "$_adm_tok" ]; then
+		rm -rf "$XT_ADMIT" 2>/dev/null
+	fi
+	_adm_tok=''
+	return 0
+}
 cleanup() {
 	[ "$_lk" = 1 ] || return 0
 	# The run's xray is GONE before the lock goes (xt_done removes it next): `kill` returns before the process dies, and a run
@@ -270,7 +335,7 @@ case "$?" in
 	4) emit '{"ok":false,"busy":true,"msg":"для проверки через дорогу не найден IPv4-адрес сервера"}'; exit 0 ;;
 	5) emit '{"ok":false,"busy":true,"msg":"не удалось направить проверку через дорогу"}'; exit 0 ;;
 esac
-start-stop-daemon -S -b -m -p "$TPID" -x /bin/sh -- -c "${_xt_fp_level:+ulimit -f 128 || exit 1; }XRAY_LOCATION_ASSET='$(xp_asset_dir "$XRAY")' exec ${_tgc:+env $_tgc }'$XRAY' run -c '$TCONF' >>'$TLOG' 2>&1"
+daemon_exec_nofile start-stop-daemon -S -b -m -p "$TPID" -x /bin/sh -- -c "${_xt_fp_level:+ulimit -f 128 || exit 1; }XRAY_LOCATION_ASSET='$(xp_asset_dir "$XRAY")' exec ${_tgc:+env $_tgc }'$XRAY' run -c '$TCONF' >>'$TLOG' 2>&1"
 
 # Ждём тестовый socks, ПОКА ЖИВ ПРОЦЕСС (daemon-lib.sh). Прежний фиксированный срок делал
 # ровно ту ошибку, ради которой библиотека и заведена: на накопителе бинарь читается дольше,

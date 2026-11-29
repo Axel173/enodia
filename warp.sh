@@ -42,7 +42,7 @@
 #                                  give their registrations back to Cloudflare, in the background
 #   warp.sh import <file>        — a backup's records: merged by key (the archive's line wins), then pruned
 #   warp.sh run … | run-repick … | run-reget … | run-mask … | run-device — the work itself, in the foreground
-#   warp.sh i1                   — print a generated I1 (what the config gets)
+#   warp.sh i1 [quic|dns|stun]    — print a generated I1 (default: the WARP config masking)
 #   warp.sh list                 — the AmneziaWG configs that ARE WARP (server key = Cloudflare's): `name⇥i1` (1 — has a masking
 #                                  I1, 0 — none: the ISP may cut it after the handshake) — the ONLY answer «is this config WARP»
 #   warp.sh colo <exit id>       — where Cloudflare took exit <id>'s connection: its trace through the exit's live interface →
@@ -420,8 +420,8 @@ reg_request() {
         case "$_wid" in 0|[2-7]) ;; *) continue ;; esac
         _wif=$(carrier_iface "$_wid")
         case "$_wid:$_wif" in
-            0:awg0|0:xtun) ;;
-            [2-7]:*) [ "$_wif" = "awg$_wid" ] || [ "$_wif" = "xtun$_wid" ] || continue ;;
+            0:awg0|0:xtun|0:tt0) ;;
+            [2-7]:*) [ "$_wif" = "awg$_wid" ] || [ "$_wif" = "xtun$_wid" ] || [ "$_wif" = "tt$_wid" ] || continue ;;
             *) continue ;;
         esac
         [ -d "/sys/class/net/$_wif" ] || continue
@@ -1347,7 +1347,7 @@ case "$1" in
     run-reget)   cmd_run_reget "$2" ;;
     run-mask)    cmd_run_mask "$2" "$3" ;;
     run-device)  cmd_run_device ;;
-    i1)          gen_i1; echo ;;
+    i1)          gen_i1 "$2" || exit 1; echo ;;
     list)        cmd_list ;;
     colo)        cmd_colo "$2" ;;
     *)           echo "usage: $0 get [<конфиг>] | repick|reget <конфиг> | mask <конфиг> gen|<файл> | device | device-take | status | info | prune | import <файл> | i1 | list | colo <id>"; exit 2 ;;

@@ -59,7 +59,7 @@ if [ -f "$ENODIA_DIR/clock-lib.sh" ]; then . "$ENODIA_DIR/clock-lib.sh"; fi
 # идут пробы прямого пути ниже. Шимы = прежние строки: дамп ОБЯЗАН работать и на поломанной
 # установке, где библиотеки нет, — это то, что присылают при разборе.
 if [ -f "$ENODIA_DIR/ip-lib.sh" ]; then . "$ENODIA_DIR/ip-lib.sh"; fi
-command -v wan_iface >/dev/null 2>&1 || wan_iface() { ip route show default 2>/dev/null | awk '/^default/{d=""; for(i=1;i<=NF;i++) if($i=="dev") d=$(i+1); if(d!="" && d !~ /^(awg|xtun)/){print d; exit}}'; }
+command -v wan_iface >/dev/null 2>&1 || wan_iface() { ip route show default 2>/dev/null | awk '/^default/{d=""; for(i=1;i<=NF;i++) if($i=="dev") d=$(i+1); if(d!="" && d !~ /^(awg|xtun|tt[0-9])/){print d; exit}}'; }
 command -v wan_gateway >/dev/null 2>&1 || wan_gateway() { ip route show default 2>/dev/null | awk '/^default/{for(i=1;i<=NF;i++) if($i=="via"){print $(i+1); exit}}'; }
 # Ожидание xtables-лока (ipt-lib.sh) — нужно САМОМУ дампу: секции iptables ниже читают правила,
 # а при занятом локе чтение падает так же молча, как и запись.
@@ -132,6 +132,8 @@ build_env_sed() {
 redact() {
     [ -f "$ENV_SED" ] || build_env_sed
     sed -e 's#[A-Za-z0-9+/]\{43\}=#[KEY-REDACTED]#g' \
+        -e 's#tt://?[A-Za-z0-9_-]*#tt:[REDACTED]#g' \
+        -e 's#\(username\|password\|client_random\(_prefix\|_auth_key\)\?\)[[:space:]]*=.*#\1 = [REDACTED]#g' \
         -e 's#PrivateKey *=.*#PrivateKey = [KEY-REDACTED]#g' \
         -e 's#PublicKey *=.*#PublicKey = [KEY-REDACTED]#g' \
         -e 's#PresharedKey *=.*#PresharedKey = [KEY-REDACTED]#g' \
@@ -612,6 +614,10 @@ sub "процессы транспортов"
 ps 2>/dev/null | grep -E '[x]ray|[h]ev|tun2socks|[h]ysteria|[b]yedpi|[c]iadpi|[a]mneziawg-go' | head -12 || echo "(процессов альт-несущих нет)"
 sub "интерфейс xtun (tun2socks)"
 ip addr show xtun 2>/dev/null | grep -E 'inet|state' || echo "(xtun нет — не xray/hy2)"
+sub "TrustTunnel TUN"
+for _dt in tt0 tt2 tt3 tt4 tt5 tt6 tt7; do
+    ip addr show "$_dt" 2>/dev/null | grep -E 'inet|state'
+done
 sub "socks 10808 — живая проба (curl --socks5 к 1.1.1.1 по IP)"
 c=$(curl -s --max-time 6 --socks5 127.0.0.1:10808 -o /dev/null -w '%{http_code}' http://1.1.1.1/ 2>/dev/null); echo "socks5 127.0.0.1:10808 -> HTTP ${c:-000}  (000 = socks не отвечает / curl без socks)"
 # Срез несущей спрашиваем у КАЖДОГО установленного плагина, а не у одного xray-transport.sh:
@@ -984,10 +990,10 @@ sec "ЛОКИ / СТЕЙТ В /tmp"
 # inpl_swap; inside — the engine's pid and the file): server checks answer «идёт замена» while that engine lives. A marker whose pid
 # is dead is no swap — the line shows which one it is.
 for l in enodia-heal.lock enodia-heal.reason enodia-heal.skipped enodia-heal-kick.tries enodia-heal-kick.stamp \
-         enodia-heal-kick.said enodia-heal-kick.mailed enodia-heal-kick.cfg enodia-switching.lock enodia-fallback-handover.lock enodia-watchdog.lock enodia-watchdog.pid \
+         enodia-heal-kick.said enodia-heal-kick.mailed enodia-heal-kick.cfg enodia-switching.lock enodia-fallback-handover.lock enodia-tt-downgrade.lock enodia-watchdog.lock enodia-watchdog.pid \
          enodia-watchdog.state enodia-watchdog.xstate enodia-road-failopen enodia-failover.stamp enodia-failover.backoff \
          enodia-failover-episode enodia-awg0.seen enodia-awg0.firstup \
-         enodia-domwarm.stamp enodia-proto-install.lock enodia-byedpi-sweep.lock \
+         enodia-domwarm.stamp enodia-proto-install.lock enodia-byedpi-sweep.lock enodia-zapret-daemon.lock \
          enodia-subs-update.lock enodia-gh-update.lock enodia-pkg-install.lock enodia-uninstall.mode \
          enodia-wanout.valve enodia-wanout.event enodia-wanout.sweep enodia-dns-reload enodia-pkg-inplace enodia-xray-test.admit \
          .enodia-carrier-up.stamp .enodia-support-active; do
@@ -1112,7 +1118,7 @@ command -v bin_on_store >/dev/null 2>&1 || bin_on_store() { return 1; }
 # накопителем показывает «xray · роутер» и не объясняет НИЧЕГО: читатель решает, что переезд
 # сломался, и лечит здоровое. Шим на старую библиотеку: «не закреплён».
 command -v bin_pinned >/dev/null 2>&1 || bin_pinned() { return 1; }
-DMP_BINS="amneziawg-go awg xray hysteria hev byedpi nfqws https-dns-proxy dot-proxy quic-dns-proxy dnsq panel-tls dns-filter"
+DMP_BINS="amneziawg-go awg xray hysteria trusttunnel-client hev byedpi nfqws https-dns-proxy dot-proxy quic-dns-proxy dnsq panel-tls dns-filter"
 # СВЕЖА ЛИ СБОРКА — вопрос с одним владельцем (gh-update.sh bin-status: sha стоящего против манифеста, без сети). Без него
 # дамп отвечал «какая версия кода», но не «какая сборка бинаря»: жалоба «DoT уводит на DoH» на dot-proxy до 1.2 и после
 # выглядела одинаково. Прежний апдейтер верба не знает — тогда колонки нет, а не выдуманный ответ.
