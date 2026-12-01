@@ -365,9 +365,8 @@ if [ "$REPLAY" = 0 ] && [ -f ./web-ui.sh ] && ip -4 addr show "$(lan_if)" 2>/dev
 fi
 
 # 0+1. AmneziaWG: подготовка конфига + поднятие awg0 — несущая (если активен awg)
-# ИЛИ тёплый резерв (если активен xray). Всё это нужно ТОЛЬКО когда awg установлен
-# (есть awg.conf). При xray-only (awg.conf нет) — пропускаем целиком: ядро + xray
-# поднимутся ниже без awg0. Это и есть расцепка, делающая возможной установку без awg.
+# The config preparation also serves a later on-demand raise. The orchestrator decides whether
+# to start awg0 in this boot pass. The selected transport still gets its own up in 5.6.
 # В replay эта секция ПРОПУСКАЕТСЯ целиком: `awg_setup.sh` кончается `firewall reload`, то есть
 # сносом ВСЕХ iptables. На буте это штатно (heal сразу переигрывает своё), а на живом роутере —
 # разрыв связи ради правил, которые и так стоят.
@@ -381,24 +380,28 @@ elif [ "$REPLAY" = 0 ] && [ -f "$ENODIA_STATE/awg.conf" ] && [ "$awg_ready" = 0 
     echo "awg.conf есть, а компонента AmneziaWG нет (бинари не установлены) — awg0 не трогаю"
 elif [ "$REPLAY" = 0 ] && [ -f "$ENODIA_STATE/awg.conf" ]; then
     echo "--- preparing awg config ---"
-    if grep -qE '^I[1-5]\s*=\s*$' "$ENODIA_STATE/awg.conf" 2>/dev/null; then
-        sed -i '/^I[1-5]\s*=\s*$/d' "$ENODIA_STATE/awg.conf"
-        echo "cleaned empty I1..I5 from awg.conf"
+    _boot_awg=2
+    if [ -f ./transport.sh ]; then
+        sh ./transport.sh awg-needed >/dev/null 2>&1; _boot_awg=$?
     fi
-    # amnezia_for_awg.conf нужен вендорному awg_setup.sh
-    if [ ! -f "$ENODIA_STATE/amnezia_for_awg.conf" ]; then
-        cp "$ENODIA_STATE/awg.conf" "$ENODIA_STATE/amnezia_for_awg.conf"
-        echo "amnezia_for_awg.conf recreated from awg.conf"
+    if sh ./awg_setup.sh prepare; then
+        if [ "$_boot_awg" = 0 ] || { [ "$_boot_awg" = 2 ] && [ "$active_t" = awg ]; }; then
+            echo "--- bringing up awg0 ---"
+            ip link del awg0 2>/dev/null
+            if [ "$active_t" = awg ]; then
+                sh ./awg_setup.sh
+            else
+                ENODIA_AWG_RESERVE=1 sh ./awg_setup.sh
+            fi
+        else
+            # The DNS redirect belongs to the guest network even while awg0 is cold.
+            sh ./awg_setup.sh guest-dns
+        fi
+    else
+        echo "Не удалось подготовить конфиги AmneziaWG — awg0 не трогаю" >&2
+        # Guest DNS does not depend on the AWG config; keep it even when preparation failed.
+        sh ./awg_setup.sh guest-dns
     fi
-    # Аналогично awg0.conf — могут чистить пустые I
-    if [ -f "$ENODIA_STATE/awg0.conf" ] && grep -qE '^I[1-5]\s*=\s*$' "$ENODIA_STATE/awg0.conf"; then
-        sed -i '/^I[1-5]\s*=\s*$/d' "$ENODIA_STATE/awg0.conf"
-    fi
-    # Поднимаем awg0 (вендорный awg_setup.sh, идемпотентный — НЕ перекачивает бинарники
-    # если они есть; при их отсутствии честно падает с exit 1).
-    echo "--- bringing up awg0 ---"
-    ip link del awg0 2>/dev/null
-    sh ./awg_setup.sh
 fi
 
 # 2. Прописываем upstream DNS изнутри VPN (защита от подмен провайдером) — ТОЛЬКО когда несущая
@@ -440,10 +443,18 @@ elif skip_vpn || [ "$active_ready" = 0 ]; then
     # (и только его, судя по строке), а «туннельный ли это адрес» решает `is_private_ip` из
     # ip-lib.sh — 172.29.172.254 у Amnezia, 10.x/192.168.x у прочих. Публичный адрес без туннеля
     # РАБОТАЕТ, поэтому его не трогаем вовсе. Своего третьего ответа не заводим.
-    if command -v doh_apply_dns >/dev/null 2>&1 && doh_apply_dns direct; then
+    _dns_apply_rc=1
+    if command -v doh_apply_dns >/dev/null 2>&1; then
+        doh_apply_dns direct; _dns_apply_rc=$?
+    fi
+    if [ "$_dns_apply_rc" = 0 ]; then
         echo "DNS: $_dnswhy — резолв ведёт шифрованный DNS (прямой режим), upstream не трогаю"
+    elif [ "$_dns_apply_rc" = 2 ]; then
+        echo "DNS: не удалось обновить upstream, оставляю прежний" >&2
     elif command -v doh_release_upstream >/dev/null 2>&1 && doh_release_upstream; then
         echo "DNS: $_dnswhy — снял указатель на погашенный шифрованный DNS, резолв стоковый"
+    elif [ "$?" = 2 ]; then
+        echo "DNS: не удалось вернуть стоковый upstream, оставляю прежний" >&2
     elif [ -f /etc/dnsmasq.d/00-upstream.conf ] || [ -f /tmp/dnsmasq.d/00-upstream.conf ]; then
         # Приватный адрес в НАШЕМ файле = запись прошлой сессии с туннельным DNS: несущей на этом
         # буте не будет, dnsmasq форвардил бы в интерфейс, которого нет. Такой файл снимаем.
@@ -548,7 +559,9 @@ fi
 # список re-filter (enodia-domains.conf), а dnsmasq применяет к домену РОВНО ОДНУ строку — без
 # склейки личное правило человека проиграло бы массовому списку (его файл читается раньше по
 # алфавиту). Нет агрегатора → прежний путь байт-в-байт.
-sh "$ENODIA_DIR/dns-merge.sh" reload 2>/dev/null || /etc/init.d/dnsmasq restart 2>/dev/null
+sh "$ENODIA_DIR/dns-merge.sh" reload ||
+    dns_restart_checked /etc/init.d/dnsmasq restart ||
+    echo "DNS: reload failed" >&2
 
 # 3. ipset enodia_list — наполняется dnsmasq'ом по ipset-правилам из
 # /etc/dnsmasq.d/enodia-domains.conf (если re-filter включён, v2.1+) и/или
@@ -742,9 +755,10 @@ fi
 # ПУТЬ АБСОЛЮТНЫЙ (ревью 02.09.2026): голое `.split-runet` — это каталог КОДА (cwd heal), а флаг с
 # 30.08.2026 живёт в $ENODIA_STATE ⇒ условие было ВСЕГДА ложным, и опция молча выключалась на
 # первом же ребуте — живой conf-то в /tmp. Тот же класс, что у `.zapret-on` выше; следит C69.
-if [ -f ./dns-split.sh ] && [ -f "$ENODIA_STATE/.split-runet" ]; then
+if [ -f ./dns-split.sh ] && { [ -f "$ENODIA_STATE/.split-runet" ] ||
+    [ -e /tmp/dnsmasq.d/09-split-runet.conf.new ] || [ -e /etc/dnsmasq.d/09-split-runet.conf.new ]; }; then
     echo "--- split-runet: переигрываю раздельный резолв рунета ---"
-    sh ./dns-split.sh apply >/dev/null 2>&1
+    sh ./dns-split.sh apply >/dev/null 2>&1 || echo "DNS: split-runet reload failed" >&2
 fi
 
 # 5.11. Сетевые тумблеры (MTU туннеля awg0 + блок клиентского IPv6-интернета). Флаги на /data

@@ -18,25 +18,32 @@
 # cgi-paths.sh: второй копии этого рассуждения в проекте быть не должно.
 _cgid=${0%/web/cgi-bin/*}; [ "$_cgid" = "$0" ] && _cgid=
 if [ -n "$_cgid" ] && [ -f "$_cgid/cgi-paths.sh" ]; then . "$_cgid/cgi-paths.sh"; fi
-if [ -f "$ENODIA_DIR/totp.sh" ]; then
-	TOTP_LIB=1; . "$ENODIA_DIR/totp.sh"
-	# СУДИМ ПО СПОСОБНОСТИ, А НЕ ПО НАЛИЧИЮ. totp.sh СТАРЕЕ формы входа сорсится успешно, но его
-	# гейт при выключенном 2FA пропускал всё — а uhttpd к этому моменту уже поднят БЕЗ `-c`, то
-	# есть панель отдавала бы данные и ДЕЙСТВИЯ без пароля. Признак эпохи — pw_verify (его же
-	# спрашивает cgi-bin/login).
-	command -v pw_verify >/dev/null 2>&1 || {
+# HTTP cannot set this environment marker or omit REQUEST_METHOD. The worker
+# can only execute the action already admitted by an authenticated POST.
+_va_worker=0
+if [ "${ENODIA_VPN_ACTION_WORKER:-}" = 1 ] && [ -z "$REQUEST_METHOD" ]; then
+	_va_worker=1
+else
+	if [ -f "$ENODIA_DIR/totp.sh" ]; then
+		TOTP_LIB=1; . "$ENODIA_DIR/totp.sh"
+		# СУДИМ ПО СПОСОБНОСТИ, А НЕ ПО НАЛИЧИЮ. totp.sh СТАРЕЕ формы входа сорсится успешно, но его
+		# гейт при выключенном 2FA пропускал всё — а uhttpd к этому моменту уже поднят БЕЗ `-c`, то
+		# есть панель отдавала бы данные и ДЕЙСТВИЯ без пароля. Признак эпохи — pw_verify (его же
+		# спрашивает cgi-bin/login).
+		command -v pw_verify >/dev/null 2>&1 || {
+			echo "Status: 403 Forbidden"; echo "Content-Type: application/json; charset=utf-8"
+			echo "Cache-Control: no-store"; echo ""
+			printf '{"ok":false,"need_login":true,"msg":"totp.sh старее формы входа (обновите панель)"}\n'; exit 0; }
+		totp_gate_deny
+	else   # НЕТ totp.sh — ОТКАЗ, А НЕ ПРОПУСК: двери-Basic больше нет, пускать некому (разбор — в totp.sh, «Гейт»)
 		echo "Status: 403 Forbidden"; echo "Content-Type: application/json; charset=utf-8"
 		echo "Cache-Control: no-store"; echo ""
-		printf '{"ok":false,"need_login":true,"msg":"totp.sh старее формы входа (обновите панель)"}\n'; exit 0; }
-	totp_gate_deny
-else   # НЕТ totp.sh — ОТКАЗ, А НЕ ПРОПУСК: двери-Basic больше нет, пускать некому (разбор — в totp.sh, «Гейт»)
-	echo "Status: 403 Forbidden"; echo "Content-Type: application/json; charset=utf-8"
-	echo "Cache-Control: no-store"; echo ""
-	printf '{"ok":false,"need_login":true,"msg":"totp.sh не установлен (обновите панель)"}\n'; exit 0
+		printf '{"ok":false,"need_login":true,"msg":"totp.sh не установлен (обновите панель)"}\n'; exit 0
+	fi
+	echo "Content-Type: application/json; charset=utf-8"
+	echo "Cache-Control: no-store"
+	echo ""
 fi
-echo "Content-Type: application/json; charset=utf-8"
-echo "Cache-Control: no-store"
-echo ""
 
 ENODIA_DIR=${ENODIA_DIR:-/data/usr/app/enodia}
 ENODIA_BIN=${ENODIA_BIN:-/data/usr/app/enodia-bin}
@@ -300,36 +307,37 @@ doh_edit_unwire() {
 # случай, сейчас не несёт никто. Конфиг выбираем, несущую не трогаем, человек включает тумблером.
 vpn_is_off() { [ -f "$ENODIA_STATE/.vpn-off" ]; }
 
-[ "$REQUEST_METHOD" = "POST" ] || fail "только POST"
-
-len=${CONTENT_LENGTH:-0}
-case "$len" in ''|*[!0-9]*) len=0 ;; esac
-FORM_BODY_MAX=32768
-RAW_SAVE_BODY_MAX=262144
-SUBS_RELAY_MAX=2097152
-relay_body_too_large() { fail "слишком большой запрос (предел — 2 МиБ)"; }
-form_prefix=''
-[ "$len" -gt 0 ] || fail "пустой или слишком большой запрос"
-if [ "$CONTENT_TYPE" = application/x-enodia-subscription ]; then
-	# One short authenticated header, then the original provider bytes on stdin.
-	RELAY_HEADER_MAX=256  # bytes, including the terminating newline
-	[ "$len" -le $((SUBS_RELAY_MAX + RELAY_HEADER_MAX)) ] || relay_body_too_large
-	IFS= read -r -n "$RELAY_HEADER_MAX" body || fail "пустой или слишком большой запрос"
-	[ "${#body}" -lt "$RELAY_HEADER_MAX" ] || fail "пустой или слишком большой запрос"
-	relay_len=$((len - ${#body} - 1))
-	[ "$relay_len" -gt 0 ] || fail "пустой или слишком большой запрос"
-	[ "$relay_len" -le "$SUBS_RELAY_MAX" ] || relay_body_too_large
-else
-	if [ "$len" -gt "$FORM_BODY_MAX" ]; then
-		# Bound the encoded form before any read. It is held in shell memory during the save.
-		[ "$len" -le "$RAW_SAVE_BODY_MAX" ] || fail "слишком большой запрос (предел — 256 КиБ)"
-		# The panel sends action and token first. Parse only complete fields before accepting the rest.
-		form_prefix=$(head -c "$FORM_BODY_MAX")
-		case "$form_prefix" in *'&'*) body=${form_prefix%&*} ;; *) fail "пустой или слишком большой запрос" ;; esac
+action_read_form() {
+	[ "$REQUEST_METHOD" = "POST" ] || fail "только POST"
+	len=${CONTENT_LENGTH:-0}
+	case "$len" in ''|*[!0-9]*) len=0 ;; esac
+	FORM_BODY_MAX=32768
+	RAW_SAVE_BODY_MAX=262144
+	SUBS_RELAY_MAX=2097152
+	relay_body_too_large() { fail "слишком большой запрос (предел — 2 МиБ)"; }
+	form_prefix=''
+	[ "$len" -gt 0 ] || fail "пустой или слишком большой запрос"
+	if [ "$CONTENT_TYPE" = application/x-enodia-subscription ]; then
+		# One short authenticated header, then the original provider bytes on stdin.
+		RELAY_HEADER_MAX=256  # bytes, including the terminating newline
+		[ "$len" -le $((SUBS_RELAY_MAX + RELAY_HEADER_MAX)) ] || relay_body_too_large
+		IFS= read -r -n "$RELAY_HEADER_MAX" body || fail "пустой или слишком большой запрос"
+		[ "${#body}" -lt "$RELAY_HEADER_MAX" ] || fail "пустой или слишком большой запрос"
+		relay_len=$((len - ${#body} - 1))
+		[ "$relay_len" -gt 0 ] || fail "пустой или слишком большой запрос"
+		[ "$relay_len" -le "$SUBS_RELAY_MAX" ] || relay_body_too_large
 	else
-		body=$(head -c "$len")
+		if [ "$len" -gt "$FORM_BODY_MAX" ]; then
+			# Bound the encoded form before any read. It is held in shell memory during the save.
+			[ "$len" -le "$RAW_SAVE_BODY_MAX" ] || fail "слишком большой запрос (предел — 256 КиБ)"
+			# The panel sends action and token first. Parse only complete fields before accepting the rest.
+			form_prefix=$(head -c "$FORM_BODY_MAX")
+			case "$form_prefix" in *'&'*) body=${form_prefix%&*} ;; *) fail "пустой или слишком большой запрос" ;; esac
+		else
+			body=$(head -c "$len")
+		fi
 	fi
-fi
+}
 
 field() { echo "$body" | tr '&' '\n' | grep "^$1=" | head -1 | cut -d= -f2-; }
 tt_form_input() (
@@ -668,23 +676,25 @@ kept_name() {
 	return 0
 }
 wf_why() { _wy=$(printf '%s\n' "$1" | tail -n 1); printf '%s' "${_wy:-не удалось}" | jesc 300; }
-tok=$(field token)
-act=$(field action)
+action_check_form() {
+	action_read_form
+	tok=$(field token)
+	act=$(field action)
 
-if [ -n "$form_prefix" ] && [ "$act" != save_config_raw ] && { [ "$act" != upload_config ] || [ "$(field kind)" != trusttunnel ]; }; then
-	fail "пустой или слишком большой запрос"
-fi
-echo "$tok" | grep -qE '^[0-9a-f]+$' || fail "нет токена"
-{ [ -s "$TOKFILE" ] && [ "$tok" = "$(cat "$TOKFILE")" ]; } || fail "неверный токен (перезагрузите панель)"
-if [ -n "$form_prefix" ]; then
-	body=$form_prefix$(head -c "$((len - FORM_BODY_MAX))")
-	[ "${#body}" -eq "$len" ] || fail "пустой или слишком большой запрос"
-	unset form_prefix
-fi
-if [ -n "${relay_len:-}" ]; then
-	[ "$act" = import_sub_body ] || fail "неизвестное действие"
-fi
-
+	if [ -n "$form_prefix" ] && [ "$act" != save_config_raw ] && { [ "$act" != upload_config ] || [ "$(field kind)" != trusttunnel ]; }; then
+		fail "пустой или слишком большой запрос"
+	fi
+	echo "$tok" | grep -qE '^[0-9a-f]+$' || fail "нет токена"
+	{ [ -s "$TOKFILE" ] && [ "$tok" = "$(cat "$TOKFILE")" ]; } || fail "неверный токен (перезагрузите панель)"
+	if [ -n "$form_prefix" ]; then
+		body=$form_prefix$(head -c "$((len - FORM_BODY_MAX))")
+		[ "${#body}" -eq "$len" ] || fail "пустой или слишком большой запрос"
+		unset form_prefix
+	fi
+	if [ -n "${relay_len:-}" ]; then
+		[ "$act" = import_sub_body ] || fail "неизвестное действие"
+	fi
+}
 
 # Запуск скрипта с ЗАХАРДкоженными аргументами, возврат JSON {ok,code,msg}.
 run() {
@@ -713,20 +723,18 @@ spawn_bg() {  # spawn_bg <pidfile> <argv для /bin/sh…>:  spawn_bg /tmp/enod
 	rm -f "$pf" 2>/dev/null
 	if [ -x /sbin/start-stop-daemon ]; then
 		start-stop-daemon -S -b -m -p "$pf" -x /bin/sh -- "$@" >/dev/null 2>&1
-		# ПИДФАЙЛ ПИШЕТ ВНУК: `-b` в busybox — двойной fork, родитель выходит сразу, а `-m` кладёт pid уже потомок, позже. Опрос
-		# панели, пришедший в это окно, видел RUNNING без живого держателя — «прервано» / «не удалось» до начала операции (ревью
-		# шага 6c, круг 2). Ждём файл до 2 с: `usleep` — дробного `sleep` в этом busybox нет (замер BE7000).
-		# fixed-wait: ждём не старт демона, а запись пидфайла потомком start-stop-daemon — жизни процесса тут судить не по чему.
-		_sw=0
-		while [ ! -s "$pf" ] && [ "$_sw" -lt 20 ]; do
-			if command -v usleep >/dev/null 2>&1; then usleep 100000; else sleep 1; _sw=$((_sw+9)); fi
-			_sw=$((_sw+1))
-		done
 	else
 		# Фолбэк тоже пишет пидфайл: по нему «идёт ли» судят гарды кнопок (`upd-busy`, `packages.sh busy`), и без него на прошивке
 		# без start-stop-daemon они не срабатывали никогда (ревью шага 6c, круг 2).
 		( sh "$@" >/dev/null 2>&1 & echo $! > "$pf" )
 	fi
+	# The daemonizing child writes the pidfile after the parent has returned.
+	# fixed-wait: the file is the handshake, before the worker's life can be judged.
+	_sw=0
+	while [ ! -s "$pf" ] && [ "$_sw" -lt 20 ]; do
+		if command -v usleep >/dev/null 2>&1; then usleep 100000; else sleep 1; _sw=$((_sw+9)); fi
+		_sw=$((_sw+1))
+	done
 }
 
 relay_pid_live() {
@@ -1253,6 +1261,79 @@ check_xray() {
 	printf '%s\n' "$_check_reply"
 }
 
+vpn_action_execute() {
+case "$1" in
+	switch_awg|switch_xray|switch_hy2|switch_trusttunnel|switch_byedpi)
+		hold_switch; run transport.sh switch "${1#switch_}" --home ;;
+	vpn_on)      run vpn-toggle.sh on ;;
+	vpn_off)     run vpn-toggle.sh off ;;
+	repair)      hold_switch; run vpn-toggle.sh repair ;;
+	switch_zapret) [ -x "$(bin_path nfqws)" ] || fail "nfqws не установлен — поставьте его в «Компонентах»"; hold_switch; run transport.sh switch zapret --home ;;
+	zapret_off)
+		[ -f "$ENODIA_DIR/zapret.sh" ] || fail "zapret.sh не установлен (обновите панель)"
+		[ "$(cat "$ENODIA_STATE/.transport" 2>/dev/null | tr -d ' \r\n')" = zapret ] || fail "Zapret не активен"
+		# Под локом смены, как switch_* (разбор у set_server): обе ветки ниже меняют несущую — switch на готовый туннель или down zapret.
+		hold_switch
+		# …и «активен ли Zapret» — ЕЩЁ РАЗ, уже под локом (ревью с.97): пока ждали, вкладка или сторож могли сменить его на другой
+		# транспорт, и ветки ниже перебили бы чужой выбор — switch на первый готовый поверх выбранного, при выключенном VPN запись
+		# `.transport` поверх нового намерения, а без цели `down zapret` (DNS напрямую) и `rm .transport` на живой чужой несущей.
+		[ "$(cat "$ENODIA_STATE/.transport" 2>/dev/null | tr -d ' \r\n')" = zapret ] || fail "Zapret уже не активен — транспорт сменили, пока ждали (другая вкладка или сам роутер)"
+		# Имя цели берётся из transport.sh list (НЕ пользовательский ввод — только whitelisted
+		# транспорты), но всё равно сверяем с белым списком: в shell-команду уходит лишь проверенное.
+		tgt=$(sh "$ENODIA_DIR/transport.sh" list 2>/dev/null | grep -vx zapret | head -1)
+		case "$tgt" in awg|xray|hy2|trusttunnel|byedpi) ;; *) tgt="" ;; esac
+		# Нет другого готового транспорта (zapret — единственный обход) → полный teardown zapret-плагина
+		# (down: nfqws убит, правила/ipset сняты, DNS на прямой). `vpn-toggle off` СНИМЕТ несущую и сам
+		# (с 23.08.2026 он спрашивает `transport.sh marking` и для немаркирующих зовёт down), но эта
+		# кнопка про ДРУГОЕ: тумблер «Выключить VPN» снимает ПРОВОДКУ, сохраняя намерение, а здесь
+		# человек выключает Zapret СОВСЕМ — значит надо стереть и `.transport`, иначе heal поднимет
+		# его обратно на первом же буте. Две семантики, две ветки.
+		# «ДОМ» СНИМАЕМ, если им был zapret: человек выключает его СОВСЕМ, а сторож в режиме
+		# «резерв + возврат» тянул бы роутер обратно именно туда — против только что высказанной
+		# воли. И наоборот, цели `$tgt` дом НЕ назначаем: её выбрал КОД (первый готовый из list),
+		# а домашний транспорт — это осознанный выбор человека, иначе он станет случайным.
+		[ "$(cat "$ENODIA_STATE/.transport-home" 2>/dev/null | tr -d ' \r\n')" = zapret ] \
+			&& rm -f "$ENODIA_STATE/.transport-home" 2>/dev/null
+		if [ -n "$tgt" ] && [ -f "$ENODIA_STATE/.vpn-off" ]; then
+			# VPN ВЫКЛЮЧЕН ТУМБЛЕРОМ: выбор протокола здесь — не включение (кнопка «Выключить Zapret», а не «Включить VPN»).
+			# Несущей Zapret и так нет — её снял `off`; меняем только НАМЕРЕНИЕ (`.transport` вместе с `.zapret-on`, они ходят
+			# парой), а поднимет его «Включить VPN». Через switch нельзя: без `--home` он при флаге отказывает (автомат не
+			# отменяет выключение), а с `--home` включил бы VPN и назначил домом протокол, который выбрал КОД (28.09.2026).
+			echo "$tgt" > "$ENODIA_STATE/.transport"; rm -f "$ENODIA_STATE/.zapret-on" 2>/dev/null
+			# Имя протокола — человеческое, у оркестратора (вопрос перед этим звал его «AmneziaWG»); старая копия без верба — идентификатор.
+			tlbl=$(sh "$ENODIA_DIR/transport.sh" label "$tgt" 2>/dev/null | head -1)
+			case "$tlbl" in ''|*[!A-Za-z0-9]*) tlbl=$tgt ;; esac
+			printf '{"ok":true,"code":0,"msg":"Zapret выключен. VPN выключен тумблером — при включении поднимется %s."}\n' "$tlbl"; exit 0
+		elif [ -n "$tgt" ]; then
+			run transport.sh switch "$tgt"
+		else
+			# down zapret по контракту НЕ трогает .transport → панель (читает .transport) продолжала бы
+			# рисовать zapret ВКЛ, а heal на буте воскресил бы его (transport.sh up zapret). Сбрасываем
+			# .transport и .zapret-on здесь. run не годится (он exit'ает) — эмитим JSON вручную.
+			cap_run transport.sh down zapret; code=$?; raw=$CAP_OUT
+			# The refusal's text goes through jesc like every script output: it is several lines (the plugin's log + the owner's
+			# reason), and raw it broke the JSON — the panel showed a parse error instead of the reason.
+			[ "$code" -eq 0 ] || fail "Zapret не выключен: $(printf '%s' "$raw" | jesc 600)"
+			rm -f "$ENODIA_STATE/.transport" "$ENODIA_STATE/.zapret-on" 2>/dev/null
+			msg=$(printf '%s' "$raw" | jesc 800)
+			printf '{"ok":%s,"code":%s,"msg":"Zapret выключен, прямой режим. %s"}\n' "$([ "$code" -eq 0 ] && echo true || echo false)" "$code" "$msg"
+			exit 0
+		fi ;;
+	*) fail "неизвестное действие" ;;
+esac
+}
+
+if [ -f "$ENODIA_DIR/panel-job-lib.sh" ]; then . "$ENODIA_DIR/panel-job-lib.sh"; fi
+if command -v pj_vpn_start >/dev/null 2>&1; then
+	if [ -f "$ENODIA_DIR/clock-lib.sh" ]; then . "$ENODIA_DIR/clock-lib.sh"; fi
+	if [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi
+fi
+if [ "$_va_worker" = 1 ]; then
+	pj_vpn_work "$1"
+	exit $?
+fi
+action_check_form
+
 case "$act" in
 	dns_scan_start)
 		[ -f "$ENODIA_DIR/dns-scan.sh" ] || fail "Проверяльщик DNS не установлен (обновите скрипты)"
@@ -1269,21 +1350,12 @@ case "$act" in
 		[ "${#si}" = 16 ] || fail "неверный ID проверки"
 		sh "$ENODIA_DIR/dns-scan.sh" cancel "$si"; exit 0 ;;
 	ping)        printf '{"ok":true,"code":0,"msg":"pong"}\n'; exit 0 ;;
-	vpn_on)      run vpn-toggle.sh on ;;
-	vpn_off)     run vpn-toggle.sh off ;;
-	repair)      run vpn-toggle.sh repair ;;
-	# `--home` = ВЫБОР СДЕЛАЛ ЧЕЛОВЕК: панель — единственное место, где транспорт выбирают руками,
-	# поэтому именно отсюда записывается «домашний транспорт» (transport.sh switch … --home).
-	# Сторож зовёт тот же verb БЕЗ флага: иначе аварийный уход на резерв назначил бы домом резерв.
-	switch_awg)    hold_switch; run transport.sh switch awg --home ;;
-	switch_xray)   hold_switch; run transport.sh switch xray --home ;;
-	switch_hy2)    hold_switch; run transport.sh switch hy2 --home ;;
-	switch_trusttunnel)    hold_switch; run transport.sh switch trusttunnel --home ;;
-	switch_byedpi) hold_switch; run transport.sh switch byedpi --home ;;
-	# zapret — 5-й транспорт (десинк направо БЕЗ VPS): switch гасит туннель, весь трафик
-	# напрямую, заблок-категории пробивает nfqws. Гард — бинарь должен быть установлен.
-	switch_zapret) [ -x "$(bin_path nfqws)" ] || fail "nfqws не установлен — поставьте его в «Компонентах»"; hold_switch; run transport.sh switch zapret --home ;;
-
+	vpn_on|vpn_off|repair|switch_awg|switch_xray|switch_hy2|switch_trusttunnel|switch_byedpi|switch_zapret|zapret_off)
+		# The legacy panel treats ok:true as completion. Async is opt-in.
+		if command -v pj_vpn_start >/dev/null 2>&1; then
+			if [ "$(field async)" = 1 ]; then pj_vpn_start "$act"; else pj_vpn_run "$act"; fi
+		else vpn_action_execute "$act"; fi
+		exit 0 ;;
 	# --- Перезагрузка роутера. Фоном с задержкой, чтобы CGI успел ответить панели до разрыва.
 	reboot)
 		spawn_bg /tmp/enodia-panel-reboot.pid -c "sleep 2; reboot"
@@ -1621,11 +1693,11 @@ case "$act" in
 	# живой conf + reload dnsmasq. Только вкл/выкл (резолвер хардкод Яндекс — надёжный RF-дефолт).
 	split_runet_on)
 		[ -f "$ENODIA_DIR/dns-split.sh" ] || fail "dns-split.sh не установлен (обновите панель)"
-		sh "$ENODIA_DIR/dns-split.sh" on >/dev/null 2>&1
+		sh "$ENODIA_DIR/dns-split.sh" on >/dev/null 2>&1 || fail "Не удалось применить настройки DNS. Повторите попытку."
 		printf '{"ok":true,"code":0,"msg":"раздельный резолв рунета включён"}\n'; exit 0 ;;
 	split_runet_off)
 		[ -f "$ENODIA_DIR/dns-split.sh" ] || fail "dns-split.sh не установлен (обновите панель)"
-		sh "$ENODIA_DIR/dns-split.sh" off >/dev/null 2>&1
+		sh "$ENODIA_DIR/dns-split.sh" off >/dev/null 2>&1 || fail "Не удалось применить настройки DNS. Повторите попытку."
 		printf '{"ok":true,"code":0,"msg":"раздельный резолв рунета выключен"}\n'; exit 0 ;;
 
 	# --- Сеть/MTU: MTU туннеля AmneziaWG (awg0) + блок клиентского IPv6-интернета. net-tune.sh
@@ -1720,7 +1792,10 @@ case "$act" in
 		if [ "$_drs" = 1 ]; then
 			doh_running && { doh_resolver_mark del; doh_resolver_bypass del; doh_restart; }
 		fi
-		sh "$ENODIA_DIR/transport.sh" dns >/dev/null 2>&1   # переиграть DNS активного транспорта → локальный DoH-прокси + марка резолвера
+		if ! sh "$ENODIA_DIR/transport.sh" dns >/dev/null 2>&1; then
+			rm -f "$ENODIA_STATE/.doh-on"
+			fail "Не удалось применить настройки DNS. Повторите попытку."
+		fi
 		# СУДИМ ПО ФАКТУ, а не по коду шага. DNS переходит на прокси только если проба резолва
 		# прошла (doh_apply_dns пробует и откатывается сам). Не перешёл — тумблер обязан вернуться
 		# в «выкл»: иначе человек остаётся с ЗЕЛЁНЫМ переключателем над сетью без имён. Ровно это
@@ -1755,9 +1830,14 @@ case "$act" in
 		[ -f "$ENODIA_DIR/doh-lib.sh" ] || fail "doh-lib.sh не установлен (обновите панель)"
 		ENODIA_DIR="$ENODIA_DIR"; . "$ENODIA_DIR/doh-lib.sh"
 		dns_rewire_hold   # чужая операция — отказ, тик сторожа — подождать; дальше под своим локом
-		doh_dns_bailout                                   # снять форс-марку/RETURN резолвера, погасить прокси, стереть флаг «уведён»
-		rm -f "$ENODIA_STATE/.doh-on" 2>/dev/null                  # ДО reapply: doh_apply_dns теперь вернёт 1 → прежний путь транспорта
-		sh "$ENODIA_DIR/transport.sh" dns >/dev/null 2>&1
+		DOH_KEEP_PROXY=1 sh "$ENODIA_DIR/transport.sh" dns >/dev/null 2>&1 || fail "Не удалось применить настройки DNS. Повторите попытку."
+		if ! rm -f "$ENODIA_STATE/.doh-on" 2>/dev/null; then
+			sh "$ENODIA_DIR/transport.sh" dns >/dev/null 2>&1
+			fail "Не удалось применить настройки DNS. Повторите попытку."
+		fi
+		doh_auto_rollback
+		# Restore automatic encryption after disabling the manual setting, if this path offers it.
+		if doh_direct_regime && doh_auto; then sh "$ENODIA_DIR/transport.sh" dns >/dev/null 2>&1; fi
 		# В прямом режиме (zapret/byedpi/fail-open) reapply мог тут же поднять DoH ЗАНОВО по авто-режиму —
 		# честно об этом сказать, иначе «выключил, а он работает» выглядит багом.
 		if command -v doh_auto_active >/dev/null 2>&1 && doh_auto_active; then
@@ -2140,7 +2220,7 @@ case "$act" in
 			grep -q "^$tag$TAB" "$ENODIA_STATE/.subs" 2>/dev/null || fail "подписка не найдена"
 		fi
 		sh "$ENODIA_DIR/subs-import.sh" workspace-sweep >/dev/null 2>&1 </dev/null
-		_refresh=$(mktemp -d /tmp/enodia-subs-refresh.XXXXXX 2>/dev/null) || fail "не удалось создать временный каталог"
+		pj_root && _refresh=$(pj_new subs 2>/dev/null) || fail "не удалось создать временный каталог"
 		job=${_refresh##*.}
 		spawn_bg "$_refresh/pid" "$ENODIA_DIR/subs-import.sh" refresh-job "$tag" "$job" </dev/null
 		[ -s "$_refresh/pid" ] || fail "не удалось запустить обновление"
@@ -2322,10 +2402,10 @@ EOF
 		echo "$name" | grep -qE '^[A-Za-z0-9_.-]+$' || fail "недопустимое имя"
 		[ -f "$ENODIA_STATE/xray-configs/$name.json" ] || fail "нет xray-конфига $name"
 		hold_switch    # выбор сервера побеждает авто-failover (иначе цикл cmd_failover затирал .xray-active)
+		[ "$SWITCH_LOCK_MINE" = 1 ] || fail "идёт смена транспорта или сервера — повторите действие"
 		row_expect xray "$name"
-		cp "$ENODIA_STATE/xray-configs/$name.json" "$ENODIA_STATE/xray.json" 2>/dev/null \
-			&& chmod 600 "$ENODIA_STATE/xray.json" 2>/dev/null \
-			&& echo "$name" > "$ENODIA_STATE/.xray-active" || fail "не удалось активировать $name"
+		lbl_pair_replace "$ENODIA_STATE/xray.json" "$ENODIA_STATE/xray-configs/$name.json" \
+			"$ENODIA_STATE/.xray-active" "$name" || fail "не удалось активировать $name"
 		# `! vpn_is_off` — см. разбор у vpn_is_off: при выключенном тумблере конфиг СТЕЙДЖИМ
 		# (копия уже сделана выше), а несущую не поднимаем. Ветка «транспорт не активен» ниже
 		# уже говорит ровно это, поэтому второго текста не заводим.
@@ -2390,10 +2470,10 @@ EOF
 		echo "$name" | grep -qE '^[A-Za-z0-9_.-]+$' || fail "недопустимое имя"
 		[ -f "$ENODIA_STATE/hy2-configs/$name.yaml" ] || fail "нет hy2-конфига $name"
 		hold_switch    # выбор сервера побеждает авто-failover (зеркало set_xray_server)
+		[ "$SWITCH_LOCK_MINE" = 1 ] || fail "идёт смена транспорта или сервера — повторите действие"
 		row_expect hy2 "$name"
-		cp "$ENODIA_STATE/hy2-configs/$name.yaml" "$ENODIA_STATE/hysteria.yaml" 2>/dev/null \
-			&& chmod 600 "$ENODIA_STATE/hysteria.yaml" 2>/dev/null \
-			&& echo "$name" > "$ENODIA_STATE/.hy2-active" || fail "не удалось активировать $name"
+		lbl_pair_replace "$ENODIA_STATE/hysteria.yaml" "$ENODIA_STATE/hy2-configs/$name.yaml" \
+			"$ENODIA_STATE/.hy2-active" "$name" || fail "не удалось активировать $name"
 		if [ "$(cat "$ENODIA_STATE/.transport" 2>/dev/null)" = hy2 ] && ! vpn_is_off; then
 			sh "$ENODIA_DIR/transport-hy2.sh" down >/dev/null 2>&1
 			cap_run transport.sh up hy2; rc=$?; raw=$CAP_OUT   # причину не глотаем — зеркало set_xray_server
@@ -2613,6 +2693,7 @@ EOF
 		# one hev), and a delete or a check of the same name cannot interleave. Refused ⇒ nothing was written, so say «repeat».
 		hold_switch
 		[ "$SWITCH_LOCK_MINE" = 1 ] || fail "идёт смена транспорта или сервера — повторите сохранение"
+		[ -z "$live" ] || lbl_pair_recover "$live" "$act" || fail "Не удалось восстановить выбранный профиль."
 		[ -f "$cfg" ] || fail "нет конфига $name (сначала загрузите)"
 		if [ "$kind" = trusttunnel ]; then
 			[ -n "$(field rev)" ] || fail "Конфиг изменился. Обновите список серверов."
@@ -4022,13 +4103,14 @@ EOF
 	store_enable|store_disable|store_forget)
 		[ -f "$ENODIA_DIR/usb-offload.sh" ] || fail "usb-offload.sh не установлен (обновите скрипты с GitHub)"
 		# Устройство приходит с фронта только у enable (выбор из списка воткнутого) и уходит
-		# АРГУМЕНТОМ в sh ⇒ жёсткий whitelist: только /dev/sdXN и /dev/nvmeXnYpZ, ничего другого.
+		# АРГУМЕНТОМ в sh ⇒ жёсткий whitelist: только внешние устройства и точный путь внутреннего тома.
 		# ext-dev: the trust boundary keeps its own form — the same set as mount-lib.sh::ext_is_part/ext_is_disk (C147 compares).
 		sdev=$(urldecode "$(field dev)")
 		case "$sdev" in
 			"") : ;;
 			/dev/sd[a-z]|/dev/sd[a-z][0-9]|/dev/sd[a-z][0-9][0-9]) : ;;
 			/dev/nvme[0-9]n[0-9]|/dev/nvme[0-9]n[0-9]p[0-9]|/dev/nvme[0-9]n[0-9]p[0-9][0-9]) : ;;
+			/dev/mapper/other_enc) : ;;
 			*) fail "неизвестное устройство" ;;
 		esac
 		# forget — выход из «включён, но не найден» (накопитель потерян насовсем): маркер снимается без
@@ -4062,6 +4144,7 @@ EOF
 			"") : ;;
 			/dev/sd[a-z]|/dev/sd[a-z][0-9]|/dev/sd[a-z][0-9][0-9]) : ;;
 			/dev/nvme[0-9]n[0-9]|/dev/nvme[0-9]n[0-9]p[0-9]|/dev/nvme[0-9]n[0-9]p[0-9][0-9]) : ;;
+			/dev/mapper/other_enc) : ;;
 			*) fail "неизвестное устройство" ;;
 		esac
 		# Уже идёт? Судим по ЖИВОМУ процессу: pid-файл лежит в /tmp и переживает убитый движок,
@@ -4264,56 +4347,6 @@ EOF
 	# args: стратегия nfqws → .zapret-args, идёт НЕквотированно в `exec nfqws … $args` → СТРОГО
 	# charset флагов nfqws (+ @ для токенов фейков @tls/@quic), отсекая shell-метасимволы = защита
 	# от инъекции. reload перезапускает только nfqws.
-	zapret_off)
-		[ -f "$ENODIA_DIR/zapret.sh" ] || fail "zapret.sh не установлен (обновите панель)"
-		[ "$(cat "$ENODIA_STATE/.transport" 2>/dev/null | tr -d ' \r\n')" = zapret ] || fail "Zapret не активен"
-		# Под локом смены, как switch_* (разбор у set_server): обе ветки ниже меняют несущую — switch на готовый туннель или down zapret.
-		hold_switch
-		# …и «активен ли Zapret» — ЕЩЁ РАЗ, уже под локом (ревью с.97): пока ждали, вкладка или сторож могли сменить его на другой
-		# транспорт, и ветки ниже перебили бы чужой выбор — switch на первый готовый поверх выбранного, при выключенном VPN запись
-		# `.transport` поверх нового намерения, а без цели `down zapret` (DNS напрямую) и `rm .transport` на живой чужой несущей.
-		[ "$(cat "$ENODIA_STATE/.transport" 2>/dev/null | tr -d ' \r\n')" = zapret ] || fail "Zapret уже не активен — транспорт сменили, пока ждали (другая вкладка или сам роутер)"
-		# Имя цели берётся из transport.sh list (НЕ пользовательский ввод — только whitelisted
-		# транспорты), но всё равно сверяем с белым списком: в shell-команду уходит лишь проверенное.
-		tgt=$(sh "$ENODIA_DIR/transport.sh" list 2>/dev/null | grep -vx zapret | head -1)
-		case "$tgt" in awg|xray|hy2|trusttunnel|byedpi) ;; *) tgt="" ;; esac
-		# Нет другого готового транспорта (zapret — единственный обход) → полный teardown zapret-плагина
-		# (down: nfqws убит, правила/ipset сняты, DNS на прямой). `vpn-toggle off` СНИМЕТ несущую и сам
-		# (с 23.08.2026 он спрашивает `transport.sh marking` и для немаркирующих зовёт down), но эта
-		# кнопка про ДРУГОЕ: тумблер «Выключить VPN» снимает ПРОВОДКУ, сохраняя намерение, а здесь
-		# человек выключает Zapret СОВСЕМ — значит надо стереть и `.transport`, иначе heal поднимет
-		# его обратно на первом же буте. Две семантики, две ветки.
-		# «ДОМ» СНИМАЕМ, если им был zapret: человек выключает его СОВСЕМ, а сторож в режиме
-		# «резерв + возврат» тянул бы роутер обратно именно туда — против только что высказанной
-		# воли. И наоборот, цели `$tgt` дом НЕ назначаем: её выбрал КОД (первый готовый из list),
-		# а домашний транспорт — это осознанный выбор человека, иначе он станет случайным.
-		[ "$(cat "$ENODIA_STATE/.transport-home" 2>/dev/null | tr -d ' \r\n')" = zapret ] \
-			&& rm -f "$ENODIA_STATE/.transport-home" 2>/dev/null
-		if [ -n "$tgt" ] && [ -f "$ENODIA_STATE/.vpn-off" ]; then
-			# VPN ВЫКЛЮЧЕН ТУМБЛЕРОМ: выбор протокола здесь — не включение (кнопка «Выключить Zapret», а не «Включить VPN»).
-			# Несущей Zapret и так нет — её снял `off`; меняем только НАМЕРЕНИЕ (`.transport` вместе с `.zapret-on`, они ходят
-			# парой), а поднимет его «Включить VPN». Через switch нельзя: без `--home` он при флаге отказывает (автомат не
-			# отменяет выключение), а с `--home` включил бы VPN и назначил домом протокол, который выбрал КОД (28.09.2026).
-			echo "$tgt" > "$ENODIA_STATE/.transport"; rm -f "$ENODIA_STATE/.zapret-on" 2>/dev/null
-			# Имя протокола — человеческое, у оркестратора (вопрос перед этим звал его «AmneziaWG»); старая копия без верба — идентификатор.
-			tlbl=$(sh "$ENODIA_DIR/transport.sh" label "$tgt" 2>/dev/null | head -1)
-			case "$tlbl" in ''|*[!A-Za-z0-9]*) tlbl=$tgt ;; esac
-			printf '{"ok":true,"code":0,"msg":"Zapret выключен. VPN выключен тумблером — при включении поднимется %s."}\n' "$tlbl"; exit 0
-		elif [ -n "$tgt" ]; then
-			run transport.sh switch "$tgt"
-		else
-			# down zapret по контракту НЕ трогает .transport → панель (читает .transport) продолжала бы
-			# рисовать zapret ВКЛ, а heal на буте воскресил бы его (transport.sh up zapret). Сбрасываем
-			# .transport и .zapret-on здесь. run не годится (он exit'ает) — эмитим JSON вручную.
-			cap_run transport.sh down zapret; code=$?; raw=$CAP_OUT
-			# The refusal's text goes through jesc like every script output: it is several lines (the plugin's log + the owner's
-			# reason), and raw it broke the JSON — the panel showed a parse error instead of the reason.
-			[ "$code" -eq 0 ] || fail "Zapret не выключен: $(printf '%s' "$raw" | jesc 600)"
-			rm -f "$ENODIA_STATE/.transport" "$ENODIA_STATE/.zapret-on" 2>/dev/null
-			msg=$(printf '%s' "$raw" | jesc 800)
-			printf '{"ok":%s,"code":%s,"msg":"Zapret выключен, прямой режим. %s"}\n' "$([ "$code" -eq 0 ] && echo true || echo false)" "$code" "$msg"
-			exit 0
-		fi ;;
 	set_zapret_args)
 		args=$(urldecode "$(field args)")
 		args=$(printf '%s' "$args" | tr '\r\n' '  ' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//; s/[[:space:]]\{1,\}/ /g')

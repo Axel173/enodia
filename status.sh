@@ -171,7 +171,6 @@ if [ "$TRANSPORT" = "xray" ]; then
     else
         status "Выходной IP (xray):" "недоступен" "$RED"
     fi
-    status "AmneziaWG (awg0):" "тёплый резерв" "$BLUE"
 elif [ "$TRANSPORT" = "awg" ]; then
     active_awg=$(cat "$ENODIA_STATE/.active" 2>/dev/null | tr -d '\r')
     status "Активный протокол:" "AmneziaWG (awg0)" "$GREEN"
@@ -198,13 +197,15 @@ else
             else status "Выходной IP (socks 10808):" "недоступен" "$RED"; fi
             ;;
     esac
-    # Про awg0 на установке «только панель» говорить нечего: его не поднимают не потому, что
-    # «транспорт его не использует», а потому что транспорта нет вовсе (и бинарей тоже).
-    if [ "$TRANSPORT" != "none" ]; then
-        if ip link show awg0 >/dev/null 2>&1; then status "AmneziaWG (awg0):" "поднят, но трафик несёт НЕ он" "$BLUE"
-        else status "AmneziaWG (awg0):" "не поднят (транспорт его не использует)" "$BLUE"; fi
-    fi
 fi
+case "$TRANSPORT" in
+    awg|none) ;;
+    *) if ip link show awg0 >/dev/null 2>&1; then
+           status "AmneziaWG (awg0):" "тёплый резерв" "$BLUE"
+       else
+           status "AmneziaWG (awg0):" "не поднят" "$BLUE"
+       fi ;;
+esac
 
 # А КОМПОНЕНТ ВЫБРАННОГО ТРАНСПОРТА ВООБЩЕ СТОИТ? `.transport` — это НАМЕРЕНИЕ, и после импорта
 # бэкапа с другого роутера оно приезжает БЕЗ бинарей (замерено 17.08 на AX3600: строка выше

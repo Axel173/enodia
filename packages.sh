@@ -394,8 +394,13 @@ cmd_restart() {   # $1 = связки через запятую («-» = все)
         log "Не трогаю без вашего согласия: $_rskip — экран о нём не спрашивал; нажмите «Перезапустить» ещё раз"
         _rrc=1; _rnot="$_rnot${_rnot:+, }$_rskip"
     fi
+    _rskipwarm=0
     for u in $_rgo; do
         rst_one "$u"; _rorc=$?
+        if [ "$u:$_rorc" = warm-awg:3 ]; then
+            _rskipwarm=1
+            continue
+        fi
         # Judged by FACT: the unit's processes must no longer run a replaced build, its owner must say it came back, and it must work.
         RSS_DONE=0; rst_scan $_rp
         case " $RST_UNITS " in
@@ -407,7 +412,10 @@ cmd_restart() {   # $1 = связки через запятую («-» = все)
         esac
     done
     _rtail=""; [ -n "$_rnot" ] && _rtail="; не трогал: $_rnot"
-    if [ "$_rrc" = 0 ]; then set_state OK; log "Готово: всё перезапущено на установленных сборках."
+    if [ "$_rrc" = 0 ]; then
+        set_state OK
+        if [ "$_rskipwarm" = 1 ]; then log "Готово. Тёплый резерв AmneziaWG пропущен: возврат на него сейчас не настроен."
+        else log "Готово: всё перезапущено на установленных сборках."; fi
     elif [ -n "$_rbad" ]; then set_state FAIL; log "Перезапуск не удался: $_rbad$_rtail"
     else set_state FAIL; log "Перезапущено не всё — не трогал: $_rnot"; fi
     return $_rrc
@@ -887,7 +895,11 @@ inpl_swap() {   # $1 = bin name, $2 = its place on the flash → 0 the new build
     # Back up — on the new build, or (copy failed) the owner refuses and the watchdog keeps the house direct; asked of the owner, not
     # assumed: the screen shows what came back.
     for u in $_isu; do
-        inpl_start "$u" "$_ist"
+        inpl_start "$u" "$_ist"; _iurc=$?
+        if [ "$u:$_iurc" = warm-awg:3 ]; then
+            log "  Тёплый резерв AmneziaWG пропущен: возврат на него сейчас не настроен."
+            continue
+        fi
         [ "$_isr" = 0 ] && { if rst_works "$u"; then log "  $(rst_label "$u") — снова работает, на новой сборке"; else log "  $(rst_label "$u") — поднят, но пока не отвечает: сторож проверит на своём тике"; fi; }
     done
     # Prune any stale copy on the other volume BEFORE dropping admission so a racing test/validator

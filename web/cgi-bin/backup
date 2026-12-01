@@ -116,6 +116,7 @@ SETTINGS="$SETTINGS .stocklogs-mode"                                            
 # EXCLUDE: .support-key .support-relay — канал «режима поддержки»; импорт не должен его воскрешать
 # EXCLUDE: .tasks-off — the «off» form of THIS router's crontab (tasks.sh): it describes the plain lines written into this file,
 #          and carried to another router or back in time it would remove or disable what is not there (review s.106, round 3)
+# EXCLUDE: .awg-set.XXXXXX .awg-backup.XXXXXX - private AWG publication snapshots, retained only if undo fails.
 # EXCLUDE: .srv-checks .srv-checks.d — кэш проверок серверов
 # EXCLUDE: .sub-fallbacks — obsolete derived diagnostics from earlier importers
 # EXCLUDE: .slots-unapplied — outstanding rule publication on this router; restore replays the imported exit settings
@@ -164,6 +165,7 @@ SETTINGS="$SETTINGS .stocklogs-mode"                                            
 #          источник кода. Заводится он руками на тестовом роутере, UI у него нет.
 # EXCLUDE: .gh-backup — снимок скриптов ПЕРЕД обновлением (ротация 2): это откат апдейтера, а ~3 МБ манифеста в архив настроек не возят
 # EXCLUDE: .proto-install.* .zapret-install.* .gh-update.* .uninstall.* — логи и состояния разовых операций
+# EXCLUDE: .restore-awg.XXXXXX .select.XXXXXX .{hy2,xray}-active.{pair,restore} — private rollback workspaces.
 # EXCLUDE: .cron-saved — cron-строки, снятые ДЕАКТИВАЦИЕЙ этого роутера (их возвращает «включить»):
 #          это состояние разовой операции, а не настройка, и на ДРУГОМ роутере оно ничего не значит
 # EXCLUDE: .events .events-read — журнал уведомлений НЕ возим: тело события несёт ВНЕШНИЙ IP роутера
@@ -214,6 +216,50 @@ backup_tmp() {
 	done
 	mktemp -d "/tmp/enodia-$1.$$.XXXXXX" 2>/dev/null
 }
+
+# The generated config belongs to awg_setup. Keep a rollback copy of it, but
+# derive the replacement from the restored source on the next AWG setup.
+restore_awg_set() (
+	umask 077
+	_ras_main="$1/awg.conf"; _ras_vendor="$1/amnezia_for_awg.conf"
+	for _ras_f in awg.conf amnezia_for_awg.conf .active; do
+		[ ! -e "$1/$_ras_f" ] || [ -f "$1/$_ras_f" ] || return 1
+	done
+	[ -f "$_ras_main" ] || _ras_main=$_ras_vendor
+	[ -f "$_ras_vendor" ] || _ras_vendor=$_ras_main
+	[ -s "$_ras_main" ] && [ -s "$_ras_vendor" ] || return 1
+	_ras_dir=$(mktemp -d "$ENODIA_STATE/.restore-awg.XXXXXX") || return 1
+	_ras_keep=0
+	trap '[ "$_ras_keep" = 1 ] || rm -rf "$_ras_dir"' EXIT
+	mkdir "$_ras_dir/next" "$_ras_dir/old" || return 1
+	_ras_files='awg.conf amnezia_for_awg.conf .active awg0.conf'
+	for _ras_f in $_ras_files; do
+		_ras_dest="$ENODIA_STATE/$_ras_f"
+		if [ -e "$_ras_dest" ]; then
+			[ -f "$_ras_dest" ] && lbl_commit_out "$_ras_dir/old/$_ras_f" cat "$_ras_dest" &&
+				cmp -s "$_ras_dir/old/$_ras_f" "$_ras_dest" || return 1
+		fi
+		case "$_ras_f" in
+			awg.conf) _ras_src=$_ras_main ;;
+			amnezia_for_awg.conf) _ras_src=$_ras_vendor ;;
+			.active) _ras_src="$1/.active"; [ -f "$_ras_src" ] || continue ;;
+			*) continue ;;
+		esac
+		lbl_commit_out "$_ras_dir/next/$_ras_f" cat "$_ras_src" &&
+			cmp -s "$_ras_dir/next/$_ras_f" "$_ras_src" || return 1
+	done
+	_ras_done=
+	for _ras_f in $_ras_files; do
+		_ras_done="$_ras_f $_ras_done"
+		if ! lbl_restore_file "$_ras_dir/next/$_ras_f" "$ENODIA_STATE/$_ras_f"; then
+			for _ras_f in $_ras_done; do
+				lbl_restore_file "$_ras_dir/old/$_ras_f" "$ENODIA_STATE/$_ras_f" || _ras_keep=1
+			done
+			[ "$_ras_keep" = 0 ] || logger -t enodia "AWG restore rollback retained in $_ras_dir"
+			return 1
+		fi
+	done
+)
 
 if [ "$REQUEST_METHOD" = "POST" ]; then
 	echo "Content-Type: application/json; charset=utf-8"
@@ -268,6 +314,10 @@ if [ "$REQUEST_METHOD" = "POST" ]; then
 	restore_unlock_carriers() {
 		[ "$_restore_carriers" = 1 ] || return 0
 		[ ! -f "$ENODIA_DIR/subs-import.sh" ] || sh "$ENODIA_DIR/subs-import.sh" restore-unlock "$$" >/dev/null 2>&1
+		if [ "$_restore_roads" = 1 ]; then
+			sh "$ENODIA_DIR/slots.sh" restore-unlock "$$" >/dev/null 2>&1
+			sh "$ENODIA_DIR/road.sh" restore-unlock "$$" >/dev/null 2>&1
+		fi
 		rm -f "$_restore_switch"
 		_restore_carriers=0
 	}
@@ -402,6 +452,31 @@ if [ "$REQUEST_METHOD" = "POST" ]; then
 			break
 		done
 	fi
+	# Admit switch → roads → exits → subscriptions before changing either the
+	# enforced schedule or the working AWG files. Schedule import takes its own
+	# lock and verifies the whole merge before any owner publishes the archive.
+	if [ "$_restore_roads" = 1 ]; then
+		sh "$ENODIA_DIR/road.sh" restore-lock "$$" || fail 'Идёт изменение дорог — повторите восстановление.'
+		sh "$ENODIA_DIR/slots.sh" restore-lock "$$" || fail 'Идёт изменение выходов — повторите восстановление.'
+	fi
+	if [ "$_restore_carriers" = 1 ] && [ -f "$ENODIA_DIR/subs-import.sh" ]; then
+		sh "$ENODIA_DIR/subs-import.sh" restore-lock "$$" || fail 'Идёт обновление подписок — повторите восстановление.'
+	fi
+	for _rp in 'xray.json .xray-active' 'hysteria.yaml .hy2-active'; do
+		_rp_live=${_rp%% *}; _rp_name=${_rp#* }
+		[ -e "$tmp/$_rp_live" ] || [ -e "$tmp/$_rp_name" ] || continue
+		lbl_pair_recover "$ENODIA_STATE/$_rp_live" "$ENODIA_STATE/$_rp_name" || fail "Не удалось восстановить выбранный профиль."
+	done
+	if [ -d "$tmp/sched" ]; then
+		case "$(ENODIA_DIR="$ENODIA_DIR" ENODIA_STATE="$ENODIA_STATE" sh "$ENODIA_DIR/access-sched.sh" import "$tmp/sched" 2>/dev/null)" in
+			*'"ok":true'*) restored=$((restored+1)) ;;
+			*) fail "Не удалось восстановить расписания доступа." ;;
+		esac
+	fi
+	if [ -e "$tmp/awg.conf" ] || [ -e "$tmp/amnezia_for_awg.conf" ] || [ -e "$tmp/awg0.conf" ] || [ -e "$tmp/.active" ]; then
+		restore_awg_set "$tmp" || fail "Не удалось восстановить конфиги AmneziaWG."
+		for f in awg.conf amnezia_for_awg.conf .active; do [ ! -f "$tmp/$f" ] || restored=$((restored+1)); done
+	fi
 	if [ "$_restore_roads" = 1 ]; then
 		if ! _road_drops=$(sh "$ENODIA_DIR/road.sh" import "$tmp" "$$" 2>/dev/null); then
 			restore_unlock_carriers
@@ -414,8 +489,6 @@ if [ "$REQUEST_METHOD" = "POST" ]; then
 		fi
 		[ ! -f "$tmp/.slots" ] || restored=$((restored+1))
 		[ ! -f "$tmp/.cfg-via" ] || restored=$((restored+1))
-	elif [ "$_restore_carriers" = 1 ] && [ -f "$ENODIA_DIR/subs-import.sh" ]; then
-		sh "$ENODIA_DIR/subs-import.sh" restore-lock "$$" || fail 'Идёт обновление подписок — повторите восстановление.'
 	fi
 	# The router's registry (tag⇥link) BEFORE the archive lays its own: `.sub-client` after the loop keeps the lines of the
 	# subscriptions an older archive brings back unchanged.
@@ -433,17 +506,7 @@ if [ "$REQUEST_METHOD" = "POST" ]; then
 				&& restored=$((restored+1))
 			continue
 		fi
-		# Access schedules: the OWNER writes each schedule through its own load (valid lines only), keeps «one device = one
-		# schedule» across the merge and the higher id counter (access-sched.sh import); same directories-in-the-call rule as above.
-		if [ "$f" = sched ] && [ -d "$tmp/sched" ]; then
-			# its verdict is the JSON, not the exit code: a refusal («busy» — a tick holds the lock) exits 0 with "ok":false
-			if [ -f "$ENODIA_DIR/access-sched.sh" ]; then
-				case "$(ENODIA_DIR="$ENODIA_DIR" ENODIA_STATE="$ENODIA_STATE" sh "$ENODIA_DIR/access-sched.sh" import "$tmp/sched" 2>/dev/null)" in
-					*'"ok":true'*) restored=$((restored+1)) ;;
-				esac
-			fi
-			continue
-		fi
+		case "$f" in sched|awg.conf|amnezia_for_awg.conf|awg0.conf|.active) continue ;; esac
 		case "$f:$_profiles_restored" in
 			configs:1|xray-configs:1|hy2-configs:1|trusttunnel-configs:1|.vpn-off:1|.byedpi-args:1|.byedpi-args-s[2-7]:1|.zapret-args:1)
 				restored=$((restored+1)); continue ;;

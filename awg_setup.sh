@@ -10,6 +10,23 @@
 config_file="$ENODIA_STATE/amnezia_for_awg.conf"
 interface_config="$ENODIA_STATE/awg0.conf"
 
+# Recover the vendor source and clean legacy empty fields before callers
+# remove a running interface. A failed write leaves the original bytes.
+prepare_awg_source() (
+    umask 077
+    _pas_main="$ENODIA_STATE/awg.conf"
+    _pas_empty='^I[1-5][[:space:]]*=[[:space:]]*$'
+    [ -s "$_pas_main" ] || return 1
+    if [ ! -s "$config_file" ]; then
+        lbl_commit_out "$config_file" sed "/$_pas_empty/d" "$_pas_main" || return 1
+    fi
+    for _pas_f in "$_pas_main" "$interface_config"; do
+        if grep -qE "$_pas_empty" "$_pas_f" 2>/dev/null; then
+            lbl_commit_out "$_pas_f" sed "/$_pas_empty/d" "$_pas_f" || return 1
+        fi
+    done
+)
+
 # guest_dns on|migrate — THE GUESTS' DNS GOES TO THE ROUTER'S dnsmasq (192.168.33.1), whatever server a guest asked — not to the
 # tunnel's resolver. It used to be DNAT-ed to the config's `DNS =` (172.29.172.254 at Amnezia), reachable only through awg0 while
 # AmneziaWG carries AND encrypted DNS is off (restore_vpn_dns lays that route only then). Measured on BE7000 20.10.2026 (VPN on,
@@ -32,11 +49,26 @@ guest_dns() {
     [ "$1" = migrate ] && echo "Гостевая сеть: DNS гостей — к dnsmasq роутера (прежнее правило к резолверу туннеля снято)"
     return 0
 }
+guest_dns_on() {
+    # Keep DNS local even for guests whose traffic is forced through a VPN.
+    ip route replace 192.168.33.0/24 dev br-guest table main
+    while ip rule del from 192.168.33.0/24 to 192.168.33.1 dport 53 table main pref 100 2>/dev/null; do :; done
+    ip rule add from 192.168.33.0/24 to 192.168.33.1 dport 53 table main pref 100
+    iptables -C FORWARD -i br-guest -d 192.168.33.1 -p tcp --dport 53 -j ACCEPT 2>/dev/null || iptables -A FORWARD -i br-guest -d 192.168.33.1 -p tcp --dport 53 -j ACCEPT
+    iptables -C FORWARD -i br-guest -d 192.168.33.1 -p udp --dport 53 -j ACCEPT 2>/dev/null || iptables -A FORWARD -i br-guest -d 192.168.33.1 -p udp --dport 53 -j ACCEPT
+    iptables -C FORWARD -i br-guest -s 192.168.33.1 -p tcp --sport 53 -j ACCEPT 2>/dev/null || iptables -A FORWARD -i br-guest -s 192.168.33.1 -p tcp --sport 53 -j ACCEPT
+    iptables -C FORWARD -i br-guest -s 192.168.33.1 -p udp --sport 53 -j ACCEPT 2>/dev/null || iptables -A FORWARD -i br-guest -s 192.168.33.1 -p udp --sport 53 -j ACCEPT
+    guest_dns on
+}
 case "${1:-}" in
+    prepare)
+        if [ -f "$ENODIA_DIR/label-lib.sh" ]; then . "$ENODIA_DIR/label-lib.sh"; else exit 1; fi
+        prepare_awg_source; exit $? ;;
     guest-dns)
         # The xtables lock — ipt-lib.sh's wrapper, as for the whole file below; without it a rule SILENTLY does not go in.
         if [ -f "$ENODIA_DIR/ipt-lib.sh" ]; then . "$ENODIA_DIR/ipt-lib.sh"; fi
-        guest_dns "${2:-on}"; exit 0 ;;
+        if [ "$2" = migrate ]; then guest_dns migrate; else guest_dns_on; fi
+        exit 0 ;;
 esac
 # «ОТКЛЮЧИТЬ VPN» — awg0 НЕ ПОДНИМАЕМ ДАЖЕ ТЁПЛЫМ РЕЗЕРВОМ. Нас зовут пятеро (heal на буте, смена и перебор серверов switch-vpn,
 # плагин awg, доустановка протокола), и каждый прошёл свою проверку флага РАНЬШЕ: перебор серверов досчитывал до живого и поднимал
@@ -94,7 +126,7 @@ if [ -f "$interface_config" ]; then
     # смене сервера — порт жил бы в нём до неё (ревью 27.09.2026). Снимаем на месте; grep впереди — без записи на флеш зря.
     # Регистр имени ключа — любой (wg читает его без учёта регистра); правка — через файл рядом и `mv`, как у генератора.
     if grep -qiE '^[[:space:]]*listenport[[:space:]]*=' "$interface_config" 2>/dev/null; then
-        lbl_commit_out "$interface_config" awk '{ t = tolower($0) } !(t ~ /^[[:space:]]*listenport[[:space:]]*=/)' "$interface_config" 2>/dev/null
+        lbl_commit_out "$interface_config" awk '{ t = tolower($0) } !(t ~ /^[[:space:]]*listenport[[:space:]]*=/)' "$interface_config" 2>/dev/null || exit 1
     fi
 else
     # ВАЖНО: вырезаем ВСЕ wg-quick-only директивы. `awg setconf` (форк wg setconf) их НЕ
@@ -105,14 +137,23 @@ else
     # ListenPort — вон, как и у выхода (transport-awg.sh slot_gen_conf): клиенту фиксированный порт не нужен, а занятый другим
     # нашим демоном («доступ домой» awgs0, выход) порт = рукопожатия нет никогда.
     # Имя ключа — без учёта регистра (как у парсера wg); зеркало — transport-awg.sh slot_gen_conf.
-    awk '{ t = tolower($0) } !(t ~ /^[[:space:]]*(address|dns|mtu|table|preup|postup|predown|postdown|saveconfig|listenport)[[:space:]]*=/)' "$config_file" > "$interface_config"
     # Пустые I1..I5 (AmneziaVPN 4.8.12.9+ кладёт заготовки даже в Legacy) валят setconf целиком:
     # «Line unrecognized: I2=» ⇒ awg0 встаёт ПУСТЫМ, хендшейка нет. Чистку имели switch-vpn.sh,
     # heal.sh, install.sh и transport-awg.sh, а здесь её не было — и путь «конфиг
     # положили в configs/ и подняли, минуя switch» (а также heal при живом amnezia_for_awg.conf
     # с пустыми I и отсутствующем awg0.conf) отваливался. Поймано на железе 2026-08-01.
     # Заполненные I1 (`I1 = <r 2><b 0x...>`) НЕ трогаем — это рабочий параметр AWG 2.0.
-    sed -i '/^[[:space:]]*I[1-5][[:space:]]*=[[:space:]]*$/d' "$interface_config" 2>/dev/null
+    # Enodia change to the vendored setup: publish the normalized config before setconf.
+    if ! { [ -f "$ENODIA_DIR/label-lib.sh" ] &&
+        ( umask 077; lbl_commit_out "$interface_config" awk '
+            { t = tolower($0) }
+            t ~ /^[[:space:]]*(address|dns|mtu|table|preup|postup|predown|postdown|saveconfig|listenport)[[:space:]]*=/ { next }
+            /^[[:space:]]*I[1-5][[:space:]]*=[[:space:]]*$/ { next }
+            { print }
+        ' "$config_file" ); }; then
+        echo "ERROR: не удалось создать $interface_config" >&2
+        exit 1
+    fi
     echo "$interface_config created"
 fi
 
@@ -147,7 +188,7 @@ case "$ep_host" in
         if ! is_ipv4 "$ep_host"; then
             ep_ip=$(resolve_ipv4 "$ep_host")
             if [ -n "$ep_ip" ] && [ -n "$ep_port" ]; then
-                sed -i "s|^[[:space:]]*Endpoint[[:space:]]*=.*|Endpoint = $ep_ip:$ep_port|" "$interface_config"
+                lbl_commit_out "$interface_config" sed "s|^[[:space:]]*Endpoint[[:space:]]*=.*|Endpoint = $ep_ip:$ep_port|" "$interface_config" || exit 1
                 echo "Endpoint $ep_host -> $ep_ip (подставлен IP: awg setconf не резолвит через мёртвый dnsmasq)"
             else
                 # Честно предупреждаем: setconf сейчас попробует резолвить сам и, скорее всего,
@@ -255,7 +296,8 @@ fi
 # двое: сторож (грейс прогрева, как у альтов) и слой DoH — прокси держит HTTP/2 к резолверу через СНЕСЁННЫЙ awg0, и без
 # перезапуска первая проба имён после смены сервера упиралась в мёртвое соединение: 4 с таймаута + 2 с паузы (замер BE7000
 # 02.10.2026, смена сервера 9.1 с вместо ~2). Прежде у AmneziaWG отметки не было вовсе — её ставили лишь плагины альтов.
-carrier_up_mark
+# A reserve starts beside another carrier, whose own grace stamp must survive.
+if [ "${ENODIA_AWG_RESERVE:-}" != 1 ]; then carrier_up_mark; fi
 
 # $ENODIA_BIN/awg - check connection
 
@@ -346,8 +388,6 @@ fi
 # delete-loop + add; iptables -> -C || -A (ср. mark-core.sh, transport-awg.sh, zapret.sh).
 # Delete-loop заодно вычищает уже накопленные дубли БЕЗ ребута.
 
-# Маршруты гостевой сети (replace = add-or-update, дубль невозможен)
-ip route replace 192.168.33.0/24 dev br-guest table main
 # УБРАНО (16.08.2026): `ip route replace default dev awg0 table 200` + парная `ip rule … pref 200`
 # ниже — «вся гостевая сеть безусловно в awg0». Это ЧЕТВЁРТЫЙ режим гостевой сети, которого нет в
 # продукте: панель предлагает ТРИ («раздельно» — деф. · «мимо VPN» · «целиком в VPN»), владелец у
@@ -359,30 +399,17 @@ ip route replace 192.168.33.0/24 dev br-guest table main
 # за это не отвечала. Осиротевшее правило снимает `uninstall.sh` ($GUEST_RULE_*), замерено на
 # AX3600 — оно переживало даже полное удаление.
 
-# ip rule: снимаем ВСЕ накопленные дубли (полный селектор = тот же парсер busybox,
-# что у add), затем ставим ровно один
-while ip rule del from 192.168.33.0/24 to 192.168.33.1 dport 53 table main pref 100 2>/dev/null; do :; done
-# Это правило ОСТАЁТСЯ и в режиме «целиком в VPN» осмысленно: DNS-запрос гостя к самому роутеру
-# (192.168.33.1) обязан идти в main, иначе apply-bypass пометит его вместе с остальным трафиком и
-# отправит в туннель — резолвер у гостя окажется недостижим.
-ip rule add from 192.168.33.0/24 to 192.168.33.1 dport 53 table main pref 100
 # Правила `pref 200 → table 200` больше нет: см. комментарий у маршрутов выше. Delete-loop СНИМАЕТ
 # его и здесь — на роутере, обновившемся поверх старой установки, оно иначе осталось бы в RAM жить
 # своей жизнью до ребута, навязывая гостям режим, которого человек не выбирал.
 while ip rule del from 192.168.33.0/24 table 200 pref 200 2>/dev/null; do :; done
 
-# Файрвол: DNS-запросы гостя (FORWARD)
-iptables -C FORWARD -i br-guest -d 192.168.33.1 -p tcp --dport 53 -j ACCEPT 2>/dev/null || iptables -A FORWARD -i br-guest -d 192.168.33.1 -p tcp --dport 53 -j ACCEPT
-iptables -C FORWARD -i br-guest -d 192.168.33.1 -p udp --dport 53 -j ACCEPT 2>/dev/null || iptables -A FORWARD -i br-guest -d 192.168.33.1 -p udp --dport 53 -j ACCEPT
-iptables -C FORWARD -i br-guest -s 192.168.33.1 -p tcp --sport 53 -j ACCEPT 2>/dev/null || iptables -A FORWARD -i br-guest -s 192.168.33.1 -p tcp --sport 53 -j ACCEPT
-iptables -C FORWARD -i br-guest -s 192.168.33.1 -p udp --sport 53 -j ACCEPT 2>/dev/null || iptables -A FORWARD -i br-guest -s 192.168.33.1 -p udp --sport 53 -j ACCEPT
-
 # Общий трафик гость <-> awg0
 iptables -C FORWARD -i br-guest -o awg0 -j ACCEPT 2>/dev/null || iptables -A FORWARD -i br-guest -o awg0 -j ACCEPT
 iptables -C FORWARD -i awg0 -o br-guest -j ACCEPT 2>/dev/null || iptables -A FORWARD -i awg0 -o br-guest -j ACCEPT
 
-# NAT: a guest's DNS goes to the ROUTER's dnsmasq — guest_dns above.
-guest_dns on
+# Restore guest DNS after any firewall reload.
+guest_dns_on
 
 # NAT: MASQUERADE гостя через awg0
 iptables -t nat -C POSTROUTING -s 192.168.33.0/24 -o awg0 -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s 192.168.33.0/24 -o awg0 -j MASQUERADE

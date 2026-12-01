@@ -194,7 +194,7 @@ transport_installed() {
         # рабочую несущую. awg-база РЕЗИДЕНТНА всегда ($ENODIA_DIR, без bin_path): поднимается на
         # буте раньше любого монтирования, несёт «доступ домой» (awgs0 — тот же демон) и служит
         # последним рубежом failover, поэтому на съёмный носитель её не выносят вовсе.
-        awg)    [ -x "$ENODIA_BIN/amneziawg-go" ] && [ -x "$ENODIA_BIN/awg" ] ;;
+        awg)    [ -x "${BIN_RESIDENT:-$ENODIA_BIN}/amneziawg-go" ] && [ -x "${BIN_RESIDENT:-$ENODIA_BIN}/awg" ] ;;
         # Бинарь ищем через bin_path — «его нет» и «он на выдернутой флешке» тут ОДИН И ТОТ ЖЕ
         # ответ, и это правильно: и там, и там подниматься нечем.
         xray)   [ -x "$(bin_path xray)" ] ;;
@@ -216,6 +216,52 @@ active() { cat "$TRANSPORT_FLAG" 2>/dev/null | tr -d ' \r\n'; }
 # The transport that carries: `.transport`, or — without the file — AmneziaWG when its config is there (the layout from before
 # multi-transport; why only with the config — at cmd_up). Asked by the bring-up and by the restart.
 implied() { _imt=$(active); [ -n "$_imt" ] || { [ -f "$ENODIA_STATE/awg.conf" ] && _imt=awg; }; echo "$_imt"; }
+
+# A selected AWG may be in FAILOPEN and still needs its handshake monitor.
+# On another carrier, only a planned return home needs awg0 running.
+cmd_awg_needed() {
+    [ ! -f "$ENODIA_STATE/.vpn-off" ] && [ ! -f "$ENODIA_STATE/.vpn-deactivated" ] || return 1
+    case "${1:-$(implied)}" in
+        awg) return 0 ;;
+        ''|none) return 1 ;;
+    esac
+    [ "$(tr -d ' \t\r\n' 2>/dev/null < "$ENODIA_STATE/.transport-home")" = awg ] &&
+        [ "$(tr -d ' \t\r\n' 2>/dev/null < "$ENODIA_STATE/.failover-mode")" = home ]
+}
+
+cmd_prune_awg() {
+    cmd_awg_needed || cmd_cold awg
+}
+
+# Reconcile only for the holder that called us. The switch lock stays live
+# while that holder's descendants do its work (daemon-lib.sh).
+cmd_reserve_awg() {
+    case "${ENODIA_SWITCH_HOLDER:-}" in ''|*[!0-9]*|0) return 1 ;; esac
+    [ "$(cat "$SWITCH_LOCK" 2>/dev/null)" = "$ENODIA_SWITCH_HOLDER" ] || return 1
+    _ra_t=$(active)
+    [ -n "$_ra_t" ] && [ "$_ra_t" != awg ] && [ "$_ra_t" = "$1" ] || return 0
+    if ip link show awg0 >/dev/null 2>&1; then
+        cmd_prune_awg
+    elif cmd_awg_needed "$_ra_t" && transport_ready awg; then
+        cmd_rewarm awg
+    fi
+}
+
+cmd_rewarm() {
+    [ "$1" = awg ] || return 1
+    _rw_t=$(implied)
+    # Code 3 is a policy decline. A warm process can linger until the next tick
+    # after leaving home mode, so its presence alone cannot authorize a restart.
+    [ "$_rw_t" != awg ] && cmd_awg_needed "$_rw_t" || return 3
+    _rw_replay=repair
+    if [ "$(cat /tmp/enodia-watchdog.state 2>/dev/null)" = FAILOPEN ] ||
+       [ "$(cat /tmp/enodia-watchdog.xstate 2>/dev/null)" = FAILED ]; then
+        _rw_replay=rules
+    fi
+    _rw_p=$(plugin_for awg)
+    [ -f "$_rw_p" ] && sh "$_rw_p" rewarm "$_rw_replay"
+}
+
 apply_marking() { [ -f "$MARK_CORE" ] && sh "$MARK_CORE" >/dev/null 2>&1; }
 
 cmd_require_config() {
@@ -379,9 +425,8 @@ cmd_up() {
     geo_first_up
 }
 
-# Переключить активный транспорт: отпустить текущую несущую (плагин down — чистый
-# релинквиш), поднять несущую нового. awg0-интерфейс при этом НЕ опускается (тёплый резерв;
-# down снимает лишь маршрутизацию).
+# Keep awg0 through the switch transaction. Once active and home are settled,
+# either the watchdog needs the reserve or we can release it.
 #
 # ПРО .transport, чтобы не искать: файл пишем и МЫ, и КАЖДЫЙ плагин в своём `up`. Это не
 # небрежность, а семантика «кто СЕЙЧАС несёт»: плагин поднимают и напрямую (switch-vpn после
@@ -468,10 +513,8 @@ cmd_switch() {
     set --
     if [ "$new" = trusttunnel ] && [ "$_home_pick" = 1 ]; then
         set -- verify
-        cur=$(implied)
-    else
-        cur=$(active)
     fi
+    cur=$(implied)
     # SWITCH_RESTART (verb `restart`): the same transport goes down too, and COLD — its daemon is then started afresh from the
     # installed file. `down` alone is not enough: AmneziaWG keeps its daemon as a warm reserve there (only `cold` kills it; the
     # alts kill theirs in `down`, their `cold` is a no-op), and `up` over a live carrier is a no-op (ensure_carrier keeps a
@@ -529,6 +572,7 @@ cmd_switch() {
             . "$ENODIA_DIR/label-lib.sh" && lbl_commit "$ENODIA_STATE/.transport-home" "$new" &&
                 [ "$(cat "$ENODIA_STATE/.transport-home")" = "$new" ]
         }; then
+            cmd_prune_awg
             [ "$_redeact" = 1 ] || geo_first_up
             redeact_replay
             return 0
@@ -558,6 +602,7 @@ cmd_switch() {
     # целиком ещё ДО `apply_marking` выше, и метки с `ip rule` выходов жили бы при выключенном VPN до ребута (прежний не поднимали,
     # звать было некому). Несущая, которую вернул откат, — тот же случай. Флага нет — no-op.
     vpn_off_won "$(active)" >/dev/null
+    cmd_prune_awg
     # Подъём не удался, а память о деактивации `cron-restore` выше уже съел: подсистемы переигрываем и здесь — иначе любой следующий
     # выбор протокола шёл бы уже без переигрыша, и наборы с сниппетами ждали бы ребута (ревью шага 6d, круг 3).
     redeact_replay
@@ -662,20 +707,31 @@ cmd_dns() {
         # всегда через `up`, а тот зовёт restore_vpn_dns. Выключенный вручную VPN (`.vpn-off`) плагин ведёт сам (carrier_barred).
         case "$t" in awg)
             if [ ! -f "$ENODIA_STATE/.vpn-off" ] && command -v carrier_iface >/dev/null 2>&1 && [ -z "$(carrier_iface)" ]; then
-                command -v doh_apply_dns >/dev/null 2>&1 && doh_apply_dns direct && return 0
-                command -v doh_restore_plain_dns >/dev/null 2>&1 && doh_restore_plain_dns
-                return 0
+                if command -v doh_apply_dns >/dev/null 2>&1; then
+                    doh_apply_dns direct
+                    case "$?" in 0) return 0 ;; 1) ;; *) return 1 ;; esac
+                fi
+                command -v doh_restore_plain_dns >/dev/null 2>&1 || return 1
+                doh_restore_plain_dns
+                return $?
             fi ;;
         esac
         p=$(plugin_for "$t"); [ -f "$p" ] && { sh "$p" dns; return $?; }
     fi
-    if command -v doh_apply_dns >/dev/null 2>&1 && doh_apply_dns direct; then return 0; fi
+    if command -v doh_apply_dns >/dev/null 2>&1; then
+        doh_apply_dns direct
+        case "$?" in 0) return 0 ;; 2) return 1 ;; esac
+    fi
     # DoH не взял DNS на себя (тумблер снят либо откат), а транспорта НЕТ ⇒ у 00-upstream.conf
     # не осталось владельца ВООБЩЕ, и «оставить как было» означает оставить указатель на уже
     # погашенный локальный прокси. Ровно так установка «только панель» после «включил-выключил»
     # оставалась без DNS всей сетью (живой AX3600, 31.08.2026). Снять наш мёртвый указатель —
     # единственное честное действие; чужую строку doh_release_upstream не трогает.
-    command -v doh_release_upstream >/dev/null 2>&1 && doh_release_upstream
+    if command -v doh_release_upstream >/dev/null 2>&1; then
+        doh_release_upstream
+        [ "$?" != 2 ]
+        return $?
+    fi
     return 0
 }
 
@@ -865,6 +921,8 @@ cmd_slots_down() {
 # начала расходиться — плюс её `grep -E "\S"` был GNU-расширением, на busybox не гарантированным.
 # Потребителей в репо не было ни одного. Единственная истина по состоянию выхода — slots.sh.
 
+if [ -f "$ENODIA_DIR/panel-job-lib.sh" ]; then . "$ENODIA_DIR/panel-job-lib.sh"; fi
+
 case "$1" in
     byedpi-sweep)
         if [ -n "$3" ]; then _slot_dispatch "$2" "$3" "$4"
@@ -886,11 +944,13 @@ case "$1" in
     up)       cmd_up "$2" ;;
     down)     cmd_down "$2" ;;
     cold)     cmd_cold "$2" ;;      # «выключили VPN»: погасить и ТЁПЛЫЕ резервы (без аргумента — все)
-    # rewarm <t> — тёплый резерв транспорта заново, на установленной сборке (перезапуск в «Компонентах»; держит его только awg —
-    # разбор у плагина). Не тот транспорт, что несёт, — у того `restart`.
-    rewarm)   p=$(plugin_for "$2"); [ -f "$p" ] || { echo "[transport] нет плагина для '$2'"; exit 1; }
-              sh "$p" rewarm ;;
-    switch)   cmd_switch "$2" "$3" ;;   # $3 = --home («выбрал человек»), см. cmd_switch
+    awg-needed) cmd_awg_needed ;;
+    prune-awg)  cmd_prune_awg ;;
+    reserve-awg) cmd_reserve_awg "$2" "$3" ;;
+    rewarm)   cmd_rewarm "$2" ;;
+    switch)   if [ "$3" = --home ] && command -v pj_vpn_owner >/dev/null 2>&1; then
+                  pj_vpn_owner cmd_switch "$2" "$3"
+              else cmd_switch "$2" "$3"; fi ;;   # $3 = --home («выбрал человек»), см. cmd_switch
     # restart — the ACTIVE transport again, its daemon started afresh from the installed file (Components → «Перезапустить»).
     # Same path as a switch (lock, marking, VPN-off guards); the only difference is the forced `down`, see cmd_switch.
     restart)  _rst=$(implied)

@@ -257,30 +257,35 @@ data_flash_tight() {
 # своим прежним ИМЕНЕМ, переносить его незачем (маркер несёт полный путь).
 # Только builtin'ы: этот файл сорсят heal.sh (раз в минуту) и watchdog.sh (раз в две).
 store_is_ours() {
-    [ -n "$1" ] && [ -d "$1/bin" ] || return 1
+    [ -n "$1" ] && [ -d "$1/bin" ] && [ ! -L "$1" ] && [ ! -L "$1/bin" ] || return 1
     [ -f "$1/$STORE_SENTINEL" ] && return 0
     [ -n "$STORE_SENTINEL_OLD" ] && [ -f "$1/$STORE_SENTINEL_OLD" ]
 }
 
-# Разбор маркера — БЕЗ подоболочки И БЕЗ ФОРКОВ ВООБЩЕ: этот файл читают heal.sh (раз в минуту)
-# и watchdog.sh (раз в две), а на роутере без USB не должно оставаться даже лишнего fork'а.
-# `read` вместо `$(cat … | tr …)` не только дешевле на два форка у тех, у кого накопитель ЕСТЬ:
-# `tr -d ' '` вырезал пробелы ВНУТРИ пути, то есть точку монтирования вида `/mnt/My Flash`
-# молча превращал в чужой несуществующий путь. `read` с дефолтным IFS снимает ровно то, что
-# и надо, — пробелы/табы по КРАЯМ и перевод строки. `|| :` обязателен: файл без хвостового
-# перевода строки даёт rc=1, а этот файл сорсят скрипты под `set -e` (install.sh).
-# CR в маркере (правка руками из Windows) не чиним: маркер пишет только mark_write, а честный
-# ответ «каталог не опознан» тут лучше догадок — его теперь и печатают вербы.
+# Only installations with a marker need the mount owner on this hot path.
+# An older store-only installation still resolves its existing external sentinel.
 STORE_DIR=
 BIN_DIR="$ENODIA_BIN"
 if [ -f "$STORE_MARK" ]; then
     _sr=
     read -r _sr < "$STORE_MARK" 2>/dev/null || :
-    if store_is_ours "$_sr"; then
-        STORE_DIR="$_sr"
-        BIN_DIR="$_sr/bin"
+    # A full installation can return at a new automount point. Its code, state
+    # and binaries travel together. The resident launcher verifies its receipt.
+    _sr_here=${ENODIA_DIR%/*}
+    if [ "$ENODIA_DIR" = "$_sr_here/enodia" ] &&
+        [ "$ENODIA_STATE" = "$_sr_here/enodia-state" ] && [ "$ENODIA_BIN" = "$_sr_here/bin" ]; then
+        _sr=$_sr_here
     fi
-    unset _sr
+    if [ -f "$ENODIA_DIR/mount-lib.sh" ]; then . "$ENODIA_DIR/mount-lib.sh"; fi
+    if store_is_ours "$_sr"; then
+        if command -v store_device >/dev/null 2>&1; then
+            if store_device "$_sr" >/dev/null; then STORE_DIR="$_sr"; fi
+        elif [ "$_sr" != /data/other/enodia-store ]; then
+            STORE_DIR="$_sr"
+        fi
+    fi
+    [ -z "$STORE_DIR" ] || BIN_DIR="$STORE_DIR/bin"
+    unset _sr _sr_here
 fi
 
 # store_ready — доступно ли внешнее хранилище ПРЯМО СЕЙЧАС (смонтировано и наше).
@@ -304,6 +309,17 @@ store_state() {
     else printf 'none'; fi
 }
 
+# Direct consumers can be invoked after the store that serves the panel turns
+# read-only. Its bin directory is never the fallback in that case.
+BIN_RESIDENT="$ENODIA_BIN"
+_bres_here=${ENODIA_DIR%/*}
+if [ "$ENODIA_DIR" = "$_bres_here/enodia" ] && [ "$ENODIA_STATE" = "$_bres_here/enodia-state" ] &&
+    [ "$ENODIA_BIN" = "$_bres_here/bin" ] && [ -f "$STORE_MARK" ] &&
+    [ "$STORE_DIR/bin" != "$ENODIA_BIN" ]; then
+    BIN_RESIDENT="${ENODIA_BOOT%/*}/enodia-bin"
+fi
+unset _bres_here
+
 # bin_path <имя> — путь, по которому бинарь НАДО ЗАПУСКАТЬ. Хранилище имеет приоритет; нет
 # файла там (или хранилища вовсе) — резидентный путь, даже если и его нет: «нет бинаря» —
 # это ответ, который вызывающие уже умеют обрабатывать.
@@ -321,7 +337,7 @@ bin_path() {
     if bin_use_store "$1"; then
         printf '%s' "$BIN_DIR/$1"
     else
-        printf '%s' "$ENODIA_BIN/$1"
+        printf '%s/%s' "$BIN_RESIDENT" "$1"
     fi
 }
 
@@ -330,7 +346,7 @@ bin_path() {
 bin_where() {
     if bin_use_store "$1"; then
         printf 'store'
-    elif [ -x "$ENODIA_BIN/$1" ]; then
+    elif [ -x "$BIN_RESIDENT/$1" ]; then
         printf 'router'
     fi
 }
@@ -419,7 +435,7 @@ bin_dest() {
     if store_ready && store_movable "$1" && ! bin_pinned "$1"; then
         printf '%s' "$BIN_DIR/$1"
     else
-        printf '%s' "$ENODIA_BIN/$1"
+        printf '%s/%s' "$BIN_RESIDENT" "$1"
     fi
 }
 
@@ -430,8 +446,8 @@ bin_dest() {
 bin_prune() {
     _bd=$(bin_dest "$1")
     if ! bin_check_exec "$1" "$_bd"; then unset _bd; return 0; fi
-    if [ "$_bd" = "$ENODIA_BIN/$1" ]; then
-        if [ "$BIN_DIR" != "$ENODIA_BIN" ]; then rm -f "$BIN_DIR/$1" 2>/dev/null; fi
+    if [ "$_bd" = "$BIN_RESIDENT/$1" ]; then
+        if store_ready && [ "$BIN_DIR" != "$BIN_RESIDENT" ]; then rm -f "$BIN_DIR/$1" 2>/dev/null; fi
     else
         rm -f "$ENODIA_BIN/$1" 2>/dev/null
     fi

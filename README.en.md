@@ -30,7 +30,7 @@ without OpenWrt. Blocked sites go through your VPN server (AmneziaWG, Xray, Hyst
 - Subscriptions: Xray, Hysteria2, AmneziaWG and WireGuard servers from one link (3x-ui included), updated on a
   schedule. Xray profiles preserve the provider's outbounds, their order, routing and balancers. The panel shows why an individual
   profile was refused and continues importing. Pool tests wait for usable egress. The panel exports pools as complete JSON
-  and individual servers as links, QR codes or files.
+  and individual servers as links, QR codes or files. SOCKS and HTTP(S) proxy links become Xray servers.
 - An Amnezia Premium key goes where a subscription link goes: the router takes the configs of the countries you pick
   from Amnezia by itself (AmneziaWG or VLESS) and holds one place of the subscription for all of them. A new key takes
   its place only once it carries; a server that went silent is moved to the reserve, and the watchdog takes it a new key in
@@ -56,7 +56,9 @@ without OpenWrt. Blocked sites go through your VPN server (AmneziaWG, Xray, Hyst
   run history and an email on failure; the router's whole crontab is visible and editable in the panel.
 - Traffic for today, the week, the month and the year: through the tunnel and direct, by exit and by device.
 - Updates from the panel as a signed package from GitHub.
-- Protocols or the whole system can live on a USB stick.
+- Move protocols or the whole system to USB, NVMe or the “Router's internal partition” (`/data/other`)
+  when the firmware mounts that partition. The firmware encrypts it, shares it with the stock Docker service
+  when enabled, and erases its contents on a factory reset.
 - The panel is in Russian and English, with light and dark themes.
 
 ## Routers

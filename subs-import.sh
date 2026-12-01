@@ -69,6 +69,7 @@ if [ -f "$ENODIA_DIR/clock-lib.sh" ]; then . "$ENODIA_DIR/clock-lib.sh"; fi
 command -v uptime_s >/dev/null 2>&1 || uptime_s() { _cl_u=$(awk '{print int($1)}' /proc/uptime 2>/dev/null); case "$_cl_u" in ''|*[!0-9]*) _cl_u=999999999 ;; esac; echo "$_cl_u"; }
 # switch_hold — the carrier is restarted under the switching lock, as every other restarter does (refresh_active; review s.136, M5).
 if [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi
+if [ -f "$ENODIA_DIR/panel-job-lib.sh" ]; then . "$ENODIA_DIR/panel-job-lib.sh"; fi
 command -v switch_hold >/dev/null 2>&1 || switch_hold() { ( set -C; echo $$ > "$1" ) 2>/dev/null; }
 command -v pid_runs >/dev/null 2>&1 || pid_runs() { [ -n "$1" ] && [ -r "/proc/$1/cmdline" ] && tr '\000' ' ' 2>/dev/null < "/proc/$1/cmdline" | grep -qE "$2"; }
 SWITCH_LOCK=/tmp/enodia-switching.lock
@@ -122,6 +123,7 @@ JF=""
 [ -x /usr/bin/jsonfilter ] && JF=/usr/bin/jsonfilter
 [ -n "$JF" ] || JF=$(command -v jsonfilter 2>/dev/null)
 jf() { [ -n "$JF" ] || return 1; "$JF" -i "$1" -e "$2" 2>/dev/null; }
+jf_type() { [ -n "$JF" ] || return 1; "$JF" -i "$1" -t "$2" 2>/dev/null; }
 if [ -f "$ENODIA_DIR/xray-profile-lib.sh" ]; then . "$ENODIA_DIR/xray-profile-lib.sh"; fi
 if [ -f "$ENODIA_DIR/store-lib.sh" ]; then . "$ENODIA_DIR/store-lib.sh"; fi
 profile_xray_bin() {
@@ -151,6 +153,8 @@ ud() { printf '%b' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/%\(..\)/\\x\1/g')" 
 # Порядок замен ОБЯЗАТЕЛЕН: бэкслеш первым, иначе он удвоит тот, что мы сами ставим перед
 # кавычкой. Паритет с панелью сверяет local/link-parity-test.js.
 SAN_CR=$(printf '\r')
+SAN_LF='
+'
 SAN_TAB=$(printf '\t')
 san() {
 	printf '%s' "$1" \
@@ -173,7 +177,7 @@ is_host() { printf '%s' "$1" | grep -qE '^[A-Za-z0-9._:-]{1,253}$'; }
 p_reset() {
 	P_PROTO=; P_UUID=; P_HOST=; P_PORT=; P_REMARK=; P_TYPE=; P_SEC=; P_SNI=; P_FP=
 	P_PBK=; P_SID=; P_SPX=; P_PATH=; P_HHDR=; P_SVC=; P_ALPN=; P_MODE=; P_FLOW=
-	P_ENC=; P_AID=; P_SCY=; P_PASS=; P_METHOD=; P_FM=; P_FM_BAD=
+	P_ENC=; P_AID=; P_SCY=; P_USER=; P_PASS=; P_METHOD=; P_FM=; P_FM_BAD=; P_PROXY_BAD=
 	P_INSECURE=; P_OBFS=; P_OBFSPASS=
 	P_CONF=
 	P_PROFILE=
@@ -256,7 +260,143 @@ jflat() {
 	printf '%s' "$_r"
 }
 
-# parse_link <ссылка> — ссылка любого из 4 xray-протоколов → P_*. 0 = разобрали.
+# Validate link hosts without resolving them. IPv6 uses eight groups, with one optional
+# compression marker and an optional dotted IPv4 tail counting as two groups.
+link_host() {
+	printf '%s\n' "$1" | LC_ALL=C awk -v ipv6="$2" '
+		function ipv4(s,    a,n,i) {
+			n=split(s,a,/[.]/)
+			if (n!=4) return 0
+			for (i=1;i<=n;i++)
+				if (a[i]!~/^[0-9]+$/ || length(a[i])>3 || a[i]>255 || a[i]~/^0[0-9]/) return 0
+			return 1
+		}
+		function groups(s,    a,n,i) {
+			if (s=="") return 0
+			n=split(s,a,":")
+			for (i=1;i<=n;i++) if (length(a[i])>4 || a[i]!~/^[0-9a-fA-F]+$/) return 9
+			return n
+		}
+		NR>1 { exit 1 }
+		ipv6 {
+			if ($0!~/:/) exit 1
+			if (match($0,/:[^:]*[.][^:]*$/)) {
+				if (!ipv4(substr($0,RSTART+1))) exit 1
+				$0=substr($0,1,RSTART) "0:0"
+			}
+			p=index($0,"::")
+			if (p) {
+				left=substr($0,1,p-1); right=substr($0,p+2)
+				if (left~/:$/ || right~/^:/ || groups(left)+groups(right)>=8) exit 1
+			} else if (groups($0)!=8) exit 1
+			next
+		}
+		{
+			if (length($0)>253) exit 1
+			if ($0~/^[0-9.]+$/ && $0~/[.]/) { if (!ipv4($0)) exit 1; next }
+			sub(/[.]$/,"")
+			if ($0=="") exit 1
+			n=split($0,a,/[.]/)
+			for (i=1;i<=n;i++)
+				if (a[i]!~/^[a-zA-Z0-9][a-zA-Z0-9-]*$/ || a[i]~/-$/ || length(a[i])>63) exit 1
+		}'
+}
+link_port() {
+	case "$1" in ''|*[!0-9]*) return 1 ;; esac
+	_lp=$(printf '%s' "$1" | sed 's/^0*//')
+	[ "${#_lp}" -le 5 ] && is_port "$_lp" && printf '%s' "$_lp"
+}
+
+# Decode one URI component. Match the browser on malformed percent escapes and UTF-8.
+# Reject controls before shell command substitution or JSON serialization can lose them.
+proxy_ud() {
+	printf '%s\n' "$1" | LC_ALL=C awk '
+		BEGIN { for (i=128;i<=255;i++) byte[sprintf("%c",i)]=i }
+		NR>1 { exit 1 }
+		{
+			hex="0123456789abcdef"
+			for (i=1;i<=length($0);i++) {
+				c=substr($0,i,1)
+				escaped=(c=="%")
+				if (escaped) {
+					a=index(hex,tolower(substr($0,i+1,1))); b=index(hex,tolower(substr($0,i+2,1)))
+					if (i+2>length($0) || !a || !b) exit 1
+					v=16*(a-1)+b-1; i+=2
+				} else if (c in byte) v=byte[c]
+				else {
+					if (need || c~/[[:cntrl:]]/) exit 1
+					printf "%s",c; continue
+				}
+				if (need) {
+					if (escaped!=mode || v<lo || v>hi) exit 1
+					need--; lo=128; hi=191
+				} else if (v>=32 && v<127) {
+					# Printable ASCII has no continuation bytes.
+				} else if (v>=194 && v<=244) {
+					mode=escaped
+					need=(v<224 ? 1 : (v<240 ? 2 : 3))
+					lo=(v==224 ? 160 : (v==240 ? 144 : 128))
+					hi=(v==237 ? 159 : (v==244 ? 143 : 191))
+				} else exit 1
+				printf "%c",v
+			}
+			if (need) exit 1
+		}'
+}
+
+# An explicit port and at most one slash distinguish an HTTP proxy link from web URLs
+# in server input. In the subscription URL field even this shape remains a URL.
+parse_proxy() {
+	_pr_body=${2%%#*}; _pr_ipv6=0
+	_pr_body=${_pr_body%/}
+	# Providers also list ordinary web pages. Only HTTP authorities with an
+	# explicit port have the proxy shape, even if the port itself is invalid.
+	case "$1" in http*)
+		case "$_pr_body" in *[/?]*) P_PROXY_BAD=web; return 1 ;; esac
+		case "${_pr_body##*@}" in
+			\[*\]) P_PROXY_BAD=web; return 1 ;;
+			*:*) : ;;
+			*) P_PROXY_BAD=web; return 1 ;;
+		esac ;;
+	esac
+	case "$2" in
+		*#*) P_REMARK=$(proxy_ud "${2#*#}") || return 1
+			case "$P_REMARK" in *://*) return 1 ;; esac ;;
+	esac
+	case "$_pr_body" in *[/?\\]*|*[[:space:]]*) return 1 ;; esac
+	case "$_pr_body" in
+		*@*)
+			_pr_auth=${_pr_body%%@*}; _pr_body=${_pr_body#*@}
+			case "$_pr_auth" in ?*:?*) : ;; *) return 1 ;; esac
+			_pr_user=$(proxy_ud "${_pr_auth%%:*}") || return 1
+			_pr_pass=$(proxy_ud "${_pr_auth#*:}") || return 1
+			[ -n "$_pr_user" ] || return 1
+			case "$1" in
+				socks*) [ "$(printf '%s' "$_pr_user" | wc -c)" -le 255 ] && [ "$(printf '%s' "$_pr_pass" | wc -c)" -le 255 ] || return 1 ;;
+				http*) case "$_pr_user" in *:*) return 1 ;; esac ;;
+			esac
+			P_USER=$(san "$_pr_user"); P_PASS=$(san "$_pr_pass") ;;
+	esac
+	case "$_pr_body" in
+		\[*\]:*) _pr_host=${_pr_body#\[}; _pr_host=${_pr_host%%\]*}; _pr_port=${_pr_body#*\]:}; _pr_ipv6=1 ;;
+		*:*) _pr_host=${_pr_body%:*}; _pr_port=${_pr_body##*:} ;;
+		*) return 1 ;;
+	esac
+	[ -n "$_pr_host" ] && link_host "$_pr_host" "$_pr_ipv6" || return 1
+	case "$_pr_body" in
+		"[$_pr_host]:$_pr_port"|"$_pr_host:$_pr_port") : ;; *) return 1 ;;
+	esac
+	P_PORT=$(link_port "$_pr_port") || return 1
+	P_HOST=${_pr_host%.}
+	case "$1" in
+		socks*) P_PROTO=socks ;;
+		http) P_PROTO=http ;;
+		https) P_PROTO=http; P_SEC=tls; P_SNI=$P_HOST ;;
+	esac
+	P_PROXY_BAD=
+}
+
+# parse_link <ссылка> — Xray link → P_*. 0 = parsed.
 parse_link() {
 	p_reset
 	_l=$(printf '%s' "$1" | tr -d '\r')
@@ -265,7 +405,16 @@ parse_link() {
 		trojan://*) P_PROTO=trojan; _rest=${_l#trojan://} ;;
 		vmess://*)  parse_vmess "${_l#vmess://}"; return $? ;;
 		ss://*)     parse_ss "${_l#ss://}"; return $? ;;
-		*) return 1 ;;
+		*)
+			_pr_scheme=$(printf '%s' "${_l%%://*}" | tr 'A-Z' 'a-z')
+			case "$_pr_scheme" in
+				socks|socks5|socks5h|http|https)
+					P_PROXY_BAD=1
+					case "$1" in *"$SAN_CR"*) return 1 ;; esac
+					[ "$_l" != "${_l#*://}" ] && parse_proxy "$_pr_scheme" "${_l#*://}" ;;
+				*) return 1 ;;
+			esac
+			return $? ;;
 	esac
 	case "$_rest" in *#*) P_REMARK=$(san_txt "$(ud "${_rest#*#}")"); _rest=${_rest%%#*} ;; esac
 	_q=""
@@ -436,10 +585,37 @@ vpn_val() { rm -f "$3" 2>/dev/null; lbl_commit_out "$3" jf "$1" "$2" 2>/dev/null
 vpn_conf_in() {
 	_vf="$1"; VPN_INNER=
 	case "$(head -c 64 "$_vf" 2>/dev/null | tr -d ' \t\r\n' | cut -c1)" in
-		'{') vpn_val "$_vf" '@.config' "$_vd.inner" && { _vf="$_vd.inner"; VPN_INNER=1; } ;;
+		'{') [ "$(jf_type "$_vf" '@.config')" = string ] && vpn_val "$_vf" '@.config' "$_vd.inner" || return 1
+			_vf="$_vd.inner"; VPN_INNER=1 ;;
 	esac
 	grep -qF '[Interface]' "$_vf" 2>/dev/null && grep -qF '[Peer]' "$_vf" 2>/dev/null || return 1
 	cp "$_vf" "$_vd.conf" 2>/dev/null
+}
+
+# Keep the exact owner of the selected config. Try config before last_config
+# within each object, as amneziaFindConf does in the panel.
+vpn_find_config() {
+	for _vp in '@.config' '@.last_config'; do
+		vpn_val "$1" "$_vp" "$_vd.val" || continue
+		case "$(jf_type "$1" "$_vp")" in string|object) : ;; *) continue ;; esac
+		if vpn_conf_in "$_vd.val"; then
+			_vowner=$1
+			[ -z "$VPN_INNER" ] || _vowner=$_vd.val
+			return 0
+		fi
+	done
+	return 1
+}
+
+vpn_container_conf() {
+	vpn_find_config "$1" && return 0
+	# Select whole client objects, one JSON object per line, in container order.
+	jf "$1" '@[@.config || @.last_config]' > "$_vd.clients" || return 1
+	while IFS= read -r _vclient; do
+		printf '%s\n' "$_vclient" > "$_vd.client" || return 1
+		vpn_find_config "$_vd.client" && return 0
+	done < "$_vd.clients"
+	return 1
 }
 
 # vpn_meta <key> — a field of the container itself: the root first, then the chosen container's block, then the JSON kept
@@ -452,20 +628,58 @@ vpn_meta() {
 }
 is_dns_ip() { case "$1" in ''|*[!0-9A-Fa-f:.]*) return 1 ;; esac; return 0; }
 
+# Scope the cascade to the object supplying the native config. In an upstream export
+# that is the client object inside last_config. Normal AWG setup resolves relay names.
+vpn_cascade_field() {
+	_vcf_type=$(jf_type "$1" "$2") || return 0
+	case "$3:$_vcf_type" in host:string|port:string|port:int|port:double) : ;; *) return 0 ;; esac
+	# Remove only jsonfilter's record terminator. A newline in the value is invalid.
+	_vcf=$(jf "$1" "$2" && printf '.') || return 1
+	_vcf=${_vcf%.}; _vcf=${_vcf%"$SAN_LF"}
+	case "$_vcf" in *"$SAN_LF"*|*"$SAN_CR"*) return 1 ;; esac
+	if [ "$_vcf_type" = double ]; then
+		# JSON exponent and decimal spellings collapse to a number in the browser.
+		printf '%s\n' "$_vcf" | LC_ALL=C awk '$0+0>=1 && $0+0<=65535 && int($0+0)==$0+0 { printf "%d\n", $0+0 }'
+		return
+	fi
+	printf '%s\n' "$_vcf" | sed "s/^[ $TAB]*//; s/[ $TAB]*\$//"
+}
+vpn_cascade() {
+	_vc_host=$(vpn_cascade_field "$2" '@.cascade_endpoint' host) || return 1
+	_vc_port=$(vpn_cascade_field "$2" '@.cascade_port' port) || _vc_port=
+	_vc_port=$(link_port "$_vc_port") || _vc_port=
+	[ -n "$_vc_host$_vc_port" ] || return 0
+	if [ -n "$_vc_host" ]; then
+		case "$_vc_host" in \[*\]) _vc_host=${_vc_host#\[}; _vc_host=${_vc_host%\]} ;; esac
+		case "$_vc_host" in *:*) _vc_v6=1 ;; *) _vc_v6=0 ;; esac
+		[ -n "$_vc_host" ] && link_host "$_vc_host" "$_vc_v6" || return 1
+	fi
+	_vc_old=$(sed -n "s/^[ $TAB]*Endpoint[ $TAB]*=[ $TAB]*//p" "$1" | head -1 | tr -d " $TAB")
+	[ -n "$_vc_old" ] || return 1
+	if [ -z "$_vc_host" ] || [ -z "$_vc_port" ]; then
+		hp_split "$_vc_old" || return 1
+		_vc_host=${_vc_host:-$HP_HOST}; _vc_port=${_vc_port:-$HP_PORT}
+	fi
+	case "$_vc_host" in *:*) _vc_host="[$_vc_host]" ;; esac
+	lbl_commit_out "$1" awk -v endpoint="$_vc_host:$_vc_port" '
+		!changed && /^[ \t]*Endpoint[ \t]*=/ { sub(/=.*/, "= " endpoint); changed=1 }
+		{ print }
+	' "$1" 2>/dev/null
+}
+
 # vpn_from <decoded bytes> — a config out of them: a JSON container (Amnezia) or the config itself (3x-ui, bots).
 # 0 = the finished text is in $_vd.fin, the container's name in VPN_NAME.
 vpn_from() {
-	_vj="$1"; _vfound=; VPN_INNER=; _vmtu=; _vdns1=; _vdns2=
+	_vj="$1"; _vfound=; _vowner=; VPN_INNER=; _vmtu=; _vdns1=; _vdns2=
 	rm -f "$_vd.conf" "$_vd.inner" "$_vd.val" 2>/dev/null
 	if jf "$_vj" '@' >/dev/null 2>&1; then
-		for _vp in '@.config' '@.last_config'; do
-			if vpn_val "$_vj" "$_vp" "$_vd.val" && vpn_conf_in "$_vd.val"; then _vfound=root; break; fi
-		done
+		if vpn_find_config "$_vj"; then _vfound=root; fi
 		_vi=0
 		while [ -z "$_vfound" ] && [ "$_vi" -lt "$VPN_CONT" ]; do
-			for _vp in "@.containers[$_vi].*.last_config" "@.containers[$_vi].*.config" "@.containers[$_vi].last_config" "@.containers[$_vi].config"; do
-				if vpn_val "$_vj" "$_vp" "$_vd.val" && vpn_conf_in "$_vd.val"; then _vfound=$_vi; break; fi
-			done
+			_vpath="@.containers[$_vi]"
+			if [ "$(jf_type "$_vj" "$_vpath")" = object ] && vpn_val "$_vj" "$_vpath" "$_vd.container" && vpn_container_conf "$_vd.container"; then
+				_vfound=$_vi; break
+			fi
 			_vi=$((_vi + 1))
 		done
 		if [ -z "$_vfound" ] && [ "$_vi" -eq "$VPN_CONT" ] && vpn_val "$_vj" "@.containers[$_vi]" "$_vd.val"; then N_PARTIAL=1; fi
@@ -501,6 +715,7 @@ vpn_from() {
 	   && ! grep -qi "^[ $TAB]*MTU[ $TAB]*=" "$_vd.fin" 2>/dev/null; then
 		iface_add "$_vd.fin" "MTU = $_vmtu" || return 1
 	fi
+	[ -z "$_vowner" ] || vpn_cascade "$_vd.fin" "$_vowner" || return 1
 	[ -s "$_vd.fin" ]
 }
 
@@ -658,9 +873,7 @@ wg_emit() {
 	return 0
 }
 
-# parse_any <ссылка> — ЛЮБАЯ поддерживаемая ссылка → P_*. Отдельно от parse_link намеренно:
-# цикл подписки (parse_links → put_server) умеет складывать только xray-конфиги, и hy2-ссылка,
-# попав в него, легла бы YAML'ом в xray-configs/*.json.
+# parse_any <link> — common dispatch for CLI parsing and individual subscription body lines.
 parse_any() {
 	_pl=$(printf '%s' "$1" | tr -d '\r')
 	case "$_pl" in
@@ -668,7 +881,7 @@ parse_any() {
 		hysteria2://*) parse_hy2 "${_pl#hysteria2://}" ;;
 		vpn://*)       parse_vpn "${_pl#vpn://}" ;;
 		wireguard://*) parse_wg "${_pl#wireguard://}" ;;
-		*)             parse_link "$_pl" ;;
+		*)             parse_link "$1" ;;
 	esac
 }
 
@@ -696,6 +909,10 @@ emit_cfg() {
 		shadowsocks)
 			printf '        "servers": [\n          {\n            "address": "%s",\n            "port": %s,\n            "method": "%s",\n            "password": "%s"\n          }\n        ]\n' \
 				"$P_HOST" "$P_PORT" "${P_METHOD:-aes-128-gcm}" "$P_PASS" ;;
+		socks|http)
+			printf '        "servers": [\n          {\n            "address": "%s",\n            "port": %s' "$P_HOST" "$P_PORT"
+			[ -z "$P_USER" ] || printf ',\n            "users": [ { "user": "%s", "pass": "%s" } ]' "$P_USER" "$P_PASS"
+			printf '\n          }\n        ]\n' ;;
 		*)
 			printf '        "vnext": [\n          {\n            "address": "%s",\n            "port": %s,\n            "users": [\n              { "id": "%s", "encryption": "%s"%s }\n            ]\n          }\n        ]\n' \
 				"$P_HOST" "$P_PORT" "$P_UUID" "${P_ENC:-none}" "$([ -n "$P_FLOW" ] && printf ', "flow": "%s"' "$P_FLOW")" ;;
@@ -711,7 +928,8 @@ emit_cfg() {
 		printf ',\n        "realitySettings": {\n          "serverName": "%s",\n          "fingerprint": "%s",\n          "publicKey": "%s",\n          "shortId": "%s",\n          "spiderX": "%s"\n        }' \
 			"$P_SNI" "${P_FP:-chrome}" "$P_PBK" "$P_SID" "$P_SPX"
 	elif [ "$_sec" = tls ]; then
-		printf ',\n        "tlsSettings": {\n          "serverName": "%s",\n          "fingerprint": "%s"' "$P_SNI" "${P_FP:-chrome}"
+		printf ',\n        "tlsSettings": {\n          "serverName": "%s"' "$P_SNI"
+		[ "$P_PROTO" = http ] || printf ',\n          "fingerprint": "%s"' "${P_FP:-chrome}"
 		if [ -n "$P_ALPN" ]; then
 			printf ',\n          "alpn": ['
 			_first=1; _oifs=$IFS; IFS=','
@@ -1115,7 +1333,7 @@ parse_links() {
 	# прочитанную ПОСЛЕДНЮЮ строку. Замерено на busybox BE7000: 3 строки без \n → 2 итерации.
 	while IFS= read -r _line || { [ "$SUB_FETCH_PARTIAL" = 0 ] && [ -n "$_line" ]; }; do
 		case "$_line" in *://*) : ;; *) continue ;; esac
-		_line=$(printf '%s' "$_line" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+		_line=$(printf '%s' "$_line" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
 		case "$_line" in
 			vless://00000000-0000-0000-0000-000000000000@0.0.0.0:0[/?\#]*|vless://00000000-0000-0000-0000-000000000000@0.0.0.0:0)
 				N_HWID=$((N_HWID+1)); continue ;;
@@ -1131,6 +1349,7 @@ parse_links() {
 		else
 			N_SKIP=$((N_SKIP+1))
 			[ -z "$P_FM_BAD" ] || N_FM_BAD=1
+			if [ "$P_PROXY_BAD" = 1 ]; then N_PROXY_BAD=1; N_PARTIAL=1; fi
 		fi
 	done < "$_f"
 	[ "$_i" -gt 0 ]
@@ -1683,6 +1902,7 @@ partial_note() {
 	_partial_note="прочитано $N_READ, остальное не дошло — прежние серверы сохранены"
 	if [ "${N_HWID:-0}" -gt 0 ]; then _partial_note="провайдер требует HWID — прежние серверы сохранены"
 	elif [ -n "${N_FM_BAD:-}" ]; then _partial_note="не удалось прочитать finalmask — прежние серверы сохранены"
+	elif [ -n "${N_PROXY_BAD:-}" ]; then _partial_note="не удалось прочитать ссылки прокси — прежние серверы сохранены"
 	elif [ "${SUB_FETCH_PARTIAL:-0}" = 0 ] && [ -n "${N_LOCAL_REFUSE:-}" ]; then _partial_note="часть профилей Xray не проверена локально — прежние серверы сохранены"; fi
 	say "  $_partial_note"
 	ev_log subs-partial 300 "Подписка прочитана частично" "«$_lab»: $_partial_note"
@@ -1692,6 +1912,25 @@ update_fetch_failed() {
 	SUMMARY="$SUMMARY«$_lab»: $1. "
 	FAILED=$((FAILED+1))
 	sub_info_put "$_t" "${2:-fail}"
+}
+sub_safe_diagnostic() {
+	case "$1" in *"$SAN_CR"*|*"$SAN_LF"*|*"$TAB"*) return 1 ;; esac
+	case "$1" in
+		*://*) printf '%s\n' "$1" | sh "$ENODIA_DIR/dump.sh" redact userinfo 2>/dev/null ;;
+		*) printf '%s\n' "$1" ;;
+	esac
+}
+sub_provider_diagnostic() {
+	# Decode JSON escapes before masking. A truncated string can lose its @ delimiter.
+	[ -n "$JF" ] && [ "$(wc -c < "$1")" -lt 512 ] && ! grep -Fq '\u0000' "$1" || return 1
+	for _sk in detail error message; do
+		[ "$(jf_type "$1" "@.$_sk")" = string ] || continue
+		_sdiag=$(jf "$1" "@.$_sk") || continue
+		[ -n "$_sdiag" ] || continue
+		sub_safe_diagnostic "$_sdiag"
+		return $?
+	done
+	return 1
 }
 update_one() {
 	_t="$1"
@@ -1706,7 +1945,7 @@ update_one() {
 				say "  premium.sh не установлен — пропуск"; SUMMARY="$SUMMARY«$_lab»: нет premium.sh. "; FAILED=$((FAILED+1)); return 1
 			fi
 			_pmo=$(sh "$ENODIA_DIR/premium.sh" update "$_t" 2>&1 </dev/null); _pmr=$?
-			_pmo=$(printf '%s\n' "$_pmo" | tail -n 1 | tr -d '\r\t')
+			_pmo=$(sub_safe_diagnostic "$(printf '%s\n' "$_pmo" | tail -n 1 | tr -d '\r\t')") || _pmo='Amnezia Premium'
 			say "  $_pmo"
 			if [ "$_pmr" = 0 ]; then SUMMARY="$SUMMARY«$_lab»: $_pmo. "; return 0; fi
 			# Busy Premium work also leaves this subscription unrefreshed.
@@ -1741,7 +1980,7 @@ update_one() {
 		return 1
 	}
 	N_NEW=0; N_CHG=0; N_SAME=0; N_DEL=0; N_SKIP=0; N_BAD=0; N_SAVE_STOP=""; ACT_GONE=""; HELD_GONE=""; HOME_GONE=""; BUSY_GONE=""; _pj_geo=0
-	N_HWID=0; N_LOCAL=0; N_FM_BAD=; _SUB_IS_LINKS=0
+	N_HWID=0; N_LOCAL=0; N_FM_BAD=; N_PROXY_BAD=; _SUB_IS_LINKS=0
 	N_READ=0; N_PARTIAL=""; N_LOCAL_REFUSE=""; [ "$SUB_FETCH_PARTIAL" = 0 ] || N_PARTIAL=1
 	N_NAME_BYTES=0; [ ! -f "$NAMES" ] || N_NAME_BYTES=$(wc -c < "$NAMES")
 	DEL_FAILED=""
@@ -1794,8 +2033,7 @@ update_one() {
 		# Пустой ответ провайдера («ключи кончились», протухший токен) выглядит как наша ошибка
 		# разбора. Если тело — короткий JSON с detail/error/message, показываем ЕГО СЛОВА: иначе
 		# человек ищет баг у себя, а подписку надо просто перевыпустить.
-		_why=""
-		[ "$(wc -c < "$TMPD/body")" -lt 512 ] && _why=$(sed -n 's/.*"\(detail\|error\|message\)"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\2/p' "$TMPD/body" 2>/dev/null | head -1)
+		_why=$(sub_provider_diagnostic "$TMPD/body") || _why=
 		say "  серверов не распознано${_why:+ — подписка ответила: $_why} — реестр конфигов НЕ трогаю"
 		SUMMARY="$SUMMARY«$_lab»: не обновилась${_why:+ ($_why)}. "
 		FAILED=$((FAILED+1))
@@ -2019,7 +2257,11 @@ cmd_parse() {
 			printf '%s\n' "$1" > "$TMPD/el.json" || return 1
 			cmd_parse_json "$TMPD/el.json"; return ;;
 	esac
-	parse_any "$1" || { echo "не разобрал ссылку" >&2; return 1; }
+	if ! parse_any "$1"; then
+		if [ -n "$P_PROXY_BAD" ]; then echo "некорректная ссылка прокси: проверьте адрес, порт и данные входа" >&2
+		else echo "не разобрал ссылку" >&2; fi
+		return 1
+	fi
 	is_host "$P_HOST" && is_port "$P_PORT" || { echo "плохой адрес или порт в ссылке" >&2; return 1; }
 	case "$P_PROTO" in
 		awg) cat "$P_CONF" ;;
@@ -2400,7 +2642,7 @@ subs_work_sweep() {
 	command -v store_tmp_pid_sweep >/dev/null 2>&1 || return 0
 	store_tmp_pid_sweep "${TMPD%.*}"
 	store_tmp_pid_sweep "${TMPD%/*}/enodia-cgi-in"
-	for _sw_dir in "${TMPD%/*}"/enodia-subs-relay.* "${TMPD%/*}"/enodia-subs-refresh.*; do
+	for _sw_dir in "${TMPD%/*}"/enodia-subs-relay.*; do
 		_sw_token=${_sw_dir##*.}
 		case "$_sw_token" in *[!A-Za-z0-9]*) continue ;; esac
 		[ "${#_sw_token}" = 6 ] && [ -d "$_sw_dir" ] && [ ! -L "$_sw_dir" ] || continue
@@ -2408,27 +2650,24 @@ subs_work_sweep() {
 		   store_pid_live "$(cat "$_sw_dir/pid" 2>/dev/null)"; then continue; fi
 		if [ -e "$_sw_dir/body" ] || store_tmp_dir_expired "$_sw_dir" 900; then rm -rf "$_sw_dir"; fi
 	done
+	if command -v pj_sweep >/dev/null 2>&1; then
+		if pj_private "$PJ_ROOT"; then pj_sweep "$PJ_ROOT/subs" refresh_alive; fi
+		pj_sweep "$PJ_LEGACY_SUBS" refresh_alive
+	fi
 	return 0
 }
 
-refresh_path() {
-	case "$1" in *[!A-Za-z0-9]*) return 1 ;; esac
-	[ "${#1}" = 6 ] || return 1
-	_refresh_dir="/tmp/enodia-subs-refresh.$1"
-	[ -d "$_refresh_dir" ] && [ ! -L "$_refresh_dir" ]
-}
+refresh_alive() { pid_runs "$(pj_read "$PJ_JOB/pid")" 'subs-import\.sh.*refresh-job'; }
 refresh_status() {
-	if refresh_path "$1"; then
-		[ ! -s "$_refresh_dir/result" ] || { cat "$_refresh_dir/result"; return; }
-		if pid_runs "$(cat "$_refresh_dir/pid" 2>/dev/null)" 'subs-import\.sh.*refresh-job'; then
-			printf 'running\n'; return
-		fi
-		[ ! -s "$_refresh_dir/result" ] || { cat "$_refresh_dir/result"; return; }
+	if pj_subs_path "$1"; then
+		pj_result && return
+		if refresh_alive; then printf 'running\n'; return; fi
+		pj_result && return
 	fi
 	printf 'error\t0\t0\tОбновление подписки прервано.\n'
 }
 refresh_job() {
-	refresh_path "$2" || return 1
+	pj_subs_path "$2" || return 1
 	_refresh_ok=0; _refresh_state=refused; RUN_GEO=0; RUN_SKIP=""
 	SUMMARY='Уже идёт обновление подписок. Повторите после его завершения.'
 	if take_job && take_lock; then
@@ -2439,10 +2678,10 @@ refresh_job() {
 	drop_lock; drop_job
 	_refresh_msg=$(printf '%s' "${SUMMARY:-Нет результата обновления подписки.}" | sub_sum_cut 1000)
 	if [ -n "${RUN_SKIP:-}" ]; then
-		( umask 077; lbl_commit_out "$_refresh_dir/skip" printf '%s\n' "$RUN_SKIP" ) 2>/dev/null || :
+		pj_write "$PJ_JOB/skip" printf '%s\n' "$RUN_SKIP" 2>/dev/null || :
 	fi
-	( umask 077; lbl_commit_out "$_refresh_dir/result" printf '%s\t%s\t%s\t%s\n' \
-		"$_refresh_state" "$_refresh_ok" "${RUN_GEO:-0}" "$_refresh_msg" )
+	pj_write "$PJ_JOB/result" printf '%s\t%s\t%s\t%s\n' \
+		"$_refresh_state" "$_refresh_ok" "${RUN_GEO:-0}" "$_refresh_msg"
 }
 import_body_run() {
 	case "$1" in ''|*[!a-z0-9-]*) return 1 ;; esac
@@ -2525,7 +2764,9 @@ case "$1" in
 	restore-lock|row-lock)
 		case "$2" in ''|*[!0-9]*) exit 1 ;; esac
 		case "$1" in restore-lock) _lease_proc='cgi-bin/backup' ;; row-lock) _lease_proc='cgi-bin/action|road\.sh|warp\.sh' ;; esac
-		pid_runs "$2" "$_lease_proc" && ! subs_job_live && take_lock "$2" >/dev/null || exit 1
+		pid_runs "$2" "$_lease_proc" || exit 1
+		if [ "$1" = restore-lock ] && [ "$(cat "$LOCK/pid" 2>/dev/null)" = "$2" ]; then exit 0; fi
+		! subs_job_live && take_lock "$2" >/dev/null || exit 1
 		SUBS_LOCK_MINE=0   # The caller now owns the lease.
 		exit 0 ;;
 	restore-unlock|row-unlock)

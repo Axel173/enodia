@@ -303,8 +303,9 @@ carrier_run_barred() {
     if [ -n "$2" ]; then ! slot_admitted "$1" "$2"; else carrier_barred; fi
 }
 _crlog() { if command -v log >/dev/null 2>&1; then log "$1"; else echo "$1"; fi; }
-# carrier_run [-s transport] <undo> <raise> [args]. With -s, the first action argument is the slot ID.
+# carrier_run [-l switch-lock|-s transport] <undo> <raise> [args]. With -s, the first action argument is the slot ID.
 carrier_run() {
+    if [ "$1" = -l ]; then shift; carrier_failover "$@"; return $?; fi
     _crslot='' _crkind=''
     if [ "$1" = -s ]; then _crkind=$2; shift 2; _crslot=$3; fi
     _cru=$1; _crf=$2; shift 2
@@ -315,6 +316,20 @@ carrier_run() {
     "$_cru" "$@" >/dev/null 2>&1
     return 1
 }
+
+# Hold the panel's admission through the candidate's health check and rollback.
+# A caller with the same lease can run the sweep under that lease.
+carrier_failover() (
+    _cfo_lock=$1; shift
+    _cfo_holder=$(cat "$_cfo_lock" 2>/dev/null)
+    if [ -z "$_cfo_holder" ] || [ "$_cfo_holder" != "${ENODIA_SWITCH_HOLDER:-}" ]; then
+        ( set -C; echo $$ > "$_cfo_lock" ) 2>/dev/null || return 4
+        trap 'rm -f "$_cfo_lock"' EXIT
+        trap 'exit 1' HUP INT TERM PIPE
+        switch_holder_mark
+    fi
+    carrier_run "$@"
+)
 # ПРОЦЕССЫ, ИСПОЛНЯЮЩИЕ УДАЛЁННЫЙ ФАЙЛ: «pid путь» построчно, один обход /proc. Файл заменили или перенесли под живым демоном — он
 # исполняет прежний inode до перезапуска, а `/proc/<pid>/exe` показывает путь с « (deleted)» (замер BE7000 29.09.2026, у UPX-бинаря
 # так же). Спрашивают двое, и вопросы у них разные: «работает прежняя СБОРКА» (gh-update.sh bin-status: путь тот же, файл заменён)
@@ -599,7 +614,7 @@ _daemon_admit_mlock_take() {   # $1 = mlock dir, $2 = wait secs (0 = try once) -
     done
     return 0
 }
-daemon_admit_try() {   # $1 = lock dir, $2 = holder regex, $3 = generation token, [$4 = nosleep] -> 0 acquired, 1 busy/error
+daemon_admit_try() {   # $1 = lock dir, $2 = holder regex, $3 = token, [$4 = nosleep], [$5 = proc-ref: token is pid.start]
     _dat_tok=$(printf '%s' "$3" | tr -cd 'A-Za-z0-9._-')
     [ -n "$_dat_tok" ] || _dat_tok="$$"
     (
@@ -617,7 +632,22 @@ daemon_admit_try() {   # $1 = lock dir, $2 = holder regex, $3 = generation token
             trap 'rmdir "$_dat_ml" 2>/dev/null' EXIT
             trap 'exit 1' INT TERM HUP PIPE
         fi
-        if [ -d "$1" ]; then
+        _dat_owner=$$
+        if [ "${5:-}" = proc-ref ]; then
+            _dat_owner=${3%%.*}
+            proc_ref_alive "$_dat_owner" "${3#*.}" || exit 1
+            # Ref-mode claims live in a private parent. Check the process
+            # generation, including when the owner is a shell subshell.
+            if [ -e "$1" ] || [ -L "$1" ]; then
+                [ -d "$1" ] && [ ! -L "$1" ] || exit 1
+                _dat_claim=''
+                if [ -f "$1/tok" ] && [ ! -L "$1/tok" ]; then
+                    read -r _dat_claim < "$1/tok"
+                fi
+                proc_ref_alive "${_dat_claim%%.*}" "${_dat_claim#*.}" && exit 1
+                mv "$1" "$1.stale.$_dat_tok" 2>/dev/null && rm -rf "$1.stale.$_dat_tok" 2>/dev/null || exit 1
+            fi
+        elif [ -d "$1" ]; then
             _dat_live=1
             # Check supervisor and xray child PIDs first (zero sleep): an empty $1/pid during
             # publication or a dead CGI with live sup.pid/xray.pid stays busy immediately (R6-M4).
@@ -650,7 +680,7 @@ daemon_admit_try() {   # $1 = lock dir, $2 = holder regex, $3 = generation token
         _dat_created=0
         if mkdir "$1" 2>/dev/null; then
             _dat_created=1
-            if printf '%s\n' "$$" > "$1/pid" 2>/dev/null && printf '%s\n' "$3" > "$1/tok" 2>/dev/null; then
+            if printf '%s\n' "$_dat_owner" > "$1/pid" 2>/dev/null && printf '%s\n' "$3" > "$1/tok" 2>/dev/null; then
                 exit 0
             fi
         fi
@@ -710,8 +740,15 @@ daemon_admit_drop() {   # $1 = lock dir, $2 = generation token
             trap 'rmdir "$_dad_ml" 2>/dev/null' EXIT
             trap 'exit 1' INT TERM HUP PIPE
         fi
-        if [ -d "$1" ] && [ "$(cat "$1/tok" 2>/dev/null)" = "$2" ]; then
+        if [ -d "$1" ] && [ ! -L "$1" ] && [ -f "$1/tok" ] && [ ! -L "$1/tok" ] &&
+            [ "$(cat "$1/tok" 2>/dev/null)" = "$2" ]; then
             mv "$1" "$1.rel.$_dad_tok" 2>/dev/null && rm -rf "$1.rel.$_dad_tok" 2>/dev/null
+        fi
+        # Callers release claims from EXIT traps. On stock ash the nested
+        # EXIT trap can be suppressed, so release this meta-lock here.
+        if [ -n "$_dad_ml" ]; then
+            trap - EXIT
+            rmdir "$_dad_ml" 2>/dev/null
         fi
         exit 0
     )

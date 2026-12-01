@@ -161,20 +161,26 @@ exclude_endpoint() {
 restore_vpn_dns() {
     # DoH ВКЛ → резолв через локальный прокси в туннель; ВЫКЛ → ниже как было. DOH_APPLY_NOTE — слово
     # библиотеки о том, что резолвер пришлось увести МИМО ещё не везущей несущей (см. doh_apply_dns).
-    if doh_apply_dns tunnel; then [ -n "${DOH_APPLY_NOTE:-}" ] && log "DoH: $DOH_APPLY_NOTE"; return 0; fi
+    if doh_apply_dns tunnel; then
+        [ -n "${DOH_APPLY_NOTE:-}" ] && log "DoH: $DOH_APPLY_NOTE"
+        return 0
+    else
+        [ "$?" = 1 ] || return 1
+    fi
     # conf_dns — the first value of `DNS =` that IS an address: a search domain standing first went into dnsmasq as
     # `server=<word>`, and dnsmasq with a line it refuses means no DNS for the house.
     vpn_dns=$(conf_dns "$ACTIVE_CONF")
     [ -z "$vpn_dns" ] && vpn_dns=172.29.172.254
-    ip route replace "$vpn_dns/32" dev "$IFACE" 2>/dev/null
+    ip route replace "$vpn_dns/32" dev "$IFACE" 2>/dev/null || return 1
     dns_upstream_put "$vpn_dns"
 }
 # Релинквит несущей -> DNS на публичный НАПРЯМУЮ (не маркируем: при снятой несущей
 # трафик к 1.1.1.1/8.8.8.8 должен идти мимо туннеля). Зеркало DNS-части safety_off.
 set_public_dns() {
-    doh_apply_dns direct && return 0    # DoH ВКЛ (или авто-режим прямых) → резолв через локальный прокси; иначе → ниже как было
+    if doh_apply_dns direct; then return 0; else [ "$?" = 1 ] || return 1; fi
     vpn_dns=$(conf_dns "$ACTIVE_CONF")   # the SAME address restore_vpn_dns routed — else its route stays behind in direct mode
-    [ -n "$vpn_dns" ] && ip route del "$vpn_dns/32" dev "$IFACE" 2>/dev/null
+    [ -n "$vpn_dns" ] || vpn_dns=172.29.172.254
+    ip route del "$vpn_dns/32" dev "$IFACE" 2>/dev/null
     dns_upstream_put "$PUB_DNS1" "$PUB_DNS2"
 }
 
@@ -368,6 +374,7 @@ AWG_MTU_DEFAULT=1376
 # вырезание wg-quick-директив, чистка пустых I1..I5 AWG 2.0, подстановка IP в Endpoint-домен). DNS
 # слоту не нужен (свой dnsmasq не поднимаем). Печатает "ADDRESS<TAB>MTU".
 slot_gen_conf() {   # $1 = src_conf, $2 = dst iface-conf
+    local _gen_tmp
     _src="$1"; _dst="$2"
     _addr=$(grep -E '^[[:space:]]*Address[[:space:]]*=' "$_src" | head -1 | sed 's/^[^=]*=[[:space:]]*//' | cut -d',' -f1 | tr -d ' \t\r')
     _mtu=$(grep -E '^[[:space:]]*MTU[[:space:]]*=' "$_src" | head -1 | sed 's/^[^=]*=[[:space:]]*//' | tr -d ' \t\r')
@@ -375,13 +382,7 @@ slot_gen_conf() {   # $1 = src_conf, $2 = dst iface-conf
     # демона с тем же портом (основной awg0, другой выход, «доступ домой») порт уже занят — рукопожатия не будет НИКОГДА.
     # Имя ключа — БЕЗ учёта регистра: парсер wg читает `listenport=` так же, как `ListenPort=`, и строчная запись проходила фильтр
     # мимо (ревью 28.09.2026, круг 2). Зеркало — awg_setup.sh (генератор основного).
-    # THE FILE CARRIES THE PRIVATE KEY, and it lives next to the binaries (slot_ifconf), not in the closed state directory. It is
-    # born HERE, closed, whoever calls: the old one is removed first (a file that exists keeps its mode through `>`), the new one is
-    # made under umask 077. Measured on BE7000 11.10.2026: every exit's config stood at 755 — the caller's umask, then
-    # store-lib.sh::harden_perms «everything here is a binary»; only the probe's call had a umask of its own (review s.118 closed
-    # that one call, its twin slot_carrier_conf stayed open). One owner now — the callers set nothing.
-    ( umask 077; rm -f "$_dst"; awk '{ t = tolower($0) } !(t ~ /^[[:space:]]*(address|dns|mtu|table|preup|postup|predown|postdown|saveconfig|listenport)[[:space:]]*=/)' "$_src" > "$_dst" )
-    sed -i '/^[[:space:]]*I[1-5][[:space:]]*=[[:space:]]*$/d' "$_dst" 2>/dev/null   # пустые I1..I5 валят setconf
+    _resolved=
     _epsrc=$(grep -E '^[[:space:]]*Endpoint[[:space:]]*=' "$_src" | head -1 | sed 's/^[^=]*=[[:space:]]*//' | tr -d ' \t\r')
     _ephost=$(echo "$_epsrc" | sed 's/:[0-9]*$//')
     _epport=$(echo "$_epsrc" | sed -n 's/.*:\([0-9]*\)$/\1/p')
@@ -397,12 +398,22 @@ slot_gen_conf() {   # $1 = src_conf, $2 = dst iface-conf
            elif ! is_ipv4 "$_ephost"; then
                _epip=$(resolve_ipv4 "$_ephost" 2>/dev/null)
                if [ -n "$_epip" ] && [ -n "$_epport" ]; then
-                   sed -i "s|^[[:space:]]*Endpoint[[:space:]]*=.*|Endpoint = $_epip:$_epport|" "$_dst"
+                   _resolved="$_epip:$_epport"
                else
                    log "слот: не зарезолвил Endpoint '$_ephost' (ни dnsmasq, ни DoH) — setconf может отвергнуть конфиг слота целиком" >&2
                fi
            fi ;;
     esac
+    # The complete result contains a private key. Create it mode 600 and
+    # keep the previous file if the output sink fails.
+    _gen_tmp=$(mktemp "$_dst.XXXXXX") || return 1
+    lbl_commit_out_as "$_gen_tmp" "$_dst" awk -v endpoint="$_resolved" '
+        { t = tolower($0) }
+        t ~ /^[[:space:]]*(address|dns|mtu|table|preup|postup|predown|postdown|saveconfig|listenport)[[:space:]]*=/ { next }
+        /^[[:space:]]*I[1-5][[:space:]]*=[[:space:]]*$/ { next }
+        /^[[:space:]]*Endpoint[[:space:]]*=/ && endpoint != "" { print "Endpoint = " endpoint; next }
+        { print }
+    ' "$_src" || return 1
     printf '%s\t%s\n' "$_addr" "$_mtu"
 }
 
@@ -466,7 +477,8 @@ slot_carrier_conf() {   # $1 = id ; $2 = cfg
     _src=$(slot_srcconf "$2")
     [ -f "$_src" ] || { log "слот №$1: нет конфига $_src" >&2; return 1; }
     [ -x "$ENODIA_BIN/amneziawg-go" ] && [ -x "$ENODIA_BIN/awg" ] || { log "слот №$1: нет бинарей amneziawg-go/awg" >&2; return 1; }
-    _scc=$(slot_gen_conf "$_src" "$(slot_ifconf "$1")")
+    _scc=$(slot_gen_conf "$_src" "$(slot_ifconf "$1")") ||
+        { log "слот №$1: не удалось записать конфиг интерфейса" >&2; return 1; }
     [ -n "$(printf '%s' "$_scc" | cut -f1)" ] || { log "слот №$1: в $_src нет Address — awgN был бы без IPv4, не поднимаю" >&2; return 1; }
     printf '%s\n' "$_scc"
 }
@@ -544,12 +556,17 @@ slot_remove_routing() {   # $1 = id
 # for the handshake before it routes and flushes. Up to SLOT_HS_WAIT seconds by the short poll's step (daemon-lib.sh); a server that
 # does not answer in time — the flush goes on as before, the retry is the daemon's.
 SLOT_HS_WAIT=3
-slot_wait_hs() {   # $1 = iface -> 0 — the handshake is there
+slot_wait_hs() {   # $1 = iface, [$2 = seconds] -> 0 — the handshake is there
     # Inside an update the screen says it: «сейчас выход №N «имя»: жду рукопожатия с сервером» (prog-lib.sh). A subshell — the library
     # and what it loads stay out of this plugin's names; loaded only under the update's flag.
     if [ "${ENODIA_UPD_PROG:-}" = 1 ] && [ -f "$ENODIA_DIR/prog-lib.sh" ]; then ( . "$ENODIA_DIR/prog-lib.sh"; prog_nowd hs ) 2>/dev/null; fi
     daemon_step_init; _swn=0
-    while [ "$_swn" -lt $((SLOT_HS_WAIT * DAEMON_STEP_Q)) ]; do
+    _sw_deadline=
+    [ -z "$2" ] || _sw_deadline=$(( $(uptime_s) + $2 ))
+    while [ "$_swn" -lt $((${2:-SLOT_HS_WAIT} * DAEMON_STEP_Q)) ]; do
+        if [ -n "$_sw_deadline" ]; then
+            [ "$(uptime_s)" -lt "$_sw_deadline" ] && ! carrier_barred || return 1
+        fi
         _swh=$("$ENODIA_BIN/awg" show "$1" latest-handshakes 2>/dev/null | awk 'NR==1{print $2+0}')
         [ "${_swh:-0}" -gt 0 ] && return 0
         daemon_step; _swn=$((_swn + 1))
@@ -783,7 +800,8 @@ cmd_try() {   # $1 = путь конфига ; $2 = URL ; $3 = потолок з
     rm -rf "$TRY_DIR" 2>/dev/null
     ( umask 077; mkdir "$TRY_DIR" ) 2>/dev/null || { log >&2 "проба: не создать свой каталог $TRY_DIR"; return 4; }
     _tdir=1
-    _tam=$(slot_gen_conf "$1" "$TRY_CONF")   # the key's copy is closed by its maker (slot_gen_conf)
+    _tam=$(slot_gen_conf "$1" "$TRY_CONF") ||
+        { log >&2 "проба: не удалось записать конфиг интерфейса"; return 4; }
     [ -n "$(printf '%s' "$_tam" | cut -f1)" ] || { log >&2 "проба: в конфиге нет Address"; return 4; }
     _tep=$(ifconf_ep_host "$TRY_CONF")
     printf '%s' "$_tep" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || { _tep=""; log >&2 "проба: Endpoint не IPv4"; return 4; }
@@ -871,7 +889,7 @@ cmd_try_each() {   # $1 = URL ; $2 = потолок запроса, с ; $3 = st
         if [ "${TRY_BUDGET:-0}" -gt 0 ] 2>/dev/null && [ $(( $(uptime_s) - _tt0 )) -ge "$TRY_BUDGET" ]; then echo '!budget'; break; fi
         echo "#$_tn"
         rm -f "$_tcf.out"
-        _tam=$(slot_gen_conf "$_tcf" "$TRY_CONF")
+        _tam=$(slot_gen_conf "$_tcf" "$TRY_CONF") || { printf '=%s\t-\t-\n' "$_tn"; continue; }
         _tnep=$(ifconf_ep_host "$TRY_CONF")
         if [ -z "$(printf '%s' "$_tam" | cut -f1)" ] || ! printf '%s' "$_tnep" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$'; then
             printf '=%s\t-\t-\n' "$_tn"; continue      # no Address, or a server that is not IPv4: NOT ASKED (not «no handshake»)
@@ -935,7 +953,8 @@ cmd_up() {
     fi
     exclude_endpoint        # анти-петля: endpoint мимо маркировки ДО постановки default->awg0
     apply_awg_routing || { cmd_down; replay_fw3 rules; return 1; }
-    restore_vpn_dns
+    # The caller owns rollback. Keep the restored upstream while it puts A back.
+    restore_vpn_dns || { remove_awg_routing; replay_fw3 rules; return 1; }
     [ "$(cat "$TRANSPORT_FLAG" 2>/dev/null | tr -d ' \r\n')" = awg ] || echo awg > "$TRANSPORT_FLAG"
     replay_fw3 repair       # только ПОСЛЕ записи флага: repair поднимает несущую по .transport
     # Ручная/оркестраторная смена транспорта = новый «эпизод» для авто-failover.
@@ -947,47 +966,45 @@ cmd_up() {
 
 cmd_down() {
     remove_awg_routing
-    set_public_dns
+    _awd_dns=0
+    set_public_dns || _awd_dns=1
     # .transport НЕ переписываем: «кто активен» решает оркестратор (он поднимет
     # следующий транспорт). Снятая несущая = прямой режим до следующего up.
     rm -f /tmp/enodia-watchdog.xstate /tmp/enodia-failover-episode 2>/dev/null
     ct_flush
     log "AmneziaWG-несущая снята ($IFACE — тёплый резерв, трафик напрямую)."
+    return "$_awd_dns"
 }
 
-# ХОЛОДНОЕ СНЯТИЕ — «выключили VPN целиком», а не сменили транспорт. Зовут ПОСЛЕ `down`.
-# Тёплый резерв оправдан ровно одним сценарием: awg ждёт, пока везёт другой транспорт, и тогда
-# кросс-возврат стоит один `setconf` вместо старта демона и рукопожатия. При снятом тумблере
-# (`.vpn-off`) этого сценария НЕТ: сторож с флагом выходит из тика, heal на буте awg0 не
-# поднимает даже резервом. Демон держался ради дороги, которая запрещена, и стоило это:
-#   * keepalive/handshake к VPS продолжали идти — на линии видно, что «выключенный» роутер
-#     разговаривает с сервером, и объяснить это человеку было нечем;
-#   * пул буферов amneziawg-go ядру НЕ возвращается (лечится только GOMEMLIMIT), а `down` его не
-#     сбрасывает, а ЗАМОРАЖИВАЕТ на достигнутом: на 176-МБ моделях это замеренные 40+ МБ впустую;
-#   * и главное — «выключено» означало РАЗНОЕ до ребута и после (на буте несущей уже нет).
-# Маршрут/NAT/DNS здесь не трогаем: их отпустил `down`, у холодного снятия ровно одна работа.
+# Release awg0's buffer pool and stop keepalives when the orchestrator no longer needs it.
+# Route/NAT/DNS belong to the carrier transaction, which already relinquished AWG via down.
 cmd_cold() {
+    _cold_link=0
+    ip link show "$IFACE" >/dev/null 2>&1 && _cold_link=1
     awg_kill_daemon "$IFACE"
     # Демон — владелец TUN, интерфейс уходит следом. Остался ⇒ это зомби (демон умер раньше, чем
     # мы пришли): нести он всё равно не может — `setconf` применять некому, — а `ensure_carrier`
     # увидит «интерфейс есть» и НЕ пересоздаст его. Тогда `on` поднимет пустую несущую.
     if ip link show "$IFACE" >/dev/null 2>&1; then ip link del "$IFACE" 2>/dev/null; fi
+    # Reconcile the per-address winner now that the main AWG rider is gone.
+    if [ "$_cold_link" = 1 ] && [ -s "$ENODIA_STATE/.cfg-via" ]; then
+        slot_road_wire >/dev/null 2>&1
+    fi
     log "AmneziaWG-несущая погашена холодно ($IFACE снят вместе с демоном)."
 }
 
 # REWARM — the WARM RESERVE again, on the installed build (Components → «Перезапустить» while ANOTHER transport carries). A restart
-# means «the same state on the new file»: heal raises awg0 as a reserve on purpose (section 1), and the watchdog reads its handshake
-# to notice the home server is back (watchdog.sh::awg_watchable) — `cold` alone would end the return home until a reboot (review of
-# bins-2026-10, round 2). The same bring-up as `up` (ensure_carrier), minus everything that carries: no routing, no DNS — they belong
-# to the active transport. A reload awg_setup itself caused is replayed by its owner, `repair`, under the ACTIVE transport's flag.
+# means «the same state on the new file». The orchestrator admits it only for planned return home. Reuse ensure_carrier, with
+# routing and DNS left to the active transport. In FAILOPEN the watchdog requests `rules` to keep the main route withdrawn.
 # awg carrying (or implied: no flag) — refused: that is the main channel, `transport.sh restart`.
 cmd_rewarm() {
     case "$(cat "$TRANSPORT_FLAG" 2>/dev/null | tr -d ' \r\n')" in
         ""|awg) log "rewarm: AmneziaWG сейчас несёт трафик — это основной канал, а не резерв"; return 1 ;;
     esac
+    _rewarm_replay=${1:-repair}
     cmd_cold
-    if ensure_carrier; then
-        replay_fw3 repair
+    if ENODIA_AWG_RESERVE=1 ensure_carrier; then
+        replay_fw3 "$_rewarm_replay"
         # THE ROADS AFTER THE RESERVE IS UP (review s.152 r2/r3): road.sh derives the main rule from `.active`'s Endpoint, and a
         # NAME there is read off awg0.conf — which install_config removed and ensure_carrier's awg_setup has just rebuilt. Wired
         # before (in `stage`), a road config by name lost its rule; not wired at all, a reserve raised on a config that rides a road
@@ -996,8 +1013,8 @@ cmd_rewarm() {
         [ -f "$ENODIA_DIR/road.sh" ] && [ -s "$ENODIA_STATE/.cfg-via" ] && sh "$ENODIA_DIR/road.sh" wire >/dev/null 2>&1
         log "тёплый резерв AmneziaWG поднят заново ($IFACE)"; return 0
     fi
-    replay_fw3 repair
-    log "rewarm: $IFACE не поднялся — резерв пропал до следующей загрузки"
+    replay_fw3 "$_rewarm_replay"
+    log "rewarm: $IFACE не поднялся"
     return 1
 }
 
@@ -1006,6 +1023,21 @@ cmd_health() {
     [ "$t" = awg ] || return 0          # активен не awg — судить не нам
     carrier_up || { log "health: $IFACE не поднят"; return 1; }
     age=$(hs_age)
+    if [ "$age" = 999999 ] && [ -n "${AWG_HEALTH_WAIT_FIRST:-}" ]; then
+        # Give the first exchange time for retries. Use the same 25 s as a
+        # server switch, extended to the daemon wait ceiling on a slow store.
+        _ah_wait=25
+        if command -v daemon_wait_secs >/dev/null 2>&1; then
+            _ah_wait=$(daemon_wait_secs awg "$_ah_wait")
+            _ah_wait=$(daemon_wait_secs amneziawg-go "$_ah_wait")
+        fi
+        _ah_age=$(awg_daemon_age "$IFACE") || _ah_age=$_ah_wait
+        if [ "$AWG_HEALTH_WAIT_FIRST" = cold ] || [ "$_ah_age" -lt "$_ah_wait" ]; then
+            log "health: жду первое рукопожатие $IFACE (до ${_ah_wait}с)"
+            slot_wait_hs "$IFACE" "$_ah_wait"
+            age=$(hs_age)
+        fi
+    fi
     if [ "$age" -ge "$HS_MAX" ]; then
         log "health: handshake устарел (${age}с >= ${HS_MAX}с)"
         return 1
@@ -1085,7 +1117,7 @@ case "$1" in
     cold)     cmd_cold ;;                 # «выключили VPN» — гасим демон, тёплый резерв не нужен
     # тёплый резерв на установленной сборке (перезапуск в «Компонентах»); отпускаем поднятое тем же холодным снятием, не `down`:
     # `down` снял бы маршрут и DNS — а они чужие, активного транспорта
-    rewarm)   carrier_run cmd_cold cmd_rewarm ;;
+    rewarm)   carrier_run cmd_cold cmd_rewarm "$2" ;;
     status)   cmd_status ;;
     health)   cmd_health ;;
     failover) carrier_run carrier_undo cmd_failover ;;

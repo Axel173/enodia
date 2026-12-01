@@ -27,6 +27,15 @@
 # Все команды защищены (2>/dev/null / || echo) — на голом/недонастроенном
 # роутере скрипт не падает, а честно показывает «нет / не поднят».
 
+# Subscription diagnostics need the URL mask without touching unrelated text.
+redact_userinfo() {
+    sed 's|\([[:alpha:]][[:alnum:]+.-]*\)://[^/?#[:space:]]*@|\1://***@|g'
+}
+if [ "${1:-}" = redact ] && [ "${2:-}" = userinfo ]; then
+    redact_userinfo
+    exit $?
+fi
+
 ENODIA_DIR=${ENODIA_DIR:-/data/usr/app/enodia}
 ENODIA_STATE=${ENODIA_STATE:-/data/usr/app/enodia-state}
 ENODIA_BIN=${ENODIA_BIN:-/data/usr/app/enodia-bin}
@@ -131,7 +140,8 @@ build_env_sed() {
 # префикс, по которому и разбирают маршрутизацию, шаблон не трогает.
 redact() {
     [ -f "$ENV_SED" ] || build_env_sed
-    sed -e 's|tt://?[A-Za-z0-9_=-]*\(#[^[:space:]"'"'"']*\)\{0,1\}|tt:[REDACTED]|g' \
+    redact_userinfo | sed -e 's|tt://?[A-Za-z0-9_=-]*\(#[^[:space:]"'"'"']*\)\{0,1\}|tt:[REDACTED]|g' \
+        -e 's#"\(pass\|password\)"[[:space:]]*:[[:space:]]*"\([^"\\]\|\\.\)*"#"\1":"[REDACTED]"#g' \
         -e 's#[A-Za-z0-9+/]\{43\}=#[KEY-REDACTED]#g' \
         -e 's#\(username\|password\|client_random\(_prefix\|_auth_key\)\?\)[[:space:]]*=.*#\1 = [REDACTED]#g' \
         -e 's#PrivateKey *=.*#PrivateKey = [KEY-REDACTED]#g' \
@@ -1413,5 +1423,5 @@ case "${1:-}" in
     # потребителей (CGI, будущие экспортёры) не появилось второй копии redact() — она бы
     # разошлась с этой ровно тогда, когда цена ошибки максимальна.
     redact)  build_env_sed; redact ;;
-    *) echo "usage: $0 [text|archive|redact]" >&2; exit 2 ;;
+    *) echo "usage: $0 [text|archive|redact [userinfo]]" >&2; exit 2 ;;
 esac

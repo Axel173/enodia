@@ -34,13 +34,22 @@ TLDS="ru xn--p1ai su"
 R1=77.88.8.8
 R2=77.88.8.1
 
-reload() { /etc/init.d/dnsmasq restart >/dev/null 2>&1 || killall -HUP dnsmasq 2>/dev/null; }
+if [ -f "$ENODIA_DIR/label-lib.sh" ]; then . "$ENODIA_DIR/label-lib.sh"; fi
+if [ -f "$ENODIA_DIR/dns-lib.sh" ]; then . "$ENODIA_DIR/dns-lib.sh"; fi
+
+reload() { dns_restart_checked /etc/init.d/dnsmasq restart; }
+
+split_text() {
+	for _dst_t in $TLDS; do
+		printf 'server=/%s/%s\nserver=/%s/%s\n' "$_dst_t" "$R1" "$_dst_t" "$R2" || return 1
+	done
+}
 
 build() {
-	mkdir -p /tmp/dnsmasq.d
+	# Older drafts were loaded as config and could be copied by stock init.
+	rm -f "$CONF.new" "/etc/dnsmasq.d/${CONF##*/}.new" || return 1
 	if [ -f "$FLAG" ]; then
-		{ for t in $TLDS; do echo "server=/$t/$R1"; echo "server=/$t/$R2"; done; } > "$CONF.new" 2>/dev/null
-		mv "$CONF.new" "$CONF" 2>/dev/null
+		mkdir -p /tmp/dnsmasq.d && lbl_commit_out "$CONF" split_text
 	else
 		rm -f "$CONF" 2>/dev/null
 	fi
@@ -56,11 +65,12 @@ conflict() {
 }
 
 case "$1" in
-	on)     : > "$FLAG"; build; reload; echo ok
-	        [ "$(conflict)" = 1 ] && echo "внимание: при включённом «Шифрованном DNS» имена .ru/.рф/.su всё равно резолвятся ОТКРЫТО (server=/tld/ специфичнее общего апстрима)" ;;
-	off)    rm -f "$FLAG"; build; reload; echo ok ;;
-	apply)  build; reload; echo ok ;;   # для heal.sh на буте
-	build)  build; echo ok ;;
+	on)     : > "$FLAG" && build && reload || exit 1
+	        echo ok
+	        if [ "$(conflict)" = 1 ]; then echo "внимание: при включённом «Шифрованном DNS» имена .ru/.рф/.su всё равно резолвятся ОТКРЫТО (server=/tld/ специфичнее общего апстрима)"; fi ;;
+	off)    rm -f "$FLAG" && build && reload && echo ok ;;
+	apply)  build && reload && echo ok ;;   # для heal.sh на буте
+	build)  build && echo ok ;;
 	status) [ -f "$FLAG" ] && echo on || echo off ;;
 	conflict) conflict ;;               # 1 = сплит рунета и шифрованный DNS включены одновременно
 	*)      echo "usage: dns-split.sh on|off|apply|build|status|conflict" ;;

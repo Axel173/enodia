@@ -1610,7 +1610,7 @@ wd_switch_drop() { [ "$WD_SWL" = 1 ] && rm -f "$SWITCH_LOCK" 2>/dev/null; WD_SWL
 wd_alt_failover() {
     if [ "$1" = trusttunnel ]; then _wd_tt_profile=$(cat "$ENODIA_STATE/.trusttunnel-active" 2>/dev/null); fi
     sh "$TRANSPORT_SH" failover "$1" >>"$LOG" 2>&1; _wd_fo_rc=$?
-    if [ "$1" = trusttunnel ] && [ "$_wd_fo_rc" = 4 ]; then finish; fi
+    case "$1:$_wd_fo_rc" in trusttunnel:4|hy2:4|xray:4) finish ;; esac
     return "$_wd_fo_rc"
 }
 # A panel selection can complete between a failed probe and escalation.
@@ -1918,7 +1918,11 @@ fo_home_transport_back() {
     _htb=$(transport_home)
     case "$1" in
         awg) _htb_why=not_ready; [ -n "$_htb" ] && [ "$_htb" != awg ] && transport_ready "$_htb" ;;
-        *)   _htb_why=pair; [ "$_htb" = awg ] && { _htb_why=blind; awg_watchable; } ;;
+        *)   _htb_why=pair; [ "$_htb" = awg ] || return 1
+             _htb_why=blind; awg_watchable && return 0
+             # The tick reconciles the reserve before it can look for a reply.
+             # The panel can announce that pending step without probing it.
+             [ "$2" = standing ] && [ -n "$WG" ] && have_awg && transport_ready awg ;;
     esac
 }
 # ПОЛОЖЕНИЕ «стоим НЕ на домашнем сервере» — ОТДЕЛЬНО от ВОЗМОЖНОСТИ вернуться (предикат ниже): под
@@ -2509,7 +2513,9 @@ cross_awg_to_other() {
     _xaw=1; _xafl=$(cat "$ENODIA_STATE/.transport" 2>/dev/null | tr -d ' \r\n')
     [ "$_xafl" = "$other" ] || _xaw=0
     [ "$_xsc" = 0 ] || _xaw=0
-    if [ "$_xaw" = 1 ] && { HEV_CHECK=1 sh "$TRANSPORT_SH" health "$other" >>"$LOG" 2>&1 || wd_alt_failover "$other"; }; then
+    if [ "$_xaw" = 1 ] &&
+        { HEV_CHECK=1 sh "$TRANSPORT_SH" health "$other" >>"$LOG" 2>&1 || wd_alt_failover "$other"; } &&
+        { [ "${_wf_rc:-}" != 5 ] || doh_probe 2; }; then
         off_bail "перебора резервов $other"
         carrier_client_routing "$other" || finish 1
         echo NORMAL > "$STATE"; echo HEALTHY > "$XSTATE"
@@ -2592,6 +2598,7 @@ run_failover() {
             log "FAILOPEN: AWG failover did not confirm direct mode"
             finish 1
         fi
+        [ "$_wf_rc" != 5 ] || return 1
         echo "FAILOPEN" > "$STATE"
         log "failover: резервы недоступны → прямой режим"
         return 1
@@ -2764,7 +2771,7 @@ fo_standing() {
         if [ "$_fs_t" = awg ] && fo_awg_server_off_home; then _fs_away=1; fi
         if [ -n "$_fs_h" ] && [ "$_fs_h" != "$_fs_t" ]; then
             _fs_s=reserve
-            if fo_home_transport_back "$_fs_t"; then _fs_b=transport; _fs_to=$_fs_h; else _fs_why=$_htb_why; fi
+            if fo_home_transport_back "$_fs_t" standing; then _fs_b=transport; _fs_to=$_fs_h; else _fs_why=$_htb_why; fi
         elif [ "$_fs_away" = 1 ]; then
             _fs_s=reserve
         elif [ -z "$_fs_h" ]; then
@@ -2872,6 +2879,8 @@ fo_standing() {
                 fi
             else _fs_why=unhealthy
             fi
+        elif [ "$_fs_b" = transport ] && [ "$_fs_to" = awg ] && ! awg_watchable; then
+            _fs_why=raising
         fi
     fi
     # Выйдет ли туннель из прямого режима САМ: при режиме «Выкл» — да, всегда (фолбэк на установленный AmneziaWG, без него — тот же
@@ -3148,6 +3157,12 @@ if [ -n "$TRANSPORT" ] && [ "$TRANSPORT" != "awg" ] && [ -f "$TRANSPORT_SH" ]; t
     TLABEL=$(transport_label "$TRANSPORT")
     xcur=HEALTHY; [ -f "$XSTATE" ] && xcur=$(cat "$XSTATE")
     _wd_tt_profile=; [ "$TRANSPORT" = trusttunnel ] && _wd_tt_profile=$(cat "$ENODIA_STATE/.trusttunnel-active" 2>/dev/null)
+
+    # A mode change or an OOM can change the reserve between switches. A cold raise here
+    # only monitors AWG home. The owner selects the replay mode for all callers.
+    wd_switch_take "сверку резерва AmneziaWG"
+    sh "$TRANSPORT_SH" reserve-awg "$TRANSPORT" >>"$LOG" 2>&1
+    wd_switch_drop
 
     # HEV_CHECK=1 — путь клиентов через hev судит главный health тика (slot-tun-lib.sh::hev_path_check) и ПРОВЕРКИ ТИКА «встали /
     # вернулись» (cross, возврат домой, откат на прежний): тот же health проверяет кандидатов перебора и прогрев, и залипший путь
@@ -3570,6 +3585,13 @@ $_fb_tru"
         # HEALTHY/NORMAL на мёртвом туннеле, и через пару тиков лестница заново — switch, у AmneziaWG ещё и awg_setup с firewall
         # reload, каждые ~4 мин и молча (27.09.2026, стенд watchdog-tick-test).
         _xsw=1; _xsvf=0
+        _xwait=
+        if [ "$other" = awg ]; then
+            # Keep selection stable through the first reply and any ensuing server sweep.
+            [ "$WD_SWL" = 1 ] || wd_switch_take "переход на AmneziaWG"
+            _xwait=young
+            ip link show awg0 >/dev/null 2>&1 || _xwait=cold
+        fi
         tsw "$other" || _xsw=0   # релинквиш tunnel + подъём несущей $other (switch уже записал .transport)
         _xfl=$(cat "$ENODIA_STATE/.transport" 2>/dev/null | tr -d ' \r\n')
         [ "$_xfl" = "$other" ] || _xsw=0
@@ -3578,13 +3600,14 @@ $_fb_tru"
             # запишет здоровая ветка следующего тика (у перехода один владелец; отставание вердикта — один тик).
             log "cross: $other не поднялся, но сам $TRANSPORT снова везёт — остаёмся на нём"
             revived_event "$(transport_label "$other")"
-        elif [ "$_xsw" = 1 ] && HEV_CHECK=1 sh "$TRANSPORT_SH" health "$other" >>"$LOG" 2>&1; then
+        elif [ "$_xsw" = 1 ] && AWG_HEALTH_WAIT_FIRST=$_xwait HEV_CHECK=1 sh "$TRANSPORT_SH" health "$other" >>"$LOG" 2>&1; then
+            off_bail "проверки $other"
             # Несущая $other поднята; здоровье — через контракт плагина. Жив → остаёмся.
             carrier_client_routing "$other" || finish 1
             echo "NORMAL" > "$STATE"; echo HEALTHY > "$XSTATE"
             log "cross: $other жив — остаёмся на нём"
             told_fall_back "$(transport_label "$other")" "$(transport_label "$other")"
-        elif [ "$_xsw" = 1 ] && [ "$other" = "awg" ] && [ -f "$SWITCH_VPN" ] && { _xsvf=1; sh "$SWITCH_VPN" failover >>"$LOG" 2>&1; }; then
+        elif [ "$_xsw" = 1 ] && [ "$other" = "awg" ] && [ -f "$SWITCH_VPN" ] && { off_bail "проверки $other"; _xsvf=1; sh "$SWITCH_VPN" failover >>"$LOG" 2>&1; }; then
             # awg: текущий default-конфиг мёртв → перебор awg-резервов (единый бэкенд switch-vpn;
             # do_failover здесь НЕзачем — он пропустил бы рабочий default по имени).
             off_bail "перебора серверов AmneziaWG"

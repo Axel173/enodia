@@ -330,8 +330,13 @@ cmd_restore_registry() {   # staged registry, previous contents, [staged off int
     _srr_holder=${5:-}; _srr_archive=${4:-}; _srr_registry=$1
     [ -f "$_srr_registry" ] || _srr_registry=$SLOTS_FILE
     cmd_validate_registry "$_srr_registry" || return 1
-    slots_lock_take || return 1
-    trap 'slots_lock_drop' EXIT
+    if [ -n "$_srr_holder" ] && [ "$(cat "$SLOTS_LOCK/pid" 2>/dev/null)" = "$_srr_holder" ] &&
+        pid_runs "$_srr_holder" 'cgi-bin/backup'; then
+        ENODIA_SLOTS_OWNER=$_srr_holder; export ENODIA_SLOTS_OWNER
+    else
+        slots_lock_take || return 1
+        trap 'slots_lock_drop' EXIT
+    fi
     trap 'exit 1' HUP INT TERM PIPE
     _srr_now=""; _srr_rc=1; _srr_retired=''; _srr_off=0
     [ ! -f "$ENODIA_STATE/.vpn-off" ] && [ ! -f "${3:-}" ] || _srr_off=1
@@ -1409,6 +1414,10 @@ case "$1" in
     configs)      cmd_configs "$2" ;;
     show)         slot_line "$2" ;;
     restore-registry) shift; cmd_restore_registry "$@" ;;
+    restore-lock)
+        pid_runs "$2" 'cgi-bin/backup' && slots_lock_take 3 "$2" ;;
+    restore-unlock)
+        [ -n "$2" ] && [ "$(cat "$SLOTS_LOCK/pid" 2>/dev/null)" = "$2" ] && slots_lock_drop ;;
     dispatch-carrier)
         shift
         # Accounting must distinguish contention from a slot without an interface.

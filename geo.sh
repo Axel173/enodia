@@ -708,24 +708,32 @@ adblock_resync() {
 # И /:: → блок обеих семей (только 0.0.0.0 не режет IPv6 — грабля adblock). Пустой источник → пустой
 # conf (dnsmasq без правил). Одним sed-проходом (не цикл sh) — на тысячах доменов (v2fly-google ~1000)
 # критично. Снимок на флеш → офлайн-ребут переживает (reapply копирует обратно).
-build_dns() {  # build_dns <домены-vpn> <домены-out> <домены-blk> [домены-десинк]
-	mkdir -p /tmp/dnsmasq.d 2>/dev/null
-	: > "$DNSCONF.new"
-	[ -s "$1" ] && sed "s|.*|ipset=/&/$SET_VPN|" "$1" >> "$DNSCONF.new"
-	[ -s "$2" ] && sed "s|.*|ipset=/&/$SET_OUT|" "$2" >> "$DNSCONF.new"
+geo_dns_routes() {
+	[ ! -s "$1" ] || sed "s|.*|ipset=/&/$SET_VPN|" "$1" || return 1
+	[ ! -s "$2" ] || sed "s|.*|ipset=/&/$SET_OUT|" "$2" || return 1
 	# Домены «в десинк» — в ТОТ ЖЕ conf (снимок SNAP_DNS накрывает их сам, как слот-домены).
-	[ -n "$4" ] && [ -s "$4" ] && sed "s|.*|ipset=/&/$SET_DSY|" "$4" >> "$DNSCONF.new"
+	[ ! -s "$4" ] || sed "s|.*|ipset=/&/$SET_DSY|" "$4" || return 1
 	# Домены слот-категорий (Ф1b): ipset=/дом/geo_vpn_s<N> — dnsmasq кладёт живые A-записи в сет
 	# слота. Едут в тот же conf ⇒ снимок SNAP_DNS накрывает их автоматически (офлайн-ребут).
 	for _bn in 2 3 4 5 6 7; do
-		[ -s "$RAM/.dom-vpn-s$_bn" ] && sed "s|.*|ipset=/&/geo_vpn_s$_bn|" "$RAM/.dom-vpn-s$_bn" >> "$DNSCONF.new"
+		[ ! -s "$RAM/.dom-vpn-s$_bn" ] || sed "s|.*|ipset=/&/geo_vpn_s$_bn|" "$RAM/.dom-vpn-s$_bn" || return 1
 	done
-	mv "$DNSCONF.new" "$DNSCONF"
-	: > "$DNSBLK.new"
-	if [ -s "$3" ]; then
-		{ sed 's|.*|address=/&/0.0.0.0|' "$3"; sed 's|.*|address=/&/::|' "$3"; } >> "$DNSBLK.new"
-	fi
-	mv "$DNSBLK.new" "$DNSBLK"
+}
+geo_dns_blocks() {
+	[ -s "$1" ] || return 0
+	sed 's|.*|address=/&/0.0.0.0|' "$1" && sed 's|.*|address=/&/::|' "$1"
+}
+geo_dns_retire_drafts() {
+	_geo_drafts=0
+	for _gdd in "$DNSCONF.new" "$DNSBLK.new" "/etc/dnsmasq.d/${DNSCONF##*/}.new" "/etc/dnsmasq.d/${DNSBLK##*/}.new"; do
+		[ -e "$_gdd" ] || continue
+		rm -f "$_gdd" || return 1
+		_geo_drafts=1
+	done
+}
+build_dns() {  # build_dns <домены-vpn> <домены-out> <домены-blk> [домены-десинк]
+	mkdir -p /tmp/dnsmasq.d && geo_dns_retire_drafts &&
+		lbl_commit_out "$DNSCONF" geo_dns_routes "$@" && lbl_commit_out "$DNSBLK" geo_dns_blocks "$3" || return 1
 	snap_flash "$SNAP_DNS" "$DNSCONF"; snap_flash "$SNAP_DNSBLK" "$DNSBLK"
 }
 dns_dom_count() {  # число доменов-маршрутов в живом conf
@@ -941,7 +949,7 @@ _build_pass() {
 	sort_inplace "$_do"
 	sort_inplace "$_db"
 	sort_inplace "$_dd"
-	build_dns "$_dv" "$_do" "$_db" "$_dd"
+	build_dns "$_dv" "$_do" "$_db" "$_dd" || return 1
 	adblock_resync
 	# ПЕРЕСЕЧЕНИЕ «в VPN» × «мимо» — считаем ЗДЕСЬ, пока агрегаты ещё не удалены, и кладём
 	# вердикт на флеш: панель обязана показывать факт с роутера, а не свою арифметику.
@@ -1012,14 +1020,15 @@ do_build() {
 # reapply: ОФЛАЙН-восстановление из ФЛЕШ-снимков (boot-хук heal.sh; в сеть не ходит). Снимков нет
 # (гео не настроено) → no-op. Свежесть даст фоновый update, что heal.sh пускает следом.
 do_reapply() {
-	_any=0
+	geo_dns_retire_drafts || return 1
+	_any=$_geo_drafts
 	[ -s "$SNAP_VPN" ] && { set_fill "$SET_VPN" "$SNAP_VPN"; _any=1; }
 	[ -s "$SNAP_OUT" ] && { set_fill "$SET_OUT" "$SNAP_OUT"; _any=1; }
 	[ -s "$SNAP_BLK" ] && { set_fill "$SET_BLK" "$SNAP_BLK"; _any=1; }
 	[ -s "$SNAP_DSY" ] && { set_fill "$SET_DSY" "$SNAP_DSY"; _any=1; }
 	mkdir -p /tmp/dnsmasq.d 2>/dev/null
-	[ -s "$SNAP_DNS" ]    && { cp "$SNAP_DNS" "$DNSCONF" 2>/dev/null; _any=1; }
-	[ -s "$SNAP_DNSBLK" ] && { cp "$SNAP_DNSBLK" "$DNSBLK" 2>/dev/null; _any=1; adblock_resync; }
+	[ ! -s "$SNAP_DNS" ]    || { lbl_commit_out "$DNSCONF" cat "$SNAP_DNS" || return 1; _any=1; }
+	[ ! -s "$SNAP_DNSBLK" ] || { lbl_commit_out "$DNSBLK" cat "$SNAP_DNSBLK" || return 1; _any=1; adblock_resync; }
 	# Слот-снимки (Ф1b): CIDR слота обратно в geo_vpn_s<N>. Врайринг (марка/NFQUEUE) — забота
 	# heal 5.13b (transport.sh slots-up идёт ПОСЛЕ geo-reapply — порядок уже правильный).
 	for _sn in 2 3 4 5 6 7; do

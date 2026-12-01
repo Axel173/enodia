@@ -560,6 +560,13 @@ xp_subscription_rows() {
                         [ -n "$_xsi_users" ] || _xsi_users=$(xp_read "$_xsi_server" '@.id')
                         printf '%s\n' "${_xsi_users:-$(xp_read "$_xsi_server" '@.uuid')}" ;;
                     trojan|shadowsocks) xp_read "$_xsi_server" '@.password' ;;
+                    socks|http)
+                        # The legacy servers[].users[] and flat Xray forms hold the same account.
+                        _xsi_proxy=$(xp_read "$_xsi_server" '@.users[0]')
+                        for _xsi_key in user pass; do
+                            _xsi_value=$(xp_read "${_xsi_proxy:-$_xsi_server}" "@.$_xsi_key")
+                            [ -z "$_xsi_value" ] || printf '%s=%s\n' "$_xsi_key" "$_xsi_value"
+                        done ;;
                     wireguard) xp_read "$_xsi_server" '@.publickey' ;;
                     *)
                         for _xsi_key in id uuid auth password username; do

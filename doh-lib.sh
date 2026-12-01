@@ -250,14 +250,59 @@ dns_upstream_put() {
 	_dup=$( { echo no-resolv; for _dua in "$@"; do echo "server=$_dua"; done; } )
 	if [ ! -e "$DNS_RELOAD_MARK" ] && [ "$(cat /etc/dnsmasq.d/00-upstream.conf 2>/dev/null)" = "$_dup" ] \
 	   && [ "$(cat /tmp/dnsmasq.d/00-upstream.conf 2>/dev/null)" = "$_dup" ] && pidof dnsmasq >/dev/null 2>&1; then
-		killall -HUP dnsmasq 2>/dev/null   # кэш прежнего пути — сбросить (дёшево: демон не встаёт заново)
-		return 0
+		killall -HUP dnsmasq 2>/dev/null && { [ "${DOH_KEEP_PROXY:-0}" != 1 ] || doh_probe 2; } && return 0
 	fi
-	rm -f "$DNS_RELOAD_MARK" 2>/dev/null
-	mkdir -p /etc/dnsmasq.d
-	printf '%s\n' "$_dup" > /etc/dnsmasq.d/00-upstream.conf
-	/etc/init.d/dnsmasq restart >/dev/null 2>&1 || killall -HUP dnsmasq 2>/dev/null
+	: >> "$DNS_RELOAD_MARK" || return 1
+	dns_upstream_commit "$_dup"
 }
+
+# Empty candidate releases both copies. Prepare snapshots and new bytes on
+# their own volumes outside the conf-dirs, then test with both effective
+# copies in place. On failure, the snapshots can be restored without writing
+# another block, even if the volume filled during publication.
+dns_upstream_commit() (
+	umask 077
+	_dup_etc=/etc/dnsmasq.d/00-upstream.conf
+	_dup_live=/tmp/dnsmasq.d/00-upstream.conf
+	_dup_keep=0; _dup_ram=
+	_dup_disk=$(mktemp -d "${_dup_etc%/dnsmasq.d/*}/.enodia-upstream.XXXXXX") || return 1
+	trap '[ "$_dup_keep" = 1 ] || { rm -rf "$_dup_disk"; [ -z "$_dup_ram" ] || rm -rf "$_dup_ram"; }' EXIT
+	_dup_ram=$(mktemp -d "${_dup_live%/dnsmasq.d/*}/.enodia-upstream.XXXXXX") || return 1
+	[ ! -e "$_dup_etc" ] || lbl_commit_out "$_dup_disk/old" cat "$_dup_etc" || return 1
+	[ ! -e "$_dup_live" ] || lbl_commit_out "$_dup_ram/old" cat "$_dup_live" || return 1
+	_dup_recopy=0
+	if [ -f "$_dup_etc" ] && ! cmp -s "$_dup_etc" "$_dup_live"; then
+		# Recovery init copies /etc over /tmp again. Keep the prior runtime bytes for that case.
+		_dup_recopy=1
+		[ ! -e "$_dup_live" ] || lbl_commit_out "$_dup_ram/after-init" cat "$_dup_live" || return 1
+	fi
+	if [ -n "$1" ]; then
+		mkdir -p "${_dup_etc%/*}" "${_dup_live%/*}" || return 1
+		lbl_commit_out "$_dup_disk/next" printf '%s\n' "$1" &&
+			lbl_commit_out "$_dup_ram/next" printf '%s\n' "$1" || return 1
+	fi
+	_dup_pid=$(pidof dnsmasq 2>/dev/null)
+	if lbl_restore_file "$_dup_disk/next" "$_dup_etc" &&
+	   lbl_restore_file "$_dup_ram/next" "$_dup_live" &&
+	   dns_restart_checked /etc/init.d/dnsmasq restart; then
+		if [ -n "$1" ]; then
+			[ "$(cat "$_dup_etc" 2>/dev/null)" = "$1" ] &&
+				[ "$(cat "$_dup_live" 2>/dev/null)" = "$1" ]
+		else
+			[ ! -e "$_dup_etc" ] && [ ! -e "$_dup_live" ]
+		fi && { [ "${DOH_KEEP_PROXY:-0}" != 1 ] || doh_probe 2; } && { rm -f "$DNS_RELOAD_MARK"; return 0; }
+	fi
+	lbl_restore_file "$_dup_disk/old" "$_dup_etc" || _dup_keep=1
+	lbl_restore_file "$_dup_ram/old" "$_dup_live" || _dup_keep=1
+	if [ "$_dup_keep" = 0 ] && { [ -z "$_dup_pid" ] || [ "$(pidof dnsmasq 2>/dev/null)" != "$_dup_pid" ] || ! dns_local_ok; }; then
+		dns_restart_checked /etc/init.d/dnsmasq restart || :
+		[ "$_dup_recopy" = 0 ] || lbl_restore_file "$_dup_ram/after-init" "$_dup_live" || _dup_keep=1
+	fi
+	if [ "$_dup_keep" = 1 ]; then
+		printf '%s\n' "DNS rollback files retained in $_dup_disk and $_dup_ram" >&2
+	fi
+	return 1
+)
 
 # ЧЕМ РОУТЕР РЕЗОЛВИТ ПРЯМО СЕЙЧАС — ОДИН ответ на проект. Спрашивают ДВОЕ: карточка «Шифрованный
 # DNS» (там это строка «Сейчас DNS») и лента технического состояния «Обзора» — и обе обязаны
@@ -2274,12 +2319,15 @@ doh_upstream_set() {
 # стоковый, подменять его открытым upstream'ом не наше дело — install.sh на этом же месте файл
 # именно СНИМАЕТ. Обе копии обязательны: init копирует /etc -> /tmp АДДИТИВНО, без чистки.
 # Судим по СОДЕРЖИМОМУ: чужую строку (туннельный DNS, стоковый апстрим) не трогаем никогда.
-# Возврат: 0 — сняли, 1 — трогать было нечего.
+# Return 0 after confirmed reload, 1 when no work was pending, and 2 on failure.
 doh_release_upstream() {
-	doh_upstream_set || return 1
-	rm -f /etc/dnsmasq.d/00-upstream.conf /tmp/dnsmasq.d/00-upstream.conf 2>/dev/null
-	/etc/init.d/dnsmasq restart >/dev/null 2>&1 || killall -HUP dnsmasq 2>/dev/null
-	return 0
+	if doh_upstream_set; then
+		: >> "$DNS_RELOAD_MARK" || return 2
+		dns_upstream_commit '' || return 2
+		return 0
+	fi
+	[ -e "$DNS_RELOAD_MARK" ] || return 1
+	seed_dns_reload || return 2
 }
 
 # ВЗВОД АВТО-РЕЖИМА ПОСЛЕ КАРАНТИНА. Письмо об откате обещает «через час роутер попробует снова»,
@@ -2310,7 +2358,12 @@ doh_rearm_after_cooldown() {
 	# встало. Прочие: взводим сами, а на провале ОБЯЗАНЫ вернуть открытый upstream — doh_apply_dns
 	# на неудачной пробе гасит прокси, но dnsmasq оставляет смотреть в уже мёртвый :5053.
 	if ! doh_plugin_direct_dns; then
-		doh_apply_dns direct || doh_restore_plain_dns
+		doh_apply_dns direct
+		case "$?" in
+			0) ;;
+			1) doh_restore_plain_dns || return 1 ;;
+			*) return 1 ;;
+		esac
 	fi
 	doh_auto_active
 }
@@ -2479,6 +2532,8 @@ doh_health_state() {
 #   Иначе    → возврат 1 ⇒ зовущий продолжает СВОЙ прежний путь (байт-в-байт, НОЛЬ регрессий).
 # Гарантия нулевой регрессии для TUNNEL-режимов сохраняется: без .doh-on функция там даёт 1 сразу.
 doh_apply_dns() {
+	# A disable request confirms the replacement before changing the live proxy or its intent.
+	[ "${DOH_KEEP_PROXY:-0}" != 1 ] || return 1
 	_doh_auto=0; DOH_APPLY_NOTE=
 	if doh_enabled; then
 		rm -f "$DOH_AUTO_STAMP" 2>/dev/null       # DNS держит тумблер, а не авто-режим
@@ -2549,7 +2604,6 @@ doh_apply_dns() {
 	# Штатная перепроводка отменяет «уведён мимо несущей»: сюда приходят с ПОДНЯТОЙ несущей
 	# (up/switch/repair/тумблер), то есть повод, по которому уводили, снят. Иначе флаг пережил бы
 	# починку и сторож больше никогда не вернул бы резолвер в туннель.
-	rm -f "$DOH_UNTUNNELED" "$DOH_RETUNNEL_STAMP" 2>/dev/null
 	_doh_was=$(doh_anchor_state)
 	if [ "$1" = tunnel ]; then
 		doh_resolver_bypass del      # если оставался RETURN прямого режима — снять
@@ -2581,7 +2635,16 @@ doh_apply_dns() {
 		# приходит мгновенно. Полные 45 с тут были бы третьим ожиданием в одном вызове (ревью 3).
 		doh_restart_wait 10 || { doh_apply_fail; return 1; }
 	fi
-	dns_upstream_put "$DOH_UPSTREAM"
+	if ! dns_upstream_put "$DOH_UPSTREAM"; then
+		case "$_doh_was" in
+			mark) doh_resolver_bypass del; doh_resolver_mark add ;;
+			bypass) doh_resolver_mark del; doh_resolver_bypass add ;;
+			*) doh_resolver_mark del; doh_resolver_bypass del ;;
+		esac
+		if doh_upstream_set && [ "$_doh_was" != "$_doh_now" ]; then doh_restart_wait 10; fi
+		return 2
+	fi
+	rm -f "$DOH_UNTUNNELED" "$DOH_RETUNNEL_STAMP" 2>/dev/null
 	# ПРОВЕРЯЕМ, ЧТО ИМЕНА ДЕЙСТВИТЕЛЬНО РЕЗОЛВЯТСЯ — В ОБОИХ РЕЖИМАХ. Раньше ручной не пробили
 	# намеренно («DoH — осознанный выбор пользователя»), и это стоило всей сети за роутером:
 	# на AX3600 прокси запускается, слушает порт и НЕ отвечает ни на один запрос, а dnsmasq к

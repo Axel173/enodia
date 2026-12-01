@@ -734,12 +734,24 @@ cmd_excluded() {
     iptables -t mangle -L "$EXCLUDE_CHAIN_PRE" -n 2>/dev/null | awk '/ACCEPT/{print $4}'
 }
 
+if [ -f "$ENODIA_DIR/panel-job-lib.sh" ]; then
+    . "$ENODIA_DIR/panel-job-lib.sh"
+    if [ -f "$ENODIA_DIR/label-lib.sh" ]; then . "$ENODIA_DIR/label-lib.sh"; fi
+    if [ -f "$ENODIA_DIR/clock-lib.sh" ]; then . "$ENODIA_DIR/clock-lib.sh"; fi
+fi
+vpn_intent() {
+    if command -v pj_vpn_owner >/dev/null 2>&1; then pj_vpn_owner "$@"; else "$@"; fi
+}
+vpn_off_intent() {
+    if command -v pj_vpn_teardown >/dev/null 2>&1; then pj_vpn_teardown "$@"; else "$@"; fi
+}
+
 case "$1" in
     status|"")    cmd_status ;;
-    off)          cmd_off ;;
+    off)          vpn_off_intent cmd_off ;;
     off-settle)   cmd_off_settle "$2" ;;     # внутренний: фон доводчика выключения (cmd_off)
-    flag-clear)   cmd_flag_clear ;;     # внутренний: снять флаг выключения под локом доводчика (transport.sh switch --home)
-    on)           cmd_on ;;
+    flag-clear)   vpn_intent cmd_flag_clear ;;     # внутренний: снять флаг выключения под локом доводчика (transport.sh switch --home)
+    on)           vpn_intent cmd_on ;;
     repair)       cmd_repair ;;
     rules)        cmd_rules ;;
     exclude)      cmd_exclude "$2" ;;

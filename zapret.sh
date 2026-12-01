@@ -432,11 +432,11 @@ dns_direct_rules() {   # $1 = add|del
 # The direct upstream of `down` — through «Шифрованный DNS» when it is on, as every DNS setter (C146; the same bare put in ByeDPI's
 # `down` resolved a fall into direct mode in the clear, AX3600 30.10.2026).
 set_dnsmasq_direct() {
-    doh_apply_dns direct && return 0
+    if doh_apply_dns direct; then return 0; else [ "$?" = 1 ] || return 1; fi
     dns_upstream_put "$DNS1" "$DNS2"
 }
 set_direct_dns() {
-    doh_apply_dns direct && return 0    # DoH ВКЛ/авто → резолв через локальный прокси (резолвер :443 мимо марки); иначе → ниже
+    if doh_apply_dns direct; then return 0; else [ "$?" = 1 ] || return 1; fi
     dns_direct_rules add
     dns_upstream_put "$DNS1" "$DNS2"    # not set_dnsmasq_direct: DoH is asked once — a second ask would run the auto mode's probe again
 }
@@ -888,7 +888,7 @@ cmd_t_up() {
     # A refused raise leaves nothing behind: the orchestrator rolls `.transport` back WITHOUT our `down`, and a flag left here made
     # the next `rewire` (every geo build, every list refresh) wire whole-house desync rules over the VPN — with no nfqws to run them.
     cmd_apply || { teardown >/dev/null 2>&1; rm -f "$ON_FLAG"; log "up: не поднялся — правила сняты, флаг снят"; return 1; }
-    set_direct_dns
+    set_direct_dns || { cmd_off; dns_direct_rules del; return 1; }
     echo zapret > "$TRANSPORT_FLAG"
     rm -f /tmp/enodia-watchdog.xstate /tmp/enodia-failover-episode 2>/dev/null
     carrier_up_mark         # грейс сторожу: демоны стартовали, но egress поднимается ещё секунды (clock-lib.sh)
@@ -898,9 +898,11 @@ cmd_t_up() {
 cmd_t_down() {
     cmd_off || return 1      # Keep intent and DNS if the platform owner refused removal.
     dns_direct_rules del    # снять наши DNS-RETURN (следующий транспорт поставит свой DNS)
-    set_dnsmasq_direct      # dnsmasq на прямой резолвер (через DoH, если он включён) — fail-open до подъёма следующего транспорта
+    _ztd_dns=0
+    set_dnsmasq_direct || _ztd_dns=1
     rm -f /tmp/enodia-watchdog.xstate /tmp/enodia-failover-episode 2>/dev/null
     log "Zapret-несущая снята (релинквиш) → прямой режим. Следующий транспорт ставит оркестратор."
+    return "$_ztd_dns"
 }
 cmd_t_health() { [ -x "$NFQWS" ] && proc_alive "$NFQ_PID"; }
 cmd_t_failover() {

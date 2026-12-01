@@ -31,7 +31,7 @@
 <!-- ?v= обязателен и здесь: icons.css — единственный подресурс, который был ВНЕ инварианта
      кэш-бастера (и вне проверки build-dev-archive.ps1), хотя кэшируется браузером ровно так же.
      Цена всплыла на этой же правке: добавьте в него класс — и правка часами не доезжает. -->
-<link rel="stylesheet" href="assets/icons.css?v=100135">
+<link rel="stylesheet" href="assets/icons.css?v=100138">
 <script>
   /* Тема из localStorage-кэша — ДО первого кадра (в <head>, не в общем скрипте внизу):
      истина живёт на роутере (.prefs theme), но её fetch асинхронный, и страница успела бы
@@ -67,7 +67,7 @@
      (~10% возраста файла) и после деплоя способен часами держать СТАРЫЙ panel.js рядом с
      новым index.html = «панель сломалась на ровном месте». Смена ?v= рвёт этот кэш.
      Бампится вместе с CODE (build-dev-archive.ps1 синкает и проверяет). -->
-<link rel="stylesheet" href="assets/panel.css?v=100135">
+<link rel="stylesheet" href="assets/panel.css?v=100138">
 <!-- БЕЗ JAVASCRIPT ПАНЕЛИ НЕТ ВОВСЕ: заставку снимает скрипт, и она висела бы вечно, а её строка через
      10 с просила бы «обновить страницу» — неправда (независимое ревью шага 2k, круг 5). Каркас без
      скрипта — кости, которые никто не снимет. Показываем одно: что нужно включить (плашка в <body>). -->
@@ -124,6 +124,7 @@
   <symbol id="i-term" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/></symbol>
   <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13"/></symbol>
   <!-- «Перезагрузить роутер» — свой знак: рядом «Починить правила» со стрелкой, и два одинаковых знака читались одним действием. -->
+  <symbol id="i-temp" viewBox="0 0 24 24"><path d="M14 14.76V5a2 2 0 0 0-4 0v9.76a4 4 0 1 0 4 0z"/><path d="M12 9v7"/></symbol>
   <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 3v8M6.3 6.8a8 8 0 1 0 11.4 0"/></symbol>
   <symbol id="lg-icon" viewBox="0 0 64 64" fill="none"><g transform="translate(-3.15 0)"><circle cx="25.7" cy="21.09" r="14" stroke="currentColor" stroke-width="8.4"/><circle cx="25.7" cy="42.91" r="14" stroke="#F5B300" stroke-width="8.4"/><circle cx="44.6" cy="32" r="14" stroke="#F96C00" stroke-width="8.4"/><mask id="lg-icon-i1ip" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64"><rect width="64" height="64" fill="#000"/><circle cx="44.6" cy="32" r="14" fill="none" stroke="#fff" stroke-width="8.4"/></mask><circle cx="25.7" cy="21.09" r="14" stroke="currentColor" stroke-width="8.4" mask="url(#lg-icon-i1ip)"/></g></symbol>
   <!-- ЗНАК КРУПНО (заставка). Геометрия — КАНОН `local/logo-t1-ui.svg` байт-в-байт по нутру, и
@@ -210,7 +211,18 @@
     <div id="mixwarn" role="alert" style="display:none;margin:0 auto 12px;padding:10px 14px;border-radius:10px;font-size:13px;line-height:1.5;background:var(--warn-soft,#faeeda);color:var(--warn,#8a5a12)"></div>
     <!-- ТЕЛЕФОННАЯ ШАПКА: на телефоне сайдбара нет, и знак должен быть виден в обеих ширинах. Знак 22 px (макет: brandHtml(22)) —
          соседи бренда в одной строке с ним: кольца ресурсов, «глаз» и колокольчик. Та же ссылка на «Обзор», что в сайдбаре. -->
-    <div class="phead" id="phead"><a class="brand glow" href="#ov" data-go="ov" title="На главную"><div class="brow"><span class="mbox"><svg class="mark" width="22" height="22" viewBox="0 0 64 64" aria-hidden="true"><use href="#lg-icon"/></svg><svg class="lhat" viewBox="0 0 38 30" aria-hidden="true"><use href="#lg-hat"/></svg></span><div class="wm2"><span class="bname">ENODIA<svg class="uline" aria-hidden="true"><use href="#lg-uline"/></svg><svg class="lspruce" viewBox="0 0 124 28" aria-hidden="true"><use href="#lg-spruce"/></svg></span></div></div></a><div class="grow"></div></div>
+    <div class="phead" id="phead"><a class="brand glow" href="#ov" data-go="ov" title="На главную"><div class="brow"><span class="mbox"><svg class="mark" width="22" height="22" viewBox="0 0 64 64" aria-hidden="true"><use href="#lg-icon"/></svg><svg class="lhat" viewBox="0 0 38 30" aria-hidden="true"><use href="#lg-hat"/></svg></span><div class="wm2"><span class="bname">ENODIA<svg class="uline" aria-hidden="true"><use href="#lg-uline"/></svg><svg class="lspruce" viewBox="0 0 124 28" aria-hidden="true"><use href="#lg-spruce"/></svg></span></div></div></a><div class="grow"></div>
+      <div id="phsheet" class="phsheet" role="dialog" aria-labelledby="phsheet-title" hidden>
+        <div class="hd"><b id="phsheet-title">Состояние роутера</b><span id="phsheet-meta"></span></div>
+        <div class="rw" id="ph-cpu"><span class="gauge" data-g="cpu" data-ic="i-cpu"></span><span class="nm">Процессор</span><span class="ds"></span><span class="v">…</span></div>
+        <div class="rw" id="ph-ram"><span class="gauge" data-g="ram" data-ic="i-grid"></span><span class="nm">Память</span><span class="ds"></span><span class="v">…</span></div>
+        <div class="rw" id="ph-rom"><span class="gauge" data-g="rom" data-ic="i-disk"></span><span class="nm">Флеш</span><span class="ds"></span><span class="v">…</span></div>
+        <div class="rw" id="ph-store" hidden><span class="gauge" data-g="store" data-ic="i-usb"></span><span class="nm">Накопитель</span><span class="ds"></span><span class="v">…</span></div>
+        <div class="rw" id="ph-temp" hidden><span class="gauge" data-g="temp" data-ic="i-temp"></span><span class="nm">Температура</span><span class="ds"></span><span class="v">…</span></div>
+        <button id="ph-reboot" class="btn bad rb" type="button" data-busy="1"><svg class="ic s" aria-hidden="true"><use href="#i-power"/></svg>Перезагрузить роутер</button>
+        <div id="ph-confirm" class="cf" hidden><p><b>Перезагрузить роутер?</b> <span>Интернет и VPN пропадут примерно на минуту, затем поднимутся сами.</span></p><div class="acts"><button class="btn gh" type="button" data-hdr-reboot="cancel">Отмена</button><button class="btn bad" type="button" data-hdr-reboot="confirm" data-busy="1">Перезагрузить</button></div></div>
+      </div>
+    </div>
     <!-- id=topbar сохранён НАМЕРЕННО: по нему panel.js находит саму строку раздела (заголовок,
          переезд шапки на телефон в placeChrome). А вот меры ресурсов ищутся по `.badges` БЕЗ
          этого якоря: на телефоне их узел переезжает в `#phead`, и селектор с `#topbar`
@@ -228,7 +240,7 @@
            ARC_LEN связаны радиусом), и вторая копия в разметке разъехалась бы молча.
            Значения остаются в узлах с ПРЕЖНИМИ id (`cpu`/`ram`/`rom`) — в них пишет опрос
            статуса, а подробности (сколько именно мегабайт) живут в подсказке и в «О роутере».
-           Накопитель — четвёртая мера, и она появляется, только когда он ВКЛЮЧЁН: у роутера
+           Накопитель — последняя мера, и она появляется, только когда он ВКЛЮЧЁН: у роутера
            без флешки её нет вовсе, а «включён, но не найден» — янтарная дуга, а не пустота.
            `skl` — СКЕЛЕТОН ПЕРВОГО КАДРА: числа до ответа статуса — «…», и читаются они как
            «что-то сломалось», а не «ещё не спросили». Снимает класс первый ответ статуса
@@ -237,6 +249,7 @@
         <span class="gchip" title="Загрузка ЦП"><span class="gauge" data-g="cpu" data-ic="i-cpu"></span><span class="t" id="cpu">…</span></span>
         <span class="gchip" title="ОЗУ"><span class="gauge" data-g="ram" data-ic="i-grid"></span><span class="t" id="ram">…</span></span>
         <span class="gchip" title="Флеш роутера"><span class="gauge" data-g="rom" data-ic="i-disk"></span><span class="t" id="rom">…</span></span>
+        <span class="gchip" id="gc-temp" title="Температура" style="display:none"><span class="gauge" data-g="temp" data-ic="i-temp"></span><span class="t"><span id="temp"></span><sup>°C</sup></span></span>
         <span class="gchip" id="gc-store" title="Внешний накопитель" style="display:none"><span class="gauge" data-g="store" data-ic="i-usb"></span><span class="t" id="store">…</span></span>
       </div>
       <div class="hbtns">
@@ -250,6 +263,15 @@
           <svg class="ic s" aria-hidden="true"><use href="#i-bell"/></svg>
           <span id="bell-badge" class="bell-badge" style="display:none">0</span>
         </button>
+        <span class="hsep" aria-hidden="true"></span>
+        <div class="reboot-anchor">
+          <button id="btn-reboot" class="iconbtn" type="button" data-busy="1" aria-haspopup="dialog" aria-controls="rbpop" aria-expanded="false" title="Перезагрузить роутер" aria-label="Перезагрузить роутер"><svg class="ic s" aria-hidden="true"><use href="#i-power"/></svg></button>
+          <div id="rbpop" class="rbpop" role="dialog" aria-labelledby="rbpop-title" aria-describedby="rbpop-desc" hidden>
+            <div class="nm" id="rbpop-title"><span class="sq"><svg class="ic" aria-hidden="true"><use href="#i-power"/></svg></span>Перезагрузить роутер?</div>
+            <div class="ds" id="rbpop-desc">Интернет и VPN пропадут примерно на минуту, затем поднимутся сами. Панель переподключится, когда роутер вернётся.</div>
+            <div class="acts"><button class="btn gh" type="button" data-hdr-reboot="cancel">Отмена</button><button class="btn bad" type="button" data-hdr-reboot="confirm" data-busy="1">Перезагрузить</button></div>
+          </div>
+        </div>
       </div>
       <!-- Модель и прошивка сюда больше не выводятся (их место — «О роутере»), но узлы живы:
            в них пишет `t('model')`/`t('fw')`, а попап «О роутере» берёт из них подпись. -->
@@ -519,7 +541,7 @@
 <div id="toast" role="status" aria-live="polite"><span id="toast-sp" class="sp"></span><span id="toast-msg"></span></div>
 
 
-<script src="assets/panel.js?v=100135"></script>
+<script src="assets/panel.js?v=100138"></script>
 <!-- СТРАХОВКА ОТ СМЕШАННОГО НАБОРА ФАЙЛОВ (шаг 2k, найдено независимым ревью, круг 4). Этот скрипт
      исполняется СТРОГО после panel.js (скрипты без async идут по порядку) и смотрит на его маркер.
      Маркера нет — скрипт панели не пришёл, не разобрался или ОСТАЛСЯ ОТ ПРОШЛОЙ ВЕРСИИ (обновление

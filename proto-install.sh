@@ -128,6 +128,12 @@ apply() {
         fi
     fi
 
+    # Recover the vendor AWG source before releasing the working carrier.
+    if [ "$WANT_AWG" = 1 ] && [ -f "$ENODIA_STATE/awg.conf" ] && [ ! -s "$ENODIA_STATE/amnezia_for_awg.conf" ]; then
+        sh "$ENODIA_DIR/awg_setup.sh" prepare >> "$LOG" 2>&1 ||
+            { set_state FAIL; log "Не удалось подготовить конфиги AmneziaWG."; return 1; }
+    fi
+
     # 1. Релинквиш активной несущей, если она уходит из набора.
     drop_active=0
     case "$active" in
@@ -279,12 +285,6 @@ apply() {
     # 4b. Добавляем awg, а awg0 ещё не настроен → нужен awg_setup.sh (генерит awg0.conf).
     fw3_wiped=0
     if [ "$WANT_AWG" = 1 ] && ! ip link show awg0 >/dev/null 2>&1; then
-        # Зеркало amnezia_for_awg.conf из awg.conf (его читает вендорный awg_setup.sh, НЕ awg.conf) — как большой установщик
-        # (install.sh), иначе «File amnezia_for_awg.conf not found». ДО гарда выключенного VPN: зеркала на подъёме не делает никто,
-        # кроме бутового heal, и «Включить VPN» после этой установки AmneziaWG не подняло бы (ревью ветки, круг 3).
-        if [ -f "$ENODIA_STATE/awg.conf" ] && [ ! -f "$ENODIA_STATE/amnezia_for_awg.conf" ]; then
-            cp "$ENODIA_STATE/awg.conf" "$ENODIA_STATE/amnezia_for_awg.conf"
-        fi
         # VPN ВЫКЛЮЧЕН ВРУЧНУЮ — awg0 не поднимаем даже ради конфига: при выключенном VPN его не бывает и тёплым, а awg_setup ещё и
         # делает firewall reload. awg0.conf сгенерит первый же подъём после «Включить VPN» (ревью ветки, круг 2; при флаге отказал
         # бы и сам awg_setup — здесь говорим это словами и не помечаем снос правил, которого не было).

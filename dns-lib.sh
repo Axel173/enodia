@@ -546,13 +546,65 @@ seed_host_clear() {
     return $_sc_hit
 }
 
+# The init script can return before procd has restarted dnsmasq. Require a new
+# process that answers locally, independent of the availability of its upstream.
+dns_effective_config() (
+    for _dec_pid in $(pidof dnsmasq 2>/dev/null); do
+        [ -r "/proc/$_dec_pid/cmdline" ] || continue
+        _dec_cfg=$(tr '\0' '\n' < "/proc/$_dec_pid/cmdline" | awk '$0=="-C"{f=1;next} f{print;exit}')
+        [ ! -f "$_dec_cfg" ] || { printf '%s\n' "$_dec_cfg"; return 0; }
+    done
+    printf '/etc/dnsmasq.conf\n'
+)
+dns_config_ok() (
+    [ -x /usr/sbin/dnsmasq ] || return 0
+    _dco=$(/usr/sbin/dnsmasq --test -C "$(dns_effective_config)" 2>&1) || return 1
+    case "$_dco" in
+        *"syntax check OK"*|"") return 0 ;;
+    esac
+    printf '%s\n' "$_dco" >&2
+    return 1
+)
+dns_local_ok() {
+    timeout -t 1 nslookup localhost 127.0.0.1 2>/dev/null | grep -q '^Name:[[:space:]]*localhost'
+}
+# Both resolver paths must be marked before publishing either resolver.
+dns_marked_upstream() (
+    if [ -f "$ENODIA_DIR/ipt-lib.sh" ]; then . "$ENODIA_DIR/ipt-lib.sh"; fi
+    _dmu_mark=$1; shift
+    _dmu_added=; _dmu_ok=1
+    for _dmu_ip in "$@"; do
+        if iptables -t mangle -C OUTPUT -d "$_dmu_ip" -j MARK --set-mark "$_dmu_mark" 2>/dev/null; then
+            continue
+        else
+            [ "$?" = 1 ] || { _dmu_ok=0; break; }
+        fi
+        iptables -t mangle -A OUTPUT -d "$_dmu_ip" -j MARK --set-mark "$_dmu_mark" || { _dmu_ok=0; break; }
+        _dmu_added="$_dmu_added $_dmu_ip"
+    done
+    # doh-skip: the transport chooses encrypted or plain DNS before calling the marked publisher.
+    if [ "$_dmu_ok" = 1 ] && dns_upstream_put "$@"; then return 0; fi
+    for _dmu_ip in $_dmu_added; do
+        iptables -t mangle -D OUTPUT -d "$_dmu_ip" -j MARK --set-mark "$_dmu_mark"
+    done
+    return 1
+)
+dns_restart_checked() (
+    dns_config_ok || return 1
+    _drc_before=$(pidof dnsmasq 2>/dev/null)
+    "$@" >/dev/null 2>&1 || return 1
+    for _drc_attempt in 1 2 3 4 5 6; do
+        _drc_after=$(pidof dnsmasq 2>/dev/null)
+        if [ -n "$_drc_after" ] && [ "$_drc_after" != "$_drc_before" ] && dns_local_ok; then
+            return 0
+        fi
+        [ "$_drc_attempt" = 6 ] || sleep 1
+    done
+    return 1
+)
 seed_dns_reload() {   # optional command prefix, e.g. timeout -t 5
-    if "$@" /etc/init.d/dnsmasq restart >/dev/null 2>&1; then
-        rm -f "$DNS_RELOAD_MARK" 2>/dev/null
-    else
-        killall -HUP dnsmasq 2>/dev/null
-    fi
-    return 0
+    dns_restart_checked "$@" /etc/init.d/dnsmasq restart || return 1
+    rm -f "$DNS_RELOAD_MARK" 2>/dev/null
 }
 seed_dns_reload_pending() {
     [ ! -e "$DNS_RELOAD_MARK" ] || seed_dns_reload

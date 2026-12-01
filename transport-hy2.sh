@@ -62,7 +62,7 @@ if [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi
 command -v daemon_exec_nofile >/dev/null 2>&1 || daemon_exec_nofile() { "$@"; }
 # «VPN выключен вручную — несущую не берёт никто» (carrier_barred/carrier_run, разбор в daemon-lib.sh). Нет — прежний путь.
 command -v carrier_barred >/dev/null 2>&1 || carrier_barred() { return 1; }
-command -v carrier_run >/dev/null 2>&1 || carrier_run() { [ "$1" != -s ] || shift 2; shift; "$@"; }
+command -v carrier_run >/dev/null 2>&1 || carrier_run() { case "$1" in -l) return 4 ;; -s) shift 2 ;; esac; shift; "$@"; }
 command -v daemon_log_fresh >/dev/null 2>&1 || daemon_log_fresh() { : > "$1" 2>/dev/null || true; }   # the old start: the log afresh, no `.prev`
 command -v daemon_wait_port >/dev/null 2>&1 || daemon_wait_port() {
     DAEMON_WAIT_WHY=''; _dwi=0; while [ "$_dwi" -lt "$3" ]; do netstat -ltn 2>/dev/null | grep -q "$4:$5 " && return 0; sleep 1; _dwi=$((_dwi+1)); done
@@ -86,7 +86,7 @@ HEV_PID=/tmp/enodia-hev.pid
 HY2_LOG=/tmp/enodia-hysteria.log
 HEV_LOG=/tmp/enodia-hev.log
 TRANSPORT_FLAG="$ENODIA_STATE/.transport"
-SWITCH_LOCK=/tmp/enodia-switching.lock       # ручной switch (панель/меню) держит его → авто-failover прерывается (Fix C 2026-07-09)
+SWITCH_LOCK=/tmp/enodia-switching.lock
 NOTIFY_EVENT="$ENODIA_DIR/notify-event.sh"
 APPLY_BYPASS="$ENODIA_DIR/apply-bypass.sh"
 DNS1=1.1.1.1
@@ -227,12 +227,13 @@ hy2_endpoints() {   # set|warm|clear, slot, [slot config]
 set_hy2_dns() {
     # DoH ВКЛ → резолв через локальный прокси в туннель; ВЫКЛ → ниже как было. DOH_APPLY_NOTE — слово
     # библиотеки о том, что резолвер пришлось увести МИМО ещё не везущей несущей (см. doh_apply_dns).
-    if doh_apply_dns tunnel; then [ -n "${DOH_APPLY_NOTE:-}" ] && log "DoH: $DOH_APPLY_NOTE"; return 0; fi
-    for d in "$DNS1" "$DNS2"; do
-        iptables -t mangle -C OUTPUT -d "$d" -j MARK --set-mark $FWMARK 2>/dev/null || \
-            iptables -t mangle -A OUTPUT -d "$d" -j MARK --set-mark $FWMARK
-    done
-    dns_upstream_put "$DNS1" "$DNS2"
+    if doh_apply_dns tunnel; then
+        [ -n "${DOH_APPLY_NOTE:-}" ] && log "DoH: $DOH_APPLY_NOTE"
+        return 0
+    else
+        [ "$?" = 1 ] || return 1
+    fi
+    dns_marked_upstream "$FWMARK" "$DNS1" "$DNS2"
 }
 # Прямой DNS (релинквиш / прямой режим): публичный резолвер БЕЗ маркировки в туннель.
 set_direct_dns() {
@@ -242,7 +243,7 @@ set_direct_dns() {
     for d in "$DNS1" "$DNS2"; do
         iptables -t mangle -D OUTPUT -d "$d" -j MARK --set-mark $FWMARK 2>/dev/null
     done
-    doh_apply_dns direct && return 0    # DoH ВКЛ (или авто-режим прямых) → резолв через локальный прокси; иначе → ниже как было
+    if doh_apply_dns direct; then return 0; else [ "$?" = 1 ] || return 1; fi
     dns_upstream_put "$DNS1" "$DNS2"
 }
 
@@ -375,8 +376,7 @@ restart_hy2() {   # [config, name (empty if restored), seed retire mode]
     rm -f "$HY2_PID" 2>/dev/null
     free_foreign_socks
     if { [ "$#" = 0 ] || {
-        { [ -z "$2" ] || { ( umask 077; lbl_commit_out "$HY2_YAML" cat "$1" ) &&
-            printf '%s\n' "$2" > "$ENODIA_STATE/.hy2-active"; }; } &&
+        { [ -z "$2" ] || lbl_pair_replace "$HY2_YAML" "$1" "$ENODIA_STATE/.hy2-active" "$2"; } &&
         seed_host_dns "$_hfr_host" "$SEED_CONF" "$_hfr_ip"
     }; } && spawn_hysteria seeded && daemon_wait_port "$HY2_PID" hysteria 25 "$SOCKS_ADDR" "$SOCKS_PORT" && socks_ours; then return 0; fi
     log "restart_hy2: $DAEMON_WAIT_WHY"
@@ -393,8 +393,9 @@ restart_hy2() {   # [config, name (empty if restored), seed retire mode]
 # Возврат: 0 — встали на рабочий hy2-резерв (.hy2-active обновлён); 1 — ни один не поднялся
 # (вызывающий watchdog эскалирует: cross→awg или прямой режим).
 cmd_failover() {
+    lbl_pair_recover "$HY2_YAML" "$ENODIA_STATE/.hy2-active" || return 1
     local HEALTH_ALT=1
-    [ -e "$SWITCH_LOCK" ] && { log "hy2-failover: идёт ручной switch (lock) — не перебираю"; return 1; }
+    _hfr_original=
     # Путь клиентов через hev мёртв, и перезапуск hev не помог — сменой сервера не вылечить (разбор — xray-transport.sh cmd_failover).
     if command -v hev_path_dead >/dev/null 2>&1 && hev_path_dead main; then
         log "hy2-failover: путь клиентов через hev мёртв и перезапуск hev не помог — серверы не перебираю, эскалация у сторожа"; return 1; fi
@@ -447,10 +448,6 @@ cmd_failover() {
     fi
     while IFS= read -r f <&8; do
         [ -f "$f" ] || continue
-        if [ -e "$SWITCH_LOCK" ]; then
-            [ "$_hfr_touched" = 0 ] || seed_dns_reload_pending
-            log "hy2-failover: ручной switch (lock) в процессе — прерываю перебор"; return 1
-        fi
         # VPN выключили вручную посреди перебора — дальше не пробуем (зеркало xray-transport.sh).
         carrier_barred && { log "hy2-failover: VPN выключили вручную — прерываю перебор"; break; }
         name=$(basename "$f" .yaml)
@@ -461,11 +458,16 @@ cmd_failover() {
             log "hy2-failover: пропускаю $name — сервер задан именем, а DNS сейчас мёртв"
             continue
         fi
+        if [ -z "$_hfr_original" ]; then
+            _hfr_original=$(mktemp -d "$ENODIA_STATE/.select.XXXXXX") || return 1
+            lbl_pair_save "$HY2_YAML" "$ENODIA_STATE/.hy2-active" "$_hfr_original" || { rmdir "$_hfr_original"; return 1; }
+        fi
         log "hy2-failover: пробую $name…"
         restart_hy2 "$f" "$name" defer; rc=$?
         [ "$rc" = 2 ] || _hfr_touched=1
         [ "$rc" = 2 ] && { dns_dead=1; log "hy2-failover: $name не резолвится — DNS мёртв (upstream заперт в несущей)"; }
         if [ "$rc" = 0 ] && HEALTH_ALT=0 cmd_health; then
+            lbl_pair_discard "$_hfr_original"
             seed_dns_reload_pending   # A literal winner can have no new seed to publish.
             ct_flush_route "$FWMARK" "$TABLE"
             ip=$(probe_ext_ip "--socks5-hostname $SOCKS_ADDR:$SOCKS_PORT" 8)
@@ -493,12 +495,12 @@ hy2-конфиг: $name — VPN снова работает. Внешний IP: 
 $_hf_files
 EOF
     # Ни один резерв не встал → вернём исходный активный, чтобы down/мониторинг шли по нему.
-    if [ "$_hfr_touched" = 1 ] && [ -n "$cur" ] && [ -f "$ENODIA_STATE/hy2-configs/$cur.yaml" ]; then
-        f="$ENODIA_STATE/hy2-configs/$cur.yaml"
-        if ( umask 077; lbl_commit_out "$HY2_YAML" cat "$f" ) && printf '%s\n' "$cur" > "$ENODIA_STATE/.hy2-active"; then
-            carrier_barred || restart_hy2 "$HY2_YAML" ''
-        fi
+    if [ -n "$_hfr_original" ] && [ "$_hfr_touched" = 1 ]; then
+        lbl_pair_restore "$HY2_YAML" "$ENODIA_STATE/.hy2-active" "$_hfr_original" ||
+            { log "hy2-failover: не удалось вернуть исходный конфиг и выбор ($_hfr_original)"; return 1; }
+        carrier_barred || [ ! -s "$HY2_YAML" ] || restart_hy2 "$HY2_YAML" ''
     fi
+    lbl_pair_discard "$_hfr_original"
     [ "$_hfr_touched" = 0 ] || seed_dns_reload_pending
     carrier_barred && { log "hy2-failover: перебор прерван — VPN выключен вручную, несущую не поднимаю"; return 1; }
     if [ "$_hfwl" = 1 ]; then
@@ -519,13 +521,13 @@ apply_hy2_routing() {
 
 # ============================================================
 cmd_up() {
+    lbl_pair_recover "$HY2_YAML" "$ENODIA_STATE/.hy2-active" || return 1
     if ! start_daemons; then
         log "запуск не удался — несущая не поднята (оркестратор решит, что дальше)"
         stop_daemons
         return 1
     fi
-    apply_hy2_routing || { cmd_down; return 1; }
-    set_hy2_dns
+    apply_hy2_routing && set_hy2_dns || { cmd_down preserve-dns; return 1; }
     [ "$(cat "$TRANSPORT_FLAG" 2>/dev/null | tr -d ' \r\n')" = hy2 ] || echo hy2 > "$TRANSPORT_FLAG"
     # Сброс watchdog-состояния: ручная смена транспорта = новый «эпизод» для авто-failover.
     rm -f /tmp/enodia-watchdog.xstate /tmp/enodia-failover-episode 2>/dev/null
@@ -556,8 +558,11 @@ cmd_down() {
             case "$?:$_down_rt" in 0:|[1-9]*:*'FIB table does not exist'*) ;; *) _down_rc=1 ;; esac
         fi
     fi
-    set_direct_dns
-    [ "$?" = 0 ] || _down_rc=1
+    # The DNS setter unwinds only the marks it installed during this raise.
+    if [ "${1:-}" != preserve-dns ]; then
+        set_direct_dns
+        [ "$?" = 0 ] || _down_rc=1
+    fi
     ct_flush
     [ "$_down_rc" = 0 ] || return "$_down_rc"
     rm -f /tmp/enodia-watchdog.xstate /tmp/enodia-failover-episode 2>/dev/null
@@ -712,7 +717,7 @@ case "$1" in
     cold)     : ;;                        # тёплого резерва нет: демонов гасит сам `down` (stop_daemons)
     status)   cmd_status ;;
     health)   carrier_run cmd_down cmd_health ;;   # залипший hev перезапускает на месте (hev_path_check) — берёт несущую
-    failover) carrier_run cmd_down cmd_failover ;;
+    failover) carrier_run -l "$SWITCH_LOCK" cmd_down cmd_failover ;;
     # DNS активной несущей (DoH toggle/смена резолвера) — через doh_apply_dns. При выключенном VPN — прямой, как после `down`.
     dns)      if carrier_barred; then set_direct_dns; else set_hy2_dns; fi ;;
     # Слот-вербы ОПЦИОНАЛЬНЫ: нет слот-слоя → код 2 «не умею», основная несущая не страдает.

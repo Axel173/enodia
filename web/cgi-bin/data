@@ -974,7 +974,10 @@ emit_subs_run() {
 		ok=false; geo=false; skip=""; skip_j=false
 		[ "$(printf '%s\n' "$row" | cut -f2)" != 1 ] || ok=true
 		[ "$(printf '%s\n' "$row" | cut -f3)" != 1 ] || geo=true
-		skip=$(cat "/tmp/enodia-subs-refresh.$job/skip" 2>/dev/null | tr -cd 'a-z')
+		if [ -f "$D/panel-job-lib.sh" ]; then
+			. "$D/panel-job-lib.sh"
+			if pj_subs_path "$job"; then skip=$(pj_read "$PJ_JOB/skip" | tr -cd 'a-z'); fi
+		fi
 		case "$skip" in ram|oom|crash|busy|nobin) skip_j=true ;; *) skip=""; skip_j=false ;; esac
 		msg=$(printf '%s\n' "$row" | cut -f4- | tr -d '\n' | jtxt 1000)
 		printf '{"job":"%s","state":"%s","running":false,"ok":%s,"msg":"%s","geo_notice":%s,"test_skipped":%s,"test_skip_reason":"%s"}\n' "$job" "$state" "$ok" "$msg" "$geo" "$skip_j" "$skip"

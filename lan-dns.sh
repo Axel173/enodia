@@ -15,7 +15,7 @@
 #    the router's own addresses and dnsmasq's «myself» (0.0.0.0, ::). `own` says one of those stood in the line too: devices
 #    get the router first and the foreign one beside it. WHERE the line comes from is told so the panel can point at the
 #    field: the stock fields `dhcp.<net>.dns1/dns2` (`stock`), an own `dhcp_option[_force]` (`uci`), else the file.
-#  · dev — devices asking DNS past the router right now: conntrack entries to port 53 (plain) or 853 (DoT) whose REPLY source
+#  · dev — devices asking DNS past the router right now: TCP/UDP conntrack entries to port 53 or 853 whose REPLY source
 #    is not the router (a query that asked the router, or that our DNAT/REDIRECT caught — guests, access schedules — is
 #    answered by the router) and whose source is a client of ours (lease-lib.sh::ip_is_local; a container on br-docker
 #    counts: it is ours, asking past us). `dhcp` says the resolver is one the DHCP of the device's OWN network hands out (its
@@ -34,7 +34,7 @@
 #   lan-dns.sh scan — `key=value` lines (format like doh-lib.sh::dns_now; the reader formats, no verdicts here):
 #     ct=1|0                                conntrack readable (0 ⇒ the dev part could not be asked)
 #     dhcp=<net>⇥<addr …>⇥<src>⇥<own 0|1>   net = the dnsmasq tag (uci section) or `*`; src = stock | uci | file:<path>
-#     dev=<ip>⇥<resolver>⇥<port>⇥<n>⇥<dhcp 0|1>  port 53 | 853; n = conntrack entries (≈ queries of the last half minute)
+#     dev=<ip>⇥<resolver>⇥<port>⇥<n>⇥<dhcp 0|1>⇥<tcp|udp>  port 53 | 853; n = conntrack entries
 #   lan-dns.sh json [secs] — the same as ONE JSON object for cgi-bin/data (`lan_dns`), or `null` when the scan said nothing;
 #   with `secs` the scan is capped (ld_cap): past it, nothing is printed and the caller says `null`.
 #   Every value is cut to its own alphabet here (addresses, tags, paths): it goes into JSON as it is.
@@ -213,27 +213,29 @@ cmd_scan() {
 	#    ct-lib.sh::ct_list_all (the utility where there is one, else /proc) in one pass that also says whether it was read at
 	#    all: a live router's table is never empty (this very request is in it) — nothing read ⇒ ct=0.
 	_ldct=$(ld_ct | awk '{ seen = 1 } /dport=(53|853) / { s = ""; d = ""; p = ""; r = ""; n = 0
+		proto = $1; if (proto == "ipv4" || proto == "ipv6") proto = $3
+		if (proto != "tcp" && proto != "udp") next
 		for (i = 1; i <= NF; i++) {
 			if ($i ~ /^src=/) { n++; if (n == 1) s = substr($i, 5); else if (n == 2) r = substr($i, 5) }
 			else if ($i ~ /^dst=/ && d == "") d = substr($i, 5)
 			else if ($i ~ /^dport=/ && p == "") p = substr($i, 7)
 		}
-		if (p == "53" || p == "853") print s, d, p, r }
+		if (p == "53" || p == "853") print s, d, p, proto, r }
 		END { if (seen) print "#read" }')
 	case "$_ldct" in *"#read"*) echo "ct=1" ;; *) echo "ct=0"; return 0 ;; esac
 	printf '%s\n' "$_ldct" | grep -v '^#read$' | sort | uniq -c |
-	while read -r _ldc _lds _ldd _ldp _ldr; do
+	while read -r _ldc _lds _ldd _ldp _ldl _ldr; do
 		# Answered by the router (asked it, or caught by our DNAT/REDIRECT): the reply's source is ours. Asked FIRST — cached and
 		# true for nearly every line. An empty reply source (a line cut short) is not counted as past us.
 		{ [ -z "$_ldr" ] || ld_self "$_ldr"; } && continue
 		ld_self "$_lds" && continue          # the router's own query (to its upstream, a probe)
 		ld_client "$_lds" || continue        # not a device of ours (a WAN host asking a LAN server)
-		echo "$(ld_addr "$_lds") $(ld_addr "$_ldd") $_ldp $_ldc"
-	done | awk '{ c[$1 "\t" $2 "\t" $3] += $4 } END { for (k in c) print k "\t" c[k] }' | sort |
-	while IFS="$TAB" read -r _ldi _ldt _ldq _ldm; do
+		echo "$(ld_addr "$_lds") $(ld_addr "$_ldd") $_ldp $_ldl $_ldc"
+	done | awk '{ c[$1 "\t" $2 "\t" $3 "\t" $4] += $5 } END { for (k in c) print k "\t" c[k] }' | sort |
+	while IFS="$TAB" read -r _ldi _ldt _ldq _ldl _ldm; do
 		_ldg=0
 		ld_given "$_ldt" "$(ld_net_of "$_ldi" "$_ldrec")" "$_ldfound" && _ldg=1
-		printf 'dev=%s\t%s\t%s\t%s\t%s\n' "$_ldi" "$_ldt" "$_ldq" "$_ldm" "$_ldg"
+		printf 'dev=%s\t%s\t%s\t%s\t%s\t%s\n' "$_ldi" "$_ldt" "$_ldq" "$_ldm" "$_ldg" "$_ldl"
 	done
 }
 
@@ -265,7 +267,7 @@ cmd_json() {
 			d = d "{\"net\":\"" n "\",\"addr\":\"" $2 "\",\"src\":\"" $3 "\",\"own\":" o "}"; next }
 		/^dev=/ { i = substr($1, 5); g = "false"; if ($5 == "1") g = "true"; p = $3 + 0; m = $4 + 0
 			if (v != "") v = v ","
-			v = v "{\"ip\":\"" i "\",\"to\":\"" $2 "\",\"port\":" p ",\"n\":" m ",\"dhcp\":" g "}"; next }
+			v = v "{\"ip\":\"" i "\",\"to\":\"" $2 "\",\"port\":" p ",\"n\":" m ",\"dhcp\":" g ",\"proto\":\"" $6 "\"}"; next }
 		END { if (ct == "") { print "null"; exit }
 			c = "false"; if (ct == "1") c = "true"
 			printf "{\"ct\":%s,\"dhcp\":[%s],\"devs\":[%s]}\n", c, d, v }'

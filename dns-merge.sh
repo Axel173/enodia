@@ -224,7 +224,7 @@ sync_pass() {
 	# Штамп пишется ТОЛЬКО после удачной сборки ⇒ совпал = агрегат соответствует источникам,
 	# в том числе когда конфликтов нет и файла нет вовсе.
 	[ "$1" != "-f" ] && [ -n "$_new" ] && [ "$_new" = "$_old" ] && return 0
-	aggregate > "$DRAFT"
+	lbl_commit_out "$DRAFT" aggregate || return 1
 	# Копию в /tmp снимаем ВСЕГДА: её делает стоковый init (копирует /etc→/tmp аддитивно и без
 	# чистки), и пережившая правку старая копия продолжала бы наполнять снятые наборы — ровно та
 	# грабля «две копии сниппета», на которой уже ловились adblock и zapret. Оригинал в /etc
@@ -233,11 +233,10 @@ sync_pass() {
 	if [ -s "$DRAFT" ]; then
 		# `mv` из /tmp в /etc — это РАЗНЫЕ ФС (замерено на BE7000: /etc своя ramfs, /tmp tmpfs),
 		# то есть копирование с последующим unlink, а НЕ атомарный rename: dnsmasq, перечитанный
-		# в этот момент чужим вызовом, прочитал бы файл наполовину. Поэтому промежуточная ступень
-		# лежит В САМОМ /etc и с именем МИМО маски conf-dir (`conf-dir=/etc/dnsmasq.d,*.conf` —
-		# хвост `.tmp` демон не подхватит), а rename внутри одной ФС уже атомарен.
-		if cp "$DRAFT" "$OUT.tmp" 2>/dev/null && mv "$OUT.tmp" "$OUT" 2>/dev/null; then _ok=0; else _ok=1; fi
-		rm -f "$DRAFT" "$OUT.tmp" 2>/dev/null
+		# в этот момент чужим вызовом, прочитал бы файл наполовину. Stage beside
+		# the conf-dir on the /etc filesystem, outside the stock init copy glob.
+		if lbl_commit_out_as "${ETC%/*}/.enodia-dns-merge.$$.new" "$OUT" cat "$DRAFT"; then _ok=0; else _ok=1; fi
+		rm -f "$DRAFT" 2>/dev/null
 	else
 		# Конфликтов нет — файла быть не должно: пустой перехватчик только путал бы диагностику.
 		rm -f "$DRAFT" "$OUT" 2>/dev/null

@@ -101,6 +101,11 @@ if ! command -v store_locate >/dev/null 2>&1 || ! command -v try_mount >/dev/nul
     echo "нет mount-lib.sh (или он старый) — обновите скрипты" >&2
     exit 1
 fi
+# Older mount libraries can still serve the external layout during a partial upload.
+if ! command -v internal_store_mount >/dev/null 2>&1; then
+    internal_store_mount() { return 1; }
+    internal_store_path() { return 1; }
+fi
 # …а вот `fs_keeps_perms` в этот REQUIRED-список НЕ добавлен, и это осознанно: он выбирает ФРАЗУ
 # («хранит ли накопитель права доступа»), а не двигает файлы. Ронять из-за него весь движок —
 # несоразмерно: человек остался бы без раскладки, кнопок и статуса ради одной подсказки.
@@ -218,6 +223,7 @@ store_purge_arrival() {
 }
 
 mark_write() {
+    if internal_store_path "$1"; then internal_store_safe "$1" || return 1; fi
     store_purge_arrival "$1" || return 1
     printf '%s\n' "$1" > "$STORE_MARK"
     if [ -f "$ENODIA_DIR/store-lib.sh" ]; then . "$ENODIA_DIR/store-lib.sh"; fi
@@ -380,7 +386,7 @@ drop_stale_new() {
 # Переселить ОДИН бинарь: копия → sync → сверка md5 → проба запуска → и только потом удаление
 # исходника. Порядок именно такой: до последнего шага рабочий файл на месте, а прервись мы в
 # любой точке — хуже некуда не станет (две одинаковые копии безопасны, bin_path возьмёт любую).
-move_verified() {   # $1 = откуда, $2 = куда, $3 = имя для лога
+move_verified() {   # $1 = source, $2 = destination, $3 = name, $4 = copy to retain source
     if [ "$3" = byedpi ] && ! command -v bin_check_exec >/dev/null 2>&1; then
         echo "  $3: не удалось проверить доступ — обновите скрипты"; return 1
     fi
@@ -437,7 +443,7 @@ move_verified() {   # $1 = откуда, $2 = куда, $3 = имя для ло�
     if ! mv -f "$2.new" "$2" 2>/dev/null; then
         echo "  $3: не встал на место — оставляю на месте"; rm -f "$2.new" 2>/dev/null; return 1
     fi
-    rm -f "$1" 2>/dev/null
+    [ "$4" = copy ] || rm -f "$1" 2>/dev/null
     sync
     echo "  $3: $(mb "$_sz") МБ → $_dstdir"
     return 0
@@ -554,12 +560,21 @@ cmd_detect() {
     _seen=""
     while read -r _d _m _t _rest; do
         case "$_d" in /dev/*) ;; *) continue ;; esac
+        case "$_m" in *'\011'*|*'\012'*) continue ;; esac
+        unesc_mount "$_m"; _m="$MNT_UNESC"
+        [ "$(external_mount_device "$_m")" = "$_d" ] || continue
         _n=${_d#/dev/}
-        ext_is_part "$_n" || ext_is_disk "$_n" || continue
         _o=no; [ -n "$(store_of_mount "$_m")" ] && _o=yes
         ext_is_part "$_n" && { ext_disk_of "$_n"; _seen="$_seen $EXT_DISK"; }
         printf '%s\t%s\t%s\t%s\n' "$_d" "$_t" "$_m" "$_o"
     done < "$MOUNTS"
+    _it=$(internal_store_mount)
+    _ip="$INTERNAL_STORE_MP/$STORE_SUB"
+    if [ -n "$_it" ] && internal_store_safe "$_ip"; then
+        _o=no
+        if store_is_ours "$_ip"; then _o=yes; fi
+        printf '%s\t%s\t%s\t%s\n' "$INTERNAL_STORE_DEV" "$_it" "$INTERNAL_STORE_MP" "$_o"
+    fi
     for _dev in $(mount_candidates); do
         _n=${_dev#/dev/}
         if ext_is_disk "$_n"; then
@@ -713,7 +728,9 @@ cmd_mount_ensure() {
     # то, чего бутстрап не делает: маркер, разбор дублей и сообщения движка.
     # Предупреждение печатаем ДО вердикта: накопитель, не поднявшийся на запись, — единственная
     # причина отказа, которую человек может починить сам (перевоткнуть, размонтировать начисто).
-    if store_locate; then
+    _mounted_mark=
+    IFS= read -r _mounted_mark < "$STORE_MARK" || :
+    if ! internal_store_path "$_mounted_mark" && store_locate "" external; then
         [ -n "$STORE_FOUND_WARN" ] && echo "usb-offload: $STORE_FOUND_WARN"
         mark_write "$STORE_FOUND" || { store_rejected "$STORE_FOUND"; return 1; }
         rm -f "$MISS_STAMP" 2>/dev/null
@@ -742,26 +759,27 @@ cmd_mount_ensure() {
 # Выбрать накопитель под НОВОЕ хранилище. Явный аргумент (устройство или готовая точка) главнее
 # всего; без аргумента годится РОВНО ОДИН кандидат — при нескольких отказываемся и показываем
 # список: угадывать, на какую из двух флешек селиться, движок не вправе.
-prepare_store() {   # $1 = /dev/sdX1 | точка монтирования | пусто
-    _mp=""
-    if [ -n "$1" ]; then
+prepare_store() {   # $1 = device | mount point | empty
+    _mp=""; _dev=""
+    if [ -n "$1" ] && { [ "$1" = "$INTERNAL_STORE_DEV" ] || [ "$1" = "$INTERNAL_STORE_MP" ]; }; then
+        _mp="$INTERNAL_STORE_MP"
+    elif [ -n "$1" ]; then
         case "$1" in
             /dev/*) _dev="$1" ;;
             /*)     [ -d "$1" ] || { echo "нет такого каталога: $1" >&2; return 1; }
-                    _mp="$1"; _dev="" ;;
+                    _mp=$(cd "$1" && pwd -P) || return 1
+                    _dev="" ;;
             *)      _dev="/dev/$1" ;;
         esac
         if [ -n "$_dev" ]; then
-            [ -b "$_dev" ] || { echo "нет такого устройства: $_dev" >&2; return 1; }
-            _mp=""
+            _name=${_dev#/dev/}
+            ext_is_part "$_name" || ext_is_disk "$_name" || {
+                echo "неизвестное устройство: $_dev" >&2; return 1
+            }
             while read -r _d _m _t _rest; do
-                [ "$_d" = "$_dev" ] && { _mp="$_m"; break; }
+                [ "$_d" = "$_dev" ] || continue
+                unesc_mount "$_m"; _mp="$MNT_UNESC"; break
             done < "$MOUNTS"
-            if [ -z "$_mp" ]; then
-                mkdir -p "$MNT" 2>/dev/null
-                try_mount "$_dev" "$MNT" || { echo "не смонтировался $_dev (ФС не опознана?)" >&2; return 1; }
-                _mp="$MNT"
-            fi
         fi
     else
         # Считаем ФИЗИЧЕСКИЕ накопители, а не узлы: у одной флешки видны И раздел (sda1,
@@ -771,6 +789,9 @@ prepare_store() {   # $1 = /dev/sdX1 | точка монтирования | п�
         while read -r _d _m _t _rest; do
             case "$_d" in /dev/*) ;; *) continue ;; esac
             ext_is_part "${_d#/dev/}" || ext_is_disk "${_d#/dev/}" || continue
+            case "$_m" in *'\011'*|*'\012'*) continue ;; esac
+            unesc_mount "$_m"; _m="$MNT_UNESC"
+            [ "$(external_mount_device "$_m")" = "$_d" ] || continue
             ext_disk_of "${_d#/dev/}"; _dsk=$EXT_DISK
             case " $_disks " in *" $_dsk "*) ;; *) _disks="$_disks $_dsk"; _n=$((_n+1)) ;; esac
             [ -z "$_mp" ] && _mp="$_m"     # смонтированное предпочтительнее: второй монтаж того же не нужен
@@ -780,6 +801,10 @@ prepare_store() {   # $1 = /dev/sdX1 | точка монтирования | п�
             case " $_disks " in *" $_dsk "*) ;; *) _disks="$_disks $_dsk"; _n=$((_n+1)) ;; esac
             [ -z "$_cand" ] && _cand="$_dev"
         done
+        if internal_store_safe "$INTERNAL_STORE_MP/$STORE_SUB"; then
+            _n=$((_n+1))
+            [ -n "$_mp" ] || _mp="$INTERNAL_STORE_MP"
+        fi
         if [ "$_n" = 0 ]; then
             echo "накопитель не найден: воткните флешку в USB-порт роутера или SSD в слот M.2, если он есть" >&2; return 1
         fi
@@ -788,18 +813,39 @@ prepare_store() {   # $1 = /dev/sdX1 | точка монтирования | п�
             cmd_detect >&2
             return 1
         fi
-        if [ -z "$_mp" ]; then
-            mkdir -p "$MNT" 2>/dev/null
-            try_mount "$_cand" "$MNT" || { echo "не смонтировался $_cand (ФС не опознана?)" >&2; return 1; }
-            _mp="$MNT"
+        _dev=
+        [ -n "$_mp" ] || _dev=$_cand
+    fi
+    if [ -z "$_mp" ]; then
+        [ -b "$_dev" ] || { echo "нет такого устройства: $_dev" >&2; return 1; }
+        if fs_of_mount "$MNT" >/dev/null; then
+            echo "точка монтирования занята ($MNT)" >&2; return 1
         fi
+        mkdir -p "$MNT" 2>/dev/null && try_mount "$_dev" "$MNT" || {
+            echo "не смонтировался $_dev (ФС не опознана?)" >&2; return 1
+        }
+        _mp="$MNT"
     fi
     # Готовим раскладку. Запись ПРОВЕРЯЕМ: ФС могла смонтироваться read-only (грязный размонтаж
     # NTFS/exFAT — штатное поведение ядра), и тогда «хранилище создано» было бы враньём.
-    mkdir -p "$_mp/$STORE_SUB/bin" 2>/dev/null
+    _ps_store="$_mp/$STORE_SUB"
+    _ps_dev=$(store_device "$_ps_store") || {
+        echo "хранилище недоступно для записи на выбранном разделе ($_mp)" >&2; return 1
+    }
+    [ -z "$_dev" ] || [ "$_ps_dev" = "$_dev" ] || {
+        echo "выбранное устройство $_dev не смонтировано в $_mp" >&2; return 1
+    }
+    # Explicit selections can adopt an existing store on that same volume.
+    _ps_existing=$(store_of_mount "$_mp")
+    if [ -n "$_ps_existing" ] && store_device "$_ps_existing" >/dev/null; then
+        printf '%s' "$_ps_existing"; return 0
+    fi
+    mkdir -p "$_mp/$STORE_SUB/bin" 2>/dev/null || return 1
     # СОЗДАЁМ хранилище и проверяем СВОЮ ЖЕ запись — это не опознание чужого каталога (им занят
     # один store_is_ours в store-lib.sh; следит C57).
-    printf 'enodia bin store\n' > "$_mp/$STORE_SUB/$STORE_SENTINEL" 2>/dev/null   # sentinel-write:
+    # sentinel-write: an existing link must not redirect the sentinel write outside the store.
+    [ ! -L "$_mp/$STORE_SUB/$STORE_SENTINEL" ] || return 1
+    printf 'enodia bin store\n' > "$_mp/$STORE_SUB/$STORE_SENTINEL" 2>/dev/null || return 1  # sentinel-write:
     if [ ! -f "$_mp/$STORE_SUB/$STORE_SENTINEL" ] || [ ! -d "$_mp/$STORE_SUB/bin" ]; then   # sentinel-write:
         echo "на накопителе не пишется ($_mp) — смонтирован только для чтения?" >&2; return 1
     fi
@@ -807,16 +853,38 @@ prepare_store() {   # $1 = /dev/sdX1 | точка монтирования | п�
     return 0
 }
 
+# Match the user selection to the active store before any operation can copy data.
+active_target() {
+    [ -n "$1" ] || return 0
+    _at_store=$2
+    _at_dev=$(store_device "$_at_store")
+    if [ -n "$_at_dev" ]; then
+        case "$1" in
+            /dev/*) [ "$1" = "$_at_dev" ] && return 0 ;;
+            /*) [ "$(cd "$1" 2>/dev/null && pwd -P)" = "$(store_mp "$_at_store")" ] && return 0 ;;
+            *) [ "/dev/$1" = "$_at_dev" ] && return 0 ;;
+        esac
+    fi
+    echo "выбранное хранилище ($1) не совпадает с действующим ($_at_store). Сначала верните данные на роутер." >&2
+    return 1
+}
+
 cmd_enable() {
-    if ! store_ready; then cmd_mount_ensure >/dev/null 2>&1; fi
+    if ! store_ready && [ -z "$1" ]; then cmd_mount_ensure >/dev/null 2>&1; fi
     if store_ready; then
         _store=$(store_root)
+        active_target "$1" "$_store" || return 1
         echo "Хранилище: $_store (уже подготовлено)"
     else
+        if [ -z "$1" ] && [ -f "$STORE_MARK" ]; then
+            echo "действующее хранилище недоступно — подключите его или укажите нужное устройство" >&2
+            return 1
+        fi
         # Маркера нет, но на воткнутом накопителе УЖЕ лежит наш сентинел (переустановка, снесённый
         # маркер, флешка от прошлой машины) — это то же хранилище: усыновляем. Иначе выбор диска
         # пошёл бы общим путём и мог сесть на ДРУГОЙ накопитель, оставив прежние бинари сиротами.
-        _store=$(find_mounted_store) || _store=""
+        _store=
+        if [ -z "$1" ] && [ ! -f "$STORE_MARK" ]; then _store=$(find_mounted_store) || :; fi
         if [ -n "$_store" ] && [ -z "$1" ]; then
             mark_write "$_store" || return 1
             echo "Хранилище: $_store (найдено на накопителе)"
@@ -830,6 +898,7 @@ cmd_enable() {
         # в самого себя. Отказ ДО первого движения — то же правило, что у гарда места.
         store_ready || { echo "хранилище $_store не опознано (нет сентинела или каталога bin?) — ничего не переношу" >&2; return 1; }
     fi
+    mount_tree_clear "$ENODIA_BIN" "$ENODIA_BIN" || return 1
     drop_stale_new
     echo "Переселяю тяжёлые бинари:"
     _moved=0; _failed=0; _had=0; _kept=0; _back=0
@@ -892,7 +961,13 @@ cmd_disable() {
             # (02.09.2026): компоненты с накопителя сняли, потом сменили диск. Снимка нет — не
             # знаем, что там лежало, и молча забывать не вправе: отказ с дверью к forget.
             if seen_read && [ -z "$SEEN_NAMES" ]; then cmd_forget; return $?; fi
-            echo "хранилище недоступно — воткните накопитель, иначе возвращать нечего; если он потерян насовсем — забудьте его (usb-offload.sh forget)" >&2
+            _missing=
+            if [ -f "$STORE_MARK" ]; then read -r _missing < "$STORE_MARK" || :; fi
+            if internal_store_path "$_missing"; then
+                echo "внутренний раздел недоступен — проверьте, что прошивка смонтировала его на запись" >&2
+            else
+                echo "хранилище недоступно — воткните накопитель, иначе возвращать нечего; если он потерян насовсем — забудьте его (usb-offload.sh forget)" >&2
+            fi
             return 1
         fi
     fi
@@ -921,6 +996,12 @@ cmd_disable() {
         return 1
     fi
     _mp="$_store"
+    # Remove the empty internal layout before dropping the only marker that identifies it.
+    if internal_store_path "$_store" && internal_store_safe "$_store" &&
+        rmdir "$_store/bin" 2>/dev/null; then
+        rm -f "$_store/$STORE_SENTINEL" 2>/dev/null  # sentinel-write: retire an empty internal store
+        rmdir "$_store" 2>/dev/null || :
+    fi
     mark_drop
     # «Больше не используется» — только если с него не исполняется НИЧЕГО: демон, запущенный до возврата, держит файл на накопителе
     # до перезапуска, и выдернутый накопитель его уронит (разбор у old_place_names).
@@ -1109,8 +1190,25 @@ cmd_status() {
 }
 
 # json — ЕДИНЫЙ срез для панели (Ф3). Второй копии «что где лежит» во фронте быть не должно.
+store_kind_json() {
+    if [ -z "$1" ]; then
+        printf '"kind":"","removable":false'
+    elif [ "$1" = "$INTERNAL_STORE_DEV" ] || internal_store_path "$1"; then
+        printf '"kind":"internal","removable":false'
+    else
+        printf '"kind":"external","removable":true'
+    fi
+}
+
+# Paths are data. Preserve spaces and terminal-looking sequences in their names.
+store_json_string() { printf '%s' "$1" | jtxt 4096; }
+
 cmd_json() {
+    [ -f "$ENODIA_DIR/json-lib.sh" ] || return 1
+    . "$ENODIA_DIR/json-lib.sh"
     _store=$(store_root)
+    _recorded=
+    if [ -f "$STORE_MARK" ]; then read -r _recorded < "$STORE_MARK" || :; fi
     _mp=$(store_mp "$_store")
     # РЕЖИМ РАСКЛАДКИ — у бутстрапа (он владелец ответа «где сейчас код»). Не ответил (бутстрап
     # не собран: установка старее фичи либо `boot.sh sync` не прошёл) — отдаём ПУСТО, а не
@@ -1124,7 +1222,8 @@ cmd_json() {
     # по живому процессу: pid-файл в /tmp переживает убитый движок, и кнопка залипла бы до ребута).
     _jb=false
     store_mode_alive && _jb=true
-    printf '{"mode":"%s","switching":%s,' "$_jm" "$_jb"
+    _jdev=$(store_device "$_store")
+    printf '{"mode":"%s","switching":%s,%s,' "$_jm" "$_jb" "$(store_kind_json "$_recorded")"
     # store_used_b — НАШЕ на накопителе (du хранилища). Занятое ВСЕГО панель берёт как
     # total−free, чужое = разность: так «разбивка накопителя» сходится с df без обхода чужих
     # файлов. Нет хранилища ⇒ нули, и блок разбивки во фронте просто не рисуется.
@@ -1144,7 +1243,7 @@ cmd_json() {
         "$([ -f "$STORE_MARK" ] && echo true || echo false)" \
         "$(store_ready && echo true || echo false)" \
         "$(store_state)" \
-        "$_store" "$_jfs" \
+        "$(store_json_string "$_store")" "$_jfs" \
         "$(fs_keeps_perms "$_jfs" && echo true || echo false)" \
         "$([ -n "$_store" ] && df_free_b "$_store" || echo 0)" \
         "$([ -n "$_store" ] && df_total_b "$_store" || echo 0)" \
@@ -1159,7 +1258,7 @@ cmd_json() {
     # `old_place` — наши демоны, до перезапуска работающие с ПРЕЖНЕГО места (разбор у old_place_names): у них «где лежит» уже
     # новое, а место (или сам накопитель) держит удалённый файл. Имена любые наши, не только $STORE_MOVABLE: раскладка `full`
     # увозит и базу AmneziaWG, и HTTPS панели. Форма имён [a-z0-9-] — экранировать нечего.
-    printf ',"old_place":"%s"' "$(old_place_names)"
+    printf ',"old_place":"%s","dev":"%s"' "$(old_place_names)" "$_jdev"
     printf ',"bins":['
     _f=1
     for _b in $STORE_MOVABLE; do
@@ -1178,7 +1277,8 @@ cmd_json() {
             "$(bin_deps "$_b")" \
             "$(fits_router "$_b" && echo true || echo false)"
     done
-    printf '],"cands":['
+    # Preserve the existing cands field for older panels and wizards.
+    _jcands=$(
     _f=1
     # Ёмкость кандидата отдаём, ТОЛЬКО если он уже смонтирован (стоком или нами): монтировать
     # чужую флешку ради красивой цифры в информационном срезе — побочный эффект, а `blkid`,
@@ -1190,13 +1290,14 @@ cmd_json() {
         # `perm` — про ЭТОГО кандидата, а не про действующее хранилище: мастер спрашивает
         # согласие ДО переезда, то есть про накопитель, которого система ещё не касалась.
         # У несмонтированного ФС неизвестна (`?`) ⇒ false — обещать права мы не вправе.
-        printf '{"dev":"%s","fs":"%s","perm":%s,"mnt":"%s","ours":%s,"free_b":%s,"total_b":%s}' \
-            "$_d" "$_t" "$(fs_keeps_perms "$_t" && echo true || echo false)" \
-            "$_m" "$([ "$_o" = yes ] && echo true || echo false)" \
+        printf '{"dev":"%s",%s,"fs":"%s","perm":%s,"mnt":"%s","ours":%s,"free_b":%s,"total_b":%s}' \
+            "$_d" "$(store_kind_json "$_d")" "$_t" "$(fs_keeps_perms "$_t" && echo true || echo false)" \
+            "$(store_json_string "$_m")" "$([ "$_o" = yes ] && echo true || echo false)" \
             "$([ -d "$_m" ] && df_free_b "$_m" || echo 0)" \
             "$([ -d "$_m" ] && df_total_b "$_m" || echo 0)"
     done
-    printf ']}\n'
+    )
+    printf '],"cands":[%s],"candidates":[%s]}\n' "$_jcands" "$_jcands"
 }
 
 # --- РЕЖИМЫ РАСКЛАДКИ: data | bins | full ------------------------------------------------------
@@ -1385,7 +1486,7 @@ bins_carry() {      # $1 = откуда, $2 = куда
         [ -f "$_bc_f" ] || continue          # пустой каталог даёт саму маску — её отсекает -f
         case "${_bc_f##*/}" in *.new) continue ;; esac   # ступень прерванного переезда — не бинарь
         _bc_b=${_bc_f##*/}
-        if move_verified "$_bc_f" "$2/$_bc_b" "$_bc_b"; then _bc_n=$((_bc_n+1)); else _bc_bad=$((_bc_bad+1)); fi
+        if move_verified "$_bc_f" "$2/$_bc_b" "$_bc_b" copy; then _bc_n=$((_bc_n+1)); else _bc_bad=$((_bc_bad+1)); fi
     done
     [ "$_bc_n" != 0 ] && echo "Бинарей перенесено: $_bc_n"
     [ "$_bc_bad" = 0 ]
@@ -1409,7 +1510,7 @@ bins_carry_home() {
         # «Резидентный» — это про ПРОГРАММЫ, которые политика держит на роутере; файл данных (чужой, положенный руками) на
         # флеш роутера не тащим — он остаётся с накопителем, и это не отказ переезда (is_program).
         is_program "$_bh_f" || continue
-        if move_verified "$_bh_f" "$2/$_bh_b" "$_bh_b"; then _bh_n=$((_bh_n+1)); else _bh_bad=$((_bh_bad+1)); fi
+        if move_verified "$_bh_f" "$2/$_bh_b" "$_bh_b" "$3"; then _bh_n=$((_bh_n+1)); else _bh_bad=$((_bh_bad+1)); fi
     done
     [ "$_bh_n" != 0 ] && echo "Бинарей возвращено на роутер: $_bh_n"
     [ "$_bh_bad" = 0 ]
@@ -1452,6 +1553,11 @@ cmd_mode() {        # $1 = пусто (показать) | data | bins | full; $
         return 0
     fi
     case "$1" in data|bins|full) ;; *) echo "режим бывает data, bins или full" >&2; return 2 ;; esac
+    if [ "$1" = bins ] || [ "$1" = full ]; then
+        if [ "$M_MODE" = full ] || store_ready || [ "$1" = "$M_MODE" ]; then
+            active_target "$2" "${M_STORE:-$STORE_DIR}" || return 1
+        fi
+    fi
     [ "$1" = "$M_MODE" ] && { echo "Режим уже $1 — ничего не делаю"; return 0; }
     [ "$M_MODE" = none ] && { echo "накопитель с кодом не найден — сперва верните флешку, потом меняйте режим" >&2; return 1; }
     # Смена раскладки идёт ФОНОМ (CGI и мастер зовут её отвязанно): потолка uhttpd у неё нет, а тик с перебором резервов и прогон heal
@@ -1471,7 +1577,7 @@ cmd_mode() {        # $1 = пусто (показать) | data | bins | full; $
     fi
     case "$1" in
         full)      mode_to_full "$2" ;;
-        data|bins) mode_to_router "$1" ;;
+        data|bins) mode_to_router "$1" "$2" ;;
     esac
     # Успех сюда НЕ ВОЗВРАЩАЕТСЯ: обе ветки кончаются `exec` с целевой стороны, и отчитывается
     # уже она (вербы mode-drop-*). Значит всё, что дошло до этой строки, — отказ ДО первого
@@ -1517,6 +1623,10 @@ mode_to_full() {   # $1 = устройство/точка (как у enable), н
         echo "на накопителе не хватает места: нужно $(mb "$_mf_need") МБ + запас, свободно $(mb "$_mf_free") МБ" >&2
         return 1
     fi
+    for _mf_tree in "$M_DIR" "$M_STATE" "$M_BIN"; do
+        mount_tree_clear "$_mf_tree" "$_mf_tree" || return 1
+    done
+    mount_tree_clear "$_mf_store" "$_mf_store" || return 1
     # 4. КОД и НАСТРОЙКИ — через ступень `.new`, со сверкой каждого файла.
     echo "Копирую код:"
     copy_tree_verified "$M_DIR" "$_mf_store/enodia.new" || { rm -rf "$_mf_store/enodia.new" 2>/dev/null; return 1; }
@@ -1528,9 +1638,13 @@ mode_to_full() {   # $1 = устройство/точка (как у enable), н
     # выставленное на `.new` пережило бы переезд, но не пережило бы падение на полпути.
     # Владелец режимов один — store-lib.sh::harden_tree (там же и замер, из-за которого это есть).
     harden_perms "$_mf_store/enodia" "$_mf_store/enodia-state" "$_mf_store/bin"
-    # 5. БУТСТРАП пересобираем ИЗ КОПИИ НА НАКОПИТЕЛЕ: с этой секунды cron обязан идти туда.
-    sh "$_mf_store/enodia/boot.sh" sync "$_mf_store/enodia" >/dev/null 2>&1 \
-        || echo "ВНИМАНИЕ: бутстрап не пересобрался — проверьте $ENODIA_BOOT" >&2
+    # Stage the resident-only binaries before publishing a complete full layout.
+    bins_carry "$M_DBIN" "$_mf_store/bin" || return 1
+    sh "$_mf_store/enodia/boot.sh" sync "$_mf_store/enodia" >/dev/null 2>&1 &&
+        sh "$ENODIA_BOOT/boot.sh" commit-store "$_mf_store" &&
+        [ "$(sh "$ENODIA_BOOT/boot.sh" paths | sed -n 's/^store=//p')" = "$_mf_store" ] || {
+        echo "бутстрап не подтвердил новое хранилище — копию на роутере сохраняю" >&2; return 1
+    }
     # 6. ФИНАЛ — уже С НАКОПИТЕЛЯ.
     echo "Убираю копию с флеша роутера…"
     ENODIA_DIR="$_mf_store/enodia" ENODIA_STATE="$_mf_store/enodia-state" ENODIA_BIN="$_mf_store/bin" ENODIA_MOVE_SW="$ENODIA_MOVE_SW" \
@@ -1559,11 +1673,10 @@ cmd_mode_drop_router() {
         [ -f "$ENODIA_DIR/$_dr" ] || { echo "в копии на накопителе нет $_dr — раскладку на флеше НЕ трогаю" >&2; return 1; }
     done
     [ -d "$ENODIA_STATE" ] || { echo "на накопителе нет копии настроек — раскладку на флеше НЕ трогаю" >&2; return 1; }
-    # БИНАРИ, ЖИВУЩИЕ ТОЛЬКО НА ФЛЕШЕ, ЗАБИРАЕМ С СОБОЙ — ДО удаления и с правом всё отменить.
-    bins_carry "$M_DBIN" "$ENODIA_BIN" || {
-        echo "часть бинарей с флеша не переехала — раскладку на флеше НЕ трогаю (причина строкой выше)" >&2
-        return 1
-    }
+    [ "$M_MODE" = full ] && [ "$M_STORE/enodia" = "$ENODIA_DIR" ] || return 1
+    for _dr in "$M_DSTATE" "$M_DBIN" "$M_DDIR"; do
+        mount_tree_clear "$_dr" "$_dr" || { echo "в $_dr есть отдельное монтирование" >&2; return 1; }
+    done
     # ПАНЕЛЬ СЛУЖИТ ИЗ КАТАЛОГА, КОТОРЫЙ МЫ СЕЙЧАС СНЕСЁМ. uhttpd держит docroot ПУТЁМ
     # ($ENODIA_DIR/web), а `web-ui.sh start` при живом pid — no-op: cron её не перезапустит, и
     # снаружи это «панель пропала навсегда» при обещании «поднимется на новом месте». Поэтому
@@ -1589,7 +1702,7 @@ mode_to_router() {   # $1 = data (забрать и бинари) | bins (бин
         # bins <-> data при коде на флеше — это прежние enable/disable, второй реализации им не нужно.
         case "$1" in
             data) cmd_disable; return $? ;;
-            bins) cmd_enable;  return $? ;;
+            bins) cmd_enable "$2"; return $? ;;
         esac
     fi
     echo "Возврат кода на флеш роутера (режим $1)"
@@ -1602,6 +1715,12 @@ mode_to_router() {   # $1 = data (забрать и бинари) | bins (бин
         echo "освободите место (экран «Компоненты» → снять лишние протоколы) и повторите" >&2
         return 1
     fi
+    mount_tree_clear "$M_STORE" "$M_STORE" || return 1
+    for _mr_tree in "$M_DDIR" "$M_DSTATE" "$M_DBIN"; do
+        mount_tree_clear "$_mr_tree" "$_mr_tree" &&
+            mount_tree_clear "$_mr_tree.new" "$_mr_tree.new" &&
+            mount_tree_clear "$_mr_tree.old" "$_mr_tree.old" || return 1
+    done
     echo "Копирую код:"
     copy_tree_verified "$M_DIR" "$M_DDIR.new" || { rm -rf "$M_DDIR.new" 2>/dev/null; return 1; }
     echo "Копирую настройки:"
@@ -1612,9 +1731,14 @@ mode_to_router() {   # $1 = data (забрать и бинари) | bins (бин
     # всегда. Чинить только ту сторону, куда едем, значило бы оставить дыру ровно у того, кто
     # накопитель попробовал и передумал.
     harden_perms "$M_DDIR" "$M_DSTATE" "$M_DBIN"
-    # Бутстрап — ИЗ КОПИИ НА ФЛЕШЕ: cron с этой секунды обязан идти туда.
-    sh "$M_DDIR/boot.sh" sync "$M_DDIR" >/dev/null 2>&1 \
-        || echo "ВНИМАНИЕ: бутстрап не пересобрался — проверьте $ENODIA_BOOT" >&2
+    # Keep both binary copies until the resident launcher has committed the return.
+    bins_carry_home "$M_BIN" "$M_DBIN" copy || return 1
+    (ENODIA_STATE="$M_DSTATE"; STORE_MARK="$M_DSTATE/.bin-store"; mark_write "$M_STORE") || return 1
+    sh "$M_DDIR/boot.sh" sync "$M_DDIR" >/dev/null 2>&1 &&
+        sh "$ENODIA_BOOT/boot.sh" commit-store "" "$M_STORE" &&
+        [ "$(sh "$ENODIA_BOOT/boot.sh" paths | sed -n 's/^dir=//p')" = "$M_DDIR" ] || {
+        echo "бутстрап не подтвердил возврат — копию на накопителе сохраняю" >&2; return 1
+    }
     echo "Убираю копию с накопителя…"
     ENODIA_DIR="$M_DDIR" ENODIA_STATE="$M_DSTATE" ENODIA_BIN="$M_DBIN" ENODIA_MOVE_SW="$ENODIA_MOVE_SW" \
         exec sh "$M_DDIR/usb-offload.sh" mode-drop-store "$1"
@@ -1649,6 +1773,8 @@ cmd_mode_drop_store() {
         # бы вместе с ним.
         bins_carry_home "$_ds_s/bin" "$M_DBIN" \
             || echo "часть бинарей осталась на накопителе (причина выше) — воткните его и повторите смену режима" >&2
+        mount_tree_clear "$_ds_s" "$_ds_s/enodia" &&
+            mount_tree_clear "$_ds_s" "$_ds_s/enodia-state" || return 1
         rm -rf "$_ds_s/enodia" "$_ds_s/enodia-state" 2>/dev/null
         sync
     else

@@ -1511,10 +1511,8 @@ scr('panelpw-only', panelPwScreen(true));
    не переехало — установка цела.
    ═══════════════════════════════════════════════════════════════════════════════ */
 scr('storage', {step: 2, picks: ['store', 'removable'], t: Lbl('Где будет жить система', 'Where the system will live'),
- sub: Lbl('К роутеру подключён накопитель. На него можно перенести часть системы или всю — ' +
-          'или оставить всё как есть.',
-          'A drive is plugged into the router. Part of the system — or all of it — can move there, ' +
-          'or you can leave everything as it is.'),
+ sub: Lbl('Выберите, где хранить систему. Вы можете перенести её целиком или только тяжёлые протоколы.',
+          'Choose where to store the system. You can move the entire system or just the heavy protocols.'),
  body: function(){
    return '<div id="res" role="status">' + Rows([{mk: 'run', t: T('Спрашиваю роутер…', 'Asking the router…'),
      d: T('что за накопитель и сколько на нём места',
@@ -1553,9 +1551,22 @@ function storeWhere(m){
           full: T('на накопителе', 'on the drive'),
           none: T('накопителя нет', 'no drive')}[m] || m || '';
 }
+function storeTarget(s){
+  var cands = (s.candidates || s.cands || []).filter(function(c){ return c && c.dev; });
+  return cands.filter(function(c){ return c.dev === (ST.storeDev || s.dev); })[0] || cands[0] || {};
+}
+function storeFixed(target){ return target.kind === 'internal' && target.removable === false; }
+function storeDestination(target){
+  var title = storeFixed(target) ? T('Внутренний раздел роутера', "Router's internal partition") : target.dev;
+  return [title, target.store].filter(Boolean).map(esc).join(' · ');
+}
 function showStore(s){
   var res = document.getElementById('res'), extra = document.getElementById('extra');
-  var cands = (s.cands || []).filter(function(c){ return c && c.dev; });
+  var cands = (s.candidates || s.cands || []).filter(function(c){ return c && c.dev; });
+  var tgt = storeTarget(s), fixed = storeFixed(tgt);
+  var fixedTitle = T('Внутренний раздел роутера', "Router's internal partition");
+  var fixedNote = T('Прошивка шифрует этот раздел. Если включён Docker прошивки, он использует тот же раздел. При сбросе к заводским настройкам данные на разделе стираются.',
+                    'The firmware encrypts this partition. If the stock Docker service is enabled, it shares the partition. A factory reset erases the data on it.');
   var mode = s.mode || '';
   /* Режим называет БУТСТРАП, и пусто — это не «data». Пусто значит, что бутстрапа на роутере
      нет (сборка старее фичи либо `boot.sh sync` не прошёл): перенести систему нечем, и
@@ -1583,12 +1594,14 @@ function showStore(s){
   res.innerHTML = Rows([
     {mk: 'ok', t: T('Сейчас система живёт', 'The system currently lives'),
      d: {data: T('целиком во встроенной памяти роутера', 'entirely in the router’s built-in storage'),
-         bins: T('на накопителе только тяжёлые протоколы, остальное на роутере',
-                 'only the heavy protocols are on the drive; the rest is on the router'),
-         full: T('на накопителе целиком', 'entirely on the drive')}[mode] || '',
-     v: storeWhere(mode)},
-    {mk: 'ok', t: T('Накопитель', 'The drive'),
-     d: one ? (esc(one.dev) + (one.fs && one.fs !== '?' ? ' · ' + esc(one.fs) : '') +
+         bins: storeFixed(s) ? T('на внутреннем разделе только тяжёлые протоколы', 'only the heavy protocols are on the internal partition')
+               : T('на накопителе только тяжёлые протоколы, остальное на роутере',
+                   'only the heavy protocols are on the drive; the rest is on the router'),
+         full: storeFixed(s) ? T('целиком на внутреннем разделе', 'entirely on the internal partition')
+               : T('на накопителе целиком', 'entirely on the drive')}[mode] || '',
+     v: storeDestination(s) || storeWhere(mode)},
+    {mk: 'ok', t: one && fixed ? fixedTitle : T('Накопитель', 'The drive'),
+     d: one && fixed ? esc(one.mnt) + ' · ' + esc(one.fs) : one ? (esc(one.dev) + (one.fs && one.fs !== '?' ? ' · ' + esc(one.fs) : '') +
                (one.mnt && one.mnt !== '-' ? T(' · уже смонтирован', ' · already mounted')
                                            : T(' · роутер смонтирует сам', ' · the router will mount it')))
             : T('роутер видит несколько — выберите ниже', 'the router sees several — pick one below'),
@@ -1606,29 +1619,36 @@ function showStore(s){
      Свойство это — ВЫБРАННОГО накопителя, а не первого попавшегося: накопителей бывает
      несколько и размечены они по-разному, поэтому на смену выбора экран перерисовывается
      (общий обработчик change ниже). */
-  var tgt = one || cands.filter(function(c){ return c.dev === ST.storeDev; })[0] || cands[0];
   var perm = !!(tgt && tgt.perm === true);
   var tgtFs = (tgt && tgt.fs && tgt.fs !== '?') ? esc(tgt.fs) : '';
   extra.innerHTML =
     (one ? '' : '<label class="dsfld">' + T('Какой накопитель', 'Which drive') +
        '<span class="wzinp"><select class="inp wzi" id="storedev">' + cands.map(function(c){
-         return '<option value="' + esc(c.dev) + '">' + esc(c.dev) +
+         return '<option value="' + esc(c.dev) + '">' + (storeFixed(c) ? esc(fixedTitle) : esc(c.dev)) +
            (Number(c.total_b) > 0 ? ' · ' + hb(c.total_b) : '') + '</option>'; }).join('') +
        '</select></span><span class="wzhint">' +
        T('Движок не угадывает: накопителей несколько, и выбрать должен человек.',
          'The engine does not guess: there is more than one drive, so the choice is yours.') +
        '</span></label>') +
+    (fixed ? '<div class="wzgap">' + Note((one ? '' : '<b>' + esc(fixedTitle) + '</b> · ' + esc(tgt.mnt) + '<br>') + fixedNote, 'info') + '</div>' : '') +
     '<div class="wzgap">' + Opt('store', [
       {v: 'data', ic: 'i-router', t: T('На роутере', 'On the router') + cur('data'),
-       d: T('Вся система во встроенной памяти. Накопитель можно вынуть — ничего не изменится.',
+       d: fixed ? T('Вся система на основном разделе роутера.', 'The whole system stays on the router’s main partition.')
+                : T('Вся система во встроенной памяти. Накопитель можно вынуть — ничего не изменится.',
             'The whole system stays in built-in storage. The drive can be pulled out and nothing changes.')},
-      {v: 'bins', ic: 'i-zap', t: T('Протоколы — на накопителе', 'Protocols on the drive') + cur('bins'),
-       d: T('Xray, Hysteria2 и десинк переедут на накопитель, освободив место. Код, настройки и ключи ' +
+      {v: 'bins', ic: 'i-zap', t: (fixed ? T('Протоколы — на внутреннем разделе', 'Protocols on the internal partition')
+                                  : T('Протоколы — на накопителе', 'Protocols on the drive')) + cur('bins'),
+       d: fixed ? T('Xray, Hysteria2 и десинк переедут на внутренний раздел. Код, настройки и ключи останутся на основном.',
+                    'Xray, Hysteria2 and the desync tools move to the internal partition. Code, settings and keys stay on the main partition.')
+                : T('Xray, Hysteria2 и десинк переедут на накопитель, освободив место. Код, настройки и ключи ' +
             'останутся на роутере.',
             'Xray, Hysteria2 and the desync tools move to the drive and free up room. The code, the ' +
             'settings and the keys stay on the router.')},
-      {v: 'full', ic: 'i-usb', t: T('Всё на накопителе', 'Everything on the drive') + cur('full'),
-       d: T('На роутере останется только запускатель (около 20 КБ). Без накопителя роутер работает ' +
+      {v: 'full', ic: 'i-usb', t: (fixed ? T('Всё на внутреннем разделе', 'Everything on the internal partition')
+                                   : T('Всё на накопителе', 'Everything on the drive')) + cur('full'),
+       d: fixed ? T('Код, настройки, ключи и протоколы переедут на внутренний раздел. Запускатель останется на основном разделе.',
+                    'Code, settings, keys and protocols move to the internal partition. The launcher stays on the main partition.')
+                : T('На роутере останется только запускатель (около 20 КБ). Без накопителя роутер работает ' +
             'как обычный, без VPN.',
             'Only the launcher (about 20 KB) stays on the router. Without the drive the router works ' +
             'as a plain router, with no VPN.')}
@@ -1647,7 +1667,7 @@ function showStore(s){
        Владелец ответа на второй вопрос — роутер (`perm`), здесь только выбор строки. */
     /* Цена и согласие — у ВЫБРАННОГО «всё на накопителе» (и если раскладка уже не такая): у «протоколов» и «на
        роутере» галочка ничего не запирала, а плашка про секреты читалась ценой того, что человек выбрал (ревью 8b). */
-    (sel !== 'full' || mode === 'full' ? '' :
+    (sel !== 'full' || mode === 'full' || fixed ? '' :
     '<div class="wzgap">' +
     Note(T('<b>Всё на накопителе:</b> туда переедут и секреты — ключи AmneziaWG, ссылки подписок, ' +
            'хэш пароля панели и пароль почты. Накопитель съёмный: кто вынет его и вставит в ' +
@@ -1694,7 +1714,7 @@ function showStore(s){
      текст выше, — а сбросить при этом сам выбор значило бы отменять действие человека. Галочку возвращает `Chk`
      (из `ST.pick`), накопитель — здесь. */
   var sd = document.getElementById('storedev');
-  if (sd && ST.storeDev) sd.value = ST.storeDev;
+  if (sd && tgt.dev) sd.value = tgt.dev;
   storeActs();
 }
 /* Выбранная плитка раскладки: не выбирали — текущая раскладка (её плитка «· сейчас так»). */
@@ -1709,7 +1729,7 @@ function storeActs(){
   actsSet(sel === mode
     ? SP + '<button class="btn pri" data-go="done">' + T('Дальше', 'Continue') + '</button>'
     : '<button class="btn gh" data-go="done">' + T('Пропустить', 'Skip') + '</button>' + SP +
-      '<button class="btn pri" data-act="storego"' + (sel === 'full' ? ' data-need="removable"' : '') + '>' +
+      '<button class="btn pri" data-act="storego"' + (sel === 'full' && !storeFixed(storeTarget(ST.store || {})) ? ' data-need="removable"' : '') + '>' +
       T('Перенести', 'Move') + '</button>');
   syncNeed();
 }
@@ -1746,7 +1766,7 @@ scr('storerun', {step: 2, once: true, t: Lbl('Переношу', 'Moving the sys
          res.innerHTML = Rows([{mk: 'ok', t: T('Раскладка уже такая', 'The layout is already like this'),
            d: T('переносить нечего: роутер уже живёт именно так',
                 'nothing to move: the router already lives exactly this way'),
-           v: storeWhere(ST.storeDone)}]);
+           v: storeDestination(r.destination || {}) || storeWhere(ST.storeDone)}]);
          actsSet('<div class="grow"></div><button class="btn pri" data-go="done">' + T('Дальше', 'Continue') + '</button>');
          return;
        }
@@ -1759,7 +1779,7 @@ scr('storerun', {step: 2, once: true, t: Lbl('Переношу', 'Moving the sys
              bins: T('протоколы теперь на накопителе', 'the protocols now live on the drive'),
              full: T('система на накопителе, на роутере остался только запускатель',
                      'the system lives on the drive; only the launcher stays on the router')}[ST.storeDone] || '',
-         v: T('готово', 'done')}]);
+         v: storeDestination(r.destination || {}) || T('готово', 'done')}]);
        actsSet('<div class="grow"></div><button class="btn pri" data-go="done">' + T('Дальше', 'Continue') + '</button>');
      } else if (r.running){
        /* Движок ещё переносит (агент перестал ждать по потолку) — это не «перенести не вышло»: писать «установка цела,
@@ -1775,8 +1795,8 @@ scr('storerun', {step: 2, once: true, t: Lbl('Переношу', 'Moving the sys
           (поймано браузером). Заголовок строки и так говорит, что переезда не было. */
        res.innerHTML = Rows([{mk: 'no', t: T('Перенести не вышло', 'The move did not go through'),
          d: esc(r.error || T('смотрите вывод ниже', 'see the output below')),
-         v: storeWhere(r.mode)}]);
-       res.insertAdjacentHTML('beforeend', '<div class="wzgap">' +
+         v: storeDestination(r.destination || {}) || storeWhere(r.mode)}]);
+       if (!r.destination) res.insertAdjacentHTML('beforeend', '<div class="wzgap">' +
          Note(T('<b>Установка цела.</b> Панель работает там же, где и была, пароль задан — не переехала ' +
                 'только раскладка. Её можно сменить позже из панели.',
                 '<b>The installation is intact.</b> The panel works where it did and the password is set — ' +
@@ -2238,6 +2258,7 @@ document.addEventListener('change', function(e){
      а не подменяет одну строку — второй копии условия «хранит ли ФС права» здесь не заводим. */
   if (e.target && e.target.id === 'storedev' && ST.store){
     ST.storeDev = e.target.value || '';
+    ST.pick.removable = false;
     showStore(ST.store);
     /* Список перерисован вместе с блоком — фокус обратно на него: иначе вторая стрелка листала страницу. */
     var sd2 = document.getElementById('storedev'); if (sd2) sd2.focus();
@@ -2695,14 +2716,10 @@ function act(name, node){
   }
   if (name === 'storego'){
     var wm = storeSel();
-    /* Устройство спрашиваем ТОЛЬКО когда накопителей несколько — тогда на экране есть список.
-       Один накопитель отдаём пустой строкой: движок в этом случае сам предпочитает уже
-       смонтированную точку, и называть ему устройство значило бы монтировать второй раз. */
-    var sel = document.getElementById('storedev');
-    ST.storeDev = sel ? (sel.value || '') : '';
     /* Карточка текущей раскладки никуда не переносит: движок ответил бы «режим уже такой»,
        а человек увидел бы экран переезда, на котором ничего не происходит. */
     if (!wm || wm === ((ST.store || {}).mode || '')) return go('done');
+    ST.storeDev = wm === 'data' ? '' : (storeTarget(ST.store || {}).dev || '');
     ST.storeMode = wm;
     return go('storerun');
   }

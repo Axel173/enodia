@@ -63,6 +63,7 @@ command -v ct_flush >/dev/null 2>&1 || ct_flush()      { conntrack -F >/dev/null
 # «Жив ли держатель и тот ли это процесс» — единственный ответ у daemon-lib.sh (план спрашивает, идёт ли снятие). Шим —
 # прежнее «жив» (частичный apply-scripts не должен ронять план).
 if [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi
+if [ -f "$ENODIA_DIR/panel-job-lib.sh" ]; then . "$ENODIA_DIR/panel-job-lib.sh"; fi
 # One lock around the crontab with its other writers (cron-lib.sh: six of them read-modify-write the file, and the later write
 # dropped the earlier one's line); no library (a partial update) — no lock, as before.
 if [ -f "$ENODIA_DIR/cron-lib.sh" ]; then . "$ENODIA_DIR/cron-lib.sh"; fi
@@ -486,6 +487,7 @@ step_nfq_platform() {
 }
 step_ram() {         # $1 = full → вместе с логами и снимками (только purge)
     [ "$1" = full ] || return 0
+    if command -v pj_vpn_clear >/dev/null 2>&1; then pj_vpn_clear; fi
     # Логи спрашиваем у ВЛАДЕЛЬЦА списка (clean.sh ramlogs-list) — второй копии реестра не
     # заводим. Нет файла (старая установка) — не беда: маски ниже перекрывают то же самое.
     if [ -f "$ENODIA_DIR/clean.sh" ]; then
@@ -495,6 +497,8 @@ step_ram() {         # $1 = full → вместе с логами и снимк�
     for _rg in $RAM_GLOBS $RAM_GLOBS_LEGACY; do
         for _rf in $_rg; do
             [ -e "$_rf" ] || continue
+            # Receipts are cleared under the fence above. Its lock inode stays stable.
+            case "$_rf" in "${PJ_ROOT:-}"|"${PJ_FENCE:-}") continue ;; esac
             [ "$_rf" = "$SELF" ] && continue     # мы ИЗ него сейчас и читаемся (busybox дочитывает по ходу)
             rm -rf "$_rf" 2>/dev/null; _rn=$((_rn+1))
         done
@@ -988,8 +992,32 @@ step_sets() {
 #    случилось с `awg-custom.conf`, пережившим `purge`. Флешку не форматируем: сносим ТОЛЬКО тот
 #    каталог, на который смотрит маркер, и только если он назван одним из ДВУХ наших имён.
 step_store() {
-    store_ready || { log "Внешний накопитель: не подключён — на нём ничего не трогаю."; return 0; }
     _sr=$(store_root)
+    if ! command -v mount_tree_clear >/dev/null 2>&1 &&
+        [ -f "$ENODIA_DIR/mount-lib.sh" ]; then . "$ENODIA_DIR/mount-lib.sh"; fi
+    if [ -z "$_sr" ]; then
+        # Admission can refuse a mounted store. Preserve the installation and
+        # its marker in that case so a later purge can be retried.
+        if [ -n "$STORE_MARK" ] && [ -f "$STORE_MARK" ]; then
+            IFS= read -r _sr < "$STORE_MARK" || :
+            if [ -n "$_sr" ] && fs_of_mount "${_sr%/*}" >/dev/null; then
+                log "Хранилище недоступно для безопасного удаления: $_sr."
+                return 1
+            fi
+        fi
+        log "Внешний накопитель: не подключён — на нём ничего не трогаю."
+        return 0
+    fi
+    if ! mount_tree_clear "$_sr" "$_sr"; then
+        log "В хранилище $_sr есть отдельное монтирование. Полное удаление остановлено."
+        return 1
+    fi
+    if command -v internal_store_path >/dev/null 2>&1 && internal_store_path "$_sr"; then
+        internal_store_safe "$_sr" || { log "Внутреннее хранилище недоступно: $_sr."; return 1; }
+        rm -rf "$_sr" 2>/dev/null || { log "Не удалось удалить хранилище $_sr."; return 1; }
+        log "Внутреннее хранилище $_sr удалено."
+        return 0
+    fi
     _ssub=
     case "$_sr" in */"$STORE_SUB") _ssub="$STORE_SUB" ;; esac
     if [ -z "$_ssub" ] && [ -n "$STORE_SUB_OLD" ]; then
@@ -998,7 +1026,7 @@ step_store() {
     [ -n "$_ssub" ] || { log "Внешний накопитель: неожиданный путь ($_sr) — не трогаю."; return 0; }
     _mp=${_sr%/$_ssub}
     rm -rf "$_sr" 2>/dev/null
-    if [ -d "$_sr" ]; then log "Внешний накопитель: $_sr удалить не вышло — удалите его вручную."
+    if [ -d "$_sr" ]; then log "Внешний накопитель: $_sr удалить не вышло."; return 1
     else log "Внешний накопитель: хранилище $_sr удалено, остальное на флешке не тронуто."; fi
     # Свою точку монтирования отпускаем, стоковую (/mnt/usb-*) не трогаем: её монтировали не мы.
     # Своих имён два — прежнее оставленное монтирование держало бы ФС занятой и после удаления.
@@ -1275,7 +1303,16 @@ cmd_purge() {
     # ПОСЛЕ первой зачистки. Итог был бы ровно тот, что чинит этот шаг: задача переживает удаление
     # и пересоздаёт сеты и сниппеты. Здесь панель уже мертва — породить новое некому.
     step_jobs || { set_state FAIL; return 1; }
-    step_store
+    if [ -f "$ENODIA_DIR/mount-lib.sh" ]; then . "$ENODIA_DIR/mount-lib.sh"
+    elif [ -f "$ENODIA_BOOT/mount-lib.sh" ]; then . "$ENODIA_BOOT/mount-lib.sh"; fi
+    for _od in "$ENODIA_STATE" "$ENODIA_BIN" "$ENODIA_BOOT" "$ENODIA_DIR"; do
+        [ -d "$_od" ] || continue
+        if ! mount_tree_clear "$_od" "$_od"; then
+            log "Не удалось подтвердить границы монтирования $_od. Полное удаление остановлено."
+            set_state FAIL; return 1
+        fi
+    done
+    step_store || { set_state FAIL; return 1; }
     # RAM-след — ПОСЛЕДНИМ из чисток и обязательно ПОСЛЕ step_panel: пидфайл панели лежит в /tmp,
     # и снеси мы его раньше, `web-ui.sh stop` не нашёл бы, кого гасить, — uhttpd пережил бы
     # «полное удаление» и держал порт 8088 без единого файла за спиной.
@@ -1284,6 +1321,8 @@ cmd_purge() {
     # его первым, мы рискуем остаться без собственного продолжения; заодно провал на любом
     # из каталогов виден до того, как чинить станет нечем.
     for _od in "$ENODIA_STATE" "$ENODIA_BIN" "$ENODIA_BOOT" "$ENODIA_DIR"; do
+        [ -d "$_od" ] || continue
+        mount_tree_clear "$_od" "$_od" || { set_state FAIL; return 1; }
         rm -rf "$_od" 2>/dev/null
         if [ -d "$_od" ]; then
             log "ВНИМАНИЕ: $_od удалить не вышло (занят?). Повторите: rm -rf $_od"
@@ -1429,11 +1468,19 @@ cmd_plan() {
     printf '}\n'
 }
 
+un_vpn_teardown() {
+    if command -v pj_vpn_teardown >/dev/null 2>&1; then
+        pj_vpn_teardown "$@"
+    else
+        "$@"
+    fi
+}
+
 case "$1" in
     plan)         cmd_plan ;;
     ours)         cmd_ours ;;
-    deactivate)   cmd_deactivate ;;
-    purge)        cmd_purge ;;
+    deactivate)   un_vpn_teardown cmd_deactivate ;;
+    purge)        if [ "$0" = "$SELF" ]; then un_vpn_teardown cmd_purge; else cmd_purge; fi ;;
     cron-restore) cmd_cron_restore ;;
     state)        cat "$STATE" 2>/dev/null || echo IDLE ;;
     busy)         un_busy ;;

@@ -353,14 +353,15 @@ tt_remove_rules() (
     return "$rc"
 )
 tt_dns() {
-    if [ "$1" = tunnel ] && doh_apply_dns tunnel; then return 0; fi
+    if [ "$1" = tunnel ]; then
+        if doh_apply_dns tunnel; then return 0; else [ "$?" = 1 ] || return 1; fi
+        dns_marked_upstream "$FWMARK" 1.1.1.1 8.8.8.8
+        return $?
+    fi
     for d in 1.1.1.1 8.8.8.8; do
-        if [ "$1" = tunnel ]; then
-            iptables -t mangle -C OUTPUT -d "$d" -j MARK --set-mark "$FWMARK" 2>/dev/null ||
-                iptables -t mangle -A OUTPUT -d "$d" -j MARK --set-mark "$FWMARK" || return 1
-        else ipt_delete_all mangle OUTPUT -d "$d" -j MARK --set-mark "$FWMARK" || return 1; fi
+        ipt_delete_all mangle OUTPUT -d "$d" -j MARK --set-mark "$FWMARK" || return 1
     done
-    [ "$1" != direct ] || ! doh_apply_dns direct || return 0
+    if doh_apply_dns direct; then return 0; else [ "$?" = 1 ] || return 1; fi
     dns_upstream_put 1.1.1.1 8.8.8.8
 }
 # Retire a running pre-native instance on an in-place update. Its old shared
@@ -410,7 +411,7 @@ cmd_down() {
     instance '' || return 1
     stop_instance; tt_down_rc=$?
     case "$tt_down_rc" in 0|3) ;; 2) return 0 ;; *) return 1 ;; esac
-    tt_dns direct || tt_down_rc=1
+    [ "$1" = preserve-dns ] || tt_dns direct || tt_down_rc=1
     ct_flush_route "$FWMARK" "$tt_table" || tt_down_rc=1
     [ "$tt_down_rc" = 0 ] && rm -f "$ram/claim"
 }
@@ -432,7 +433,7 @@ cmd_up() {
     if start_client && apply_route && activate_main "$1"; then
         carrier_up_mark; ct_flush; return 0
     fi
-    cmd_down; return 1
+    cmd_down preserve-dns; return 1
 }
 cmd_slot_down() {
     instance "$1" && [ -n "$tt_slot" ] || return 1

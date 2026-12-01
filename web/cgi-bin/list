@@ -117,8 +117,9 @@ meta_xray() {
 		$1 == "R" { relay[$2] = $3; next }
 		$1 == "K" {
 			v = $4; gsub(/[[:cntrl:]"\\]/, "", v)
-			# Протокол outbound — ПЕРВЫЙ из четвёрки (inbound socks и freedom в неё не входят); нет ни одного — vless.
-			if ($3 == "protocol") { if (!($2 in pr) && v ~ /^(vless|vmess|trojan|shadowsocks)$/) pr[$2] = v; next }
+			# Protocol of the FIRST dialer member: xp_meta_file reads outbounds only, the own inbound socks of the router never gets here,
+			# so the socks/http outbound of a proxy link is named like any other (it read «VLESS», walk 01.12.2026); none — vless.
+			if ($3 == "protocol") { if (!($2 in pr) && v ~ /^(vless|vmess|trojan|shadowsocks|socks|http)$/) pr[$2] = v; next }
 			k = $2 "\t" $3; if (!(k in val)) val[k] = v
 		}
 		END {

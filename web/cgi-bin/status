@@ -52,6 +52,7 @@ if [ -f "$D/router-lib.sh" ]; then . "$D/router-lib.sh"; fi
 
 # Возраст отметки времени с защитой от скачка часов. Шим = прежнее поведение.
 if [ -f "$D/clock-lib.sh" ]; then . "$D/clock-lib.sh"; fi
+command -v uptime_s >/dev/null 2>&1 || uptime_s() { _cl_u=$(awk '{print int($1)}' /proc/uptime 2>/dev/null); case "$_cl_u" in ''|*[!0-9]*) _cl_u=999999999 ;; esac; echo "$_cl_u"; }
 command -v age_since >/dev/null 2>&1 || age_since() {
 	case "$1" in ''|*[!0-9]*) echo 999999; return ;; esac
 	[ "$1" -gt 0 ] && echo $(( $(date +%s) - $1 )) || echo 999999
@@ -494,5 +495,19 @@ if [ "$voff" = 0 ] && [ -f "$D/road.sh" ] &&
 		if [ -n "$_rdc" ] && [ -f "$D/warp.sh" ] && sh "$D/warp.sh" list 2>/dev/null | cut -f1 | grep -qxF "$_rdc"; then road_w=true; fi
 	fi
 fi
-printf '{"transport":"%s","proto_label":"%s","config":"%s","config_file":"%s","sub_label":"%s","live":%s,"vpn_off":%s,"backend":%s,"carrier":"%s","standing":"%s","back":"%s","back_to":"%s","back_in":%s,"fo_mode":"%s","back_why":"%s","home_why":"%s","back_on_fail":"%s","back_on_fail_at":"%s","hs_age":%s,"ready":[%s],"installed":[%s],"configured":%s,"full_tunnel":%s,"support_active":%s,"events_unread":%s,"exits_on":%s,"exits_bad":%s,"exits_paths":{%s},"exits_dead":[%s],"road":"%s","road_name_b64":"%s","road_warp":%s,"road_up":%s,"road_configured":"%s","tasks_n":%s,"tasks_bad":%s,"model":"%s","fw":"%s","cpu_pct":%s,"ram_free":%s,"ram_total":%s,"disk_free":%s,"disk_total":%s,"disk_used":%s,"disk_used_pct":"%s","store_state":"%s","store_pct":%s,"store_free":%s,"store_total":%s,"ts":%s,"exits_kept":[%s],"exits_kept_live":[%s],"exits_kept_road_lost":[%s]}\n' \
-	"$t" "$label" "${cfg:-?}" "$cfg_file" "$sub_label" "${live:-0}" "$voff" "${backend:-0}" "$wd_carrier" "$fo_st" "$fo_back" "$fo_to" "$fo_in" "$fo_md" "$fo_why" "$fo_hw" "$fo_of" "$fo_ofa" "${hs_age:--1}" "$rj" "$ij" "$tcfg" "$ft" "$sup" "$ev_unread" "$ex_on" "$ex_bad" "$ex_paths" "$ex_dead" "$road_id" "$road_nb" "$road_w" "$road_up" "$road_configured" "$tk_n" "$tk_bad" "$model" "$fw" "${cpu:-0}" "${ramfree:-0}" "${ramtot:-0}" "${diskfree:-0}" "${disktot:-0}" "${diskused:-null}" "${diskpct:-?}" "$stst" "${storepct:-0}" "${storefree:-0}" "${storetot:-0}" "$now" "$ex_kept" "$ex_kept_live" "$ex_kept_road_lost"
+read -r soc tmin tcount thi tcrit <<EOF
+$(command -v router_thermal >/dev/null 2>&1 && router_thermal)
+EOF
+
+# The phone resource sheet shows uptime from the same status snapshot as its gauges.
+up=$(uptime_s)
+case "$up" in ''|999999999) up=null ;; esac
+vpn_action=null
+if [ -f "$D/panel-job-lib.sh" ]; then
+	. "$D/panel-job-lib.sh"
+	if [ -f "$D/daemon-lib.sh" ]; then . "$D/daemon-lib.sh"; fi
+	if [ -f "$D/label-lib.sh" ]; then . "$D/label-lib.sh"; fi
+	vpn_action=$(pj_vpn_status) || vpn_action=null
+fi
+printf '{"transport":"%s","proto_label":"%s","config":"%s","config_file":"%s","sub_label":"%s","live":%s,"vpn_off":%s,"backend":%s,"carrier":"%s","standing":"%s","back":"%s","back_to":"%s","back_in":%s,"fo_mode":"%s","back_why":"%s","home_why":"%s","back_on_fail":"%s","back_on_fail_at":"%s","hs_age":%s,"ready":[%s],"installed":[%s],"configured":%s,"full_tunnel":%s,"support_active":%s,"events_unread":%s,"exits_on":%s,"exits_bad":%s,"exits_paths":{%s},"exits_dead":[%s],"road":"%s","road_name_b64":"%s","road_warp":%s,"road_up":%s,"road_configured":"%s","tasks_n":%s,"tasks_bad":%s,"model":"%s","fw":"%s","cpu_pct":%s,"uptime":%s,"temp":{"soc":%s,"min":%s,"count":%s,"hi":%s,"crit":%s},"ram_free":%s,"ram_total":%s,"disk_free":%s,"disk_total":%s,"disk_used":%s,"disk_used_pct":"%s","store_state":"%s","store_pct":%s,"store_free":%s,"store_total":%s,"ts":%s,"exits_kept":[%s],"exits_kept_live":[%s],"exits_kept_road_lost":[%s],"vpn_action":%s}\n' \
+	"$t" "$label" "${cfg:-?}" "$cfg_file" "$sub_label" "${live:-0}" "$voff" "${backend:-0}" "$wd_carrier" "$fo_st" "$fo_back" "$fo_to" "$fo_in" "$fo_md" "$fo_why" "$fo_hw" "$fo_of" "$fo_ofa" "${hs_age:--1}" "$rj" "$ij" "$tcfg" "$ft" "$sup" "$ev_unread" "$ex_on" "$ex_bad" "$ex_paths" "$ex_dead" "$road_id" "$road_nb" "$road_w" "$road_up" "$road_configured" "$tk_n" "$tk_bad" "$model" "$fw" "${cpu:-0}" "$up" "${soc:-0}" "${tmin:-0}" "${tcount:-0}" "${thi:-0}" "${tcrit:-0}" "${ramfree:-0}" "${ramtot:-0}" "${diskfree:-0}" "${disktot:-0}" "${diskused:-null}" "${diskpct:-?}" "$stst" "${storepct:-0}" "${storefree:-0}" "${storetot:-0}" "$now" "$ex_kept" "$ex_kept_live" "$ex_kept_road_lost" "$vpn_action"

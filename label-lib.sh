@@ -189,9 +189,16 @@ lbl_commit() {
 # The command may be a shell function (a pipe inside it is judged by its last link, as a pipe always was); its stdin and stderr
 # are the caller's. A grep whose «nothing selected» is an answer, not a failure — lbl_grep.
 # The project's check for the class — dev/blind-write-scan.py (the tool table is there).
-# The temp file is `<file>.<pid>.new` — next to the file (the rename stays inside one filesystem), the pid keeps two writers
-# apart, the tail .new is under clean.sh's mask (a writer killed halfway leaves nothing that piles up).
-lbl_commit_out() { _lcf=$1; shift; lbl_commit_out_as "$_lcf.$$.new" "$_lcf" "$@"; }
+# A dnsmasq conf-dir can load any filename, and stock init copies its glob.
+# Put these drafts in the parent filesystem and keep registry drafts beside their targets.
+lbl_commit_out() {
+    _lcf=$1; shift
+    case "$_lcf" in
+        */dnsmasq.d/*) _lcd=${_lcf%/dnsmasq.d/*}/.enodia-${_lcf##*/} ;;
+        *) _lcd=$_lcf ;;
+    esac
+    lbl_commit_out_as "$_lcd.$$.new" "$_lcf" "$@"
+}
 # lbl_commit_out_as <temp> <file> <command> [args…] — the same with the temp file NAMED BY THE CALLER: outside our directories
 # a name of ours must say whose it is (`/etc/hosts.enodiatmp` — uninstall and the cleaner find ours by name).
 lbl_commit_out_as() {
@@ -202,6 +209,69 @@ lbl_commit_out_as() {
     esac
     rm -f "$_lct" 2>/dev/null; return 1
 }
+# Restore an optionally present file from a same-filesystem snapshot.
+lbl_restore_file() {
+    [ -n "$2" ] || return 0
+    if [ -f "$1" ]; then mv -f "$1" "$2"; else rm -f "$2"; fi
+}
+
+# Watchdog candidates replace their working profile and name together. Keep
+# private same-volume snapshots so failed publication can undo by rename.
+lbl_pair_save() (
+    umask 077
+    if [ -f "$1" ]; then lbl_commit_out "$3/live" cat "$1"; else : > "$3/no-live"; fi &&
+        { if [ -f "$2" ]; then lbl_commit_out "$3/selection" cat "$2"; else : > "$3/no-selection"; fi; } && return 0
+    rm -f "$3/live" "$3/selection" "$3/no-live" "$3/no-selection"
+    return 1
+)
+lbl_pair_restore() (
+    lbl_pair_recover "$1" "$2" && mv "$3" "$2.restore" && lbl_pair_recover "$1" "$2"
+)
+lbl_pair_discard() {
+    [ -n "$1" ] && [ -d "$1" ] || return 0
+    rm -f "$1/live" "$1/selection" "$1/no-live" "$1/no-selection" "$1/next-live" "$1/next-selection" && rmdir "$1"
+}
+lbl_pair_restore_one() {
+    if [ -f "$1/$2" ]; then mv -f "$1/$2" "$3"
+    elif [ -f "$1/no-$2" ]; then rm -f "$3"
+    fi
+}
+# The marker rename commits the pair. If a process dies between renames,
+# the marker still has its old value and only the working file needs undo.
+lbl_pair_recover() (
+    _lpr_old="$2.restore"
+    if [ -d "$_lpr_old" ]; then
+        lbl_pair_restore_one "$_lpr_old" live "$1" &&
+            lbl_pair_restore_one "$_lpr_old" selection "$2" &&
+            lbl_pair_discard "$_lpr_old" || return 1
+    fi
+    _lpr_j="$2.pair"
+    [ -d "$_lpr_j" ] || return 0
+    if [ ! -e "$_lpr_j/next-live" ] && [ -e "$_lpr_j/next-selection" ]; then
+        lbl_pair_restore_one "$_lpr_j" live "$1" || return 1
+    fi
+    lbl_pair_discard "$_lpr_j"
+)
+lbl_pair_replace() (   # working profile, candidate, marker, name
+    umask 077
+    [ ! -d "$1" ] && [ ! -d "$3" ] || return 1
+    lbl_pair_recover "$1" "$3" || return 1
+    _lpp_snap=$(mktemp -d "${3%/*}/.select.XXXXXX") || return 1
+    _lpp_j="$3.pair"
+    trap '[ ! -d "$_lpp_snap" ] || lbl_pair_discard "$_lpp_snap"' EXIT
+    if [ -f "$1" ]; then lbl_commit_out "$_lpp_snap/live" cat "$1"; else : > "$_lpp_snap/no-live"; fi &&
+        lbl_commit_out "$_lpp_snap/next-live" cat "$2" &&
+        lbl_commit_out "$_lpp_snap/next-selection" printf '%s\n' "$4" &&
+        mv "$_lpp_snap" "$_lpp_j" || return 1
+    if mv -f "$_lpp_j/next-live" "$1" && mv -f "$_lpp_j/next-selection" "$3"; then
+        lbl_pair_discard "$_lpp_j"
+        return 0
+    fi
+    lbl_pair_recover "$1" "$3" ||
+        printf 'Profile rollback files retained in %s\n' "$_lpp_j" >&2
+    return 1
+)
+
 # grep as a producer for lbl_commit_out: code 1 («no line selected») is an empty answer, 2 and above — a failure.
 # `||`, not `;`: under `set -e` (inherited by the helper's subshell) a bare grep that selects nothing ENDS the producer before
 # its code is reported — the last line of a registry could not be removed (review s.127; no caller runs under -e today).

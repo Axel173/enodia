@@ -215,11 +215,11 @@ dns_direct_rules() {   # $1 = add|del
 # The direct upstream of `down` — through «Шифрованный DNS» when it is on, as every DNS setter (C146): the bare put here resolved
 # a fall into direct mode in the clear until the watchdog's DoH guard pointed dnsmasq back (AX3600, 30.10.2026).
 set_dnsmasq_direct() {
-    doh_apply_dns direct && return 0
+    if doh_apply_dns direct; then return 0; else [ "$?" = 1 ] || return 1; fi
     dns_upstream_put "$DNS1" "$DNS2"
 }
 set_direct_dns() {
-    doh_apply_dns direct && return 0    # DoH ВКЛ/авто → резолв через локальный прокси (резолвер :443 мимо марки); иначе → ниже
+    if doh_apply_dns direct; then return 0; else [ "$?" = 1 ] || return 1; fi
     dns_direct_rules add
     dns_upstream_put "$DNS1" "$DNS2"    # not set_dnsmasq_direct: DoH is asked once — a second ask would run the auto mode's probe again
 }
@@ -378,7 +378,7 @@ cmd_up() {
         return 1
     fi
     apply_byedpi_routing || { cmd_down; return 1; }
-    set_direct_dns
+    set_direct_dns || { cmd_down preserve-dns; return 1; }
     [ "$(cat "$TRANSPORT_FLAG" 2>/dev/null | tr -d ' \r\n')" = byedpi ] || echo byedpi > "$TRANSPORT_FLAG"
     rm -f /tmp/enodia-watchdog.xstate /tmp/enodia-failover-episode 2>/dev/null
     carrier_up_mark         # грейс сторожу: демоны стартовали, но egress поднимается ещё секунды (clock-lib.sh)
@@ -416,7 +416,7 @@ cmd_down() {
     # (флаг переписывает оркестратор ПОСЛЕ), поэтому спрашиваем ТОЛЬКО про выходы.
     bd_any_byedpi_slot || owner_rule_del
     dns_direct_rules del    # снять наши DNS-RETURN (следующий транспорт поставит свой DNS)
-    set_dnsmasq_direct || _down_rc=1   # dnsmasq uses the direct upstream until the next carrier is up.
+    [ "$1" = preserve-dns ] || set_dnsmasq_direct || _down_rc=1
     ct_flush
     [ "$_down_rc" = 0 ] || return "$_down_rc"
     rm -f /tmp/enodia-watchdog.xstate /tmp/enodia-failover-episode 2>/dev/null

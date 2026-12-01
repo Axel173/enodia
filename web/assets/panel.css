@@ -215,7 +215,11 @@
   /* Дуга нарисована СРАЗУ в нужной ориентации (см. ARC_D), поэтому поворота у контейнера нет:
      он был бы третьим местом, знающим геометрию. */
   .gauge svg.ring{position:absolute;inset:0;width:28px;height:28px}
-  .gauge .ic{width:13px;height:13px;position:relative;stroke-width:2}
+  /* The sign is EVEN like every ring (28 · 26 · 22) ⇒ it lands on whole pixels at the circle's centre. An odd 13-px sign sat on
+     a half pixel, and where the gauge itself was at a fractional x/y (the mockup's centred phone frame) the browser snapped it
+     a pixel up-left at DPR 1 (user 30.11.2026). Lifting it to the arc's «optical centre» was tried and rejected by the user:
+     the circle's centre reads right. */
+  .gauge .ic{width:14px;height:14px;position:relative;stroke-width:2}
   .badges{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end}
   /* Попап «О роутере» (метрики + подсказки). Триггер — клик по мерам ресурсов в шапке. */
   .badges.si-open{cursor:pointer}
@@ -760,6 +764,43 @@
   #sec-h{outline:none}
   /* padding-right — не отступ ради красоты: счётчик колокольчика висит на 4 px ПРАВЕЕ кнопки, а кнопка последняя в строке. */
   .hbtns{display:flex;align-items:center;gap:8px;flex:none;padding-right:5px}
+  .hbtns .hsep{width:1px;height:20px;background:var(--line);margin:0 2px;align-self:center}
+  .reboot-anchor{position:relative;display:inline-flex}
+  .w-phone .hbtns .hsep,.w-phone .reboot-anchor{display:none}
+  @media (hover:hover){ #btn-reboot:hover{color:var(--st-bad)} }
+  #btn-reboot[aria-expanded=true]{color:var(--st-bad);background:var(--soft)}
+  .rbpop,.phsheet{position:absolute;background:var(--card);border:1px solid var(--line);box-shadow:var(--sh);text-align:left;white-space:normal}
+  .rbpop{top:calc(100% + 8px);right:0;width:300px;z-index:50;border-radius:14px;padding:16px}
+  .rbpop .nm{font-weight:600;font-size:15px;color:var(--ink);margin-bottom:6px;display:flex;gap:8px;align-items:center}
+  .rbpop .ds{font-size:13px;color:var(--ink3);line-height:1.45;margin-bottom:14px}
+  .rbpop .acts,.phsheet .acts{display:flex;gap:8px;margin-top:0}
+  .rbpop .acts{justify-content:flex-end}
+  .rbpop .sq{width:26px;height:26px;border-radius:8px;display:grid;place-items:center;background:var(--st-bad);color:#fff}
+  .rbpop .sq .ic{width:15px;height:15px}
+  .gchip .t sup{font-size:.75em;vertical-align:0;margin-left:1px;color:var(--ink3)}
+  .w-phone .phead{position:relative}
+  .w-phone .phead.mark .bname{display:none}
+  .w-phone .phead [aria-controls=phsheet]{cursor:pointer;border-radius:10px}
+  .w-phone .phead [aria-controls=phsheet][aria-expanded=true]{background:var(--soft);box-shadow:0 0 0 3px var(--soft)}
+  .phsheet{left:0;right:0;top:calc(100% - 4px);z-index:60;border-radius:16px;padding:14px 16px 16px}
+  .phsheet .hd{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:2px 4px;margin-bottom:6px}
+  .phsheet .hd b{font-size:15px;color:var(--ink)}
+  .phsheet .hd span{font-size:12px;color:var(--ink3);text-align:right}
+  .phsheet .rw{display:flex;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid var(--line);font-size:14px}
+  .phsheet .rw .gauge,.phsheet .rw svg.ring{width:26px;height:26px}
+  .phsheet .rw .nm{flex:1;color:var(--ink)}
+  .phsheet .rw .ds{color:var(--ink3);font-size:12px;margin-right:6px}
+  .phsheet .rw .ds:empty{display:none}
+  .w-phone .phead.mark .phsheet .rw{column-gap:8px}
+  .phsheet .rw .v{font-variant-numeric:tabular-nums;font-weight:600;color:var(--ink);white-space:nowrap}
+  .phsheet .rw.wr .v{color:var(--st-warn)}
+  .phsheet .rw.bd .v{color:var(--st-bad)}
+  .phsheet .rb{margin-top:14px;width:100%;justify-content:center}
+  .phsheet .cf{margin-top:14px;padding:12px;border-radius:12px;background:var(--soft)}
+  .phsheet .cf p{margin:0 0 10px;font-size:13px;color:var(--ink3);line-height:1.45}
+  .phsheet .cf b{color:var(--ink)}
+  .phsheet .acts .btn{flex:1;justify-content:center;padding-inline:6px}
+  .phsheet .rw[hidden],.phsheet .rb[hidden]{display:none}
   .back{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--ink3);cursor:pointer}
   @media (hover:hover){ .back:hover{color:var(--ink)} }
   /* ТЕЛЕФОННАЯ ШАПКА. На телефоне сайдбар скрыт, и бренда не остаётся вовсе — знак должен

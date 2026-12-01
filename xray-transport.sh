@@ -62,7 +62,7 @@ if [ -f "$ENODIA_DIR/label-lib.sh" ]; then . "$ENODIA_DIR/label-lib.sh"; fi
 command -v lbl_commit_out >/dev/null 2>&1 || lbl_commit_out() { _lcf=$1; shift; "$@" > "$_lcf.$$.new" && mv -f "$_lcf.$$.new" "$_lcf" && return 0; rm -f "$_lcf.$$.new"; return 1; }   # write-blind: the shim of a missing library is the old line
 # «VPN выключен вручную — несущую не берёт никто» (carrier_barred/carrier_run, разбор в daemon-lib.sh). Нет — прежний путь.
 command -v carrier_barred >/dev/null 2>&1 || carrier_barred() { return 1; }
-command -v carrier_run >/dev/null 2>&1 || carrier_run() { [ "$1" != -s ] || shift 2; shift; "$@"; }
+command -v carrier_run >/dev/null 2>&1 || carrier_run() { case "$1" in -l) return 4 ;; -s) shift 2 ;; esac; shift; "$@"; }
 command -v daemon_log_fresh >/dev/null 2>&1 || daemon_log_fresh() { : > "$1" 2>/dev/null || true; }   # the old start: the log afresh, no `.prev`
 command -v daemon_wait_port >/dev/null 2>&1 || daemon_wait_port() {
     DAEMON_WAIT_WHY=''; _dwi=0; while [ "$_dwi" -lt "$3" ]; do netstat -ltn 2>/dev/null | grep -q "$4:$5 " && return 0; sleep 1; _dwi=$((_dwi+1)); done
@@ -85,7 +85,7 @@ HEV_PID=/tmp/enodia-hev.pid
 XRAY_LOG=/tmp/xray.log
 HEV_LOG=/tmp/enodia-hev.log
 TRANSPORT_FLAG="$ENODIA_STATE/.transport"
-SWITCH_LOCK=/tmp/enodia-switching.lock       # ручной switch (панель/меню) держит его → авто-failover прерывается (Fix C 2026-07-09)
+SWITCH_LOCK=/tmp/enodia-switching.lock
 NOTIFY_EVENT="$ENODIA_DIR/notify-event.sh"
 APPLY_BYPASS="$ENODIA_DIR/apply-bypass.sh"
 SEED_CONF="/etc/dnsmasq.d/02-altserver.conf" # локальный dnsmasq-ответ server-host->IP (демон резолвит имя сам)
@@ -173,12 +173,13 @@ exclude_endpoint() {
 set_xray_dns() {
     # DoH ВКЛ → резолв через локальный прокси в туннель; ВЫКЛ → ниже как было. DOH_APPLY_NOTE — слово
     # библиотеки о том, что резолвер пришлось увести МИМО ещё не везущей несущей (см. doh_apply_dns).
-    if doh_apply_dns tunnel; then [ -n "${DOH_APPLY_NOTE:-}" ] && log "DoH: $DOH_APPLY_NOTE"; return 0; fi
-    for d in "$DNS1" "$DNS2"; do
-        iptables -t mangle -C OUTPUT -d "$d" -j MARK --set-mark $FWMARK 2>/dev/null || \
-            iptables -t mangle -A OUTPUT -d "$d" -j MARK --set-mark $FWMARK
-    done
-    dns_upstream_put "$DNS1" "$DNS2"
+    if doh_apply_dns tunnel; then
+        [ -n "${DOH_APPLY_NOTE:-}" ] && log "DoH: $DOH_APPLY_NOTE"
+        return 0
+    else
+        [ "$?" = 1 ] || return 1
+    fi
+    dns_marked_upstream "$FWMARK" "$DNS1" "$DNS2"
 }
 # Прямой DNS (релинквиш / прямой режим): публичный резолвер БЕЗ маркировки в туннель
 # (туннеля нет → к 1.1.1.1/8.8.8.8 надо идти мимо). Снимаем и OUTPUT-mark, что вешал
@@ -192,7 +193,7 @@ set_direct_dns() {
     for d in "$DNS1" "$DNS2"; do
         iptables -t mangle -D OUTPUT -d "$d" -j MARK --set-mark $FWMARK 2>/dev/null
     done
-    doh_apply_dns direct && return 0    # DoH ВКЛ (или авто-режим прямых) → резолв через локальный прокси; иначе → ниже как было
+    if doh_apply_dns direct; then return 0; else [ "$?" = 1 ] || return 1; fi
     dns_upstream_put "$DNS1" "$DNS2"
 }
 
@@ -748,8 +749,7 @@ restart_xray_impl() {
     free_foreign_socks
     if [ "$#" -eq 3 ]; then
         if [ -n "$2" ]; then
-            ( umask 077; lbl_commit_out "$XRAY_JSON" cat "$1" ) || return 1
-            printf '%s\n' "$2" > "$ENODIA_STATE/.xray-active" || return 1
+            lbl_pair_replace "$XRAY_JSON" "$1" "$ENODIA_STATE/.xray-active" "$2" || return 1
         fi
         seed_server_dns "$XRAY_JSON" "$SEED_CONF" "$3" || return 1
     fi
@@ -792,8 +792,9 @@ health_warm() {
 # Возврат: 0 — встали на рабочий xray-резерв (.xray-active обновлён); 1 — ни один не
 # поднялся (вызывающий watchdog эскалирует: cross→awg или прямой режим).
 cmd_failover() {
+    lbl_pair_recover "$XRAY_JSON" "$ENODIA_STATE/.xray-active" || return 1
     local HEALTH_ALT=1
-    [ -e "$SWITCH_LOCK" ] && { log "xray-failover: идёт ручной switch (lock) — не перебираю"; return 1; }
+    _xfr_original=
     # Путь клиентов через hev мёртв, и перезапуск hev не помог (slot-tun-lib.sh::hev_path_dead) — сменой сервера его не вылечить, а
     # «уже здоров» ниже (socks-проба) крутило бы лестницу по кругу, не доходя до cross и прямого режима (ревью с.93, круг 2).
     if command -v hev_path_dead >/dev/null 2>&1 && hev_path_dead main; then
@@ -859,10 +860,6 @@ cmd_failover() {
     fi
     while IFS= read -r f <&8; do
         [ -f "$f" ] || continue
-        if [ -e "$SWITCH_LOCK" ]; then
-            [ "$_xfr_touched" = 0 ] || seed_dns_reload_pending
-            log "xray-failover: ручной switch (lock) в процессе — прерываю перебор"; return 1
-        fi
         # VPN выключили вручную посреди перебора — дальше не пробуем: каждый кандидат поднимал бы демон при «выключенном» VPN.
         # Конфиг возвращаем исходный (ниже), демон не поднимаем; поднятое снимет обёртка верба (carrier_run).
         carrier_barred && { log "xray-failover: VPN выключили вручную — прерываю перебор"; break; }
@@ -876,12 +873,17 @@ cmd_failover() {
             log "xray-failover: пропускаю $name — сервер задан именем, а DNS сейчас мёртв"
             continue
         fi
+        if [ -z "$_xfr_original" ]; then
+            _xfr_original=$(mktemp -d "$ENODIA_STATE/.select.XXXXXX") || return 1
+            lbl_pair_save "$XRAY_JSON" "$ENODIA_STATE/.xray-active" "$_xfr_original" || { rmdir "$_xfr_original"; return 1; }
+        fi
         log "xray-failover: пробую $name…"
         HEALTH_ALT=0 restart_xray "$f" "$name" defer; rc=$?
-        [ "$rc" != 3 ] || return 1
         [ "$rc" = 2 ] || _xfr_touched=1
+        [ "$rc" != 3 ] || break
         [ "$rc" = 2 ] && { dns_dead=1; log "xray-failover: $name не резолвится — DNS мёртв (upstream заперт в несущей)"; }
         if [ "$rc" = 0 ] && HEALTH_ALT=0 health_warm; then
+            lbl_pair_discard "$_xfr_original"
             seed_dns_reload_pending   # A literal winner can have no new seed to publish.
             ct_flush_route "$FWMARK" "$TABLE"
             ip=$(probe_ext_ip "--socks5-hostname $SOCKS_ADDR:$SOCKS_PORT" "$XRAY_EGRESS_TIMEOUT")
@@ -911,13 +913,12 @@ EOF
     # Ни один резерв не встал. Если мы что-то пробовали (xray.json уже перезаписан
     # дохлым кандидатом) — вернём исходный активный, чтобы down/мониторинг шли по нему.
     # Если резервов не было вовсе ($tried пуст) — xray.json не трогали, рестарт не нужен.
-    if [ "$_xfr_touched" = 1 ] && [ -n "$cur" ] && [ -f "$ENODIA_STATE/xray-configs/$cur.json" ]; then
-        f="$ENODIA_STATE/xray-configs/$cur.json"
-        # Restore the selection before DNS can refuse a restart. B's publication still owns its live route.
-        if ( umask 077; lbl_commit_out "$XRAY_JSON" cat "$f" ) && printf '%s\n' "$cur" > "$ENODIA_STATE/.xray-active"; then
-            carrier_barred || restart_xray "$XRAY_JSON" ''
-        fi
+    if [ -n "$_xfr_original" ] && [ "$_xfr_touched" = 1 ]; then
+        lbl_pair_restore "$XRAY_JSON" "$ENODIA_STATE/.xray-active" "$_xfr_original" ||
+            { log "xray-failover: не удалось вернуть исходный конфиг и выбор ($_xfr_original)"; return 1; }
+        carrier_barred || [ ! -s "$XRAY_JSON" ] || restart_xray "$XRAY_JSON" ''
     fi
+    lbl_pair_discard "$_xfr_original"
     [ "$_xfr_touched" = 0 ] || seed_dns_reload_pending
     carrier_barred && { log "xray-failover: перебор прерван — VPN выключен вручную, несущую не поднимаю"; return 1; }
     # Формулировка РАЗНАЯ на два разных исхода. «FAIL: ни один резерв не поднялся (пробовал: нет)»
@@ -955,6 +956,7 @@ xray_restore_routing() {
 
 # ============================================================
 cmd_up() {
+    lbl_pair_recover "$XRAY_JSON" "$ENODIA_STATE/.xray-active" || return 1
     if ! start_daemons; then
         log "запуск не удался — остаюсь на awg"
         return 1
@@ -966,7 +968,7 @@ cmd_up() {
         ip route del default dev "$TUN" table "$TABLE" 2>/dev/null
         return 1
     fi
-    set_xray_dns
+    set_xray_dns || { cmd_down preserve-dns; return 1; }
     [ "$(cat "$TRANSPORT_FLAG" 2>/dev/null | tr -d ' \r\n')" = xray ] || echo xray > "$TRANSPORT_FLAG"
     # Сброс watchdog-состояния: ручная смена транспорта = новый «эпизод» для
     # авто-failover (иначе старый XSTATE=FAILED/флаг-эпизод подавили бы перебор).
@@ -1004,8 +1006,10 @@ cmd_down() {
             case "$?:$_xdown_rt" in 0:|[1-9]*:*'FIB table does not exist'*) ;; *) _xdown_rc=1 ;; esac
         fi
     fi
-    set_direct_dns
-    [ "$?" = 0 ] || _xdown_rc=1
+    if [ "${1:-}" != preserve-dns ]; then
+        set_direct_dns
+        [ "$?" = 0 ] || _xdown_rc=1
+    fi
     [ "$_xdown_rc" = 0 ] || return "$_xdown_rc"
     rm -f /tmp/enodia-watchdog.xstate /tmp/enodia-failover-episode 2>/dev/null
     ct_flush
@@ -1205,7 +1209,7 @@ case "$1" in
     cold)     xray_cold ;;                # orphaned Xray listener only; the shared hev, route and DNS belong to down
     status)   cmd_status ;;
     health)   carrier_run cmd_down cmd_health ;;   # залипший hev перезапускает на месте (hev_path_check) — берёт несущую
-    failover) carrier_run cmd_down cmd_failover ;;
+    failover) carrier_run -l "$SWITCH_LOCK" cmd_down cmd_failover ;;
     # DNS активной несущей (DoH toggle/смена резолвера) — через doh_apply_dns. При выключенном VPN — прямой, как после `down`.
     dns)      if carrier_barred; then set_direct_dns; else set_xray_dns; fi ;;
     access-purge) cmd_access_purge ;;  # разовая чистка ХРАНИЛИЩА конфигов от пути access-лога (зовут install.sh и gh-update.sh)

@@ -103,6 +103,7 @@ command -v doh_apply_dns >/dev/null 2>&1 || doh_apply_dns() { return 1; }
 # plugin laid to that resolver, and two readers naming different values of one `DNS =` line would leave it behind. No library
 # or an older one — the old line.
 if [ -f "$ENODIA_DIR/dns-lib.sh" ]; then . "$ENODIA_DIR/dns-lib.sh"; fi
+if ! command -v lbl_commit_out >/dev/null 2>&1 && [ -f "$ENODIA_DIR/label-lib.sh" ]; then . "$ENODIA_DIR/label-lib.sh"; fi
 command -v conf_dns >/dev/null 2>&1 || conf_dns() { grep -E '^DNS[[:space:]]*=' "$1" 2>/dev/null | head -1 | awk -F'= *' '{print $2}' | awk -F',' '{print $1}' | tr -d ' '; }
 # «VPN выключен вручную — несущую не берёт никто» (daemon-lib.sh::carrier_barred, разбор там): смена и перебор серверов идут минутами,
 # и выключение, нажатое посреди них, обязано их остановить (ревью ветки, круг 2). Нет библиотеки — прежний путь.
@@ -152,14 +153,27 @@ WG=""
 # ============================================================
 SWITCH_LOCK_MINE=0
 acquire_lock() {
-    # ЧУЖОЙ лок не перебиваем и не снимаем — его снимет владелец (идиома take_switch_lock из
-    # transport.sh, она же в proto-install.sh и в CGI панели). Прежняя форма (безусловный `: >` +
-    # безусловный `rm` в trap) освобождала лок, который держал КТО-ТО ДРУГОЙ: смена сервера из
-    # панели посреди установки компонентов открывала сторожу дорогу в середину чужой операции.
-    [ -e "$SWITCH_LOCK" ] || { : > "$SWITCH_LOCK" 2>/dev/null && SWITCH_LOCK_MINE=1; }
     # Сигнал — ВЫХОД (C121): ловушка без `exit` снимала лок, а смена страны шла дальше уже без него.
     trap 'release_lock' EXIT
     trap 'exit 1' INT TERM HUP PIPE
+    # The panel and watchdog mark nested work. A direct CLI switch takes the
+    # same lock before raising a candidate or relinquishing another carrier.
+    _sw_owner=$(cat "$SWITCH_LOCK" 2>/dev/null)
+    case "$_sw_owner" in
+        ''|*[!0-9]*|0) ;;
+        *)
+            [ "${ENODIA_SWITCH_HOLDER:-}" != "$_sw_owner" ] || return 0
+            if [ ! -d "/proc/$_sw_owner" ] && command -v switch_lock_reap >/dev/null 2>&1 &&
+               ! switch_work_alive "$_sw_owner"; then
+                switch_lock_reap "$_sw_owner"
+            fi ;;
+    esac
+    if ! ( set -C; echo $$ > "$SWITCH_LOCK" ) 2>/dev/null; then
+        echo "Идёт смена транспорта или сервера — повторите попытку."
+        return 1
+    fi
+    SWITCH_LOCK_MINE=1
+    ENODIA_SWITCH_HOLDER=$$; export ENODIA_SWITCH_HOLDER
 }
 release_lock() {
     # Сохраняем код возврата: failover отдаёт его watchdog'у (0=встал на резерв /
@@ -269,6 +283,7 @@ alt_back() {
         return 0
     fi
     printf "${YELLOW}[возврат]${NC} поднимаю обратно прежнюю несущую (%s)…\n" "$cur_t"
+    sh "$ENODIA_DIR/transport.sh" prune-awg >/dev/null 2>&1
     if sh "$ENODIA_DIR/transport.sh" up "$cur_t" >/dev/null 2>&1; then
         printf "${GREEN}[возврат]${NC} несущая %s вернулась.\n" "$cur_t"
         # ПЕРЕИГРЫШ ПОСЛЕ НАШЕГО ЖЕ firewall reload ОБЯЗАТЕЛЕН. `bring_up` кончается вендорным
@@ -299,26 +314,13 @@ Check free space and the log: df -h; cat /tmp/enodia-switch-vpn-setup.log"
     return 0
 }
 
-# Установить ВСЕ файлы конфигурации из source-файла.
-# Это главное изменение v3: amnezia_for_awg.conf — то, что реально
-# читает вендорный awg_setup.sh, поэтому он тоже должен обновиться.
-#
-# ЧЕРЕЗ СТУПЕНЬ, С ПРОВЕРКОЙ КАЖДОЙ ЗАПИСИ И С КОДОМ ВОЗВРАТА. Раньше тут стояли голые `cp`,
-# `rm` и `echo`, а кода возврата у функции не было вовсе. На полном разделе (20-МБ /data, UBIFS
-# GC — штатная беда этого роутера) первый `cp` оставлял ОБРЕЗАННЫЙ awg.conf, второй копировал
-# обрезок в amnezia_for_awg.conf, третий УДАЛЯЛ awg0.conf, четвёртый писал в `.active` имя
-# сервера, которого в конфиге уже нет, — и вызыватель как ни в чём не бывало шёл в bring_up.
-# Итог: конфига человека нет, генерировать awg0.conf не из чего, откатываться некуда.
-# Теперь обе копии пишутся СТУПЕНЬЮ рядом с целью (тот же том ⇒ `mv` — переименование, оно
-# метаданные и на переполнении не рвётся), у каждой проверяются КОД ВОЗВРАТА И РАЗМЕР, и лишь
-# потом публикуются файлы, удаляется awg0.conf и пишется `.active`.
-# КОДЫ ВОЗВРАТА — ТРИ, И РАЗНИЦА НЕ КОСМЕТИЧЕСКАЯ: 0 — разложено · 1 — НИ ОДНОГО изменения на
-# диске (вызывателю достаточно поднять прежнюю несущую) · 2 — ПОЛУПРИМЕНЕНО: `awg.conf` уже НОВЫЙ,
-# `amnezia_for_awg.conf` снят, `awg0.conf` снят, имя активного обнулено. «Прежнего» на диске в
-# этом случае НЕТ — поднимать нечего, и вернуть согласованность может только откат на снимок.
+# Publish both working configs and their selection together. The vendor setup
+# reads amnezia_for_awg.conf and rebuilds the derived awg0.conf when absent.
+# Return 1 if the old set is intact, 2 if restoring it encountered an I/O error.
 install_config() {
     _ic_src="$1"
     _ic_name="$2"
+    command -v lbl_commit_out >/dev/null 2>&1 || return 1
     # ИМЯ СТУПЕНИ КОНЧАЕТСЯ НА `.new` — это уже принятый в проекте признак «оборванная запись»
     # (его чистит clean.sh: `iplist.conf.new` у состояния, `xray.new` у бинарей), и своего
     # третьего расширения для мусора мы не заводим. Номер процесса в середине — чтобы две
@@ -334,7 +336,7 @@ install_config() {
 
     # 1. Ступень главного awg.conf. РЕЖИМ СТАВИМ СРАЗУ: ступень рождается с правами ИСТОЧНИКА
     #    (у импортированного конфига это может быть 644) и уже содержит приватный ключ.
-    if ! cp "$_ic_src" "$_ic_t1" 2>/dev/null || [ ! -s "$_ic_t1" ]; then
+    if ! (umask 077; : > "$_ic_t1" && cp "$_ic_src" "$_ic_t1") 2>/dev/null || [ ! -s "$_ic_t1" ] || ! cmp -s "$_ic_src" "$_ic_t1"; then
         rm -f "$_ic_t1" 2>/dev/null
         printf "${RED}[FAIL]${NC} конфиг %s не разложен: не пишется рядом с %s (место на разделе? df)\n" "${_ic_name:-?}" "$ACTIVE_CONF"
         return 1
@@ -345,7 +347,11 @@ install_config() {
     #    пишет через свой временный файл и на переполнении обрезал бы УЖЕ опубликованный
     #    awg.conf. Размер перепроверяем по той же причине.
     if grep -qE '^I[1-5][[:space:]]*=[[:space:]]*$' "$_ic_t1"; then
-        sed -i '/^I[1-5][[:space:]]*=[[:space:]]*$/d' "$_ic_t1"
+        if ! (umask 077; lbl_commit_out "$_ic_t1" sed '/^I[1-5][[:space:]]*=[[:space:]]*$/d' "$_ic_t1"); then
+            rm -f "$_ic_t1"
+            printf "${RED}[FAIL]${NC} не удалось обработать конфиг %s\n" "$_ic_name"
+            return 1
+        fi
     fi
 
     # 3. Ступень ОПУСТЕЛА — это НЕ та же беда, что «не пишется вторая», и человека надо слать в
@@ -359,83 +365,100 @@ install_config() {
 
     # 4. Ступень amnezia_for_awg.conf — вендорный awg_setup.sh читает именно его. БЕЗ этого awg
     #    продолжит использовать СТАРЫЕ ключи и endpoint после «переключения».
-    if ! cp "$_ic_t1" "$_ic_t2" 2>/dev/null || [ ! -s "$_ic_t2" ]; then
+    if ! (umask 077; : > "$_ic_t2" && cp "$_ic_t1" "$_ic_t2") 2>/dev/null || [ ! -s "$_ic_t2" ] || ! cmp -s "$_ic_t1" "$_ic_t2"; then
         rm -f "$_ic_t1" "$_ic_t2" 2>/dev/null
         printf "${RED}[FAIL]${NC} конфиг %s не разложен: не пишется рядом с %s (место на разделе? df)\n" "${_ic_name:-?}" "$SHALIN_CONF"
         return 1
     fi
     chmod 600 "$_ic_t2" 2>/dev/null
 
-    # 5. РЕЖИМ ДОСТУПА — ЯВНО, А НЕ ПО НАСЛЕДСТВУ (стоит сразу за каждым `cp` выше). В конфиге
-    #    лежит приватный ключ, и раньше режим 600 держался САМ СОБОЙ: `cp` писал ПОВЕРХ
-    #    существующего awg.conf, сохраняя права ЦЕЛИ. Запись через ступень переворачивает это —
-    #    новый файл получает режим ИСТОЧНИКА (замерено на busybox 08.09.2026), то есть ключ стал бы
-    #    миру виден от одного конфига, приехавшего с 644 (импорт, ручная заливка, чужая ФС без
-    #    прав). Соседи по транспортам (`xray-transport.sh`, `transport-hy2.sh`) ставят 600 явно.
+    _ic_snap=$(mktemp -d "$ENODIA_STATE/.awg-set.XXXXXX")
+    if [ -z "$_ic_snap" ] || ! awg_set_prepare "$_ic_snap" "$_ic_name"; then
+        awg_set_drop "$_ic_snap"
+        rm -f "$_ic_t1" "$_ic_t2"
+        printf "${RED}[FAIL]${NC} не удалось подготовить конфиги и имя AmneziaWG (%s)\n" "$_ic_name"
+        return 1
+    fi
 
-    # 6. СНИМАЕМ awg0.conf — ДО ПУБЛИКАЦИИ И ПО ФАКТУ, А НЕ ПО КОДУ `rm`. Файл ПРОИЗВОДНЫЙ:
-    #    вендорный скрипт генерирует его из amnezia_for_awg.conf, только КОГДА ФАЙЛА НЕТ
-    #    (`awg_setup.sh`: «already exists» и пропуск). Отсюда оба вывода:
-    #      * снять его РАНЬШЕ публикации безопасно — «нет awg0.conf» это не изменение состояния,
-    #        а сброс кэша: сорвись публикация ниже, следующий подъём соберёт его из ПРЕЖНЕГО
-    #        конфига, то есть вернёт прежний сервер;
-    #      * отказ снятия (RO-раздел после ошибок UBIFS, EIO) обязан ОТМЕНИТЬ раскладку: иначе
-    #        демон поднялся бы на СТАРЫХ ключах при новых конфигах, а мы отрапортовали бы успех.
+    # Invalidate the generated cache before publishing the new authoritative files.
     rm -f "$AWG0_CONF" 2>/dev/null
     if [ -e "$AWG0_CONF" ]; then
+        awg_set_drop "$_ic_snap"
         rm -f "$_ic_t1" "$_ic_t2" 2>/dev/null
-        printf "${RED}[FAIL]${NC} конфиг %s не разложен: не снять %s — демон взял бы СТАРЫЕ ключи\n" "${_ic_name:-?}" "$AWG0_CONF"
+        printf "${RED}[FAIL]${NC} конфиг %s не разложен: не снять %s\n" "$_ic_name" "$AWG0_CONF"
         return 1
     fi
 
-    # 7. Публикация. Обе ступени уже целиком лежат на том же томе ⇒ это переименования.
-    if ! mv -f "$_ic_t1" "$ACTIVE_CONF" 2>/dev/null; then
-        rm -f "$_ic_t1" "$_ic_t2" 2>/dev/null
-        printf "${RED}[FAIL]${NC} конфиг %s не разложен: публикация %s не удалась\n" "${_ic_name:-?}" "$ACTIVE_CONF"
-        return 1
-    fi
-    if ! mv -f "$_ic_t2" "$SHALIN_CONF" 2>/dev/null; then
-        # ПОЛУПРИМЕНЕНО, И МОЛЧАТЬ ОБ ЭТОМ НЕЛЬЗЯ: awg.conf уже новый, а вендорный скрипт читает
-        # ВТОРОЙ файл. Оставить его старым — значит поднять демона на ПРОШЛОМ сервере при новом
-        # awg.conf, и расхождение будет ВЕЧНЫМ: heal пересоздаёт этот файл, только если тот
-        # ПРОПАЛ. Поэтому сперва пробуем закрыть расхождение ВТОРЫМ способом — записью ПОВЕРХ
-        # (перезапись и переименование отказывают по разным причинам), а если и она не вышла —
-        # СНИМАЕМ протухший файл: пусть подъём откажется громко (`awg_setup.sh` без него выходит
-        # с ошибкой), а heal на ближайшей загрузке соберёт его из нового awg.conf.
-        # ЗАПАСНОЙ ПУТЬ ПИШЕТ ПРЯМО В ЦЕЛЬ (ступень уже не спасёт — первый файл опубликован),
-        # поэтому судим не по «непусто», а по РАВЕНСТВУ РАЗМЕРОВ: обрезок с нулевым кодом — ровно
-        # тот случай, ради которого вся раскладка и переехала на ступени.
-        if cp "$ACTIVE_CONF" "$SHALIN_CONF" 2>/dev/null && [ -s "$SHALIN_CONF" ] \
-           && [ "$(wc -c < "$SHALIN_CONF" 2>/dev/null)" = "$(wc -c < "$ACTIVE_CONF" 2>/dev/null)" ]; then
-            chmod 600 "$SHALIN_CONF" 2>/dev/null
-            rm -f "$_ic_t2" 2>/dev/null
-        else
-            rm -f "$_ic_t2" "$SHALIN_CONF" 2>/dev/null
-            # ИМЯ АКТИВНОГО ТОЖЕ БОЛЬШЕ НЕ ПРАВДА: в `awg.conf` уже НОВЫЙ конфиг, а в `.active`
-            # осталось бы СТАРОЕ имя — по нему перебор резервов пропускал бы как «дохлый» не тот
-            # конфиг, а панель показывала бы не тот сервер. Пишем принятое «неизвестно» (пустой
-            # файл): состояние и правда неизвестно, пока раскладку не доведут.
-            : > "$ACTIVE_NAME" 2>/dev/null || true
-            printf "${RED}[FAIL]${NC} конфиг %s разложен НАПОЛОВИНУ: %s обновлён, а %s записать не вышло (снят, чтобы демон не взял СТАРЫЕ ключи; пересоздаст heal на загрузке при включённом VPN)\n" "${_ic_name:-?}" "$ACTIVE_CONF" "$SHALIN_CONF"
-            return 2
-        fi
-    fi
-
-    # 8. Запоминаем имя активного. ПУСТОЕ ИМЯ — ПУСТОЙ ФАЙЛ (`: >`, а не `echo ""`): «какой
-    #    конфиг несёт трафик — неизвестно» это НУЛЕВОЙ размер, по нему судят `install.sh` (сеет
-    #    `default`) и панель; байт перевода строки читался бы как «имя есть».
-    if [ -n "$_ic_name" ]; then
-        # НЕ ЗАПИСАЛОСЬ — ЗНАЧИТ «НЕИЗВЕСТНО», А НЕ «КАК ПОЛУЧИТСЯ»: `>` на полном разделе сперва
-        # УСЕКАЕТ файл, и молчаливый огрызок читался бы как имя. Конфиги при этом разложены,
-        # поэтому код успеха не меняем — говорим вслух и приводим файл к честному пустому виду.
-        if ! echo "$_ic_name" > "$ACTIVE_NAME" 2>/dev/null; then
-            : > "$ACTIVE_NAME" 2>/dev/null || true
-            printf "${YELLOW}[warn]${NC} имя активного конфига (%s) не записалось в %s — считаем неизвестным\n" "$_ic_name" "$ACTIVE_NAME"
-        fi
+    awg_set_publish "$_ic_snap" "$_ic_t1" "$_ic_t2" "$_ic_name"
+    _ic_rc=$?
+    rm -f "$_ic_t1" "$_ic_t2"
+    if [ "$_ic_rc" = 2 ]; then
+        printf "${RED}[FAIL]${NC} не удалось восстановить полный набор AmneziaWG. Снимок: %s\n" "$_ic_snap"
     else
-        : > "$ACTIVE_NAME" 2>/dev/null || true
+        awg_set_drop "$_ic_snap"
     fi
-    return 0
+    [ "$_ic_rc" = 0 ] || printf "${RED}[FAIL]${NC} конфиг %s не разложен: публикация набора AmneziaWG не удалась\n" "$_ic_name"
+    return "$_ic_rc"
+}
+awg_set_prepare() (
+    umask 077
+    _asp_dir=$1
+    shift
+    # Save existing bytes. Missing files are represented by missing snapshots.
+    for _asp_file in "$ACTIVE_CONF" "$SHALIN_CONF" "$ACTIVE_NAME"; do
+        [ ! -L "$_asp_file" ] || return 1
+        if [ -e "$_asp_file" ]; then
+            [ -f "$_asp_file" ] && lbl_commit_out "$_asp_dir/old-${_asp_file##*/}" cat "$_asp_file" || return 1
+        fi
+    done
+    lbl_commit_out "$_asp_dir/next-name" printf '%s' "$1${1:+$LBL_NL}"
+)
+awg_set_publish() (
+    _asp_dir=$1
+    # The name is published last. Track each rename so a failure restores only files we changed.
+    mv -f "$2" "$ACTIVE_CONF" 2>/dev/null || return 1
+    _asp_second=0
+    _asp_marker=0
+    if mv -f "$3" "$SHALIN_CONF" 2>/dev/null; then
+        _asp_second=1
+        if mv -f "$_asp_dir/next-name" "$ACTIVE_NAME" 2>/dev/null; then
+            _asp_marker=1
+            cmp -s "$ACTIVE_CONF" "$SHALIN_CONF" && [ -f "$ACTIVE_NAME" ] &&
+                [ "$(cat "$ACTIVE_NAME")" = "$4" ] && return 0
+        fi
+    fi
+    _asp_rc=1
+    lbl_restore_file "$_asp_dir/old-${ACTIVE_CONF##*/}" "$ACTIVE_CONF" || _asp_rc=2
+    [ "$_asp_second" = 0 ] || lbl_restore_file "$_asp_dir/old-${SHALIN_CONF##*/}" "$SHALIN_CONF" || _asp_rc=2
+    [ "$_asp_marker" = 0 ] || lbl_restore_file "$_asp_dir/old-${ACTIVE_NAME##*/}" "$ACTIVE_NAME" || _asp_rc=2
+    return "$_asp_rc"
+)
+# Use a private same-volume snapshot so an active-name write failure leaves the
+# prior manual rollback pair usable.
+awg_save_backup() (
+    umask 077
+    _ab_dir=$(mktemp -d "$ENODIA_STATE/.awg-backup.XXXXXX") || return 1
+    _ab_keep=0
+    trap '[ "$_ab_keep" = 1 ] || { rm -f "$_ab_dir/old-conf" "$_ab_dir/conf" "$_ab_dir/name"; rmdir "$_ab_dir"; }' EXIT
+    [ -s "$2" ] || return 1
+    if [ -e "$1" ]; then
+        lbl_commit_out "$_ab_dir/old-conf" cat "$1" || return 1
+    fi
+    lbl_commit_out "$_ab_dir/conf" cat "$2" &&
+        lbl_commit_out "$_ab_dir/name" printf '%s' "$4${4:+$LBL_NL}" &&
+        mv -f "$_ab_dir/conf" "$1" || return 1
+    mv -f "$_ab_dir/name" "$3" && return 0
+    if ! lbl_restore_file "$_ab_dir/old-conf" "$1"; then
+        _ab_keep=1
+        printf '%s\n' "AmneziaWG: не удалось вернуть резервный конфиг. Снимок: $_ab_dir" >&2
+    fi
+    return 1
+)
+
+awg_set_drop() {
+    [ -n "$1" ] || return 0
+    rm -f "$1/next-name" "$1/old-${ACTIVE_CONF##*/}" "$1/old-${SHALIN_CONF##*/}" "$1/old-${ACTIVE_NAME##*/}"
+    rmdir "$1" 2>/dev/null
 }
 
 # Глушим amneziawg-go процессы (на случай если init.d не убил)
@@ -614,6 +637,7 @@ apply_routing() {
         printf "${RED}[FAIL]${NC} Маршрутизация VPN не подтверждена.\n"
         return 1
     fi
+    [ "${1:-}" != verify-dns ] || doh_probe 2 || return 1
     echo NORMAL > "$WD_STATE" 2>/dev/null
 }
 
@@ -669,38 +693,31 @@ safety_off() {
     # первый же mark-core. Снимаем лишь NAT нашей несущей.
     iptables -t nat -D POSTROUTING -o awg0 -j MASQUERADE 2>/dev/null
     mss_unclamp awg0
+    VPN_DNS=$(conf_dns "$ACTIVE_CONF")
+    [ -n "$VPN_DNS" ] || VPN_DNS=172.29.172.254
+    ip route del "$VPN_DNS/32" dev awg0 2>/dev/null
 
     # 2. DNS — выключаем upstream через дохлый туннель, ставим публичный.
     #    Это файл в overlay (/etc), он сбросится при ребуте — нам и надо.
     #    При включённом «Шифрованном DNS» решает doh-lib: он переводит dnsmasq на локальный
     #    прокси, ходящий НАПРЯМУЮ через WAN. Затирать конфиг публичными серверами в этом случае
     #    значило бы молча выключить шифрованный DNS до следующего repair.
+    _sfo_dns=0
     if doh_apply_dns direct; then
-        # Шапка не врёт: при включённом DoH публичных серверов в конфиге НЕТ, и сообщение
-        # в конце функции обязано говорить то, что произошло на самом деле.
         _dnsmsg="DNS остаётся на шифрованном резолвере (он ходит мимо туннеля, напрямую)"
-    elif [ -f /etc/dnsmasq.d/00-upstream.conf ]; then
-        _dnsmsg="DNS временно на 1.1.1.1/8.8.8.8"
-        # upstream-own: аварийный fail-open — файл с шапкой-пояснением для того, кто его найдёт, и рестарт ниже БЕЗУСЛОВНЫЙ
-        # (демон мог залипнуть на мёртвом туннельном upstream); экономия dns_upstream_put здесь не нужна.
-        cat > /etc/dnsmasq.d/00-upstream.conf <<'DNS_FALLBACK'
-# Временный fallback, поставлен switch-vpn.sh safety_off.
-# Будет заменён обратно на VPN-DNS при следующем срабатывании heal.sh
-# (как только awg0 поднимется). При ребуте overlay /etc сбрасывается.
-no-resolv
-server=1.1.1.1
-server=8.8.8.8
-DNS_FALLBACK
     else
-        _dnsmsg="DNS не трогали (нет 00-upstream.conf)"
+        _sfo_dns=$?
+        if [ "$_sfo_dns" = 1 ]; then
+            _sfo_dns=0
+            _dnsmsg="DNS не трогали (нет 00-upstream.conf)"
+            if [ -f /etc/dnsmasq.d/00-upstream.conf ] || [ -f /tmp/dnsmasq.d/00-upstream.conf ]; then
+                _dnsmsg="DNS временно на 1.1.1.1/8.8.8.8"
+                # The old daemon can still hold the failed tunnel DNS even when the file is unchanged.
+                : >> "$DNS_RELOAD_MARK" && dns_upstream_put 1.1.1.1 8.8.8.8 || _sfo_dns=1
+            fi
+            [ "$_sfo_dns" != 0 ] || doh_probe 2 || _sfo_dns=1
+        fi
     fi
-    # Снимаем маршрут к VPN-DNS через дохлый awg0 (если был)
-    VPN_DNS=$(conf_dns "$ACTIVE_CONF")
-    [ -n "$VPN_DNS" ] && ip route del "$VPN_DNS/32" dev awg0 2>/dev/null
-
-    # Перезапускаем dnsmasq, чтобы подхватил новый upstream
-    /etc/init.d/dnsmasq restart 2>/dev/null || killall -HUP dnsmasq 2>/dev/null
-
     # NSS/ECM offload: для УЖЕ установленных потоков старый маршрут (в дохлый awg0) залипает
     # до conntrack-таймаута — клиенты висят, хотя fail-open уже включён. Инвариант проекта:
     # после iptables-изменения обязателен conntrack -F (см. transport-*/zapret/apply-bypass).
@@ -717,9 +734,20 @@ DNS_FALLBACK
     replay_rules_only
 
     [ "$_sfo_rc" = 0 ] && _sfo_routes=$(carrier_default_rows) && [ -z "$_sfo_routes" ] || return 1
+    if [ "$_sfo_dns" != 0 ]; then
+        printf '%s\n' "Не удалось подтвердить DNS в прямом режиме." >&2
+        return 2
+    fi
     echo FAILOPEN > "$WD_STATE" 2>/dev/null || return 1
 
     printf "${YELLOW}[safety]${NC} %s, трафик весь напрямую\n" "${_dnsmsg:-DNS не менялся}"
+}
+
+failover_safety_off() {
+    _fo_direct=0
+    safety_off || _fo_direct=$?
+    # An empty carrier table lets IP-literal reserves start even if WAN DNS failed.
+    case "$_fo_direct" in 0|2) return 0 ;; *) return 4 ;; esac
 }
 
 # ВОЗВРАТ ТУННЕЛЬНОГО DNS живёт в ПЛАГИНЕ (transport-awg.sh restore_vpn_dns), сюда его копию
@@ -762,13 +790,21 @@ switch_to() {
     fi
     # VPN ВЫКЛЮЧЕН ВРУЧНУЮ — выбор сервера не включает его: раскладываем конфиг и не поднимаем несущую (то же делает панель при
     # выключенном VPN — «конфиг выбираем, несущую не трогаем, человек включает тумблером»).
+    acquire_lock || return 1
     if carrier_barred; then
         install_config "$src" "$target" || exit 1
         printf "${GREEN}[OK]${NC} конфиг %s разложен; VPN выключен вручную — поднимется при включении.\n" "$target"
         return 0
     fi
 
-    acquire_lock
+    # Only a checked backup made by this invocation is eligible for rollback.
+    _sw_bak=0
+    if [ -f "$ACTIVE_CONF" ]; then
+        _sw_prev=$(cat "$ACTIVE_NAME" 2>/dev/null)
+        awg_save_backup "$BACKUP_CONF" "$ACTIVE_CONF" "$BACKUP_NAME" "$_sw_prev" ||
+            { echo "Не удалось сохранить предыдущий конфиг AmneziaWG"; return 1; }
+        _sw_bak=1
+    fi
 
     # Активна ЧУЖАЯ несущая (xray/hy2/byedpi/zapret)? Отпустить её через ОРКЕСТРАТОР, иначе
     # смена awg-сервера уводит транспорт на awg МИМО него: apply_routing ниже поднимет awg0 и
@@ -789,42 +825,13 @@ switch_to() {
            fi ;;
     esac
 
-    # Сохраняем текущее (на случай отката). ФЛАГ «СНИМОК НАШ, ЭТОГО ПРОГОНА» — тот же, что у
-    # перебора резервов: файл `.last.bak.conf` переживает ребут и обновление, и голый гард
-    # `[ -f ]` у отката означал бы «на этом роутере когда-то меняли страну». Без `awg.conf`
-    # (снесли `deactivate`, ручное удаление, панель поставили поверх старого state) откат
-    # поднимал бы СЕРВЕР ПРОШЛОЙ ЖИЗНИ и слал письмо «автооткат VPN -> <тот, кого не выбирали>»
-    # (ревью 3, 06.09.2026).
-    # И `-s`, А НЕ `-f`: `cp` тут не проверяется, а на полном /data он оставляет обрезанный
-    # (нулевой) файл — `install_config` положил бы его поверх awg.conf и amnezia_for_awg.conf,
-    # то есть затёр бы рабочий конфиг человека пустым.
-    # КОД ВОЗВРАТА `cp` — ЧАСТЬ ОТВЕТА, не только размер: `-s` ловит лишь обрезанный файл
-    # (ENOSPC). Упавший по другой причине `cp` (RO после ошибок UBIFS, сорванный носитель, EACCES)
-    # оставляет ПРЕЖНИЙ снимок целым и непустым — флаг сказал бы «наш», а поднялся бы сервер
-    # прошлой жизни, то есть та же беда через другую дверь (ревью 4).
-    _sw_bak=0
-    if [ -f "$ACTIVE_CONF" ]; then
-        if cp "$ACTIVE_CONF" "$BACKUP_CONF" 2>/dev/null && [ -s "$BACKUP_CONF" ]; then _sw_bak=1; fi
-        if [ -f "$ACTIVE_NAME" ]; then
-            cp "$ACTIVE_NAME" "$BACKUP_NAME"
-        else
-            : > "$BACKUP_NAME"
-        fi
-        printf "${BLUE}[бэкап]${NC} текущий конфиг сохранён в %s\n" "$BACKUP_CONF"
-    fi
-
     printf "${BLUE}[1/5]${NC} Останавливаю awg0...\n"
     bring_down
 
     printf "${BLUE}[2/5]${NC} Применяю конфиг ${YELLOW}%s${NC} (awg.conf + amnezia_for_awg.conf + awg0.conf)...\n" "$target"
-    # РАСКЛАДКА НЕ УДАЛАСЬ = ПЕРЕКЛЮЧЕНИЯ НЕ БЫЛО, а не «переключение провалилось»: install_config
-    # публикует только целые ступени, поэтому awg.conf, amnezia_for_awg.conf и awg0.conf остались
-    # ТЕМИ ЖЕ, на которых мы работали минуту назад. Откатывать тут нечего (снимок совпадает с
-    # текущим конфигом байт в байт) — надо вернуть несущую, которую мы только что опустили.
+    # A failed publication leaves the prior files available for the previous
+    # carrier. Status 2 means an undo write failed and needs the separate backup.
     install_config "$src" "$target"; _sw_ic=$?
-    # ПОЛУПРИМЕНЕНО (код 2): `awg.conf` УЖЕ новый, а `amnezia_for_awg.conf` снят — «поднять
-    # прежнюю несущую» тут значит поднять НЕЧТО: вендорный скрипт без второго файла честно падает.
-    # Согласованность возвращает только откат на снимок ЭТОГО прогона (он положит оба файла и имя).
     if [ "$_sw_ic" = 2 ]; then
         printf "${RED}[FAIL]${NC} переключение на %s оборвалось на полпути: конфиги AmneziaWG несогласованы.\n" "$target"
         # ЧУЖАЯ НЕСУЩАЯ — ОСОБЫЙ СЛУЧАЙ: полный `rollback` поднял бы awg0 и через apply_routing
@@ -861,8 +868,7 @@ switch_to() {
         # что прежний умер: подними мы «прежнюю несущую» по одному лишь появлению awg0 и заверни
         # в неё маршрут и DNS всего дома — получился бы блэкхол под зелёным рапортом (тот же
         # разбор, что в откате ниже), и держался бы он до тика сторожа.
-        if bring_up && wait_for_handshake; then
-            apply_routing || return 1
+        if bring_up && wait_for_handshake && apply_routing; then
             printf "${YELLOW}[возврат]${NC} awg0 снова на прежнем конфиге (%s).\n" "${_sw_prev:-?}"
         else
             printf "${RED}[FAIL]${NC} прежняя несущая тоже не поднялась — включаю прямой режим.\n"
@@ -904,7 +910,12 @@ Check the log and free space: cat /tmp/enodia-switch-vpn-setup.log; df -h"
         printf " ${GREEN}есть${NC}\n"
         off_stop "сервер $target разложен, поднимется при включении VPN" && return 1
         printf "${BLUE}[5/5]${NC} Применяю правила маршрутизации...\n"
-        apply_routing || return 1
+        if ! apply_routing; then
+            printf "${RED}[FAIL]${NC} Не удалось применить маршрутизацию или DNS → автооткат\n"
+            if alt_back; then return 1; fi
+            switch_rollback
+            return $?
+        fi
         printf "\n${GREEN}[OK]${NC} Переключение на ${YELLOW}%s${NC} успешно.\n\n" "$target"
         show_status
         # Осознанный (ручной) выбор страны = новый «основной» (home) для режима
@@ -979,21 +990,25 @@ Log in via SSH: cat /tmp/enodia-switch-vpn-setup.log; then sh $ENODIA_BOOT/boot.
     # bring_up: не разложили снимок — откат не состоялся ровно так же, как если бы не поднялся
     # туннель, и человеку об этом говорит то же самое письмо (ниже), а не тишина.
     install_config "$BACKUP_CONF" "$prev_name"; _rb_ic=$?
-    off_stop "конфиг $prev_label возвращён на диск" && return 1
+    _rb_off="не удалось вернуть конфиг $prev_label"
+    [ "$_rb_ic" != 0 ] || _rb_off="конфиг $prev_label возвращён на диск"
+    off_stop "$_rb_off" && return 1
+    _rb_hs=0; _rb_ready=0
     if [ "$_rb_ic" = 0 ] && bring_up && wait_for_handshake; then
+        _rb_hs=1
         off_stop "конфиг $prev_label возвращён на диск" && return 1
-        apply_routing || return 1
+        apply_routing && _rb_ready=1
+    fi
+    if [ "$_rb_ready" = 1 ]; then
         printf "\n${GREEN}[ОТКАТ OK]${NC} вернулся на ${YELLOW}%s${NC}\n\n" "$prev_label"
         show_status
         if [ "$NF_LANG" = en ]; then
             notify_event "switch-rollback" 3600 "BE7000: VPN auto-rollback → $prev_label" \
-"Switching to the new config failed (the tunnel did not come up or no
-handshake arrived). The router automatically rolled back to the previous config: $prev_label —
+"The new config could not be activated. The router automatically rolled back to the previous config: $prev_label —
 VPN works on it again. Check the new config and try again."
         else
             notify_event "switch-rollback" 3600 "BE7000: автооткат VPN → $prev_label" \
-"Переключение на новый конфиг не удалось (туннель не поднялся или не пришёл
-handshake). Роутер автоматически откатился на предыдущий конфиг: $prev_label —
+"Переключение на новый конфиг не удалось. Роутер автоматически откатился на предыдущий конфиг: $prev_label —
 VPN снова работает на нём. Проверьте новый конфиг и попробуйте ещё раз."
         fi
         return 0
@@ -1006,6 +1021,9 @@ VPN снова работает на нём. Проверьте новый ко�
         if [ "$_rb_ic" != 0 ]; then
             _rb_fail="снимок $BACKUP_CONF ($prev_label) не удалось разложить (место на разделе?)"
             _rb_faile="the snapshot $BACKUP_CONF could not be written back (no space on the partition?)"
+        elif [ "$_rb_hs" = 1 ]; then
+            _rb_fail="на прежнем конфиге ($prev_label) не удалось восстановить маршрутизацию или DNS"
+            _rb_faile="routing or DNS could not be restored with the previous config ($prev_label)"
         fi
         # СНИМОК НЕ РАЗЛОЖИЛИ ⇒ НА ДИСКЕ ВСЁ ПРЕЖНЕЕ, и ручной откат не имеет права ронять
         # работающий VPN: конфиг, который вёз трафик минуту назад, лежит на месте — пробуем
@@ -1015,8 +1033,7 @@ VPN снова работает на нём. Проверьте новый ко�
         # ТОЛЬКО КОД 1 («на диске всё прежнее»). При коде 2 снимок лёг НАПОЛОВИНУ —
         # amnezia_for_awg.conf снят, вендорный скрипт заведомо откажется, и попытка стоила бы
         # пятнадцати секунд ожидания интерфейса ни за чем.
-        if [ "$_rb_ic" = 1 ] && [ -z "${_sw_bak:-}" ] && bring_up && wait_for_handshake; then
-            apply_routing || return 1
+        if [ "$_rb_ic" = 1 ] && [ -z "${_sw_bak:-}" ] && bring_up && wait_for_handshake && apply_routing; then
             printf "\n${YELLOW}[ОТКАТ НЕ ВЫШЕЛ]${NC} %s — но конфиг на диске жив, несущая возвращена на него.\n" "$_rb_fail"
             show_status
             return 1
@@ -1079,7 +1096,7 @@ do_failover() {
         printf "${YELLOW}[failover]${NC} VPN выключен вручную — перебор серверов не начинаю.\n"
         return 1
     fi
-    acquire_lock
+    acquire_lock || return 1
 
     cur_name=""
     [ -f "$ACTIVE_NAME" ] && cur_name=$(cat "$ACTIVE_NAME")
@@ -1095,19 +1112,18 @@ do_failover() {
     # нулевым — возврат положил бы пустой файл поверх рабочего конфига (ревью 3).
     _fo_bak=0
     if [ -f "$ACTIVE_CONF" ]; then
-        if cp "$ACTIVE_CONF" "$BACKUP_CONF" 2>/dev/null && [ -s "$BACKUP_CONF" ]; then _fo_bak=1; fi
-        if [ -f "$ACTIVE_NAME" ]; then cp "$ACTIVE_NAME" "$BACKUP_NAME"; else : > "$BACKUP_NAME"; fi
+        if awg_save_backup "$BACKUP_CONF" "$ACTIVE_CONF" "$BACKUP_NAME" "$cur_name"; then _fo_bak=1; fi
     fi
 
     printf "${BLUE}[failover]${NC} активный сервер ${YELLOW}%s${NC} не отвечает — перебираю резервы\n" "${cur_name:-?}"
 
     # 1) Немедленно вернуть интернет/публичный DNS (см. шапку функции).
-    safety_off || return 4   # Teardown failed; the watchdog must retry without reporting direct mode.
+    failover_safety_off || return 4
 
     # 2) Favourites first, then the original file order. The first handshake wins.
     tried=""
     _fo_dirty=0
-    _fo_off=0
+    _fo_off=0; _fo_recheck=0
     if command -v server_candidates >/dev/null 2>&1; then
         _fo_files=$(server_candidates awg "$CONFIGS_DIR"/*.conf)
     else
@@ -1150,7 +1166,12 @@ do_failover() {
         _fo_dirty=0
         if bring_up && wait_for_handshake; then
             carrier_barred && { _fo_off=1; break; }
-            apply_routing || return 4   # Routing failed after the handshake.
+            if ! apply_routing verify-dns; then
+                printf "${RED}[failover]${NC} Не удалось применить маршрутизацию или DNS.\n"
+                tried="$tried $name"
+                failover_safety_off || { _fo_recheck=1; break; }
+                continue
+            fi
             ip=$(probe_ext_ip "--interface awg0" 5)
             printf "\n${GREEN}[failover OK]${NC} встал на ${YELLOW}%s${NC} (внешний IP: %s)\n" "$name" "${ip:-?}"
             if [ "$NF_LANG" = en ]; then
@@ -1217,6 +1238,8 @@ EOF
     replay_rules_only
     # Выключили, пока возвращали исходный, — письмо «прямой режим» про выключенный вручную VPN не шлём (awg0 гасим).
     off_stop "перебор серверов кончился, на диске исходный конфиг (${cur_name:-?})" && return 1
+    [ "$_fo_recheck" = 0 ] || failover_safety_off || return 4
+    [ "$_fo_direct" = 0 ] || return 5  # Routing is clear, so the watchdog may try cross-transport recovery.
     # ЧЕМ КОНЧИЛОСЬ — РАЗНОЕ, И ГОВОРИТЬ НАДО РАЗНОЕ. Перебор зовут ДВА повода: «сервер молчит»
     # (awg0 есть, рукопожатия нет) и «awg0 не создаётся вовсе» (битый конфиг/ключи/бинарь; сюда
     # приводит эскалация сторожа). Во втором случае обещание «awg0 поднят на исходном — мониторинг
@@ -1325,7 +1348,7 @@ case "$1" in
             printf "${YELLOW}[rollback]${NC} AmneziaWG не установлен — откатывать нечем, ничего не трогаю.\n"
             exit 1
         fi
-        acquire_lock
+        acquire_lock || exit 1
         rollback
         ;;
     safety-off|safety_off)
@@ -1338,12 +1361,12 @@ case "$1" in
     failover)
         # Точка входа для watchdog.sh (режимы sticky/home) и ручного запуска:
         # перебрать резервы и встать на первый рабочий. Код возврата (0=встали на
-        # резерв / 1=прямой режим) watchdog читает, чтобы выставить своё состояние.
+        # резерв / 1=прямой режим / 4=маршруты не сняты / 5=DNS недоступен) читает watchdog.
         do_failover
         ;;
     clear-selection)
         [ -n "$2" ] || exit 2
-        acquire_lock
+        acquire_lock || exit 1
         if [ "$(head -n 1 "$ACTIVE_NAME" 2>/dev/null | tr -d ' \r\n')" = "$2" ]; then
             _clt=$(cat "$ENODIA_STATE/.transport" 2>/dev/null | tr -d ' \r\n')
             if [ ! -f "$ENODIA_STATE/.vpn-off" ] && [ "${_clt:-awg}" = awg ]; then
@@ -1381,6 +1404,7 @@ case "$1" in
         _st_src="$CONFIGS_DIR/${2}.conf"
         [ -f "$_st_src" ] || { printf "${RED}[FAIL]${NC} Не найден файл %s\n" "$_st_src"; exit 1; }
         if key_busy "$2"; then printf "${RED}[FAIL]${NC} %s\n" "$KEY_BUSY"; exit 1; fi
+        acquire_lock || exit 1
         install_config "$_st_src" "$2" || exit 1
         printf "${GREEN}[OK]${NC} конфиг %s разложен (awg.conf + amnezia_for_awg.conf). Несущая НЕ тронута.\n" "$2"
         # THE WARM RESERVE GOES ONTO THE NEW COPY (review s.152 r1 A-M1/B-L1). Another transport carries and awg0 stands by for the
@@ -1393,11 +1417,12 @@ case "$1" in
         _st_t=$(cat "$ENODIA_STATE/.transport" 2>/dev/null | tr -d ' \r\n')
         case "$_st_t" in ''|awg) ;; *)
             if [ -e /sys/class/net/awg0 ] && ! carrier_barred && [ -f "$ENODIA_DIR/transport.sh" ]; then
-                if sh "$ENODIA_DIR/transport.sh" rewarm awg >/dev/null 2>&1 </dev/null; then
-                    printf "${GREEN}[OK]${NC} тёплый резерв AmneziaWG поднят на нём.\n"
-                else
-                    printf "${YELLOW}[warn]${NC} тёплый резерв AmneziaWG на новом конфиге не поднялся — вернётся с ближайшим переходом на AmneziaWG.\n"
-                fi
+                sh "$ENODIA_DIR/transport.sh" rewarm awg >/dev/null 2>&1 </dev/null
+                case "$?" in
+                    0) printf "${GREEN}[OK]${NC} тёплый резерв AmneziaWG поднят на нём.\n" ;;
+                    3) : ;;
+                    *) printf "${YELLOW}[warn]${NC} тёплый резерв AmneziaWG на новом конфиге не поднялся — вернётся с ближайшим переходом на AmneziaWG.\n" ;;
+                esac
             fi ;;
         esac
         ;;

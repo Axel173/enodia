@@ -135,38 +135,9 @@ busy=0
 [ "$LITE" = 1 ] || busy=$(command -v cpu_busy_pct >/dev/null 2>&1 && cpu_busy_pct)
 [ -n "$busy" ] || busy=0
 
-# --- Температура --------------------------------------------------------------
-# SoC-температура: максимум по датчикам тепла КРИСТАЛЛА (tsens/cpu/soc). Значение нормируем
-# (milli°C→°C: ядро 5.4 иногда отдаёт 58000, ядро 4.4 — уже 58) и режем неправдоподобное
-# (pa_therm и прочие «сырые» ADC с других шкал: 505 и т.п. отсекаются диапазоном 20..130).
-soc=0; tmin=0; tcount=0; thi=0; tcrit=0
-for z in /sys/class/thermal/thermal_zone*; do
-	[ -r "$z/temp" ] || continue
-	ty=$(cat "$z/type" 2>/dev/null)
-	case "$ty" in *tsens*|*cpu*|*CPU*|*soc*|*SoC*|*SOC*) : ;; *) continue ;; esac
-	v=$(cat "$z/temp" 2>/dev/null); case "$v" in ''|*[!0-9-]*) continue ;; esac
-	[ "$v" -ge 1000 ] && v=$(( v / 1000 ))
-	{ [ "$v" -lt 20 ] || [ "$v" -gt 130 ]; } && continue
-	tcount=$(( tcount + 1 ))
-	[ "$v" -gt "$soc" ] && soc=$v
-	{ [ "$tmin" -eq 0 ] || [ "$v" -lt "$tmin" ]; } && tmin=$v
-	# Пороги защиты той же зоны (Qualcomm tsens): critical = аппаратный потолок (аварийный
-	# сброс/выключение), configurable_hi = высокий порог, у которого начинается снижение частоты
-	# (троттлинг). Берём МИНИМУМ по датчикам — первым сработает самый «горячий» из них. milli°C
-	# нормируем как у temp; неправдоподобное (0/critical_low, сырьё) отсекаем диапазоном 40..150.
-	for tp in "$z"/trip_point_*_type; do
-		[ -r "$tp" ] || continue
-		tpty=$(cat "$tp" 2>/dev/null)
-		base=${tp%_type}
-		tv=$(cat "${base}_temp" 2>/dev/null); case "$tv" in ''|*[!0-9-]*) continue ;; esac
-		[ "$tv" -ge 1000 ] && tv=$(( tv / 1000 ))
-		{ [ "$tv" -lt 40 ] || [ "$tv" -gt 150 ]; } && continue
-		case "$tpty" in
-			critical) { [ "$tcrit" -eq 0 ] || [ "$tv" -lt "$tcrit" ]; } && tcrit=$tv ;;
-			*[Hh]i*|*[Hh]igh*|*[Hh]ot*|*passive*) { [ "$thi" -eq 0 ] || [ "$tv" -lt "$thi" ]; } && thi=$tv ;;
-		esac
-	done
-done
+read -r soc tmin tcount thi tcrit <<EOF
+$(command -v router_thermal >/dev/null 2>&1 && router_thermal)
+EOF
 
 # Лёгкий ответ кончается здесь. РАСКЛАДКА — ответ бутстрапа (`boot.sh paths`: data · bins · full · none), он владелец знания
 # «где сейчас код» (тот же довод, что у usb-offload.sh json); своего вывода по точкам монтирования тут нет. Бутстрапа нет

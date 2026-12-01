@@ -55,6 +55,7 @@ DATA_BIN=/data/usr/app/enodia-bin
 # сканирования, а решение принимается всё равно по факту (`-f` у цели внутри). Держим его
 # рядом с бутстрапом, потому что в режиме `full` /data больше ничего нашего не содержит.
 STORE_CACHE="$BOOT_DIR/.store-cache"
+FULL_STORE="$BOOT_DIR/.full-store"
 STUB_PID=/tmp/enodia-stub.pid
 STUB_PORT=8088                          # тот же порт, что у панели (web-ui.sh: PORT) — заглушка
                                         # занимает его РОВНО пока панели нет; следит C58
@@ -194,9 +195,12 @@ boot_refresh() {     # $1 = каталог кода, $2 = "force" (сборка 
             _br_rc=1
             break
         fi
-        cp "$1/$_br_f" "$BOOT_DIR/$_br_f.new" 2>/dev/null || continue
+        if ! cp "$1/$_br_f" "$BOOT_DIR/$_br_f.new" 2>/dev/null; then
+            [ "$2" = force ] || continue
+            _br_rc=1; break
+        fi
         if sh -n "$BOOT_DIR/$_br_f.new" 2>/dev/null; then
-            mv "$BOOT_DIR/$_br_f.new" "$BOOT_DIR/$_br_f"
+            mv "$BOOT_DIR/$_br_f.new" "$BOOT_DIR/$_br_f" || { _br_rc=1; break; }
         else
             rm -f "$BOOT_DIR/$_br_f.new"
             echo "boot: $_br_f из $1 не разбирается — оставляю прежний" >&2
@@ -211,7 +215,8 @@ boot_refresh() {     # $1 = каталог кода, $2 = "force" (сборка 
             cp "$1/web/stub/index.html" "$BOOT_DIR/stub/index.html.new" 2>/dev/null \
                 && mv "$BOOT_DIR/stub/index.html.new" "$BOOT_DIR/stub/index.html"
         fi
-        cp "$1/VERSION" "$BOOT_DIR/VERSION.new" 2>/dev/null && mv "$BOOT_DIR/VERSION.new" "$BOOT_DIR/VERSION"
+        cp "$1/VERSION" "$BOOT_DIR/VERSION.new" 2>/dev/null &&
+            mv "$BOOT_DIR/VERSION.new" "$BOOT_DIR/VERSION" || _br_rc=1
     fi
     rm -rf "$BOOT_SYNC_LOCK" 2>/dev/null
     return $_br_rc
@@ -253,6 +258,7 @@ load_libs() {
     # Сорсим СВОИ копии, а не копии из каталога кода: в режиме `full` того каталога ещё нет —
     # ровно за этим бутстрап их и держит. Гард `if [ -f ]` обязателен: провалившийся `.` в
     # busybox ash убивает шелл НА МЕСТЕ, мимо любого `|| true`.
+    ENODIA_BOOT="$BOOT_DIR"
     if [ -f "$BOOT_DIR/store-lib.sh" ]; then . "$BOOT_DIR/store-lib.sh"; fi
     if [ -f "$BOOT_DIR/mount-lib.sh" ]; then . "$BOOT_DIR/mount-lib.sh"; fi
     command -v store_locate >/dev/null 2>&1 || return 1
@@ -312,11 +318,25 @@ store_repair() {     # $1 = каталог-хранилище
 # перебирает файловые системы на КАЖДОМ кандидате.
 find_store() {
     FOUND_STORE=
+    _fs_id=
+    if [ -f "$FULL_STORE" ]; then
+        { IFS= read -r _fs_c && IFS= read -r _fs_id; } < "$FULL_STORE" || return 1
+        [ -n "$_fs_id" ] || return 1
+        load_libs || return 1
+        if store_device "$_fs_c" >/dev/null && store_is_ours "$_fs_c" &&
+            store_matches_layout "$_fs_c" full "$_fs_id" && store_repair "$_fs_c" &&
+            [ -f "$_fs_c/enodia/heal.sh" ] && [ -d "$_fs_c/enodia-state" ]; then
+            FOUND_STORE="$_fs_c"; return 0
+        fi
+    fi
     if [ -f "$STORE_CACHE" ]; then
         _fs_c=
         read -r _fs_c < "$STORE_CACHE" 2>/dev/null || :
-        if [ -n "$_fs_c" ] && [ -f "$_fs_c/enodia/heal.sh" ]; then
-            FOUND_STORE="$_fs_c"; return 0
+        if [ -n "$_fs_c" ] && [ -f "$_fs_c/enodia/heal.sh" ] && load_libs &&
+            { [ -z "$_fs_id" ] || { [ -d "$_fs_c/enodia-state" ] && store_matches_layout "$_fs_c" full "$_fs_id"; }; }; then
+            if ! command -v store_device >/dev/null 2>&1 || store_device "$_fs_c" >/dev/null; then
+                FOUND_STORE="$_fs_c"; return 0
+            fi
         fi
     fi
     load_libs || return 1
@@ -330,9 +350,10 @@ find_store() {
         [ $((_fs_now - _fs_last)) -lt "$SCAN_EVERY" ] && return 1
     fi
     printf '%s\n' "$_fs_now" > "$SCAN_STAMP" 2>/dev/null
-    store_locate || return 1
+    store_locate full "" "$_fs_id" || return 1
     store_repair "$STORE_FOUND" || return 1
     [ -f "$STORE_FOUND/enodia/heal.sh" ] || return 1
+    [ -z "$_fs_id" ] || [ -d "$STORE_FOUND/enodia-state" ] || return 1
     # Кэш переписываем ТОЛЬКО при смене пути: /data смонтирован sync, а нас зовут каждую минуту.
     _fs_old=
     [ -f "$STORE_CACHE" ] && read -r _fs_old < "$STORE_CACHE" 2>/dev/null
@@ -480,7 +501,7 @@ hook_wanted() {
 # стокового automount), и любая форма `set -- $строка` порвала бы его пополам.
 resolve() {
     R_MODE=; R_DIR=; R_STATE=; R_BIN=; R_STORE=
-    if [ -f "$DATA_DIR/heal.sh" ]; then
+    if [ ! -f "$FULL_STORE" ] && [ -f "$DATA_DIR/heal.sh" ]; then
         if [ -f "$DATA_STATE/.bin-store" ]; then R_MODE=bins; else R_MODE=data; fi
         R_DIR="$DATA_DIR"; R_STATE="$DATA_STATE"; R_BIN="$DATA_BIN"
         return 0
@@ -492,6 +513,38 @@ resolve() {
     R_STATE="$FOUND_STORE/enodia-state"
     R_BIN="$FOUND_STORE/bin"
     return 0
+}
+
+# The resident launcher is the sole writer. Validate using its own mount library
+# before publishing the selection. The old copy stays usable until this commit.
+commit_store() {
+    if [ -n "$1" ]; then
+        load_libs && store_device "$1" >/dev/null && store_is_ours "$1" &&
+            [ -f "$1/enodia/heal.sh" ] && [ -d "$1/enodia-state" ] || return 1
+        _bc_code="$1/enodia"
+    else
+        [ -f "$DATA_DIR/heal.sh" ] && [ -d "$DATA_STATE" ] || return 1
+        _bc_code="$DATA_DIR"
+    fi
+    [ -f "$_bc_code/label-lib.sh" ] || return 1
+    . "$_bc_code/label-lib.sh"
+    if [ -n "$1" ]; then
+        IFS= read -r _bc_id < /proc/sys/kernel/random/uuid || return 1
+        [ -n "$_bc_id" ] && lbl_commit "$1/.full-store-id" "$_bc_id" || return 1
+        store_matches_layout "$1" full "$_bc_id" || return 1
+        sync
+        lbl_commit "$FULL_STORE" "$1
+$_bc_id" || return 1
+    else
+        lbl_commit "$FULL_STORE" "" || return 1
+        # The receipt identifies this full layout only. Retire it after the
+        # resident layout has committed, while the selected volume is still here.
+        if [ -n "$2" ] && load_libs && store_device "$2" >/dev/null && store_is_ours "$2"; then
+            lbl_commit "$2/.full-store-id" "" || :
+        fi
+        rm -f "$STORE_CACHE"
+    fi
+    sync
 }
 
 export_paths() {
@@ -686,6 +739,7 @@ case "$1" in
     # заливка.
     ram-migrate) resolve || :; ram_mig "$R_DIR"; exit 0 ;;
     paths)   cmd_paths;   exit $? ;;
+    commit-store) commit_store "$2" "$3"; exit $? ;;
     status)  cmd_status;  exit $? ;;
     sync)
         # Сборка бутстрапа с нуля — зовёт install.sh. Каталог кода можно указать явно: на
@@ -697,7 +751,7 @@ case "$1" in
         # зовут установщик и обновление (apply-scripts), то есть ровно те двое, после кого
         # бутстрап на роутере уже есть. Строка, оставшаяся с прямым путём, работает — но
         # переживёт переезд кода на накопитель молча мёртвой.
-        cron_to_boot "$_sy"
+        cron_to_boot "$_sy" || exit 1
         echo "boot: бутстрап собран в $BOOT_DIR"
         exit 0
         ;;
@@ -711,7 +765,7 @@ shift
 # одного теста: ни форка, ни обращения к накопителю. Единственный source здесь — ram-lib.sh
 # (перенос имён прошлой эпохи в /tmp), и он назван вслух: пропущенный перенос стоит неубиваемого
 # демона-сироты, а сам прогон — около миллисекунды по tmpfs. Libs накопителя по-прежнему не трогаем.
-if [ -f "$DATA_DIR/$target" ]; then
+if [ ! -f "$FULL_STORE" ] && [ -f "$DATA_DIR/$target" ]; then
     hook_wanted && hook_ensure
     init_ensure
     # ЗАГЛУШКА ДЕРЖИТ ПОРТ ПАНЕЛИ. Она поднимается, когда код живёт на накопителе, а накопителя

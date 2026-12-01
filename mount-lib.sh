@@ -15,21 +15,14 @@
 # только «найти носитель и подать его смонтированным». Поиск НЕ пишет ничего, кроме самих
 # монтирований: решение «считать ли это хранилищем навсегда» принимает вызыватель.
 #
-# СОРСИТЬ ПОСЛЕ store-lib.sh и ТОЛЬКО так:
+# Store discovery needs store-lib.sh for layout names and sentinel checks.
+# Mount facts and the cleanup guard can also be loaded independently.
 #   if [ -f "$D/store-lib.sh" ]; then . "$D/store-lib.sh"; fi
 #   if [ -f "$D/mount-lib.sh" ]; then . "$D/mount-lib.sh"; fi
 # Провалившийся `.` в busybox ash — фатальная ошибка спецбилтина: шелл выходит НА МЕСТЕ, и
 # `|| true` не спасает (замерено, см. шапку store-lib.sh).
 
-# REQUIRED: без store-lib.sh нам неизвестны ни имя подкаталога, ни сентинел, ни своя точка
-# монтирования — то есть неизвестно, ЧТО искать. Молча продолжать нельзя: поиск по пустому
-# имени опознал бы «наше» хранилище в корне ЛЮБОЙ воткнутой флешки.
-if ! command -v store_is_ours >/dev/null 2>&1 || [ -z "$STORE_SUB" ] || [ -z "$STORE_MNT" ]; then
-    echo "mount-lib.sh: нет store-lib.sh (или он старый) — обновите скрипты" >&2
-    return 1 2>/dev/null || exit 1
-fi
-
-MNT="$STORE_MNT"                        # СВОЯ точка монтирования (если сток не смонтировал сам)
+MNT=${STORE_MNT:-}
 # /proc/mounts и /proc/partitions — ЕДИНСТВЕННЫЙ источник «что уже смонтировано и что воткнуто».
 # Вынесены в переменные не ради гибкости, а ради ПРОВЕРЯЕМОСТИ: без подменяемого списка
 # монтирований ни одна ветка поиска хранилища (усыновление, свой монтаж, подсчёт накопителей)
@@ -37,35 +30,46 @@ MNT="$STORE_MNT"                        # СВОЯ точка монтирова
 MOUNTS=${ENODIA_MOUNTS:-/proc/mounts}
 PARTS=${ENODIA_PARTS:-/proc/partitions}
 
-# /proc/mounts ЭКРАНИРУЕТ пробел как `\040`. Без обратной замены точка монтирования
-# `/mnt/My Flash` (стоковый automount вполне способен её завести) приезжает строкой
-# `/mnt/My\040Flash`, и каждая проверка по ней ложна: `[ -d "$1/bin" ]` не находит каталога,
-# хранилище на такой флешке не опознаётся ВООБЩЕ, а в режиме `full` это «код на накопителе,
-# накопителя нет» — заглушка вместо панели навсегда. Пробел в пути объявлен законным
-# (store-lib.sh разбирает его правильно, сторожит store-pin-test.sh) — значит, и находить его
-# обязаны мы.
-#
-# ЯДРО ЭКРАНИРУЕТ ЧЕТЫРЕ ЗНАКА, а не один: пробел (`\040`), табуляцию (`\011`), перевод строки
-# (`\012`) и сам обратный слэш (`\134`). Разворачиваем ДВА — пробел и слэш, и это не лень:
-#   * перевод строки развернуть здесь НЕЛЬЗЯ в принципе — строку мы уже прочитали `read`'ом,
-#     то есть увидели ПОЛОВИНУ пути и никогда не узнаем о второй;
-#   * табуляция в пути к точке монтирования не рождается ни у стокового automount (он зовёт
-#     их `usb-<uuid>`), ни у нас ($STORE_MNT — литерал).
-# ПОРЯДОК ОБЯЗАТЕЛЕН: слэш — ПОСЛЕДНИМ. Ядро кодирует сам слэш как `\134`, поэтому до его
-# разворота ни одна другая последовательность внутри него не встречается (`\134040` не содержит
-# `\040`), а после — новых экранирований появиться уже не может.
-# Разворачиваем ТОЛЬКО подстановками параметров: функцию зовут в цикле по КАЖДОЙ строке
-# /proc/mounts, и форк здесь стоил бы дороже самой задачи. Быстрый выход по `case` — чтобы
-# строка без единого слэша (это все строки, кроме экзотики) стоила ровно одного сравнения.
-unesc_mount() {         # $1 = поле из /proc/mounts; ответ — в $MNT_UNESC
-    MNT_UNESC="$1"
-    case "$MNT_UNESC" in *'\'*) ;; *) return 0 ;; esac
-    while [ "${MNT_UNESC#*'\040'}" != "$MNT_UNESC" ]; do
-        MNT_UNESC="${MNT_UNESC%%'\040'*} ${MNT_UNESC#*'\040'}"
+# Decode one kernel escape at a time. Keep the output separate so a literal
+# backslash followed by three digits can never be interpreted twice.
+unesc_mount() {
+    _um_tail=$1
+    MNT_UNESC=
+    while [ "${_um_tail#*\\}" != "$_um_tail" ]; do
+        MNT_UNESC="$MNT_UNESC${_um_tail%%\\*}"
+        _um_tail=${_um_tail#*\\}
+        case "$_um_tail" in
+            040*) _um_chr=' ' ;;
+            011*) _um_chr=$(printf '\t') ;;
+            012*) _um_chr='
+' ;;
+            134*) _um_chr='\' ;;
+            *) MNT_UNESC="$MNT_UNESC\\"; continue ;;
+        esac
+        MNT_UNESC="$MNT_UNESC$_um_chr"
+        _um_tail=${_um_tail#???}
     done
-    while [ "${MNT_UNESC#*'\134'}" != "$MNT_UNESC" ]; do
-        MNT_UNESC="${MNT_UNESC%%'\134'*}\\${MNT_UNESC#*'\134'}"
+    MNT_UNESC="$MNT_UNESC$_um_tail"
+}
+
+# Both purge and cleaner must see bind mounts, including ancestors of the candidate.
+# The root itself belongs to the installation directory, below its backing volume.
+mount_tree_clear() {    # $1 = owned root, $2 = candidate
+    [ -n "$1" ] && [ ! -L "$1" ] || return 1
+    case "$2" in "$1"|"$1"/*) ;; *) return 1 ;; esac
+    _mtc_parent=$2
+    while [ "$_mtc_parent" != "$1" ]; do
+        _mtc_parent=${_mtc_parent%/*}
+        [ ! -L "$_mtc_parent" ] || return 1
     done
+    while read -r _mtc_dev _mtc_mp _mtc_rest; do
+        unesc_mount "$_mtc_mp"
+        case "$MNT_UNESC" in "$2"|"$2"/*) return 1 ;; esac
+        case "$MNT_UNESC" in
+            "$1"|"$1"/*) case "$2" in "$MNT_UNESC"/*) return 1 ;; esac ;;
+        esac
+    done < "${MOUNTS:-${ENODIA_MOUNTS:-/proc/mounts}}" || return 1
+    return 0
 }
 
 # ФС точки монтирования — из /proc/mounts (третье поле). `mount` без аргументов на busybox
@@ -121,15 +125,101 @@ ext_disk_of() {
     esac
 }
 
+INTERNAL_STORE_DEV=/dev/mapper/other_enc
+INTERNAL_STORE_MP=/data/other
+
+# Exact mountpoint of a supported writable device. Overmounted paths are ambiguous.
+external_mount_device() {
+    [ -n "$1" ] && [ "$1" != "$INTERNAL_STORE_MP" ] || return 1
+    _emd_dev=
+    while read -r _emd_d _emd_m _emd_t _emd_o _emd_rest; do
+        case "$_emd_m" in *'\011'*|*'\012'*) continue ;; esac
+        unesc_mount "$_emd_m"
+        [ "$MNT_UNESC" = "$1" ] || continue
+        [ -z "$_emd_dev" ] || return 1
+        case "$_emd_d" in /dev/*) ;; *) return 1 ;; esac
+        ext_is_part "${_emd_d#/dev/}" || ext_is_disk "${_emd_d#/dev/}" || return 1
+        case ",$_emd_o," in *,rw,*) ;; *) return 1 ;; esac
+        _emd_dev=$_emd_d
+    done < "$MOUNTS"
+    [ -n "$_emd_dev" ] || return 1
+    printf '%s' "$_emd_dev"
+}
+
+# The stock firmware owns this mount. A mapper name alone never authorizes mounting or adoption.
+internal_store_mount() {
+    _ism_fs=
+    while read -r _ism_dev _ism_mp _ism_type _ism_opts _ism_rest; do
+        unesc_mount "$_ism_mp"
+        if [ -n "$1" ]; then
+            case "$MNT_UNESC" in "$1"|"$1"/*) return 1 ;; esac
+        fi
+        [ "$MNT_UNESC" = "$INTERNAL_STORE_MP" ] || continue
+        [ -z "$_ism_fs" ] || return 1
+        [ "$_ism_dev" = "$INTERNAL_STORE_DEV" ] || return 1
+        case "$_ism_type" in ext2|ext3|ext4) ;; *) return 1 ;; esac
+        case ",$_ism_opts," in *,rw,*) ;; *) return 1 ;; esac
+        _ism_fs=$_ism_type
+    done < "$MOUNTS"
+    [ -n "$_ism_fs" ] || return 1
+    [ "$(fs_mount "$INTERNAL_STORE_MP")" = "$INTERNAL_STORE_MP" ] || return 1
+    _ism_boot=$(fs_mount "${ENODIA_BOOT:-/data/usr/app/enodia-boot}")
+    [ -n "$_ism_boot" ] && [ "$_ism_boot" != "$INTERNAL_STORE_MP" ] || return 1
+    printf '%s' "$_ism_fs"
+}
+
+internal_store_path() { [ "$1" = "$INTERNAL_STORE_MP/$STORE_SUB" ]; }
+
+# Refuse an underlying directory or a linked/bind-mounted tree at the internal store path.
+internal_store_safe() {
+    internal_store_mount "$1" >/dev/null &&
+        [ ! -L "$1" ] && [ ! -L "$1/bin" ] &&
+        [ "$(fs_mount "$1")" = "$INTERNAL_STORE_MP" ] &&
+        [ "$(fs_mount "$1/bin")" = "$INTERNAL_STORE_MP" ]
+}
+
+# One admission verdict for a recorded store, a new store, and boot.
+store_device() {
+    [ -n "$1" ] && [ ! -L "$1" ] && [ ! -L "$1/bin" ] || return 1
+    if internal_store_path "$1"; then
+        internal_store_safe "$1" || return 1
+        printf '%s' "$INTERNAL_STORE_DEV"
+    else
+        mount_tree_clear "$1" "$1" || return 1
+        external_mount_device "$(store_mp "$1")"
+    fi
+}
+
+# Full bootstrap search skips bin-only stores. A committed layout also carries
+# the receipt from the selected volume, even when automount gives it a new path.
+store_matches_layout() {
+    if [ -n "$3" ]; then
+        _sml_id=
+        [ -f "$1/.full-store-id" ] && IFS= read -r _sml_id < "$1/.full-store-id" &&
+            [ "$_sml_id" = "$3" ] || return 1
+    fi
+    [ "$2" != full ] ||
+        [ -f "$1/enodia/heal.sh" ] || [ -f "$1/enodia.new/heal.sh" ] || [ -f "$1/enodia.old/heal.sh" ]
+}
+
 # Уже смонтированное хранилище (обошли /proc/mounts). Стоковый automount отрабатывает раньше нас
 # в большинстве загрузок — тогда своей точки не заводим вовсе.
 find_mounted_store() {
+    _internal_store="$INTERNAL_STORE_MP/$STORE_SUB"
+    if [ "$2" != external ] && [ -z "$ENODIA_ONLY_DEV" ] && internal_store_safe "$_internal_store" &&
+        store_is_ours "$_internal_store" && store_matches_layout "$_internal_store" "$1" "$3"; then
+        printf '%s' "$_internal_store"
+        return 0
+    fi
     while read -r _d _m _t _rest; do
         case "$_d" in /dev/*) ;; *) continue ;; esac
         ext_is_part "${_d#/dev/}" || ext_is_disk "${_d#/dev/}" || continue
+        case "$_m" in *'\011'*|*'\012'*) continue ;; esac
         unesc_mount "$_m"
         _s=$(store_of_mount "$MNT_UNESC")
-        [ -n "$_s" ] && { printf '%s' "$_s"; return 0; }
+        if [ -n "$_s" ] && store_device "$_s" >/dev/null && store_matches_layout "$_s" "$1" "$3"; then
+            printf '%s' "$_s"; return 0
+        fi
     done < "$MOUNTS"
     return 1
 }
@@ -237,7 +327,7 @@ try_mount_ro() {
 # хранилище» — решение вызывателя (движок пишет .bin-store, бутстрап не пишет ничего).
 store_locate() {
     STORE_FOUND=; STORE_FOUND_HOW=; STORE_FOUND_WARN=
-    STORE_FOUND=$(find_mounted_store)
+    STORE_FOUND=$(find_mounted_store "$1" "$2" "$3")
     if [ -n "$STORE_FOUND" ]; then
         STORE_FOUND_HOW=system
         # НА ЗАПИСЬ ЛИ ОН СМОНТИРОВАН — спрашиваем ФАКТОМ, и только в этой ветке: своё
@@ -252,24 +342,30 @@ store_locate() {
         rm -f "$STORE_FOUND/.enodia-write-probe" 2>/dev/null
         return 0
     fi
-    mkdir -p "$MNT" 2>/dev/null
+    STORE_FOUND=
+    [ -n "$MNT" ] && ! fs_of_mount "$MNT" >/dev/null || return 1
+    mkdir -p "$MNT" 2>/dev/null || return 1
     for _ml_dev in $(mount_candidates); do
         try_mount_ro "$_ml_dev" "$MNT" || continue
         _ml_s=$(store_of_mount "$MNT")
+        _ml_have=
+        if [ -n "$_ml_s" ] &&
+            store_matches_layout "$_ml_s" "$1" "$3"; then _ml_have=yes; fi
         umount "$MNT" 2>/dev/null        # проба окончена: чужое не держим, своё поднимем на запись
-        [ -n "$_ml_s" ] || continue
+        [ -n "$_ml_s" ] && [ -n "$_ml_have" ] || continue
         if ! try_mount "$_ml_dev" "$MNT"; then
             STORE_FOUND_WARN="хранилище на $_ml_dev есть, но накопитель не монтируется на запись — пропускаю"
             continue
         fi
         _ml_s=$(store_of_mount "$MNT")
-        if [ -n "$_ml_s" ]; then
+        if [ -n "$_ml_s" ] &&
+            store_device "$_ml_s" >/dev/null && store_matches_layout "$_ml_s" "$1" "$3"; then
             STORE_FOUND="$_ml_s"; STORE_FOUND_HOW="$_ml_dev"
-            unset _ml_dev _ml_s
+            unset _ml_dev _ml_s _ml_have
             return 0
         fi
         umount "$MNT" 2>/dev/null        # чужой накопитель — не держим его смонтированным
     done
-    unset _ml_dev _ml_s
+    unset _ml_dev _ml_s _ml_have
     return 1
 }

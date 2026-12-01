@@ -50,6 +50,7 @@ ENODIA_DIR=${ENODIA_DIR:-/data/usr/app/enodia}
 ENODIA_STATE=${ENODIA_STATE:-/data/usr/app/enodia-state}
 STORE="$ENODIA_STATE/.cfg-via"
 LOCK=/tmp/enodia-road.lock          # store writes
+ROAD_HOLDERS='road\.sh|cgi-bin/backup'
 WLOCK=/tmp/enodia-road-wire.lock    # kernel rebuild: carriers, the panel and heal call it concurrently; `ip rule add` doesn't dedupe
 OVERHEAD=80                         # WireGuard over IPv6 outer: 40 IP + 8 UDP + 32 WG (1500 − 80 = WireGuard's own 1420)
 TAB=$(printf '\t')
@@ -250,6 +251,10 @@ rider_rows() {   # carrier, selected key, slot, published record
 road_main_rows() {
     _rr_record=$(cat "$ENODIA_STATE/.endpoint-bypass" 2>/dev/null)
     _rr_cfg=$(active_cfg)
+    if [ ! -e /sys/class/net/awg0 ]; then
+        _rr_cfg=''
+        case "$(printf '%s\n' "$_rr_record" | lbl_endpoint_key)" in awg/*) _rr_record='' ;; esac
+    fi
     _rr_kind=$(head -n1 "$ENODIA_STATE/.transport" 2>/dev/null)
     [ -n "$_rr_kind" ] || _rr_kind=$(active_transport)
     _rr_selected=''
@@ -555,7 +560,7 @@ road_expect() {   # kind/file, expected digest
         { echo '[road] Конфиг изменился. Обновите список серверов.'; return 1; }
 }
 put() (   # kind/file, road id (empty = drop), expected exit config, optional rider digest
-    lbl_lock_take "$LOCK" 'road\.sh' || { echo "[road] дороги сейчас правит другая операция — повторите"; return 1; }
+    lbl_lock_take "$LOCK" "$ROAD_HOLDERS" || { echo "[road] дороги сейчас правит другая операция — повторите"; return 1; }
     _rpr_lease=0
     trap '[ "$_rpr_lease" != 1 ] || sh "$ENODIA_DIR/subs-import.sh" row-unlock "$$" >/dev/null 2>&1; lbl_lock_drop "$LOCK"' EXIT
     trap 'exit 1' HUP INT TERM PIPE
@@ -575,9 +580,9 @@ put() (   # kind/file, road id (empty = drop), expected exit config, optional ri
 # Who runs this config right now: `main` (carrying), `warm` (awg0 as the reserve) and/or exit ids, one per line — the re-raise
 # targets when its road is cleared.
 runners() {   # $1 = file
-    if [ ! -f "$ENODIA_STATE/.vpn-off" ] && [ "$(active_cfg)" = "$1" ]; then
+    if [ ! -f "$ENODIA_STATE/.vpn-off" ] && [ -e /sys/class/net/awg0 ] && [ "$(active_cfg)" = "$1" ]; then
         if [ "$(active_transport)" = awg ]; then echo main
-        elif [ -e /sys/class/net/awg0 ]; then echo warm; fi
+        else echo warm; fi
     fi
     exits_on "$1" slots_routing
 }
@@ -669,7 +674,7 @@ EOF
 
 cmd_mv() {   # $1 = kind, $2 = old, $3 = new
     lbl_cfg_key "$1/$2" && lbl_cfg_key "$1/$3" || return 0
-    lbl_lock_take "$LOCK" 'road\.sh' || { echo "[road] дороги сейчас правит другая операция — повторите"; return 1; }
+    lbl_lock_take "$LOCK" "$ROAD_HOLDERS" || { echo "[road] дороги сейчас правит другая операция — повторите"; return 1; }
     _rmvv=$(via_of "$1/$2")
     _rmvr=0
     if [ -n "$_rmvv" ]; then
@@ -706,9 +711,15 @@ cmd_restore_scan() {   # compare against the local config before CGI copies the 
 # Stage the road map before publishing the registry. A rejected registry leaves roads and peer files alone.
 cmd_import() (
     _rik=$(lbl_cfg_keys "$1")
-    lbl_lock_take "$LOCK" 'road\.sh' || exit 1
+    _ri_mine=0
+    if [ -n "${2:-}" ] && [ "$(cat "$LOCK/pid" 2>/dev/null)" = "$2" ] && pid_runs "$2" 'cgi-bin/backup'; then
+        :
+    else
+        lbl_lock_take "$LOCK" "$ROAD_HOLDERS" || exit 1
+        _ri_mine=1
+    fi
     _ri_stage="$STORE.$$.new"
-    trap 'rm -f "$_ri_stage"; lbl_lock_drop "$LOCK"' EXIT
+    trap 'rm -f "$_ri_stage"; [ "$_ri_mine" != 1 ] || lbl_lock_drop "$LOCK"' EXIT
     trap 'exit 1' HUP INT TERM PIPE
     _ri_before=""
     [ ! -e "$ENODIA_STATE/.slots" ] || _ri_before=$(cat "$ENODIA_STATE/.slots") || exit 1
@@ -733,13 +744,19 @@ cmd_import() (
         if [ -n "$_ri_next" ]; then mv -f "$_ri_stage" "$STORE" || exit 1; else rm -f "$STORE" || exit 1; fi
     fi
     trap - EXIT HUP INT TERM PIPE
-    lbl_lock_drop "$LOCK"
+    [ "$_ri_mine" != 1 ] || lbl_lock_drop "$LOCK"
     cmd_wire >/dev/null || true
     printf '%s\n' "$_ri_rows" | awk -F "$TAB" '$1=="drop"' | cut -f2-
 )
+restore_road_lock() {
+    pid_runs "$1" 'cgi-bin/backup' && lbl_lock_take "$LOCK" "$ROAD_HOLDERS" "$1"
+}
+restore_road_unlock() {
+    [ -n "$1" ] && [ "$(cat "$LOCK/pid" 2>/dev/null)" = "$1" ] && lbl_lock_drop "$LOCK"
+}
 cmd_merge() {
     [ -f "$1" ] || { echo "[road] нет файла $1"; return 1; }
-    lbl_lock_take "$LOCK" 'road\.sh' || { echo "[road] дороги сейчас правит другая операция — повторите"; return 1; }
+    lbl_lock_take "$LOCK" "$ROAD_HOLDERS" || { echo "[road] дороги сейчас правит другая операция — повторите"; return 1; }
     lbl_merge "$STORE" "$1" "$KEY_RE"; _rgr=$?
     lbl_lock_drop "$LOCK"
     [ "$_rgr" = 0 ] || { echo "[road] не удалось записать дороги (место на разделе?)"; return 1; }
@@ -751,7 +768,7 @@ cmd_merge() {
 # Registry and subscription admission happen inside this scope.
 cmd_remove_saved() (   # delete-config|prune-sub, kind, file, [expected digest]
     lbl_cfg_key "$2/$3" || exit 1
-    lbl_lock_take "$LOCK" 'road\.sh' || { echo '[road] дороги сейчас правит другая операция — повторите'; exit 1; }
+    lbl_lock_take "$LOCK" "$ROAD_HOLDERS" || { echo '[road] дороги сейчас правит другая операция — повторите'; exit 1; }
     _rda_stage="$STORE.$$.delete.new"
     road_remove_cleanup() {
         rm -f "$_rda_stage"
@@ -801,6 +818,8 @@ case "$1" in
     carrier) cmd_carrier "$2"; exit 0 ;;
     carriers) case "$2" in watchdog) road_view watchdog ;; *) road_view carriers ;; esac; exit 0 ;;
     import)  cmd_import "$2" "${3:-}" ;;
+    restore-lock) restore_road_lock "$2" ;;
+    restore-unlock) restore_road_unlock "$2" ;;
     merge)   cmd_merge "$2" ;;
     *) echo "usage: $0 get <вид> <файл> | set <вид> <файл> <id|\"\"> | del <вид> <файл> | mv <вид> <старый> <новый> | riders <id> | list | json | wire | unwire | want | mtu-cap <вид> <файл> | mtu-fix | carrier <main|id> | import <корень архива> | merge <файл>"; exit 2 ;;
 esac

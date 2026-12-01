@@ -311,19 +311,22 @@ EOF
 	return 0
 }
 sc_name() { lbl_san "$SC_NAME" | cut -c1-200; }   # the loaded schedule's name, safe for JSON and the journal
-sc_write() {   # sc_write <id> — from SC_*: atomically (write next to it, compare, mv)
-	_wf="$SC_DIR/$1.sch"; _wt="$_wf.$$"
-	{
-		printf 'name=%s\nenabled=%s\nbase=%s\nhol=%s\nver=%s\nlim_wd=%s\nlim_we=%s\nlmode=%s\nsafe=%s\n' "$SC_NAME" "$SC_ON" "$SC_BASE" "$SC_HOL" "$SC_VER" "$SC_LWD" "$SC_LWE" "$SC_LMODE" "$SC_SAFE"
-		printf '%s' "$SC_WINS" | while IFS= read -r _wl; do [ -n "$_wl" ] && printf 'win=%s\n' "$_wl"; done
-		for _wm in $SC_DEVS; do printf 'dev=mac:%s\n' "$_wm"; done
-		for _wm in $SC_CATON; do printf 'cat=%s\n' "$_wm"; done
-		for _wm in $SC_GEO; do printf 'geo=%s\n' "$_wm"; done
-		for _wm in $SC_SITES; do printf 'site=%s\n' "$_wm"; done
-		for _wm in $SC_ADDRS; do printf 'addr=%s\n' "$_wm"; done
-	} > "$_wt" 2>/dev/null || { rm -f "$_wt"; return 1; }
-	grep -q "^ver=$SC_VER\$" "$_wt" && mv -f "$_wt" "$_wf" && return 0
-	rm -f "$_wt"; return 1
+sc_format() {
+	local line item
+	printf 'name=%s\nenabled=%s\nbase=%s\nhol=%s\nver=%s\nlim_wd=%s\nlim_we=%s\nlmode=%s\nsafe=%s\n' "$SC_NAME" "$SC_ON" "$SC_BASE" "$SC_HOL" "$SC_VER" "$SC_LWD" "$SC_LWE" "$SC_LMODE" "$SC_SAFE" || return 1
+	while IFS= read -r line; do
+		if [ -n "$line" ]; then printf 'win=%s\n' "$line" || return 1; fi
+	done <<EOF
+$SC_WINS
+EOF
+	for item in $SC_DEVS; do printf 'dev=mac:%s\n' "$item" || return 1; done
+	for item in $SC_CATON; do printf 'cat=%s\n' "$item" || return 1; done
+	for item in $SC_GEO; do printf 'geo=%s\n' "$item" || return 1; done
+	for item in $SC_SITES; do printf 'site=%s\n' "$item" || return 1; done
+	for item in $SC_ADDRS; do printf 'addr=%s\n' "$item" || return 1; done
+}
+sc_write() {
+	lbl_commit_out "$SC_DIR/$1.sch" sc_format
 }
 sc_new_id() {   # under the lock: the highest id ever given (`.last-id`) + 1 — never a deleted one's
 	sc_num _ln "$(cat "$SC_DIR/.last-id" 2>/dev/null | tr -cd '0-9')" 0
@@ -333,7 +336,7 @@ sc_new_id() {   # under the lock: the highest id ever given (`.last-id`) + 1 —
 	# deleted (id_ok); and never a number whose file is there (review s.113, round 5: an archive's `010` overwrote s9)
 	[ "$_ln" -le 999999 ] || _ln=1
 	while [ -f "$SC_DIR/s$_ln.sch" ]; do _ln=$((_ln + 1)); done
-	echo "$_ln" > "$SC_DIR/.last-id" 2>/dev/null
+	lbl_commit_out "$SC_DIR/.last-id" printf '%s\n' "$_ln" || return 1
 	echo "s$_ln"
 }
 # action over one schedule: «<state> <until epoch, 0 = until cancelled> <kind> [<state> <until> <kind>]»; over all: «<until>».
@@ -462,8 +465,7 @@ sc_use_save() {
 	[ "${1:-}" = now ] || [ $(( SC_E - _usv )) -ge "$SC_USE_SAVE" ] || return 0   # clock-raw: both are this boot's synced clock
 	sc_same "$SC_USE" "$SC_DIR/.use" && return 0
 	mkdir -p "$SC_DIR" 2>/dev/null
-	cp "$SC_USE" "$SC_DIR/.use.$$" 2>/dev/null && mv -f "$SC_DIR/.use.$$" "$SC_DIR/.use" && echo "$SC_E" > "$SC_RUN/use.saved"
-	rm -f "$SC_DIR/.use.$$" 2>/dev/null
+	lbl_commit_out "$SC_DIR/.use" cat "$SC_USE" && echo "$SC_E" > "$SC_RUN/use.saved"
 	return 0
 }
 # One sample per tick, only for the devices of enabled schedules with a limit today. A minute counts when the device moved at
@@ -1436,7 +1438,8 @@ cmd_save() {
 	sc_lock || jfail "расписания сейчас меняет другой запрос — повторите"
 	if [ "$_vid" = new ]; then
 		[ "$(sc_ids | wc -l | tr -d ' ')" -lt "$SC_MAX" ] || jfail "расписаний не больше $SC_MAX"
-		_vid=$(sc_new_id); SC_VER=0; SC_HOL=0; SC_LWD=0; SC_LWE=0; SC_LMODE=block; SC_CATON=""; SC_SITES=""; SC_GEO=""; SC_ADDRS=""; SC_SAFE=0
+		_vid=$(sc_new_id) || jfail "не удалось записать расписание"
+		SC_VER=0; SC_HOL=0; SC_LWD=0; SC_LWE=0; SC_LMODE=block; SC_CATON=""; SC_SITES=""; SC_GEO=""; SC_ADDRS=""; SC_SAFE=0
 	else
 		id_ok "$_vid" || jfail "неверный номер расписания"
 		sc_load "$_vid" || jfail "расписание удалено — откройте список заново"
@@ -1514,7 +1517,7 @@ cmd_ovr() {
 		clear) rm -f "$SC_DIR/$1.ovr" ;;
 		close)
 			sc_until "${3:-0}" || jfail "неверный срок"
-			echo "closed $SC_UNTIL close" > "$SC_DIR/$1.ovr" ;;
+			lbl_commit_out "$SC_DIR/$1.ovr" printf '%s\n' "closed $SC_UNTIL close" ;;
 		open)
 			if [ "${3:-}" = end ]; then
 				# «до конца окна»: until the week itself next changes the state
@@ -1528,7 +1531,7 @@ cmd_ovr() {
 			# an open laid over such an open (extended): the close still waiting behind it is carried on
 			elif [ "$SC_WHY" = ovr ] && [ "$SC_OB" = 1 ] && { [ "$SC_PBU" = 0 ] || [ "$SC_PBU" -gt "$SC_UNTIL" ]; }; then _ob=" $SC_PB"
 			fi
-			echo "open $SC_UNTIL open$_ob" > "$SC_DIR/$1.ovr" ;;
+			lbl_commit_out "$SC_DIR/$1.ovr" printf '%s\n' "open $SC_UNTIL open$_ob" ;;
 		postpone)
 			# «отложить закрытие»: the week is open now and is about to get stricter — stay open N minutes past that change
 			sc_num _pm "${3:-}" 0; [ "$_pm" -ge 1 ] && [ "$_pm" -le 1440 ] || jfail "неверный срок"
@@ -1538,9 +1541,9 @@ cmd_ovr() {
 			_pc=$(sc_first_change); [ -n "$_pc" ] || jfail "закрытия впереди нет"
 			# near the closing only: far ahead an «open» till then would rest the day's limit and the week for hours
 			[ $(( _pc - SC_E )) -le 3600 ] || jfail "закрытие ещё не скоро — отложить можно за час до него"
-			echo "open $(( _pc + _pm * 60 )) postpone" > "$SC_DIR/$1.ovr" ;;
+			lbl_commit_out "$SC_DIR/$1.ovr" printf '%s\n' "open $(( _pc + _pm * 60 )) postpone" ;;
 		*) jfail "неизвестное действие" ;;
-	esac
+	esac || jfail "не удалось записать расписание"
 	sc_tick_locked || jfail "не удалось применить правила расписаний"
 	jok
 }
@@ -1555,8 +1558,8 @@ cmd_all() {
 	if [ "$1" = off ]; then rm -f "$SC_DIR/.all"
 	else
 		sc_until "$1" || jfail "неверный срок"
-		echo "$SC_UNTIL" > "$SC_DIR/.all.$$" && mv -f "$SC_DIR/.all.$$" "$SC_DIR/.all"
-	fi
+		lbl_commit_out "$SC_DIR/.all" printf '%s\n' "$SC_UNTIL"
+	fi || jfail "не удалось записать расписание"
 	sc_tick_locked || jfail "не удалось применить правила расписаний"
 	jok
 }
@@ -1580,16 +1583,45 @@ cmd_hol() {
 }
 
 # Backup import (cgi-bin/backup): a schedule from the archive replaces the one under its id, written through the SAME load
-# (a foreign or old file loads only what is valid) and sc_write. Actions over a schedule (`.ovr`, `.all`) are «now», not settings
+# (a foreign or old file loads only what is valid) and sc_format. Actions over a schedule (`.ovr`, `.all`) are «now», not settings
 # — the export leaves them out, and an action of the replaced schedule goes with it. One device = one schedule after the
 # merge too: a device the archive puts in a schedule leaves a local one. The id counter keeps the higher of both.
+sc_import_rollback() {
+	for _mp in $_mpublished; do
+		# The staged file vanishes only when its rename has published it.
+		[ ! -e "$SC_IMPORT_STAGE/$_mp" ] || continue
+		lbl_restore_file "$SC_IMPORT_STAGE/$_mp.old" "$SC_DIR/$_mp" || SC_IMPORT_KEEP=1
+	done
+	_mpublished=""
+	[ "$SC_IMPORT_KEEP" = 0 ]
+}
+sc_import_exit() {
+	[ "$SC_IMPORT_COMMITTED" = 1 ] || sc_import_rollback
+	if [ "${SC_IMPORT_KEEP:-0}" = 0 ]; then
+		rm -f "$SC_IMPORT_STAGE"/*.sch "$SC_IMPORT_STAGE"/.last-id "$SC_IMPORT_STAGE"/.last-id.old "$SC_IMPORT_STAGE"/*.old
+		rmdir "$SC_IMPORT_STAGE"
+	fi
+	sc_unlock
+}
+sc_import_stage() {   # filename, producer, args
+	_mstage_file=$1; shift
+	if [ -f "$SC_DIR/$_mstage_file" ]; then
+		lbl_commit_out "$SC_IMPORT_STAGE/$_mstage_file.old" cat "$SC_DIR/$_mstage_file" || return 1
+	fi
+	lbl_commit_out "$SC_IMPORT_STAGE/$_mstage_file" "$@" || return 1
+	_mfiles="$_mfiles $_mstage_file"
+}
 cmd_import() {
 	[ -d "$1" ] || jfail "нет каталога расписаний"
 	mkdir -p "$SC_DIR" 2>/dev/null || jfail "не удалось создать $SC_DIR"
 	# a backup restore is not a click to repeat: wait out a tick in flight (≤ 30 s) rather than be refused for it
 	_imn=0; until sc_lock; do _imn=$((_imn + 1)); [ "$_imn" -ge 6 ] && jfail "расписания сейчас меняет другой запрос — повторите"; done
+	SC_IMPORT_STAGE=$(mktemp -d "$SC_DIR/.import.XXXXXX") || jfail "не удалось подготовить расписания"
+	SC_IMPORT_KEEP=0; SC_IMPORT_COMMITTED=0
+	trap 'sc_import_exit' EXIT
 	sc_now
-	_mi=""; _mdevs=""
+	_mi=""; _mdevs=""; _mfiles=""; _mpublished=""
+	_mcount=$(sc_ids | wc -l | tr -d ' ')
 	for _mf in "$1"/s*.sch; do
 		[ -f "$_mf" ] || continue
 		_mid=${_mf##*/}; _mid=${_mid%.sch}
@@ -1601,9 +1633,11 @@ cmd_import() {
 		sc_num _mlv "$(sed -n 's/^ver=//p' "$SC_DIR/$_mid.sch" 2>/dev/null | head -n 1 | tr -cd '0-9')" 0
 		[ "$_mlv" -gt "$SC_VER" ] && SC_VER=$_mlv
 		SC_VER=$((SC_VER + 1))
-		[ "$(sc_ids | grep -cx "$_mid" || true)" = 0 ] && [ "$(sc_ids | wc -l | tr -d ' ')" -ge "$SC_MAX" ] && continue
-		sc_write "$_mid" || continue
-		rm -f "$SC_DIR/$_mid.ovr" 2>/dev/null
+		if [ ! -f "$SC_DIR/$_mid.sch" ]; then
+			[ "$_mcount" -lt "$SC_MAX" ] || jfail "расписаний не больше $SC_MAX"
+			_mcount=$((_mcount + 1))
+		fi
+		sc_import_stage "$_mid.sch" sc_format || jfail "не удалось записать расписание"
 		_mi="$_mi $_mid"; _mdevs="$_mdevs $SC_DEVS"
 	done
 	for _mo in $(sc_ids); do
@@ -1612,10 +1646,22 @@ cmd_import() {
 		_mk=""; _mch=0
 		for _mm in $SC_DEVS; do case " $_mdevs " in *" $_mm "*) _mch=1 ;; *) _mk="${_mk:+$_mk }$_mm" ;; esac; done
 		[ "$_mch" = 1 ] || continue
-		SC_DEVS=$_mk; SC_VER=$((SC_VER + 1)); sc_write "$_mo"
+		SC_DEVS=$_mk; SC_VER=$((SC_VER + 1))
+		sc_import_stage "$_mo.sch" sc_format || jfail "не удалось перенести устройство между расписаниями"
 	done
 	sc_num _ma "$(cat "$1/.last-id" 2>/dev/null | tr -cd '0-9')" 0; sc_num _ml "$(cat "$SC_DIR/.last-id" 2>/dev/null | tr -cd '0-9')" 0
-	[ "$_ma" -gt "$_ml" ] && [ "$_ma" -le 999999 ] && echo "$_ma" > "$SC_DIR/.last-id"
+	if [ "$_ma" -gt "$_ml" ] && [ "$_ma" -le 999999 ]; then
+		sc_import_stage .last-id printf '%s\n' "$_ma" || jfail "не удалось записать расписание"
+	fi
+	for _mf in $_mfiles; do
+		_mpublished="$_mf $_mpublished"
+		if ! mv -f "$SC_IMPORT_STAGE/$_mf" "$SC_DIR/$_mf"; then
+			sc_import_rollback || jfail "не удалось вернуть прежние расписания"
+			jfail "не удалось записать расписание"
+		fi
+	done
+	SC_IMPORT_COMMITTED=1
+	for _mid in $_mi; do rm -f "$SC_DIR/$_mid.ovr" 2>/dev/null; done
 	sc_want_sync
 	sc_tick_locked || jfail "не удалось применить правила расписаний"
 	jok "\"n\":$(set -- $_mi; echo $#)"

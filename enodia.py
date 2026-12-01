@@ -42,7 +42,7 @@ from collections import namedtuple
 
 # Версия PC-стороны проекта. Держится В СИНХРОНЕ с `version` в pyproject.toml и requirements.txt
 # (копии сознательные — uv-путь и pip-путь; разъезд ловит C35). См. CHANGELOG.md.
-PROJECT_VERSION = "1.4.1"
+PROJECT_VERSION = "1.4.2"
 
 # --- Зависимость paramiko (in-process SSH) — с авто-доустановкой ---
 # paramiko ОБЯЗАТЕЛЕН (in-process SSH). Если его нет — НЕ падаем молча с кодом 1: на
@@ -4300,17 +4300,15 @@ def wizard_store_mode(app, mode, dev):
     дерева на накопителе. Тот же довод, по которому кнопка панели тоже запускает движок
     отцепленным. Мы ЖДЁМ его снаружи и печатаем его лог по мере появления.
 
-    ВЕРДИКТ — ПО ФАКТУ: у отцепленного процесса кода возврата нет вовсе, поэтому спрашиваем
-    бутстрап, где сейчас лежит код (`boot.sh paths`), и сверяем с тем, что просили."""
+    Сверяем раскладку у бутстрапа и выбранный том у движка хранилища."""
     section(L("Раскладка", "Layout"))
     if mode not in ("data", "bins", "full"):
         return {"ok": False, "error": L("неизвестная раскладка", "unknown layout")}
     # Форму устройства проверяем ЗДЕСЬ, хотя её же проверяет CGI панели: значение приезжает из
     # браузера и уходит АРГУМЕНТОМ в шелл роутера. Гард на границе доверия обязан стоять у
     # каждой границы — это не дубль правила, а его применение (у CGI своя граница, у нас своя).
-    # ext-dev: the same set as the router's mount-lib.sh::ext_is_part/ext_is_disk — USB `sd*` and M.2 `nvme*`, never `mmcblk*`
-    # (the router's own eMMC); C147 compares the two.
-    if dev and not re.match(r"^/dev/(sd[a-z][0-9]{0,2}|nvme[0-9]n[0-9](p[0-9]{1,2})?)$", dev):
+    # ext-dev: mount-lib.sh owns the external families and the exact stock internal device. C147 compares the sets.
+    if dev and not re.match(r"^/dev/(sd[a-z][0-9]{0,2}|nvme[0-9]n[0-9](p[0-9]{1,2})?|mapper/other_enc)\Z", dev):
         return {"ok": False, "error": L("неизвестное устройство", "unknown device")}
     cd = app.code_dir()
     # Путь уезжает в шелл роутера внутри одинарных кавычек — пробел в нём законен (точка
@@ -4330,9 +4328,24 @@ def wizard_store_mode(app, mode, dev):
         return {"ok": False, "error": L("переключение раскладки уже идёт",
                                         "a layout switch is already running")}
     was = app.router_paths().get("mode") or ""
+    def verdict(now, same=False):
+        st = app.store_state() if now in ("bins", "full") else {}
+        actual = st.get("dev", "")
+        # Old engines expose the active path and their candidate mountpoints.
+        if not actual and st.get("store"):
+            mp = st["store"].rsplit("/", 1)[0]
+            actual = next((c.get("dev", "") for c in st.get("cands", []) if c.get("mnt") == mp), "")
+        destination = {"dev": actual, "store": st.get("store", ""),
+                       "kind": st.get("kind", ""), "removable": st.get("removable", True)}
+        result = {"mode": now, "destination": destination}
+        if dev and mode != "data" and actual != dev:
+            return {**result, "ok": False, "error": L(
+                "Роутер не подтвердил выбранное хранилище.",
+                "The router did not confirm the selected storage destination.")}
+        return {**result, "ok": True, **({"same": True} if same else {})}
+
     if was == mode:
-        ok(L(f"Раскладка уже {mode} — ничего не меняю", f"The layout is already {mode} — nothing to do"))
-        return {"ok": True, "mode": mode, "same": True}
+        return verdict(was, same=True)
     info(L(f"Перевожу раскладку в {mode} — это займёт до минуты",
            f"Switching the layout to {mode} — this takes up to a minute"))
     # Отцепленно и со слежением — App.run_followed (тот же приём, что у CGI и у установки с ПК). Код возврата переезда нам не
@@ -4362,8 +4375,10 @@ def wizard_store_mode(app, mode, dev):
     app.paths_forget()
     now = app.router_paths().get("mode") or ""
     if now == mode:
-        ok(L(f"Раскладка: {mode}", f"Layout: {mode}"))
-        return {"ok": True, "mode": mode}
+        result = verdict(now)
+        if result["ok"]:
+            ok(L(f"Раскладка: {mode}", f"Layout: {mode}"))
+        return result
     # Имени режима в тексте НЕТ: это слово движка, а строка уходит на экран человеку (сам режим
     # едет рядом полем `mode` — страница переводит его в человеческое слово сама).
     return {"ok": False, "mode": now, "error": L(

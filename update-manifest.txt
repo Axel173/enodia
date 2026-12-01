@@ -133,6 +133,7 @@ dev-names.sh
 # Read-only (live dnsmasq config, conntrack); called by cgi-bin/data (section doh) and dump.sh — no file, no card, nothing else.
 lan-dns.sh
 label-lib.sh
+panel-job-lib.sh
 # The update's progress by stages for the «Обновление» screen (/tmp/enodia-upd.prog): written by gh-update, pkg-install, install,
 # heal replay and slots-up, read by gh-update.sh status-json — one owner of the file and its format.
 prog-lib.sh

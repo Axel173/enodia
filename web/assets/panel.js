@@ -221,7 +221,7 @@
      живёт на том же ответе статуса, что и шапка, и две записи про одно число разошлись бы на первой правке.
      У крупной число — в самой дуге (`.num`): известный процент — цифрой, неизвестный и беда — словом шапки
      («?», «—»), а у беды — прочерком: «нет» под дугой скажет подпись карточки, а не число. */
-  function gaugeSet(name, pct, text, title, bad){
+  function gaugeSet(name, pct, text, title, bad, detail, level){
     var list=document.querySelectorAll('.gauge[data-g="'+name+'"]');
     var known=(pct!=null && isFinite(pct)) && !bad;
     var p=known?Math.max(0,Math.min(100,pct)):0;
@@ -229,16 +229,25 @@
       var g=list[i], fg=g.querySelector('.rfg');
       if(fg){
         fg.setAttribute('stroke-dasharray', (ARC_LEN*p/100).toFixed(1)+' 999');
-        fg.setAttribute('stroke', known?meterColor(p):'transparent');
+        fg.setAttribute('stroke', known ? (level ? 'var(--st-'+level+')' : meterColor(p)) : 'transparent');
       }
       var chip=g.parentNode;
       if(!chip) continue;
+      if(chip.id==='ph-'+name){
+        chip.classList.toggle('wr', !!bad || level==='warn');
+        chip.classList.toggle('bd', level==='bad');
+        var v=chip.querySelector('.v'), ds=chip.querySelector('.ds');
+        var val=name==='temp' && text!=null ? text+' °C' : text;
+        if(val!=null && v._raw!==val){ v._raw=val; v.textContent=val; }
+        if(ds._raw!==detail){ ds._raw=detail; ds.textContent=detail||''; }
+        continue;
+      }
       /* Подсказку пишем ТОЛЬКО когда она изменилась. Накладной перевод следит за атрибутом
          `title` через MutationObserver, и безусловная запись раз в две секунды дёргала бы его
          вхолостую на каждой мере. Сверяем со СВОЕЙ прошлой записью (`_tt`), а не с атрибутом: под
          английским в нём перевод, и сверка с ним не совпадала никогда (ревью шага 6a, круг 2). */
       if(title!=null && chip._tt!==title){ chip.setAttribute('title', title); chip._tt=title; }
-      chip.classList.toggle('wr', !!bad);
+      chip.classList.toggle('wr', !!bad || level==='warn');
       var num=chip.classList.contains('arc') ? chip.querySelector('.num') : null;
       if(num && text!=null){
         var nh=known ? Math.round(p)+'<span> %</span>' : esc(bad ? '—' : text);
@@ -260,8 +269,11 @@
       // после смены языка выходило наполовину английским до следующего опроса (ревью шага 6a, круг 3).
       var ttl=(c._tt!=null) ? c._tt : c.getAttribute('title'); if(ttl) parts.push(ttl);
     }
-    bd.setAttribute('aria-label', parts.length ? (parts.join('. ')+'. Информация о роутере')
-                                               : 'Информация о роутере');
+    var label=bd.hasAttribute('aria-expanded') ? 'Состояние роутера' : 'Информация о роутере';
+    parts.push(label);
+    var key=LANG+':'+parts.join('. ');
+    // Exact dictionary entries (such as the missing-drive explanation) need their own lookup.
+    if(bd._glabel!==key){ bd._glabel=key; bd.setAttribute('aria-label',parts.map(trNow).join('. ')); }
   }
   /* ЖУРНАЛ ДЕЙСТВИЙ — ОДНА МОДЕЛЬ, МЕСТ ПОКАЗА ДВА: карточка «Обзора» и экран «Журнал действий» (`pn-log`, шаг 7b). Строка
      жила только в разметке карточки, и выключенная карточка (или экран, открытый позже) журнала не видела вовсе. Место показа —
@@ -429,9 +441,9 @@
   // англоязычный получал переведённые подтверждения и русские вопросы «Новое имя подписки:» —
   // половина диалогов на одном языке, половина на другом.
   function askPrompt(msg, def){ return window.prompt(LANG==='en' ? i18nStr(msg) : msg, def); }
-  function getToken(){
+  function getToken(signal){
     if(TOKEN) return Promise.resolve(TOKEN);
-    return fetch('/cgi-bin/token',{cache:'no-store'})
+    return fetch('/cgi-bin/token',{cache:'no-store',signal:signal||undefined})
       .then(function(r){ return r.json(); })
       .then(function(d){ TOKEN=d.token; return TOKEN; });
   }
@@ -442,11 +454,11 @@
   // действия → первая попытка ничего не выполнила, ретрай безопасен). build(tok) → тело формы.
   // tokSend — то же для ЛЮБОГО тела: req(tok) → {url, type, body}. Загрузке файла (`cgi-bin/binup`) токен нужен в адресе, а тело —
   // сам файл, без формы; повтор при протухшем токене у неё тот же (второй раз уходит тот же File).
-  function tokSend(req){
+  function tokSend(req, signal){
     function go(retried){
-      return getToken().then(function(tok){
+      return getToken(signal).then(function(tok){
         var q=req(tok);
-        return fetch(q.url,{method:'POST',cache:'no-store', headers:{'Content-Type':q.type}, body:q.body});
+        return fetch(q.url,{method:'POST',cache:'no-store', headers:{'Content-Type':q.type}, body:q.body, signal:signal||undefined});
       }).then(function(r){ return r.json(); }).then(function(d){
         if(!retried && d && d.ok===false && d.msg && d.msg.indexOf('токен')>=0){ TOKEN=null; return go(true); }
         return d;
@@ -454,8 +466,68 @@
     }
     return go(false);
   }
-  function tokPost(url, build){
-    return tokSend(function(tok){ return {url:url, type:'application/x-www-form-urlencoded', body:build(tok)}; });
+  function tokPost(url, build, signal){
+    return tokSend(function(tok){ return {url:url, type:'application/x-www-form-urlencoded', body:build(tok)}; }, signal);
+  }
+  var vpnActionLabels={
+    vpn_on:'Включаю VPN…', vpn_off:'Выключаю VPN…', repair:'чиню правила…',
+    switch_zapret:'включаю Zapret…', zapret_off:'выключаю Zapret…',
+    switch_awg:'переключаю транспорт…', switch_xray:'переключаю транспорт…',
+    switch_hy2:'переключаю транспорт…', switch_trusttunnel:'переключаю транспорт…',
+    switch_byedpi:'переключаю транспорт…'
+  };
+  var vpnSeen=[], vpnActive='', vpnTimer=null, vpnCompletion=null;
+  function vpnActionLabel(action){
+    return Object.prototype.hasOwnProperty.call(vpnActionLabels, action) ? vpnActionLabels[action] : '';
+  }
+  function vpnRequest(requestWithSignal){
+    return new Promise(function(resolve, reject){
+      var ac=typeof AbortController==='function' ? new AbortController() : null;
+      var timer=setTimeout(function(){
+        if(ac) ac.abort();
+        reject(new Error('роутер не ответил'));
+      }, 10000);
+      requestWithSignal(ac && ac.signal).then(function(d){ clearTimeout(timer); resolve(d); },
+        function(e){ clearTimeout(timer); reject(e); });
+    });
+  }
+  function vpnMarkSeen(info){
+    var key=info.id+':'+info.finished_at;
+    if(vpnSeen.indexOf(key)>=0) return false;
+    vpnSeen.push(key);
+    if(vpnSeen.length>64) vpnSeen.shift();
+    try{
+      var keyName='enodia.vpn-seen';
+      var stored=JSON.parse(localStorage.getItem(keyName));
+      if(!Array.isArray(stored)) stored=[];
+      if(stored.indexOf(key)>=0) return false;
+      stored.push(key);
+      localStorage.setItem(keyName, JSON.stringify(stored.slice(-64)));
+    } catch(e){}
+    return true;
+  }
+  function vpnProgressEnd(){
+    clearTimeout(vpnTimer);
+    vpnTimer=null;
+    if(vpnActive){ vpnActive=''; setBusy(false); }
+  }
+  function vpnActionResume(info, asked){
+    if(_2faOpen || _loginOpen || (busy && !vpnActive)) return;
+    var label=info && vpnActionLabel(info.kind);
+    if(label && /^[A-Za-z0-9]{6}$/.test(info.id) && (info.phase==='starting' || info.phase==='running')){
+      if(vpnActive!==info.id){ vpnActive=info.id; setBusy(true, label); }
+      clearTimeout(vpnTimer);
+      vpnTimer=setTimeout(function(){ load(); }, 1500);   // plain-poll: faster status tick during a VPN job
+      return;
+    }
+    vpnProgressEnd();
+    var completion=vpnCompletion;
+    // A status request sent before acknowledgement may still be in flight.
+    if(completion && (asked>=completion.at || (info && info.id===completion.id))) vpnCompletion=null;
+    if(!label || !/^[A-Za-z0-9]{6}$/.test(info.id) || info.phase!=='done' || !info.verdict) return;
+    var announce=vpnMarkSeen(info), d=info.verdict;
+    if(completion && completion.id===info.id) completion.finish(d, announce);
+    else if(announce) showToast(d.msg || (d.ok?'готово':'ошибка'), !!d.ok, geoNotice(d));
   }
   // Возвращает false, если действие НЕ началось (панель занята или человек ответил «Отмена»).
   // Нужно тумблерам-чекбоксам: в отличие от сегментов, `<input type=checkbox>` держит СВОЁ
@@ -469,15 +541,12 @@
     var np=navMark();   // где нажали (разбор у navLate)
     setBusy(true, busyLabel);
     logLine('→ ' + (busyLabel || action), null);
-    tokPost('/cgi-bin/action', function(tok){
-      var body='action='+encodeURIComponent(action)+'&token='+encodeURIComponent(tok);
-      if(params){ for(var k in params){ body+='&'+encodeURIComponent(k)+'='+encodeURIComponent(params[k]); } }
-      return body;
-    }).then(function(d){
+    var vpnAsync=!!vpnActionLabel(action);
+    function complete(d, announce){
       logLine(d.msg || (d.ok?'готово':'ошибка'), !!d.ok);
       var notice=geoNotice(d);
       if(notice) logLine(notice, null);
-      showToast(d.msg || (d.ok?'готово':'ошибка'), !!d.ok, notice);
+      if(announce!==false) showToast(d.msg || (d.ok?'готово':'ошибка'), !!d.ok, notice);
       // loadIp(true) — с обходом кэша: действие могло сменить сервер/транспорт, и «зарубежный IP»
       // обязан обновиться сразу, а не через TTL (ключ кэша это тоже ловит, но force честнее и дешевле).
       // ovcInvalidate — карточки «Обзора» тоже устарели: действие могло включить выход, сменить
@@ -487,9 +556,35 @@
       // «недопустимый домен» стирал введённое вместе с отказом).
       var cb=after; after=cb && function(){ cb(d); };
       setTimeout(function(){ load(true); loadIp(true); loadPing(true); loadTech(true); ovcInvalidate(); navLate(np, after); }, 1200);
-    }).catch(function(e){ var m=(e&&e.message)?('сбой: '+e.message):'сбой запроса — нет связи с роутером'; logLine(m, false); showToast(m, false);
-      if(typeof onNet==='function') setTimeout(function(){ navLate(np, onNet); }, 1200); })
-      .then(function(){ setBusy(false); });
+    }
+    function send(signal){
+      return tokPost('/cgi-bin/action', function(tok){
+        var body='action='+encodeURIComponent(action)+'&token='+encodeURIComponent(tok);
+        if(vpnAsync) body+='&async=1';
+        if(params){ for(var k in params){ body+='&'+encodeURIComponent(k)+'='+encodeURIComponent(params[k]); } }
+        return body;
+      }, signal);
+    }
+    if(vpnAsync) vpnCompletion=null;
+    (vpnAsync ? vpnRequest(send) : send()).then(function(d){
+      if(vpnAsync){
+        if(d.need_login || d.need2fa) return;
+        if(d.pending===true && /^[A-Za-z0-9]{6}$/.test(d.job)){
+          // Keep the initiating screen's callback in memory. Every tab
+          // gets the progress and verdict from the same status response.
+          vpnCompletion={id:d.job, at:Date.now(), finish:complete};
+          return;
+        }
+      }
+      complete(d);
+    }).catch(function(e){
+      // The admission reply can be lost after the router starts work.
+      if(!vpnAsync){
+        var m=(e&&e.message)?('сбой: '+e.message):'сбой запроса — нет связи с роутером';
+        logLine(m, false); showToast(m, false);
+      }
+      if(typeof onNet==='function') setTimeout(function(){ navLate(np, onNet); }, 1200);
+    }).then(function(){ setBusy(false); if(vpnAsync) load(true); });
     return true;
   }
   // Тумблер-чекбокс: вернуть переключатель как был, если действие не началось. Один хелпер на все
@@ -699,9 +794,9 @@
     // накопителю (32 ГБ), флешу роутера — почти никогда.
     // Всего = 0 — это «не знаю» статуса (`${ramtot:-0}`, молчащий df), а не пустой носитель: «0 из 0 МБ» было бы
     // утверждением, которого роутер не делал (подпись под дугой видна всегда, не только в подсказке; ревью шага 6a).
-    var mbPair=function(a,b){
+    var mbPair=function(a,b,keepMb){
       if(a==null||b==null||!(b>0)) return '?';
-      return (b>=1024) ? (a/1024).toFixed(1)+' из '+(b/1024).toFixed(1)+' ГБ' : a+' из '+b+' МБ';
+      return (!keepMb && b>=1024) ? (a/1024).toFixed(1)+' из '+(b/1024).toFixed(1)+' ГБ' : a+' из '+b+' МБ';
     };
     // ПРОЦЕНТ ЗАНЯТОГО из пары «свободно / всего». Своей арифметики о СОСТОЯНИИ у панели нет,
     // но перевести две цифры роутера в одну — это форма показа, а не вывод.
@@ -714,8 +809,10 @@
     var ramP=usedPct(d.ram_free, d.ram_total);
     // Пара «занято из всего» — и в подсказке шапки, и подписью под крупной дугой раздела «Роутер» (шаг 6a): одна строка
     // на оба места. Неизвестная пара под дугой — пустая подпись, а не «?»: вопрос уже стоит в самой дуге.
-    var ramPair=mbPair((d.ram_total!=null&&d.ram_free!=null)?d.ram_total-d.ram_free:null, d.ram_total);
-    gaugeSet('ram', ramP, (ramP==null?'?':ramP+'%'), 'ОЗУ — занято '+ramPair);
+    var ramUsed=(d.ram_total!=null && d.ram_free!=null) ? d.ram_total-d.ram_free : null;
+    var ramPair=mbPair(ramUsed, d.ram_total);
+    gaugeSet('ram', ramP, (ramP==null?'?':ramP+'%'), 'ОЗУ — занято '+ramPair, false,
+             ramPair==='?' ? '' : mbPair(ramUsed,d.ram_total,true));
     t('rr-sub-ram', ramPair==='?' ? '' : ramPair);
     // Процент флеша НЕ считаем заново: его считает роутер (cgi-bin/status), и та же формула
     // живёт в cgi-bin/sysinfo. Третья копия разошлась бы с ними — ровно то, что чинили
@@ -725,9 +822,20 @@
     // Занятое — число роутера (`disk_used`, то же определение, что у «О роутере»): разность двух уже округлённых чисел
     // расходилась с ним на мегабайт. Роутер старше поля — прежняя разность.
     var romPair=mbPair(d.disk_used!=null ? d.disk_used : ((d.disk_total!=null&&d.disk_free!=null)?d.disk_total-d.disk_free:null), d.disk_total);
-    gaugeSet('rom', romP, (romP==null?'?':romP+'%'), 'Флеш роутера — занято '+romPair);
+    gaugeSet('rom', romP, (romP==null?'?':romP+'%'), 'Флеш роутера — занято '+romPair, false, romPair==='?' ? '' : romPair);
     t('rr-sub-rom', romPair==='?' ? '' : romPair);
-    // НАКОПИТЕЛЬ — четвёртая мера, и она про ЖЕЛЕЗО, а не про ресурс: у роутера без флешки её
+    var temp=tempScale(d.temp);
+    var gct=document.getElementById('gc-temp'), pht=document.getElementById('ph-temp');
+    var tempDisplay=temp.soc ? '' : 'none';
+    var fitChanged=gct && gct.style.display!==tempDisplay;
+    if(fitChanged) gct.style.display=tempDisplay;
+    if(pht) pht.hidden=!temp.soc;
+    if(temp.soc){
+      var tempDetail=temp.hi ? 'троттлинг с '+temp.hi+' °C' : '';
+      var tempTitle='Температура кристалла — '+temp.soc+' °C'+(tempDetail ? ' ('+tempDetail+')' : '');
+      gaugeSet('temp', temp.pos(temp.soc), String(temp.soc), tempTitle, false, tempDetail,temp.level);
+    }
+    // НАКОПИТЕЛЬ — последняя мера, и она про ЖЕЛЕЗО, а не про ресурс: у роутера без флешки её
     // нет вовсе. Третье состояние — «включён, но не найден»: заполнения у него нет, а сказать
     // о нём надо, иначе тяжёлые бинари мертвы, а шапка молчит. Поле от роутера; старый CGI его
     // не знает — тогда меры нет, как и раньше.
@@ -737,23 +845,33 @@
     var gcs=document.getElementById('gc-store');
     // Есть ли мера — в кэш первого кадра (как блок живой скорости): накопитель есть не у всех, и
     // без кэша его мера вставала бы с первым ответом, сдвигая соседние в строке шапки.
-    if(gcs && gcs.style.display!==gsd){ gcs.style.display=gsd; try{ localStorage.setItem('enodia_gstore', gsd?'0':'1'); }catch(e){} pheadFit(true); }
+    if(gcs && gcs.style.display!==gsd){
+      gcs.style.display=gsd; fitChanged=true;
+      try{ localStorage.setItem('enodia_gstore', gsd?'0':'1'); }catch(e){}
+    }
+    var phs=document.getElementById('ph-store'); if(phs) phs.hidden=ss==='none';
+    if(fitChanged) pheadFit(true);
     var rrs=document.getElementById('rr-arc-store'); if(rrs) rrs.style.display=gsd;
     if(ss==='ok'){
       // Ноль ТОЛЬКО когда роутер и правда сказал ноль: `store_total` = 0 значит «df промолчал»,
       // и «занято 0 %» было бы утверждением, которого никто не делал.
       var sp=(d.store_pct!=null && Number(d.store_total)>0)?Number(d.store_pct):null;
       var stPair=mbPair((d.store_total!=null&&d.store_free!=null)?d.store_total-d.store_free:null, d.store_total);
-      gaugeSet('store', sp, (sp==null?'?':sp+'%'), 'Внешний накопитель — занято '+stPair);
+      gaugeSet('store', sp, (sp==null?'?':sp+'%'), 'Внешний накопитель — занято '+stPair, false, stPair==='?' ? '' : stPair.replace(/(\d)\.0\b/g,'$1'));
       t('rr-sub-store', stPair==='?' ? '' : stPair);
     }else if(ss==='lost'){
       gaugeSet('store', null, 'нет',
                'Внешний накопитель включён, но не найден — тяжёлые протоколы с него не запустятся',
-               true);
+               true, 'Включён, но не найден');
       t('rr-sub-store', 'не найден');
     }
     var dch=document.getElementById('card-disk-chip');
     if(dch){ dch.textContent='накопитель не найден'; dch.style.display=(ss==='lost') ? '' : 'none'; }
+    var phm=document.getElementById('phsheet-meta');
+    if(phm){
+      var meta=(d.model||'').replace(/^Xiaomi\s+/, '')+(d.uptime!=null ? (d.model ? ' · ' : '')+fmtUptime(d.uptime) : '');
+      if(phm._raw!==meta){ phm._raw=meta; phm.textContent=meta; }
+    }
     gaugesLabel();
     rrLayPaint(); rrTick();
     // «Протокол/Конфиг» до первого выбора — прочерки, а не «AmneziaWG · ?»: имя транспорта,
@@ -963,6 +1081,7 @@
   }
   function fail(e){
     if(_panelGone) return;   // панель снята полностью (purge) — статус больше не рисуем
+    vpnProgressEnd();
     // Вид отказа — общим разбором stFail: шапка и блок «Сейчас» рядом обязаны называть один отказ одинаково
     // (403 от гейта сессии шапка звала «не удалось прочитать», а блок — «ответил ошибкой»; ревью подшага 3).
     var fk=stFail(e).__fail, net=(fk==='net');
@@ -1054,13 +1173,18 @@
     // КОГДА ВОПРОС ЗАДАН — для тех, кто судит статусом о событии: ответ на вопрос, заданный ДО события, о нём не свидетельствует
     // (итог «VPN снят» на экране «Удаление» — разбор у unStatusSeen).
     var asked=Date.now();
-    fetchJson('/cgi-bin/status')   // отказ сети помечен (`netErr`): от него текст шапки (разбор у fail)
-      .then(function(d){ if(over()>=0){ _stAskedAt=asked; paint(d); } }, function(e){ var g=over(true); if(g===0 || g===1) throw e; })
+    vpnStatusFetch()   // отказ сети помечен (`netErr`): от него текст шапки (разбор у fail)
+      .then(function(d){ if(over()>=0){ _stAskedAt=asked; paint(d); vpnActionResume(d.vpn_action, asked); } }, function(e){ var g=over(true); if(g===0 || g===1) throw e; })
       .catch(fail)
       // Первый исход статуса — любой — выводит шапку из скелетона и отпускает заставку. После
       // `paint`/`fail`, а не до: снятие класса и новые данные ложатся в ОДИН кадр, и человек не
       // видит между ними нейтральную шапку с прошлыми «…».
       .then(firstFrame);
+  }
+  function vpnStatusFetch(){
+    if(!vpnActive && !vpnCompletion) return fetchJson('/cgi-bin/status');
+    return vpnRequest(function(signal){ return fetchJson('/cgi-bin/status', signal); })
+      .catch(function(e){ throw netErr(e); });
   }
   // «Зарубежный IP (через VPN)» — число шапки «Внешний IP» (макет), «Ваш IP (WAN)» — его подсказка (paintIpLine); отдельную карточку
   // «IP-адреса» убрали как дубль (2026-07-09), строку «провайдер → выход» под числами — ради четырёх чисел макета (25.09.2026).
@@ -3759,8 +3883,8 @@
       if((cur.ready||[]).length && protoCell) openProtoMenu(protoCell, document.getElementById('vtoggle')); else openPackages();
       return;
     }
-    if(vpnIntentOn()) postAction('vpn_off',vpnOffPrompt(cur.exitsKept,cur.exitsKeptLive,cur.exitsKeptRoadLost,cur.live),'выключаю VPN…');
-    else postAction('vpn_on', null, 'включаю VPN…');
+    if(vpnIntentOn()) postAction('vpn_off',vpnOffPrompt(cur.exitsKept,cur.exitsKeptLive,cur.exitsKeptRoadLost,cur.live),'Выключаю VPN…');
+    else postAction('vpn_on', null, 'Включаю VPN…');
   }
   function slotKeepIds(ids){
     return Array.isArray(ids) ? ids.filter(function(id){return /^[2-7]$/.test(String(id));}) : [];
@@ -4467,7 +4591,11 @@
     return full ? (perm===true ? SI_STORE_TIP_FS_PERM : SI_STORE_TIP_FS_OPEN)
                 : (perm===true ? SI_STORE_TIP_FS_PERM_PART : SI_STORE_TIP_FS_OPEN_PART);
   }
-  function siStoreTipFs(s){ return fsRightsText(s && s.fs_perm, !!s && s.mode==='full'); }
+  function storeInternal(s){ return !!s && s.kind==='internal' && s.removable===false; }
+  function storeTitle(s){ return storeInternal(s) ? 'Внутренний раздел роутера' : 'Внешний накопитель'; }
+  var INTERNAL_STORE_NOTE='Прошивка шифрует этот раздел. Если включён Docker прошивки, он использует тот же раздел. При сбросе к заводским настройкам данные на разделе стираются.';
+  var INTERNAL_STORE_LOST='Прошивка не смонтировала внутренний раздел для записи. Протоколы на нём сейчас недоступны.';
+  function siStoreTipFs(s){ return storeInternal(s) ? 'Раздел сохраняет права доступа к файлам.' : fsRightsText(s && s.fs_perm, !!s && s.mode==='full'); }
   var SI_STORE_TIP_USED='Занято на накопителе ВСЕГО, вместе с чужими файлами — это ваша флешка, на ней может лежать что угодно. Сколько занимаем мы — строкой ниже.';
   // ЧЕСТНО ПРО РАСХОЖДЕНИЕ С ФЛЕШЕМ. На exFAT место выдаётся кластерами (у крупных флешек 128 КБ),
   // и файл в 2 КБ занимает целый кластер: наши 340 файлов весят 7.6 МБ, а места держат 47.5 (замер
@@ -4479,7 +4607,7 @@
   // которой у него нет, — а расхождение он всё равно увидит, только оно от СЖАТИЯ на UBIFS.
   var SI_STORE_TIP_OURS_CLUST='Сколько места держат наши файлы НА ЭТОМ носителе: скрипты, настройки и бинари протоколов. На exFAT место выдаётся кластерами (обычно 128 КБ), и мелкий файл занимает целый кластер — поэтому то же самое на флеше роутера весит в разы меньше. На флешке это не потеря: там гигабайты.';
   var SI_STORE_TIP_OURS_PERM='Сколько места держат наши файлы НА ЭТОМ носителе: скрипты, настройки и бинари протоколов. С флешем роутера цифра всё равно не сойдётся: там UBIFS сжимает файлы, а на накопителе они лежат как есть. На флешке это не потеря: там гигабайты.';
-  function siStoreTipOurs(s){ return (s && s.fs_perm === true) ? SI_STORE_TIP_OURS_PERM : SI_STORE_TIP_OURS_CLUST; }
+  function siStoreTipOurs(s){ return storeInternal(s) ? 'Занято на разделе' : (s && s.fs_perm === true) ? SI_STORE_TIP_OURS_PERM : SI_STORE_TIP_OURS_CLUST; }
   var SI_STORE_TIP_ERR='Панель не смогла узнать у роутера про внешний накопитель — запрос не дошёл, оборвался или вернулся не тем (например, истёк вход в панель). Это НЕ значит, что накопителя нет: закройте экран и откройте заново.';
   // Карточка накопителя: только когда есть что сказать (`siStoreFacts` — тот же ответ, что у текстового отчёта). Отказ запроса —
   // своей строкой, а не «раздела нет»: «роутер не ответил» ≠ «накопителя нет».
@@ -4487,12 +4615,15 @@
     if(siStore && siStore.__err)
       return '<div class="card" id="si-store"><div class="ct">Внешний накопитель</div>'+siKv('Состояние', siStore.__err==='form' ? 'роутер ответил не то' : 'роутер не ответил', SI_STORE_TIP_ERR, true)+'</div>';
     var f=siStoreFacts(); if(!f) return '';
-    var s=f.s, h='<div class="card" id="si-store"><div class="ct">Внешний накопитель'+(f.has ? ' <span class="sub sens dotb">'+esc(s.store)+'</span>' : '')+'</div>';
+    var s=f.s, h='<div class="card" id="si-store"><div class="ct">'+storeTitle(s)+(f.has ? ' <span class="sub sens dotb">'+esc(s.store)+'</span>' : '')+'</div>';
     // «Не видит» ≠ «накопителя нет»: маркер раскладки на месте, а диска нет — это надо сказать словами, а не пустой карточкой.
-    if(f.lost) h+=noteBox('<b>Роутер его не видит.</b> Раскладка ждёт накопитель, а его нет: протоколы, которые на нём лежали, не запустятся, пока его не вернут.','warn');
-    h+=siKv('Раскладка', esc(siStoreMode(f)), SI_STORE_TIP_MODE, f.lost)
+    if(storeInternal(s)) h+=noteBox(f.lost ? INTERNAL_STORE_LOST : INTERNAL_STORE_NOTE, f.lost ? 'warn' : 'info');
+    else if(f.lost) h+=noteBox('<b>Роутер его не видит.</b> Раскладка ждёт накопитель, а его нет: протоколы, которые на нём лежали, не запустятся, пока его не вернут.','warn');
+    h+=siKv('Раскладка', esc(siStoreMode(f)), storeInternal(s)
+      ? 'Код и настройки могут храниться на основном или внутреннем разделе. Запускатель остаётся на основном разделе.'
+      : SI_STORE_TIP_MODE, f.lost)
       + (s.fs ? siKv('Файловая система', siMono(s.fs), siStoreTipFs(s)) : '');
-    if(f.tot) h+=siKv('Занято', esc(humanBytes(f.tot-f.free)+' / '+humanBytes(f.tot)+' · '+f.pct+'%'), SI_STORE_TIP_USED)
+    if(f.tot) h+=siKv('Занято', esc(humanBytes(f.tot-f.free)+' / '+humanBytes(f.tot)+' · '+f.pct+'%'), storeInternal(s) ? 'Занято на разделе' : SI_STORE_TIP_USED)
       + '<div class="meter"><i style="width:'+f.pct+'%;background:'+meterColor(f.pct)+'"></i></div>';
     if(f.ours) h+=siKv('Из них наше', esc(humanBytes(f.ours)), siStoreTipOurs(s));
     return h+'</div>';
@@ -4623,10 +4754,18 @@
   }
   // Шкала температуры: от 40 °C до критического потолка роутера (нет его — порог троттлинга + 20, нет и его — 125); зоны фона —
   // «норма → внимание (за 20° до троттлинга) → предел» из тех же порогов, серым — ещё не достигнутое, риска — порог троттлинга.
+  function tempScale(tp){
+    tp=tp||{};
+    var soc=Number(tp.soc)||0, hi=Number(tp.hi)||0, crit=Number(tp.crit)||0, floor=40;
+    var warnAt=hi ? hi-20 : 85, ceil=crit||(hi ? hi+20 : 125);
+    return {soc:soc, hi:hi, crit:crit, floor:floor, ceil:ceil, warnAt:warnAt,
+      level:hi && soc>=hi ? 'bad' : soc>=warnAt ? 'warn' : 'ok',
+      pos:function(x){ return Math.max(0, Math.min(100, (x-floor)*100/Math.max(1,ceil-floor))); }};
+  }
   function siTempHtml(d){
-    var tp=d.temp||{}, thi=(tp.hi>0) ? tp.hi : 0, tcrit=(tp.crit>0) ? tp.crit : 0, soc=tp.soc||0, warnAt=thi ? (thi-20) : 85;
-    var tceil=tcrit||(thi ? thi+20 : 125), tfloor=40;
-    var pos=function(x){ return Math.max(0, Math.min(100, Math.round((x-tfloor)/(tceil-tfloor)*100))); };
+    var tp=d.temp||{}, scale=tempScale(tp), soc=scale.soc, thi=scale.hi, tcrit=scale.crit;
+    var warnAt=scale.warnAt, tceil=scale.ceil, tfloor=scale.floor;
+    var pos=function(x){ return Math.round(scale.pos(x)); };
     var h='<div class="card" id="si-temp"><div class="wt">Температура</div>'
       + siKv('Кристалл (SoC)', soc ? esc(soc+' °C')+(tcrit ? ' / '+tcrit+' <span>°C макс</span>' : '') : 'н/д',
              'Максимум по '+(tp.count||0)+' датчикам кристалла (процессор и Wi-Fi на одном чипе). Норма для этих роутеров — примерно 50–70 °C.', !!soc && soc>=warnAt);
@@ -4848,9 +4987,11 @@
          кликов не обрабатывает, и обещать доступность раньше нечестно. */
       bd.setAttribute('role','button'); bd.setAttribute('tabindex','0');
       bd.setAttribute('aria-label','Информация о роутере');
-      bd.addEventListener('click', openSysinfo);
+      bd.addEventListener('click', function(){
+        if(_chromePhone) headerToggle(bd); else openSysinfo();
+      });
       bd.addEventListener('keydown', function(e){
-        if(e.key==='Enter' || e.key===' ' || e.key==='Spacebar'){ e.preventDefault(); openSysinfo(); }
+        if(e.key==='Enter' || e.key===' ' || e.key==='Spacebar'){ e.preventDefault(); bd.click(); }
       });
     }
     var md=document.getElementById('model');
@@ -6846,6 +6987,7 @@
   // узла порядок — по времени подписки, а мы подписываемся на загрузке, то есть раньше меню.
   document.addEventListener('keydown', function(e){
     if(e.key !== 'Escape' || _menuEl) return;
+    if(headerClose(true)){ e.preventDefault(); return; }
     navUp();
   }, true);
   // «Экран, нарисовавший этот узел, ещё жив» — ЕДИНСТВЕННЫЙ ответ для фоновых циклов (поллинги
@@ -7115,18 +7257,61 @@
     if(!hp || !method) return null;
     return {proto:'shadowsocks', method:method, password:password, host:hp.host, port:hp.port, remark:remark, type:'tcp', security:'none'};
   }
-  // Диспетчер ссылки любого из 4 xray-протоколов → p. Единая точка для addByLink и подписок.
+  function proxyScheme(link){ return /^(socks5h?|socks|https?):\/\//i.exec(link); }
+  function validLinkHost(host, ipv6){
+    if(/[\r\n]/.test(host)) return false;
+    if(ipv6){
+      if(host.indexOf(':')<0 || /[^0-9a-f:.]/i.test(host)) return false;
+      try{ new URL('http://['+host+']/'); return true; }catch(e){ return false; }
+    }
+    if(host.length>253) return false;
+    if(/^[0-9.]+$/.test(host) && host.indexOf('.')>=0){
+      var octets=host.split('.');
+      return octets.length===4 && octets.every(function(s){ return /^(0|[1-9][0-9]{0,2})$/.test(s) && +s<=255; });
+    }
+    return host.replace(/\.$/,'').split('.').every(function(s){ return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(s); });
+  }
+  function linkPort(s){ return s && !/[^0-9]/.test(s) && +s>=1 && +s<=65535 ? String(+s) : ''; }
+  function proxyDecode(s){
+    s=decodeURIComponent(s);
+    if(/[\x00-\x1f\x7f]/.test(s)) throw new Error('invalid proxy link character');
+    return s;
+  }
+  function parseProxyLink(link){
+    var scheme=proxyScheme(link);
+    if(!scheme) return null;
+    // An authority with an explicit port and at most one slash. The subscription URL field has its own parser.
+    var m=/^(?:([^:@/?#\x00-\x20\x7f\\]+):([^@/?#\x00-\x20\x7f\\]+)@)?(?:\[([^\]]+)\]|([^:[\]@/?#\s]+)):(\d+)\/?(?:#([\s\S]*))?$/.exec(link.slice(scheme[0].length));
+    if(!m) return null;
+    var host=m[3]||m[4], port=linkPort(m[5]), name=scheme[1].toLowerCase();
+    if(!port || !validLinkHost(host, !!m[3])) return null;
+    host=host.replace(/\.$/,'');
+    try{
+      var p={proto:name.indexOf('socks')===0?'socks':'http', host:host, port:port, remark:proxyDecode(m[6]||'')};
+      if(p.remark.indexOf('://')>=0) return null;
+      if(m[1]){
+        p.user=proxyDecode(m[1]); p.password=proxyDecode(m[2]);
+        if(p.proto==='socks'){
+          var encoder=new TextEncoder();
+          if(encoder.encode(p.user).length>255 || encoder.encode(p.password).length>255) return null;
+        }else if(p.user.indexOf(':')>=0) return null;
+      }
+      if(name==='https'){ p.security='tls'; p.sni=host; }
+      return p;  // Xray's SOCKS outbound sends a domain target in the SOCKS request for all three aliases.
+    }catch(e){ return null; }
+  }
+  // Dispatch a server link to its Xray parser.
   function parseXrayLink(link){
     link=String(link||'').trim();
     if(link.indexOf('vless://')===0)  return parseVless(link);
     if(link.indexOf('vmess://')===0)  return parseVmess(link);
     if(link.indexOf('trojan://')===0) return parseTrojan(link);
     if(link.indexOf('ss://')===0)     return parseSs(link);
-    return null;
+    return parseProxyLink(link);
   }
   function xrayJson(p){
     if(p.profile) return p.profile;
-    var proto=p.proto||'vless';
+    var proto=p.proto||'vless', proxy=proto==='socks'||proto==='http';
     var net=p.type||'tcp', sec=p.security||'none', stream={network:net,security:sec};
     if(p.finalmask) stream.finalmask=p.finalmask;
     // publicKey — тоже `||''`, как соседние shortId/spiderX: без него JSON.stringify выбрасывал
@@ -7134,7 +7319,7 @@
     // потом считал его «изменившимся» и переписывал на флеш). Reality без pbk нерабочий в обоих
     // случаях — расхождение было чистым шумом.
     if(sec==='reality'){ stream.realitySettings={serverName:p.sni,fingerprint:p.fp||'chrome',publicKey:p.pbk||'',shortId:p.sid||'',spiderX:p.spx||''}; }
-    else if(sec==='tls'||sec==='xtls'){ stream.security='tls'; var ts={serverName:p.sni,fingerprint:p.fp||'chrome'}; if(p.alpn) ts.alpn=p.alpn.split(','); stream.tlsSettings=ts; }
+    else if(sec==='tls'||sec==='xtls'){ stream.security='tls'; var ts={serverName:p.sni}; if(!proxy) ts.fingerprint=p.fp||'chrome'; if(p.alpn) ts.alpn=p.alpn.split(','); stream.tlsSettings=ts; }
     if(net==='ws'){ var ws={path:p.path||'/'}; if(p.hostHeader) ws.headers={Host:p.hostHeader}; stream.wsSettings=ws; }
     else if(net==='grpc'){ stream.grpcSettings={serviceName:p.serviceName||''}; }
     // xhttp (быв. splithttp) — актуальный CDN-транспорт Xray: path + host(SNI-хедер) + mode
@@ -7143,7 +7328,7 @@
     else if(net==='httpupgrade'){ var hu={path:p.path||'/'}; if(p.hostHeader) hu.host=p.hostHeader; stream.httpupgradeSettings=hu; }
     else if(net==='h2'||net==='http'){ stream.network='h2'; var h2={path:p.path||'/'}; if(p.hostHeader) h2.host=p.hostHeader.split(','); stream.httpSettings=h2; }
     // outbound по протоколу: vless/vmess держат креды в settings.vnext.users, trojan/ss — в
-    // settings.servers. streamSettings общий — transport/tls применимы ко всем четырём.
+    // settings.servers, as do SOCKS and HTTP proxies.
     var ob={tag:'proxy',protocol:proto,streamSettings:stream};
     if(proto==='vmess'){
       var vmu={id:p.uuid,alterId:parseInt(p.aid||0,10)||0,security:p.scy||'auto'};
@@ -7153,6 +7338,10 @@
       ob.settings={servers:[tsv]};
     } else if(proto==='shadowsocks'){
       ob.settings={servers:[{address:p.host,port:parseInt(p.port,10),method:p.method||'aes-128-gcm',password:p.password||''}]};
+    } else if(proxy){
+      var server={address:p.host,port:parseInt(p.port,10)};
+      if(p.user) server.users=[{user:p.user,pass:p.password}];
+      ob.settings={servers:[server]};
     } else {
       var vlu={id:p.uuid,encryption:p.encryption||'none'}; if(p.flow) vlu.flow=p.flow;
       ob.settings={vnext:[{address:p.host,port:parseInt(p.port,10),users:[vlu]}]};
@@ -7496,19 +7685,36 @@
     return new Response(ds.readable).arrayBuffer().then(function(ab){ return new Uint8Array(ab); },
                                                         function(){ return null; });
   }
-  // Рекурсивный поиск native-конфига в JSON (не завязан на имя контейнера amnezia-awg/…).
+  // Match subs-import.sh: root, then each container and its client objects in order.
   function amneziaFindConf(node){
-    if(typeof node==='string'){
-      if(node.replace(/^\s+/,'').charAt(0)==='{'){        // last_config = JSON-строка → парсим ПЕРВОЙ,
-        var inner=null; try{ inner=JSON.parse(node); }catch(e){}   // иначе подстрочная проверка ниже
-        if(inner){ var r=amneziaFindConf(inner); if(r) return r; } // вернула бы весь блоб, а не конфиг
+    function find(owner){
+      if(!owner || typeof owner!=='object' || Array.isArray(owner)) return null;
+      var keys=['config','last_config'];
+      for(var k=0;k<keys.length;k++){
+        var val=owner[keys[k]], client=owner;
+        if(typeof val==='string' && /^\s*\{/.test(val)){
+          try{ val=JSON.parse(val); }catch(e){ continue; }
+        }
+        if(val && typeof val==='object'){ client=val; val=client.config; }
+        if(typeof val==='string' && val.indexOf('[Interface]')>=0 && val.indexOf('[Peer]')>=0)
+          return {conf:val, owner:client};
       }
-      return (node.indexOf('[Interface]')>=0 && node.indexOf('[Peer]')>=0) ? node : null;
+      return null;
     }
-    if(Array.isArray(node)){ for(var i=0;i<node.length;i++){ var r2=amneziaFindConf(node[i]); if(r2) return r2; } return null; }
-    if(node && typeof node==='object'){
-      var pk=['config','last_config']; for(var k=0;k<pk.length;k++){ if(pk[k] in node){ var r3=amneziaFindConf(node[pk[k]]); if(r3) return r3; } }
-      for(var kk in node){ if(Object.prototype.hasOwnProperty.call(node,kk)){ var r4=amneziaFindConf(node[kk]); if(r4) return r4; } }
+    var found=find(node);
+    if(found) return found;
+    var containers=node.containers;
+    if(!Array.isArray(containers)) return null;
+    for(var i=0;i<containers.length && i<8;i++){
+      var container=containers[i];
+      if(!container || typeof container!=='object' || Array.isArray(container)) continue;
+      found=find(container);
+      if(found) return found;
+      for(var key in container){
+        if(!Object.prototype.hasOwnProperty.call(container,key) || key==='config' || key==='last_config') continue;
+        found=find(container[key]);
+        if(found) return found;
+      }
     }
     return null;
   }
@@ -7555,6 +7761,25 @@
     var n=parseInt(m,10);
     if(!(n>=1280 && n<=1500)) return conf;                         // диапазон тот же, что у net-tune.sh
     return amneziaIfaceAdd(conf, 'MTU = '+n);
+  }
+  // The client fields belong to the object that supplied the config, normally the
+  // JSON in last_config. Leave relay domain names for the normal AWG resolver.
+  function amneziaAddCascade(conf, owner){
+    if(!owner) return conf;
+    var host=typeof owner.cascade_endpoint==='string' ? owner.cascade_endpoint.replace(/^[ \t]+|[ \t]+$/g,'') : '';
+    var rawPort=typeof owner.cascade_port==='string'||typeof owner.cascade_port==='number' ? String(owner.cascade_port) : '';
+    var port=linkPort(rawPort.replace(/^[ \t]+|[ \t]+$/g,''));
+    if(!host && !port) return conf;
+    if(host){
+      host=host.replace(/^\[([^\]]+)\]$/,'$1');
+      if(!validLinkHost(host,host.indexOf(':')>=0)) return null;
+    }
+    var m=/^([ \t]*Endpoint[ \t]*=)(.*)$/m.exec(conf);
+    if(!m) return null;
+    var old=hostPort(m[2].replace(/[ \t]/g,''));
+    host=host||(old&&old.host); port=port||(old&&old.port);
+    if(!host || !port) return null;
+    return conf.slice(0,m.index)+m[1]+' '+linkHost(host)+':'+port+conf.slice(m.index+m[0].length);
   }
   // One line into the [Interface] section, where the app puts what it keeps as container fields: after Address, else right under
   // [Interface]; no [Interface] — nothing. The router's twin is subs-update.sh::iface_add (the parity stand holds the two together).
@@ -7609,11 +7834,11 @@
     return amneziaVpnText(text).then(function(v){
       if(!v) return null;
       var s=v.s;
-      var conf=null, meta={}, obj=null;
+      var conf=null, meta={}, obj=null, found;
       try{ obj=JSON.parse(s); }catch(e){}
       if(obj && typeof obj==='object'){
-        conf=amneziaFindConf(obj);
-        if(conf) meta=amneziaMeta(obj, ['dns1','dns2','description','mtu']);
+        found=amneziaFindConf(obj);
+        if(found){ conf=found.conf; meta=amneziaMeta(obj, ['dns1','dns2','description','mtu']); }
       } else if(looksNativeWg(s)) conf=s;           // под base64 сразу нативный конфиг
       // «Обнови браузер» — правда ТОЛЬКО про сжатую ссылку, которую мы не смогли распаковать.
       // Сперва честно пробуем прочесть байты как есть: НЕсжатая ссылка не должна страдать от
@@ -7628,6 +7853,7 @@
       // Amnezia's internal resolver, which a 3x-ui server does not run — the defaults of the templates above (review s.134).
       if(!/^[ \t]*DNS[ \t]*=/mi.test(conf)) conf=amneziaIfaceAdd(conf, 'DNS = 1.1.1.1, 1.0.0.1');
       conf=amneziaAddMtu(conf, meta.mtu);
+      if(found){ conf=amneziaAddCascade(conf, found.owner); if(!conf) return null; }
       return {conf:conf, name:(meta.description||'').trim()};
     }).catch(function(e){
       if(e && e.message==='nostream') return Promise.reject(e);   // зовущему это говорит другое
@@ -7795,7 +8021,15 @@
       return;
     }
     var p, text, defName;
-    if(kind==='xray'){ p=parseXrayLink(link); if(!p){ logLine('не разобрал ссылку (нужна vless:// / vmess:// / trojan:// / ss://)', false); return; }
+    if(kind==='xray'){
+      // A raw second URL can otherwise be consumed as the first URL's display name.
+      if(/[\s#][\s\S]*?[a-z][a-z0-9+.-]*:\/\//i.test(link.slice(link.indexOf('://')+3))){
+        var multi='вставьте одну ссылку Xray за раз'; logLine(multi, false); showToast(multi, false); return;
+      }
+      p=parseXrayLink(link); if(!p){
+        var err=proxyScheme(link) ? 'некорректная ссылка прокси: проверьте адрес, порт и данные входа' : 'не разобрал ссылку Xray';
+        logLine(err, false); showToast(err, false); return;
+      }
       if(p.security==='reality' && !p.pbk){ logLine('в ссылке нет pbk (Reality publicKey) — проверьте', false); }
       text=xrayJson(p); defName=p.remark||p.host||p.proto||'xray'; }
     else { p=parseHy2(link); if(!p){ logLine('не разобрал hy2://-ссылку', false); return; }
@@ -7924,6 +8158,7 @@
   var I18N_ATTRS=['title','placeholder','aria-label','data-tip'];
   var _i18nOrig=(typeof WeakMap!=='undefined')?new WeakMap():null;   // текстовый узел → ru-оригинал
   var I18N_EN={
+    "Не удалось применить настройки DNS. Повторите попытку.":"Could not apply DNS settings. Try again.",
     "обновляю параметры AmneziaWG":"updating AmneziaWG parameters",
     "Применить версию":"Apply version",
     "Обновить параметры":"Refresh parameters",
@@ -8672,6 +8907,10 @@
     "временный доступ разработчику":"temporary access for the developer","командная строка роутера":"the router's command line",
     "модель, платформа, ядро, время работы":"model, platform, kernel, uptime",
     "отключить или снять систему полностью":"turn off or remove the system completely",
+    "Состояние роутера":"Router status","Память":"Memory",
+    "Перезагрузить роутер?":"Reboot the router?","Перезагрузить":"Reboot",
+    "Интернет и VPN пропадут примерно на минуту, затем поднимутся сами.":"Internet and VPN will go offline for about a minute and then come back automatically.",
+    "Интернет и VPN пропадут примерно на минуту, затем поднимутся сами. Панель переподключится, когда роутер вернётся.":"Internet and VPN will go offline for about a minute and then come back automatically. The panel will reconnect when the router is back.",
     "ЦП":"CPU","Флеш":"Flash","Версия":"Version","Платформа":"Platform","Перезагрузить роутер":"Reboot the router",
     // Вопрос перезагрузки — нативный `confirm` (askConfirm переводит его целиком); у бургера пары не было и до шага 6a.
     "Перезагрузить роутер?\n\nИнтернет и VPN пропадут на ~40-60 секунд, затем поднимутся автоматически.":
@@ -8863,6 +9102,7 @@
     "ОЗУ":"RAM",
     "Внешний накопитель включён, но не найден — тяжёлые протоколы с него не запустятся":
       "The external drive is on but not found — the heavy protocols on it will not start",
+    "Включён, но не найден":"Enabled but not found",
     "События роутера":"Router events",
     // — «центр уведомлений» (модалка колокольчика): статичные строки. Сами события (title/text)
     //   формирует роутер на языке панельного pref lang (nf-i18n.sh), метки уровня/шапка — тут. —
@@ -9195,6 +9435,7 @@
     "Настройки Xiaomi":"Xiaomi settings",
     "Спрашивают мимо роутера":"Asking past the router",
     "DoT, зашифрованный":"DoT, encrypted","обычный DNS, открытым":"plain DNS, in the clear",
+    "вероятно DoQ":"likely DoQ","DNS на порту 853":"DNS on port 853",
     "от роутера":"from the router",
     "Роутер раздаёт и чужой DNS":"The router also hands out another DNS",
     "Вместе с адресом роутера устройства получают и эти, и часть запросов уходит на них — мимо роутера.":"Together with the router's address devices get these too, and part of their queries goes to them — past the router.",
@@ -9203,7 +9444,7 @@
     "Такие запросы идут мимо шифрованного DNS, правил по доменам, блокировки рекламы и своих имён роутера. Если они уходят мимо VPN, провайдер может подменить ответ — и тогда не поможет ни VPN по доменам, ни Zapret.":"Such queries skip the router's encrypted DNS, domain rules, ad blocking and own names. If they leave past the VPN, the ISP can substitute the answer — and then neither the VPN by domains nor Zapret helps.",
     "Все устройства, которые сейчас обращаются к DNS, спрашивают роутер.":"Every device asking DNS right now asks the router.",
     "Соединения устройств роутеру не видны — проверить, кто спрашивает мимо, нельзя.":"The router cannot see the devices' connections — who asks past it cannot be checked.",
-    "Видно обычный DNS и DoT за последние полминуты. DNS через HTTPS в браузере или приложении от обычного трафика не отличить.":"Plain DNS and DoT of the last half minute are seen. DNS over HTTPS in a browser or an app cannot be told from ordinary traffic.",
+    "Видно обычный DNS и соединения на порту 853 за последние полминуты. DNS через HTTPS в браузере или приложении от обычного трафика не отличить.":"Shows plain DNS and connections on port 853 from the last 30 seconds. DNS over HTTPS blends in with regular web traffic.",
     "Не все устройства спрашивают роутер — подробности ниже, в «DNS у устройств».":"Not every device asks the router — details below, in «Devices and DNS».",
     ".ru, .рф, .su — у российского резолвера, мимо туннеля":".ru, .su and Cyrillic .rf — from a Russian resolver, past the tunnel",
     "При включённом шифровании имена .ru, .рф и .su всё равно уходят открытыми — к российскому резолверу, мимо прокси: правило зоны сильнее общего.":"With encryption on, .ru, .su and Cyrillic .rf names still go out in the clear — to the Russian resolver, past the proxy: the zone rule beats the general one.",
@@ -9507,7 +9748,7 @@
     "Сторож назвал помеху, которой эта панель не знает, — она и сторож разных версий.":"The watchdog named an obstacle this panel does not know — the panel and the watchdog are of different versions.",
     "Сейчас попытки не будет: у роутера нет связи с провайдером — сторож ждёт, когда интернет вернётся.":"There will be no attempt right now: the router has no link to the ISP — the watchdog is waiting for the internet to come back.",
     "Сейчас попытки не будет: сторож сперва убеждается, что текущая несущая везёт, а она проверку не проходит.":"There will be no attempt right now: the watchdog first makes sure the current carrier is actually working, and it does not pass the check.",
-    "Сейчас попытки не будет: текущая несущая в эту загрузку ещё не прошла проверку сторожа — сперва её поднимают и проверяют.":"There will be no attempt right now: the current carrier has not passed the watchdog's check since this boot — it is being brought up and checked first.",
+    "Сейчас попытки не будет: сторож сперва поднимет и проверит несущую.":"The watchdog will bring up and check the carrier before trying to return.",
     "Сейчас попытки не будет: на роутере идёт переключение — ставится компонент, протоколы переезжают между роутером и накопителем либо сервер меняют вручную, и до конца этой работы сторож не вмешивается.":"There will be no attempt right now: the router is mid-switch — a component is being installed, protocols are moving between the router and the drive, or a server is being changed by hand, and the watchdog stays out of it until that work is done.",
     "Сейчас попытки не будет: правила маркировки нет — VPN либо выключили мимо панели, либо проводку в эту загрузку так и не положили. В этом состоянии сторож несущую не поднимает.":"There will be no attempt right now: there is no marking rule — either the VPN was switched off outside the panel, or the wiring was never put in place this boot. In this state the watchdog does not bring the carrier up.",
     "Сейчас попытки не будет: прошлый прогон сторожа не завершился и до сих пор держит свой лок — проверок не будет, пока сторож не перехватит его сам (до получаса).":"There will be no attempt right now: the watchdog's previous run never finished and still holds its lock — there will be no checks until the watchdog seizes it back (up to half an hour).",
@@ -9706,6 +9947,17 @@
     // — внешний накопитель (usb-offload.sh): строка в «Компонентах» + место жительства связки.
     //   Виден только там, где накопитель включён или воткнут, поэтому строк немного. Имена
     //   бинарей и «свободно N» — отдельными узлами: склейка с динамикой exact-ключом не берётся.
+    "Хранилище":"Storage",
+    "Внутренний раздел роутера":"Router's internal partition",
+    "Прошивка шифрует этот раздел. Если включён Docker прошивки, он использует тот же раздел. При сбросе к заводским настройкам данные на разделе стираются.":"The firmware encrypts this partition. If the stock Docker service is enabled, it shares the partition. A factory reset erases the data on it.",
+    "Прошивка не смонтировала внутренний раздел для записи. Протоколы на нём сейчас недоступны.":"The firmware did not mount the internal partition for writing. The protocols on it are unavailable.",
+    "На внутренний раздел":"Move to internal partition",
+    "Занято на разделе":"Used on the partition",
+    "Данные прошивки и служебные данные раздела.":"Firmware data and filesystem overhead.",
+    "Раздел сохраняет права доступа к файлам.":"The partition preserves file permissions.",
+    "Код и настройки могут храниться на основном или внутреннем разделе. Запускатель остаётся на основном разделе.":"Code and settings can live on the main or internal partition. The launcher stays on the main partition.",
+    "Место освободится после перезапуска этих протоколов.":"Space will be freed when these protocols restart.",
+    "На внутренний раздел переедут код, настройки, ключи и протоколы. После сброса к заводским настройкам их нужно будет восстановить из резервной копии.":"Code, settings, keys and protocols will move to the internal partition. After a factory reset, restore them from a backup.",
     "Внешний накопитель":"External drive","используется":"in use","не используется":"not in use","не найден":"not found",
     "Раскладка":"Layout","Файловая система":"File system","Из них наше":"Ours of that",
     "Состояние":"Status","роутер не ответил":"the router did not answer",
@@ -10394,9 +10646,10 @@
     "Место там освободится — а накопитель можно будет вынуть — только после их перезапуска: проще всего перезагрузить роутер.":"That space frees up — and the drive can be pulled out — only after they restart: the simplest way is to reboot the router.",
     "работает с прежнего места до перезапуска":"runs from its previous place until a restart",
     "Раскладка сменена":"The layout is switched",
+    "Раскладку сменить не удалось — причина в уведомлениях":"The layout could not be changed. See notifications for details.",
+    "Роутер не подтвердил выбранное хранилище":"The router did not confirm the selected storage destination",
     "роутер занят — повторите через несколько секунд":"the router is busy — try again in a few seconds",
     "панель переезжает — повторите через несколько секунд":"the panel is moving — try again in a few seconds",
-    "Раскладку сменить не удалось — она осталась прежней; причина — в уведомлениях":"The layout could not be switched — it stays as it was; the reason is in the notifications",
     "HTTPS панели включён, но его компонента нет — поставьте в «Компонентах».":"Panel HTTPS is on, but its component is missing — install it in “Components”.",
     "Сертификат HTTPS панели в архиве не сходится со своим ключом — оставлен прежний.":"The panel HTTPS certificate in the archive doesn’t match its key — the current one is kept.",
     // — «DNS-hosts» —
@@ -10428,6 +10681,12 @@
     "сохраняю настройки ByeDPI…":"saving ByeDPI settings…",
     "сохраняю почту…":"saving email…","сохраняю стратегию…":"saving the strategy…",
     "чиню правила…":"repairing rules…",
+    "Включаю VPN…":"Turning VPN on…","Выключаю VPN…":"Turning VPN off…",
+    "Операция VPN прервана деактивацией.":"The VPN operation was interrupted by deactivation.",
+    "Не удалось подготовить операцию VPN.":"Could not prepare the VPN operation.",
+    "Не удалось запустить операцию VPN.":"Could not start the VPN operation.",
+    "Операция VPN уже выполняется.":"A VPN operation is already running.",
+    "Операция VPN прервана.":"The VPN operation was interrupted.",
     // msg-ответы cgi-bin/action (тост + строка журнала после КАЖДОГО успешного действия)
     "своё имя добавлено":"custom name added","своё имя убрано":"custom name removed",
     "IPv6-интернет клиентам заблокирован":"IPv6 internet blocked for clients",
@@ -10947,7 +11206,9 @@
     "не разобрал wireguard://-ссылку":"couldn’t parse the wireguard:// link",
     "не разобрал wireguard://-ссылку (нужны оба ключа, адрес и сервер)":"couldn’t parse the wireguard:// link (both keys, an address and a server are required)",
     "браузер не поддерживает vpn://":"the browser doesn’t support vpn://",
-    "не разобрал ссылку (нужна vless:// / vmess:// / trojan:// / ss://)":"couldn’t parse the link (vless:// / vmess:// / trojan:// / ss:// required)",
+    "не разобрал ссылку Xray":"couldn’t parse the Xray link",
+    "вставьте одну ссылку Xray за раз":"paste one Xray link at a time",
+    "некорректная ссылка прокси: проверьте адрес, порт и данные входа":"invalid proxy link. Check the address, port and credentials",
     "в ссылке нет pbk (Reality publicKey) — проверьте":"the link has no pbk (Reality publicKey) — check it",
     "не разобрал hy2://-ссылку":"couldn’t parse the hy2:// link",
     // — подписки: тосты, меню, поля —
@@ -12716,6 +12977,7 @@
     [/сохранено (\d+) серверов; остальные не сохранены: не удалось сохранить имена серверов/g,"saved $1 servers; the rest could not be saved after their names could not be recorded"],
     [/; не удалось сохранить имена серверов/g,"; could not save server names"],
     [/прочитано (\d+), остальное не дошло — прежние серверы сохранены/g,"read $1, the rest did not arrive and previously saved servers were kept"],
+    [/не удалось прочитать ссылки прокси — прежние серверы сохранены/g,"couldn’t read some proxy links, so previously saved servers were kept"],
     [/обновляю подписку… прочитано (\d+)/g,"updating the subscription… $1 read"],
     [/Нет конфига AmneziaWG для выхода №(\d+) — выберите сервер\./g,"AmneziaWG exit $1 has no configuration. Select a server."],
     [/; не удалось снять устаревшие конфиги/g,"; could not remove obsolete configs"],
@@ -13236,6 +13498,9 @@
     // поштучно, а точного ключа у склейки быть не может. Тот же текст есть и точным ключом —
     // он выигрывает раньше, до правил, и на одиночную строку это правило не влияет.
     ["Информация о роутере","Router info"],
+    ["Состояние роутера","Router status"],
+    ["Температура кристалла —","Die temperature —"],
+    ["троттлинг с ","throttling at "],
     // Цена категории в ОЗУ: подпись склеена с размером ⇒ точного ключа быть не может.
     [/до ~/g,"up to ~"],
     [/ ОЗУ/g," RAM"],
@@ -13827,6 +14092,8 @@
     ["Не трогаю без вашего согласия: ","Not touching without your consent: "],[" — экран о нём не спрашивал; нажмите «Перезапустить» ещё раз"," — the screen did not ask about it; press «Restart» again"],
     [" — после перезапуска не работает (подробности — в диагностике роутера)"," — not working after the restart (details are in the router diagnostics)"],
     ["Готово: всё перезапущено на установленных сборках.","Done: everything restarted on the installed builds."],
+    ["Готово. Тёплый резерв AmneziaWG пропущен: возврат на него сейчас не настроен.","Done. The AmneziaWG reserve was skipped because automatic return is disabled."],
+    ["Тёплый резерв AmneziaWG пропущен: возврат на него сейчас не настроен.","The AmneziaWG reserve was skipped because automatic return is disabled."],
     [" — на установленной сборке"," — on the installed build"],[" — всё ещё на прежней сборке"," — still on the previous build"],
     ["Перезапущено, но не отвечает: ","Restarted but not responding: "],[" — сторож проверит и починит на своём тике"," — the watchdog will check and repair it on its tick"],
     ["Перезапуск не удался: ","Restart failed: "],["Не вышло: ","Did not work: "],["Готово: ","Done: "],
@@ -14667,6 +14934,7 @@
       }
     }
     translateTree(document.body);
+    gaugesLabel();
     Array.prototype.forEach.call(document.querySelectorAll(ACT_LOG_SEL), actLogFill);
     docTitle();
   }
@@ -16504,7 +16772,7 @@
   // а что именно (Reality·xhttp·Vision / TLS·WS / …). Данные из meta (/cgi-bin/list).
   // Бейдж карточки: ВЕДЁМ с типа протокола (VLESS/VMESS/TROJAN/SS — meta.proto из cgi-bin/list),
   // затем защита (Reality/TLS) · транспорт (WS/gRPC/xHTTP) · Vision. Так vmess/trojan/ss видно сразу.
-  var PROTO_LABEL={vless:'VLESS',vmess:'VMESS',trojan:'TROJAN',shadowsocks:'SS',xray:'XRAY'};
+  var PROTO_LABEL={vless:'VLESS',vmess:'VMESS',trojan:'TROJAN',shadowsocks:'SS',socks:'SOCKS',http:'HTTP',xray:'XRAY'};
   function protoBadge(meta){
     meta=meta||{}; var sec=meta.security||'', net=meta.network||'tcp';
     var parts=[PROTO_LABEL[(meta.proto||'vless').toLowerCase()]||'VLESS'];
@@ -16667,7 +16935,7 @@
               hy2:'Файл .yaml можно перетащить сюда — или нажать и выбрать сразу несколько.'};
   function srvAddHtml(key){
     var acc = key==='awg'?'.conf,.vpn':(key==='xray'?'.json':key==='trusttunnel'?'.toml':'.yaml,.yml');
-    var ph = key==='awg'?'vpn:// или wireguard://…':(key==='xray'?'vless:// vmess:// trojan:// ss://':key==='trusttunnel'?'tt://?…':'hy2:// или hysteria2://…');
+    var ph = key==='awg'?'vpn:// или wireguard://…':(key==='xray'?'vless:// · vmess:// · trojan:// · ss:// · socks5:// · http(s)://':key==='trusttunnel'?'tt://?…':'hy2:// или hysteria2://…');
     var h='<div class="f"><label for="lnk-in-'+key+'">Вставьте ссылку</label><div class="inrow">'
       + '<input id="lnk-in-'+key+'" class="lnk-in" data-kind="'+key+'" type="text" placeholder="'+ph+'" spellcheck="false" autocomplete="off">'
       + '<button type="button" class="btn lnk-add" data-kind="'+key+'">Добавить</button></div></div>'
@@ -19380,7 +19648,7 @@
   function jsonBody(r){ return r.json().then(null, function(e){ throw (e && e.name==='TypeError') ? netErr(e) : e; }); }
   // 503 — «сейчас не могу» (так гейт входа отвечает, пока панель переезжает на другой носитель, `{moving:true}`): это отказ СВЯЗИ,
   // который лечит повтор, а не «ответил не то» — и не выход из панели (обёртка fetch рисует форму входа только на 403).
-  function fetchJson(url){ return fetch(url,{cache:'no-store'}).then(function(r){
+  function fetchJson(url, signal){ return fetch(url,{cache:'no-store',signal:signal||undefined}).then(function(r){
                              if(r.status===503) throw netErr(new Error('роутер занят — повторите через несколько секунд'));
                              if(!r.ok) throw new Error('роутер ответил '+r.status); return jsonBody(r); },
                            function(e){ throw netErr(e); }); }
@@ -25582,7 +25850,7 @@
     switching:'Сейчас попытки не будет: на роутере идёт переключение — ставится компонент, протоколы переезжают между роутером и накопителем либо сервер меняют вручную, и до конца этой работы сторож не вмешивается.',
     wan:'Сейчас попытки не будет: у роутера нет связи с провайдером — сторож ждёт, когда интернет вернётся.',
     unhealthy:'Сейчас попытки не будет: сторож сперва убеждается, что текущая несущая везёт, а она проверку не проходит.',
-    raising:'Сейчас попытки не будет: текущая несущая в эту загрузку ещё не прошла проверку сторожа — сперва её поднимают и проверяют.',
+    raising:'Сейчас попытки не будет: сторож сперва поднимет и проверит несущую.',
     unwired:'Сейчас попытки не будет: правила маркировки нет — VPN либо выключили мимо панели, либо проводку в эту загрузку так и не положили. В этом состоянии сторож несущую не поднимает.'
   };
   function foNowHtml(st){
@@ -28973,14 +29241,14 @@
         + '</div></div>';
     });
     var byIp={}; ((devs && devs.devices) || []).forEach(function(v){ if(v && v.ip) byIp[v.ip]=v; });
-    // ONE row per device (the router sends one line per device × resolver × port: 8.8.8.8 and 8.8.4.4 were two rows under one
-    // name, and the focus came back to the first of them — review s.175 r2). «Plain» if any of its queries is; «от роутера» only if
-    // every one of its resolvers is the router's hand-out.
+    // One row per device keeps its focus target stable. Within it, group destinations by the observed DNS protocol.
     var ds=[], seen={}, other=false;
     (L.devs||[]).forEach(function(x){
       var g=seen[x.ip];
-      if(!g){ g=seen[x.ip]={ip:x.ip, to:[], plain:false, dhcp:true}; ds.push(g); }
-      if(g.to.indexOf(x.to)<0) g.to.push(x.to);
+      if(!g){ g=seen[x.ip]={ip:x.ip, dns:{}, plain:false, dhcp:true}; ds.push(g); }
+      var kind=x.port!==853 ? 'обычный DNS, открытым' : x.proto==='udp' ? 'вероятно DoQ' : x.proto==='tcp' ? 'DoT, зашифрованный' : 'DNS на порту 853';
+      var to=g.dns[kind]||(g.dns[kind]=[]);
+      if(to.indexOf(x.to)<0) to.push(x.to);
       if(x.port!==853) g.plain=true;
       if(x.dhcp!==true) g.dhcp=false;
     });
@@ -28993,8 +29261,10 @@
         // Keep the device's address beside its name, so the line below describes only the DNS destination and protocol.
         // Both identity fields stay under the streamer blur and out of translation, as on every device row (devRow).
         cB+=(v ? lrowGo('dev:'+x.ip, 'открыть устройство') : '<div class="lrow">')
-          + '<div class="grow"><div class="nm"><span class="sens" translate="no">'+esc(nm)+'</span>'+(v ? ' <span class="mono sens" translate="no">('+esc(x.ip)+')</span>' : '')+'</div><div class="ds"><span class="mono">'+esc(x.to.join(', '))+'</span> · <span>'
-          + (x.plain ? 'обычный DNS, открытым' : 'DoT, зашифрованный')+'</span></div></div>'
+          + '<div class="grow"><div class="nm"><span class="sens" translate="no">'+esc(nm)+'</span>'+(v ? ' <span class="mono sens" translate="no">('+esc(x.ip)+')</span>' : '')+'</div>'
+          + Object.keys(x.dns).map(function(kind){
+            return '<div class="ds"><span class="mono">'+esc(x.dns[kind].join(', '))+'</span> · <span>'+kind+'</span></div>';
+          }).join('')+'</div>'
           + (x.dhcp ? '<span class="chip">от роутера</span>' : '')+(v ? CHEV : '')+'</div>';
       });
       if(other) cB+=dkLine('Без пометки «от роутера» — адрес прописан на самом устройстве, его меняет программа или устройство ещё держит старую раздачу роутера: переподключите его к сети, а если не поможет — поставьте на нём получение DNS автоматически.');
@@ -29007,7 +29277,7 @@
     else if(L.ct) h+=dkLine('Все устройства, которые сейчас обращаются к DNS, спрашивают роутер.');
     if(!L.ct) h+=dkLine('Соединения устройств роутеру не видны — проверить, кто спрашивает мимо, нельзя.', true);
     // What is seen — only when connections WERE read (beside «not visible» it contradicted the line above).
-    return h+(L.ct ? '<div class="cline">Видно обычный DNS и DoT за последние полминуты. DNS через HTTPS в браузере или приложении от обычного трафика не отличить.</div>' : '')+'</div>';
+    return h+(L.ct ? '<div class="cline">Видно обычный DNS и соединения на порту 853 за последние полминуты. DNS через HTTPS в браузере или приложении от обычного трафика не отличить.</div>' : '')+'</div>';
   }
   // РЕЗОЛВЕР DoH и DoT — один выбор на оба протокола: при выключенном шифровании он сохранится и применится при включении. Выбор и
   // поля — из черновика, пока он есть (разбор у _nwDraft), и тогда экран говорит, что это ещё не применено.
@@ -30153,7 +30423,7 @@
   // после «вернуть на роутер» маркер снят, а разметка на флешке остаётся, и именно она —
   // ЛУЧШИЙ кандидат на повторное включение. Фильтр «только чужие» прятал ровно ту флешку,
   // с которой человек только что вернул бинари (поймано кликом по живой панели).
-  function storeCands(){ return ((storeData||{}).cands)||[]; }
+  function storeCands(){ var s=storeData||{}; return s.candidates || s.cands || []; }
   // НА КАКОМ НОСИТЕЛЕ лежит бинарь. `where` отвечает про КАТАЛОГ (резидентный или хранилище), и в
   // раскладке «всё на накопителе» это РАЗНЫЕ ответы: резидентный каталог сам уехал на флешку, и
   // `where` честно говорит «router» про файл на ней. Спрашивают об этом ДВЕ карточки — поимённая
@@ -30171,7 +30441,7 @@
     if(!dkStoreOk(st)) return '';
     return (st.engine!==false && st.mode==='full') ? 'store' : 'flash';
   }
-  function openDisk(){
+  function openDisk(expected){
     var fsig=focusMark();
     openModal(null, {route:'rr-disk', deck:true});
     var body=document.getElementById('modal-body'), rep=navIfShown('rr-disk', openDisk);
@@ -30197,7 +30467,8 @@
       dkWire(body, rep);
       // Переезда нет — и заказа нет: иначе заказ, чьё слежение погасло с уходом с экрана, озвучил бы ЧУЖОЙ переезд как свой
       // («не удалось» при сменившейся раскладке; ревью ветки pkg-update, круг 1).
-      if(storeData.switching===true) dkSwWatch(body, rep); else dkSwTo='';
+      if(storeData.switching===true || (expected && !dkStoreOk(storeData))) dkSwWatch(body, rep);
+      else { dkSwTo=''; if(expected) dkSwVerdict(expected, storeData); }
       // Во время смены раскладки — нет: её конец сам перерисует экран и спросит копию заново, а наша перерисовка посреди переезда
       // гасила его слежение и терялся тост об исходе (ревью с.139, круг 3).
       if(sbkData && sbkData.busy===true && storeData.switching!==true) dkSbkWatch(body, rep);
@@ -30210,7 +30481,28 @@
   // Цикл живёт, пока показан ЭТОТ экран (`screenAlive`): ушли — откроют заново, и срез будет свежим. Потолок — с запасом на ожидание
   // тика сторожа и heal (MOVE_MODE_WAIT 300 с) и копирование.
   var dkSwTo='', DK_SW_POLL=2500, DK_SW_MAX=240;
-  function dkSwAfter(m, rep){ return function(d){ if(d && d.ok) dkSwTo=m; rep(); }; }
+  function dkStoreDevice(s){
+    if(s.dev) return s.dev;
+    var mp=String(s.store || '').replace(/\/[^/]+$/, '');
+    var c=(s.candidates || s.cands || []).filter(function(candidate){ return mp && candidate.mnt===mp; })[0];
+    return c ? c.dev : '';
+  }
+  function dkSwAfter(m, target, rep, body){
+    return function(d){
+      if(d && d.ok && (!body || screenAlive(body))){
+        dkSwTo={mode:m, dev:dkStoreDevice(target), path:target.store || ''};
+        if(body){ openDisk(dkSwTo); return; }
+      }
+      rep();
+    };
+  }
+  function dkSwVerdict(to, s){
+    var dev=dkStoreDevice(s), matches=to.dev ? dev===to.dev : (!to.path || s.store===to.path);
+    var moved=s.mode===to.mode && matches;
+    showToast(moved ? 'Раскладка сменена' : s.mode!==to.mode
+      ? 'Раскладку сменить не удалось — причина в уведомлениях'
+      : 'Роутер не подтвердил выбранное хранилище', moved);
+  }
   function dkSwWatch(body, rep){
     if(body._dkSw) return;
     body._dkSw=true;
@@ -30222,8 +30514,8 @@
         fetchJson('/cgi-bin/data?section=store').then(function(s){
           if(!screenAlive(body)) return;
           if(!dkStoreOk(s) || s.switching===true){ again(); return; }
-          var to=dkSwTo; dkSwTo='';
-          if(to) showToast(s.mode===to ? 'Раскладка сменена' : 'Раскладку сменить не удалось — она осталась прежней; причина — в уведомлениях', s.mode===to);
+          var to=dkSwTo; dkSwTo=''; body._dkSw=false;
+          if(to) dkSwVerdict(to, s);
           rep();
         }, again);
       }, DK_SW_POLL);
@@ -30283,7 +30575,7 @@
     // Накопитель — только живой: «включён, но не найден» говорит своя карточка, а полосы у пропавшего тома нет.
     if(sok && st.on===true && !storeLost(st)){
       var stot=Number(st.store_total_b)||0, sfree=Number(st.store_free_b)||0, ours=dkOurs(st, dk, v);
-      if(stot) h+='<div style="margin-top:14px">'+storageBarHtml('Накопитель', stot, sfree)+'</div>';
+      if(stot) h+='<div style="margin-top:14px">'+storageBarHtml(storeInternal(st) ? storeTitle(st) : 'Накопитель', stot, sfree)+'</div>';
       h+=dkStoreRows(st, dk, v);
     }
     return h+'</div>';
@@ -30325,7 +30617,7 @@
       // Хвост нашего каталога сверх бинарей (сентинел, округление кластера — на exFAT он крупный): разбивка обязана сходиться.
       if(ours>sum){ rows.push({l:'Служебное в хранилище', h:'', b:ours-sum}); sum=ours; }
     }
-    if(occ>sum) rows.push({l:'Чужое и служебное', h:'файлы, которые вы держите на флешке сами, плюс служебное самой ФС (у ext4 — ещё и запас, который она держит для системы: обычно 5 % ёмкости). Мы их не трогаем и в наши цифры не берём', b:occ-sum});
+    if(occ>sum) rows.push({l:'Чужое и служебное', h:storeInternal(st) ? 'Данные прошивки и служебные данные раздела.' : 'файлы, которые вы держите на флешке сами, плюс служебное самой ФС (у ext4 — ещё и запас, который она держит для системы: обычно 5 % ёмкости). Мы их не трогаем и в наши цифры не берём', b:occ-sum});
     if(!rows.length) return '';
     var h='';
     for(i=0;i<rows.length;i++) h+=diskLegendRow(rows[i]);
@@ -30359,6 +30651,14 @@
     var h='';
     cands.forEach(function(c){
       var ct=Number(c.total_b)||0, cf=Number(c.free_b)||0;
+      if(storeInternal(c)){
+        h+='<div class="lrow lr-act" style="margin-top:8px"><div class="grow"><div class="nm">'+storeTitle(c)+'</div>'
+          + '<div class="ds mono">'+esc(c.mnt)+'</div></div>'
+          + (dkFsKnown(c.fs) ? '<span class="chip">'+esc(c.fs)+'</span>' : '')
+          + '<button type="button" class="btn sm" data-dk="on:'+esc(c.dev)+'" data-busy="1"'+(busy?' disabled':'')+'>На внутренний раздел</button></div>'
+          + dkLine(INTERNAL_STORE_NOTE);
+        return;
+      }
       h+='<div class="lrow lr-act" style="margin-top:8px"><div class="grow"><div class="nm mono">'+esc(c.dev)+'</div>'
         + (ct ? '<div class="ds"><span>занято</span> '+humanBytes(ct-cf)+' <span>из</span> '+humanBytes(ct)+' · <span>это ваши файлы, мы их не трогаем</span></div>' : '')+'</div>'
         + (dkFsKnown(c.fs) ? '<span class="chip">'+esc(c.fs)+'</span>' : '')
@@ -30375,10 +30675,13 @@
   function dkOldNote(st){
     var o=dkOld(st); if(!o.length) return '';
     return '<div style="margin-top:8px">'+noteBox('<span>До перезапуска с прежнего места работают:</span> <span class="mono" translate="no">'+esc(o.join(', '))
-      + '</span>. <span>Место там освободится — а накопитель можно будет вынуть — только после их перезапуска: проще всего перезагрузить роутер.</span>','warn')+'</div>';
+      + '</span>. <span>' + (storeInternal(st) ? 'Место освободится после перезапуска этих протоколов.'
+        : 'Место там освободится — а накопитель можно будет вынуть — только после их перезапуска: проще всего перезагрузить роутер.') + '</span>','warn')+'</div>';
   }
   function dkStoreHtml(st){
-    var h='<div class="card" id="dk-store"><div class="wt">Внешний накопитель</div>';
+    var internal=storeInternal(st), cands=storeCands();
+    var title=internal ? storeTitle(st) : cands.some(storeInternal) ? 'Хранилище' : storeTitle(st);
+    var h='<div class="card" id="dk-store"><div class="wt">'+title+'</div>';
     if(!dkStoreOk(st)) return h+dkLine(st.__err==='net' ? 'Роутер не ответил про накопитель. Это не значит, что накопителя нет: откройте экран ещё раз.'
       : 'Ответ роутера про накопитель получить не удалось — это не значит, что накопителя нет. Если вход в панель истёк — обновите страницу.', true)+'</div>';
     if(st.engine===false) return h+dkLine('Работать с накопителем роутер не умеет — обновите скрипты роутера.')+'</div>';
@@ -30389,11 +30692,11 @@
     // видит (тот же `enable <dev>` — прежний забывается тем же движением), и «Забыть накопитель» (`forget`). Макет рисует эту ветку
     // без кнопок — решение записано в заметках разработки «редизайн-перенос», «Смена накопителя».
     if(storeLost(st)){
-      var was=dkSeen(st), cs=storeCands();
+      var was=dkSeen(st), cs=cands;
       h+='<div class="lrow"><span class="dot warn"></span><div class="grow"><div class="nm">не найден</div>'
         + (was && was.length ? '<div class="ds"><span>лежало на нём:</span> <span class="mono" translate="no">'+esc(was.join(', '))+'</span></div>'
           : (was ? '<div class="ds"><span>нашего на нём не было</span></div>' : ''))+'</div></div>'
-        + '<div style="margin-top:8px">'+noteBox('Накопитель включён, но роутер его не видит. Протоколы, которые на нём жили, сейчас недоступны: воткните его обратно — они подхватятся сами, отдельной кнопки не нужно. AmneziaWG и панель работают как обычно.','warn')+'</div>';
+        + '<div style="margin-top:8px">'+noteBox(internal ? INTERNAL_STORE_LOST : 'Накопитель включён, но роутер его не видит. Протоколы, которые на нём жили, сейчас недоступны: воткните его обратно — они подхватятся сами, отдельной кнопки не нужно. AmneziaWG и панель работают как обычно.','warn')+'</div>';
       if(cs.length) h+='<div style="margin-top:11px">'+dkLine('Потерян насовсем, а роутер видит другой накопитель — перенесите протоколы на него. Прежний при этом будет забыт.')+'</div>'+dkCandRows(cs);
       return h+dkLine('Не вернётся — забудьте его: роутер перестанет его ждать. Файлы на нём не трогаем.')
         + '<div class="acts"><button type="button" class="btn" data-dk="forget" data-busy="1"'+(busy?' disabled':'')+'>Забыть накопитель</button></div></div>';
@@ -30402,21 +30705,22 @@
     if(st.on===true){
       var full=(st.mode==='full'), tot=Number(st.store_total_b)||0, free=Number(st.store_free_b)||0;
       h+='<div class="lrow"><span class="dot"></span><div class="grow"><div class="nm">'+(full?'всё на накопителе':'используется')+'</div>'
+        + (st.store ? '<div class="ds mono">'+esc(String(st.store).replace(/\/[^/]+$/, ''))+'</div>' : '')
         + (tot ? '<div class="ds"><span>свободно</span> '+humanBytes(free)+' <span>из</span> '+humanBytes(tot)+'</div>' : '')+'</div>'
         + (dkFsKnown(st.fs) ? '<span class="chip acc">'+esc(st.fs)+'</span>' : '')+'</div>'
-        + (dkFsKnown(st.fs) ? dkFsLine(st.fs_perm, full) : '');
+        + (internal ? dkLine(INTERNAL_STORE_NOTE) : dkFsKnown(st.fs) ? dkFsLine(st.fs_perm, full) : '');
+      if(full && internal) return h+'</div>';
       if(full) return h+dkLine('Из каталогов проекта на флеше роутера остался только запускатель. Пока накопителя нет, роутер работает как обычный: без VPN и без обхода блокировок, а по адресу панели открывается страница с объяснением.')
         + dkLine('Сменить накопитель, не вернув всё на роутер, нельзя: сперва «Только тяжёлые протоколы» ниже, потом «Вернуть на роутер».')+'</div>';
       // Идёт смена раскладки — кнопку запираем СВОЕЙ причиной (`data-na`): движок занят переездом, а снятие занятости панели
       // её не отпирает (ревью шага 6b, круг 3).
       var sw=(st.switching===true);
-      return h+dkLine('Если его выдернуть, протоколы на нём станут недоступны до следующего подключения. AmneziaWG и панель всегда остаются на роутере.')
+      return h+(internal ? '' : dkLine('Если его выдернуть, протоколы на нём станут недоступны до следующего подключения. AmneziaWG и панель всегда остаются на роутере.'))
         + '<div class="acts"><button type="button" class="btn" data-dk="off" data-busy="1"'+(sw?' data-na="1"':'')+((busy||sw)?' disabled':'')+'>Вернуть на роутер</button></div></div>';
     }
-    var cands=storeCands();
     if(!cands.length)
       return h+dkLine('Накопителя нет. Если у роутера есть USB-порт или слот M.2, подключите к нему накопитель — тяжёлые протоколы (Xray, Hysteria2 и десинк) можно будет держать на нём, и флеш роутера освободится.')+'</div>';
-    h+=noteBox('Роутер видит подключённый накопитель. Тяжёлые протоколы (Xray, Hysteria2 и десинк) можно держать на нём — на флеше освободится место, и они перестанут конкурировать друг с другом.','info');
+    if(!cands.some(storeInternal)) h+=noteBox('Роутер видит подключённый накопитель. Тяжёлые протоколы (Xray, Hysteria2 и десинк) можно держать на нём — на флеше освободится место, и они перестанут конкурировать друг с другом.','info');
     h+=dkCandRows(cands);
     return h+'<div style="margin-top:11px">'+noteBox('Каждый файл переезжает с проверкой: копия, контрольная сумма и пробный запуск — и только потом удаление оригинала.','info')+'</div></div>';
   }
@@ -30438,6 +30742,8 @@
       + optTile('data-dkm', 'bins', !full, 'i-zap', 'Только тяжёлые протоколы', 'Xray, Hysteria2 и десинк · код, настройки и ключи на флеше роутера')
       + optTile('data-dkm', 'full', full, 'i-usb', 'Всё', 'код, настройки, ключи и протоколы · на флеше роутера остаётся запускатель')+'</div>';
     if(full) return h+dkLine('Сейчас на накопителе всё: код, настройки, ключи и протоколы. На флеше роутера — запускатель.')+'</div>';
+    if(storeInternal(st)) return h+dkLine('На внутренний раздел переедут код, настройки, ключи и протоколы. После сброса к заводским настройкам их нужно будет восстановить из резервной копии.')
+      + dkLine('Панель при переезде ненадолго исчезнет и поднимется на новом месте — это нормально.')+'</div>';
     return h+'<div style="margin-top:12px">'+noteBox('Ключи, пароли и настройки окажутся на съёмном носителе — держите его при себе. Без него роутер будет работать как обычный, без VPN.','warn')+'</div>'
       + '<div class="kv swrow"><div class="grow"><div class="v">Понимаю: ключи и пароли будут лежать на съёмном накопителе</div></div>'
       + '<label class="sw"><input type="checkbox" id="dk-consent" aria-label="Понимаю: ключи и пароли будут лежать на съёмном накопителе"><i></i></label></div>'
@@ -30457,7 +30763,7 @@
     // ПРОПАВШИЙ НАКОПИТЕЛЬ: что на нём лежало, роутер не видит — store-lib откатывает каталог бинарей на флеш, и такой движок
     // приходит с пустым `where`, как неустановленный (замер ревью: `usb-offload.sh json` при мёртвом маркере). Отличить «лежал
     // на накопителе» от «не ставили» некому, поэтому строк ему не рисуем и говорим это прямо (ревью шага 6b, круг 3).
-    if(lost) h+=dkLine('Что лежало на накопителе, роутер сейчас не видит — здесь только то, что на флеше роутера. Воткните накопитель, и его движки вернутся в список.');
+    if(lost && !storeInternal(st)) h+=dkLine('Что лежало на накопителе, роутер сейчас не видит — здесь только то, что на флеше роутера. Воткните накопитель, и его движки вернутся в список.');
     if(whole) h+=dkLine('Сейчас на накопителе вся система — держать отдельные протоколы на роутере нельзя. Верните код и настройки на роутер, чтобы выбирать поимённо.');
     bins.forEach(function(x){
       var atStore=(x.where==='store'), onStore=binOnStore(x), noRoom=(atStore && x.fits_router===false);
@@ -30607,12 +30913,13 @@
       // плитка читается сломанной (правило BUSY_LOCK; ревью шага 6b, круг 2).
       if(busy){ showToast('панель занята — дождитесь конца', false); return; }
       if(!storeData || m===storeData.mode) return;
+      var target=storeData, dev=dkStoreDevice(target);
       if(m==='full'){
         var cs=document.getElementById('dk-consent');
-        if(!cs || !cs.checked){ showToast('сперва отметьте «Понимаю» под плитками', false); if(cs) cs.focus(); return; }
-        if(postAction('store_mode', null, 'переношу…', {mode:'full'}, dkSwAfter('full', rep), rep)) _nwFocus={s:['[data-dkm="full"]', '#dk-sw-now'], g:_navGen};
+        if(!storeInternal(storeData) && (!cs || !cs.checked)){ showToast('сперва отметьте «Понимаю» под плитками', false); if(cs) cs.focus(); return; }
+        if(postAction('store_mode', null, 'переношу…', {mode:'full', dev:dev}, dkSwAfter('full', target, rep, body), rep)) _nwFocus={s:['[data-dkm="full"]', '#dk-sw-now'], g:_navGen};
       } else if(postAction('store_mode', 'Вернуть код, настройки и ключи на флеш роутера? Протоколы останутся на накопителе. Панель ненадолго исчезнет и поднимется уже с флеша.',
-                'возвращаю…', {mode:'bins'}, dkSwAfter('bins', rep), rep)) _nwFocus={s:['[data-dkm="bins"]', '#dk-sw-now'], g:_navGen};
+                'возвращаю…', {mode:'bins', dev:dev}, dkSwAfter('bins', target, rep, body), rep)) _nwFocus={s:['[data-dkm="bins"]', '#dk-sw-now'], g:_navGen};
     }
     body.addEventListener('click', function(ev){
       for(var x=ev.target; x && x!==body; x=x.parentNode){
@@ -30632,7 +30939,7 @@
             ? 'Перенести тяжёлые бинари на этот накопитель? Пропавший будет забыт. '+dkSeenCost(dkSeen(storeData))
             : 'Перенести тяжёлые бинари на накопитель? Каждый переезжает с проверкой копии и пробным запуском.', 'store_enable', 'переношу…', {dev:a.slice(3)}, x, '#dk-store [data-dk]');
         else if(a==='forget') go('Забыть накопитель? Роутер перестанет его ждать. '+dkSeenCost(dkSeen(storeData))
-            + ' Воткнёте его снова — подключить можно будет кнопкой «Перенести на накопитель».', 'store_forget', 'забываю…', {}, x,
+            + (storeInternal(storeData) ? '' : ' Воткнёте его снова — подключить можно будет кнопкой «Перенести на накопитель».'), 'store_forget', 'забываю…', {}, x,
             ['#dk-store [data-dk]', '[data-dk]', '[data-dkm]']);
         else if(a.indexOf('place:')===0){
           var nm=a.slice(6), to=x.getAttribute('data-to')||'', dp=x.getAttribute('data-deps')||'';
@@ -31369,7 +31676,7 @@
         if(x.disabled) return;
         if(a==='go') unGo(b);
         else if(a==='again'){ unRun=null; unPaintDo(b, '#un-phrase'); }
-        else if(a==='on'){ if(postAction('vpn_on', null, 'включаю VPN…', null, function(r){ if(r && r.ok) unRun=null; openUninstall(); }))
+        else if(a==='on'){ if(postAction('vpn_on', null, 'Включаю VPN…', null, function(r){ if(r && r.ok) unRun=null; openUninstall(); }))
           _nwFocus={s:['[data-unm="deactivate"]'], g:_navGen}; }
         return;
       }
@@ -33549,9 +33856,12 @@
     c.textContent=tx; c.className='chip'+((run || part.length) ? ' wr' : up.length ? ' acc' : ''); c.style.display='';
     if(c._tt!==tt){ c.title=tt; c.setAttribute('aria-label', tt); c._tt=tt; }   // по своей записи (разбор у gaugeSet)
   }
+  function rebootRun(confirmMsg){
+    // Once accepted, the Router section polls sooner until the uptime resets (rrTick).
+    postAction('reboot', confirmMsg, 'перезагружаю роутер…', {}, function(r){ if(r && r.ok) _rrRebootAt=Date.now(); });
+  }
   function rebootAsk(){
-    // После ответа раздел спрашивает чаще, пока не увидит новое время работы (разбор у rrTick).
-    postAction('reboot', 'Перезагрузить роутер?\n\nИнтернет и VPN пропадут на ~40-60 секунд, затем поднимутся автоматически.', 'перезагружаю роутер…', {}, function(r){ if(r && r.ok) _rrRebootAt=Date.now(); });
+    rebootRun('Перезагрузить роутер?\n\nИнтернет и VPN пропадут на ~40-60 секунд, затем поднимутся автоматически.');
   }
   var _secBox={}, _curSec='ov';
   (function buildSections(){
@@ -33876,6 +34186,7 @@
     // новом адресе: шаг без адреса — продолжение того же места (правила подписки из меню «Серверов»), и
     // проверка скорости переживала его и до шага 3a (ревью шага 3a, круг 2).
     var changed = moved || !e || wasTr;
+    if(changed) headerClose(false);
     if(moved) screenStop();
     // `sens` — имя экрана из данных человека (метка подписки): размывается в режиме стримера, как в строках списка.
     scrTitle((title!=null && title!=='') ? String(title) : (e && e.t) || '', !!e, !!o.sens && title!=null && title!=='');
@@ -33992,6 +34303,7 @@
     //   выбор человека, и он обязан отменить старый адрес, а не пропасть (ревью шага 3a, круг 1).
     if(id===_curSec && !screenOpen() && !_navBoot && !_navPend) return;
     var fromScr=screenOpen(), back=_secBack;
+    var fromHeader=headerClose(false);
     _navGen++; _navBoot=null; _secBack=null; _secBackSkip=false; _navPend=false;
     _curSec=id; _navKey=id; _navTransient=false;
     if(!noPush) navPush(id);
@@ -34005,7 +34317,7 @@
     // место, клавиатура начинает с начала страницы. Переводим на имя раздела, а там, где строка раздела
     // скрыта целиком (телефон: focus() на скрытом узле молча не срабатывает — замер BE7000, 392 px), —
     // на подсвеченный пункт навигации: он виден и назван тем же именем.
-    if(fromScr){ var sh=document.getElementById('sec-h'), fk=null;
+    if(fromScr || fromHeader){ var sh=document.getElementById('sec-h'), fk=null;
       if(sh && sh.getClientRects && sh.getClientRects().length) fk=sh;
       else { var nv=document.querySelectorAll('#tabbar [data-go].on, .side [data-go].on'); for(var ni=0;ni<nv.length;ni++){ if(nv[ni].getClientRects().length){ fk=nv[ni]; break; } } }
       if(fk && fk.focus){ try{ fk.focus({preventScroll:true}); }catch(x){} } }
@@ -34102,7 +34414,60 @@
      обработчики (openSysinfo на чипах, счётчик событий) навешаны на сами узлы.
      Замер, ради которого это написано: без переезда на телефоне не оставалось НИ колокольчика,
      НИ кнопок шапки — правило `.w-phone .topline .hbtns{display:none}` гасило единственную копию. */
-  var _chromePhone=null, _pheadW=-1;
+  var _chromePhone=null, _pheadW=-1, _headerTrigger=null;
+  function headerFocus(el){
+    if(!el) return;
+    try{ el.focus({preventScroll:true}); }catch(e){ el.focus(); }
+  }
+  function headerConfirm(on,focus){
+    var ask=document.getElementById('ph-reboot'), box=document.getElementById('ph-confirm');
+    ask.hidden=on; box.hidden=!on;
+    if(focus) headerFocus(on ? box.querySelector('button') : ask);
+  }
+  function headerClose(focus){
+    var tr=_headerTrigger;
+    if(!tr) return false;
+    _headerTrigger=null;
+    var box=document.getElementById(tr.getAttribute('aria-controls'));
+    tr.setAttribute('aria-expanded','false'); box.hidden=true;
+    if(box.id==='phsheet') headerConfirm(false,false);
+    if(focus) headerFocus(tr);
+    return true;
+  }
+  function headerToggle(tr){
+    var open=_headerTrigger!==tr;
+    headerClose(!open);
+    if(!open) return;
+    var box=document.getElementById(tr.getAttribute('aria-controls'));
+    if(!box) return;
+    _headerTrigger=tr;
+    tr.setAttribute('aria-expanded','true'); box.hidden=false;
+    headerFocus(box.querySelector('button:not([disabled])'));
+  }
+  (function bindHeader(){
+    var rb=document.getElementById('btn-reboot');
+    if(rb) rb.addEventListener('click',function(){ headerToggle(rb); });
+    var ask=document.getElementById('ph-reboot');
+    if(ask) ask.addEventListener('click',function(){ headerConfirm(true,true); });
+    function wireActions(id,cancel){
+      var box=document.getElementById(id);
+      if(!box) return;
+      var no=box.querySelector('[data-hdr-reboot="cancel"]'), yes=box.querySelector('[data-hdr-reboot="confirm"]');
+      if(no) no.addEventListener('click',cancel);
+      if(yes) yes.addEventListener('click',function(){
+        if(!busy && !box.hidden && headerClose(true)) rebootRun(null);
+      });
+    }
+    wireActions('rbpop',function(){ headerClose(true); });
+    wireActions('ph-confirm',function(){ headerConfirm(false,true); });
+    // Help and other outside controls can stop the click before it bubbles.
+    document.addEventListener('click',function(e){
+      var tr=_headerTrigger;
+      if(!tr || tr.contains(e.target)) return;
+      var box=document.getElementById(tr.getAttribute('aria-controls'));
+      if(!box.contains(e.target)) headerClose(false);
+    },true);
+  })();
   function placeChrome(){
     var phone=/(^|\s)w-phone(\s|$)/.test(document.documentElement.className);
     /* Переставляем ТОЛЬКО на смене ширины: `resize` на телефоне сыплется десятками событий
@@ -34111,13 +34476,29 @@
     if(phone!==_chromePhone){
       var ph=document.getElementById('phead'), tl=document.getElementById('topbar');
       if(!ph||!tl) return;
+      headerClose(false);
       _chromePhone=phone;
       var host=phone?ph:tl;
       var bd=document.querySelector('#topbar .badges, #phead .badges');
       var hb=document.querySelector('#topbar .hbtns, #phead .hbtns');
       /* ПОРЯДОК ОДИН на обе ширины (макет: pheadHtml — бренд, кольца, кнопки): кнопки — правый край строки. Когда на узком
          телефоне кольца уходят во вторую строку (pheadFit), их опускает `order` в CSS, а не переезд узла. */
-      if(bd) host.appendChild(bd); if(hb) host.appendChild(hb);
+      if(bd){
+        host.appendChild(bd);
+        if(phone){
+          bd.setAttribute('aria-controls','phsheet');
+          bd.setAttribute('aria-haspopup','dialog');
+          bd.setAttribute('aria-expanded','false');
+        }else{
+          bd.removeAttribute('aria-controls');
+          bd.removeAttribute('aria-haspopup');
+          bd.removeAttribute('aria-expanded');
+        }
+        gaugesLabel();
+      }
+      if(hb) host.appendChild(hb);
+      var sheet=document.getElementById('phsheet');
+      if(phone && sheet) host.appendChild(sheet);
       /* ПОДВАЛ (ссылки проекта и версия) — тем же переездом: на телефоне сайдбара нет, и без этого человек с телефона не
          видел ни версии, ни ссылок (макет: `pfoot` под каждым экраном). */
       var sf=document.querySelector('#side .sfoot, #pfoot .sfoot'), pf=document.getElementById('pfoot'), sd=document.getElementById('side');
@@ -34134,18 +34515,18 @@
      помним: `resize` на телефоне сыплется от адресной строки и клавиатуры, а ширина при этом та же — мерить нечего. */
   function pheadFit(force){
     var ph=document.getElementById('phead'); if(!ph) return;
-    if(!_chromePhone){ ph.classList.remove('tight'); ph.classList.remove('two'); _pheadW=-1; return; }
+    if(!_chromePhone){ ph.classList.remove('tight'); ph.classList.remove('mark'); ph.classList.remove('two'); _pheadW=-1; return; }
     var w=window.innerWidth||0;
     if(!force && w===_pheadW) return;
     _pheadW=w;
-    // Три ступени, от макета к запасной: зазоры макета → те же, но уже (`tight`) → вторая строка (`two`). Замер — голым
-    // сравнением, без функции-помощника: чекер старта (C99/C101) связывает вызовы по ИМЕНИ, и помощник с именем соседа
-    // приписал бы шапке чужую сеть.
-    ph.classList.remove('tight'); ph.classList.remove('two');
+    // Measure the row with normal gaps, tight gaps, then the logo mark. Keep wrapping as the last resort.
+    ph.classList.remove('tight'); ph.classList.remove('mark'); ph.classList.remove('two');
     if(ph.scrollWidth<=ph.clientWidth+1) return;
     ph.classList.add('tight');
     if(ph.scrollWidth<=ph.clientWidth+1) return;
-    ph.classList.remove('tight'); ph.classList.add('two');
+    ph.classList.add('mark');
+    if(ph.scrollWidth<=ph.clientWidth+1) return;
+    ph.classList.remove('tight'); ph.classList.remove('mark'); ph.classList.add('two');
   }
   placeChrome();
   window.addEventListener('resize', placeChrome);

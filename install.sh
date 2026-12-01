@@ -492,9 +492,9 @@ fi
 # "File amnezia_for_awg.conf not found". На втором запуске сам бы его
 # создал, но первый запуск выглядит для пользователя как FAIL.
 # ----------------------------------------------------------------------------
-if [ "$HAVE_AWG" = 1 ] && [ ! -f "$ENODIA_STATE/amnezia_for_awg.conf" ]; then
-    cp "$AWG_CONF" "$ENODIA_STATE/amnezia_for_awg.conf"
-    ok "amnezia_for_awg.conf создан из awg.conf"
+if [ "$HAVE_AWG" = 1 ] && [ ! -s "$ENODIA_STATE/amnezia_for_awg.conf" ]; then
+    ENODIA_DIR="$ENODIA_DIR" ENODIA_STATE="$ENODIA_STATE" sh "$ENODIA_DIR/awg_setup.sh" prepare ||
+        { err "Не удалось подготовить конфиги AmneziaWG."; exit 1; }
 fi
 
 # ============================================================================

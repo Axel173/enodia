@@ -83,7 +83,6 @@ fi
 # ЕДИНСТВЕННОЕ наше, что лежит на флеше роутера: не назови мы его — разбивка занятого показала
 # бы «наших файлов на флеше нет», хотя они есть, и он же не попал бы в обход «не нашего».
 # Сам $ENODIA_BOOT объявлен ВЫШЕ — там, где у него первый потребитель (разбор путей бутстрапа).
-OUR_DIRS="$ENODIA_DIR $ENODIA_STATE $ENODIA_BIN $ENODIA_BOOT"
 # Check writers with daemon-lib.sh::pid_runs before classifying downloads or space probes as junk.
 if [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi
 DRY=0
@@ -136,7 +135,22 @@ sz_k() {                        # суммарный размер СУЩЕСТВ
 # панели и «Division by zero» в дампе. `+0` принуждает поле к числу.
 # ПО ПУТИ — ОДНО выражение на любой том: у чистки их бывает ДВА (том кода и том стокового лога — см. режим clean).
 df_k_at()  { df -k "$1" 2>/dev/null | tail -1 | awk 'NF>=5 && $(NF-4)+0>0{print $(NF-4)" "$(NF-3)" "$(NF-2)}'; }
-df_mp_at() { _dmp=$(df -k "$1" 2>/dev/null | tail -1 | awk 'NF>=5 && $(NF-4)+0>0{print $NF}'); printf '%s' "${_dmp:-/data}"; }
+df_mp_at() {
+    df -k "$1" 2>/dev/null | tail -1 | awk '{
+        for (i=NF; i>1; i--) if ($i ~ /^[0-9]+%$/) break
+        if (i>=4 && $(i-3)+0>0 && i<NF) {
+            m=$(i+1); for (j=i+2; j<=NF; j++) m=m " " $j
+            print m
+        }
+    }'
+}
+flash_mount() {
+    _flash_anchor="$ENODIA_BOOT"
+    while [ -n "$_flash_anchor" ] && [ ! -d "$_flash_anchor" ]; do
+        _flash_anchor="${_flash_anchor%/*}"
+    done
+    df_mp_at "${_flash_anchor:-/}"
+}
 df_k()  { df_k_at "$ENODIA_DIR"; }
 df_mp() { df_mp_at "$ENODIA_DIR"; }
 
@@ -144,7 +158,7 @@ df_mp() { df_mp_at "$ENODIA_DIR"; }
 # Одна копия на текстовый отчёт, json и clean: разъехавшиеся списки — ровно та грабля, из-за
 # которой инлайн-дубль правил в vpn-toggle отставал от mark-core. Печатает пути по одному в
 # строке; несуществующие отсеивает сам (busybox без nullglob оставляет литерал глоба).
-junk_targets() {
+junk_candidates() {
     # ТОЛЬКО пути на /data: сумма отсюда идёт в разбивку «чем занят ФЛЕШ», и один путь из /tmp
     # (RAM) добавил бы к обещанию «освободится» байты, которых на флеше нет — тот самый класс
     # «панель называет разные числа про одно место». Мусор в ОЗУ убирают другие руки: остаток
@@ -166,7 +180,7 @@ junk_targets() {
     # ТОЛЬКО `.new`, А НЕ ВСЕ МАСКИ СРАЗУ: файлы-точки `.proto-install.log`, `.zapret-install.log`,
     # `.gh-update.log` — не мусор, а СОСТОЯНИЕ, панель читает из них последнюю строку («что
     # сейчас идёт»); `.*.log` снёс бы ответ на вопрос, который человек задаёт прямо сейчас.
-    for _d in $OUR_DIRS; do
+    for _d in "$ENODIA_DIR" "$ENODIA_STATE" "$ENODIA_BIN" "$ENODIA_BOOT"; do
         for _t in "$_d"/*.bak "$_d"/*.new "$_d"/.*.new "$_d"/*.tar.gz "$_d"/*.tgz "$_d"/*.zip "$_d"/*.log; do
             [ -e "$_t" ] && echo "$_t"
         done
@@ -179,12 +193,12 @@ junk_targets() {
     # оборвали (ребут, `kill -9` операции), и файл лежал до следующей закачки ТОГО ЖЕ файла, невидимый кнопке (бэклог ревью
     # ветки fix/dot-tails, круг 2). Мусор он, только пока апдейтера нет в живых: идущую закачку сносить нельзя, а ВОЗРАСТ
     # тут не судья — у брошенной в прошлую загрузку отметка «старше загрузки», и age_since честно отдаёт 0.
-    _dls=""
-    for _d in $OUR_DIRS; do
-        for _t in "$_d"/*.dl "$_d"/.*.dl; do [ -f "$_t" ] && _dls="$_dls $_t"; done
+    set --
+    for _d in "$ENODIA_DIR" "$ENODIA_STATE" "$ENODIA_BIN" "$ENODIA_BOOT"; do
+        for _t in "$_d"/*.dl "$_d"/.*.dl; do [ -f "$_t" ] && set -- "$@" "$_t"; done
     done
-    if [ -n "$_dls" ] && ! junk_writer_alive 'gh-update\.sh'; then
-        for _t in $_dls; do echo "$_t"; done
+    if [ "$#" -gt 0 ] && ! junk_writer_alive 'gh-update\.sh'; then
+        printf '%s\n' "$@"
     fi
     # A power cut can strand the synchronized flash probe before the installer unlinks it.
     set --
@@ -196,6 +210,25 @@ junk_targets() {
     fi
     return 0
 }
+# The packaged standalone cleaner carries the same mount helpers as the installed script.
+if ! command -v mount_tree_clear >/dev/null 2>&1; then
+    if [ -f "$ENODIA_DIR/mount-lib.sh" ]; then . "$ENODIA_DIR/mount-lib.sh"
+    elif [ -f "$ENODIA_BOOT/mount-lib.sh" ]; then . "$ENODIA_BOOT/mount-lib.sh"; fi
+fi
+
+clean_unmounted_tree() {
+    for _cut_root in "$ENODIA_DIR" "$ENODIA_STATE" "$ENODIA_BIN" "$ENODIA_BOOT"; do
+        case "$1" in "$_cut_root"/*) mount_tree_clear "$_cut_root" "$1"; return $? ;; esac
+    done
+    return 1
+}
+
+junk_targets() {
+    junk_candidates | while IFS= read -r _jt; do
+        if clean_unmounted_tree "$_jt"; then printf '%s\n' "$_jt"; fi
+    done
+}
+
 # Match the script in argv through pid_runs. If the library is absent, preserve the candidates.
 junk_writer_alive() {
     command -v pid_runs >/dev/null 2>&1 || return 0
@@ -207,7 +240,7 @@ junk_writer_alive() {
 snap_targets() {
     for _t in "$ENODIA_STATE/.iplist.snapshot" "$ENODIA_STATE"/geo/.snap-* \
               "$ENODIA_STATE"/lists/*/.snapshot; do
-        [ -e "$_t" ] && echo "$_t"
+        [ -e "$_t" ] && clean_unmounted_tree "$_t" && printf '%s\n' "$_t"
     done
     return 0
 }
@@ -306,15 +339,15 @@ sh_targets() { for _t in "$ENODIA_DIR"/*.sh; do [ -e "$_t" ] && echo "$_t"; done
 # кода, мы записали бы настройки и бинари в «Систему роутера» — графу «сделать нельзя ничего».
 # Порядок проверок важен: сперва «это МЫ?» (пропуск), и только потом «мы ВНУТРИ?» (спуск).
 sys_walk() {
-    for _p in "$1"/* "$1"/.[!.]*; do
-        [ -e "$_p" ] || continue
+    for _p in "${1%/}"/* "${1%/}"/.[!.]*; do
+        [ -e "$_p" ] && [ ! -L "$_p" ] && [ "$(df_mp_at "$_p")" = "$2" ] || continue
         _ours=0
-        for _o in $OUR_DIRS; do
+        for _o in "$ENODIA_DIR" "$ENODIA_STATE" "$ENODIA_BIN" "$ENODIA_BOOT"; do
             if [ "$_p" = "$_o" ]; then _ours=1; break; fi
             case "$_o" in "$_p"/*) _ours=2 ;; esac
         done
         if [ "$_ours" = 1 ]; then continue; fi
-        if [ "$_ours" = 2 ]; then sys_walk "$_p"; else echo "$_p"; fi
+        if [ "$_ours" = 2 ]; then sys_walk "$_p" "$2"; else echo "$_p"; fi
     done
     return 0
 }
@@ -526,7 +559,7 @@ fi
 if [ "$MODE" = json ]; then
     set -- $(df_k); TOT_K=${1:-0}; USED_K=${2:-0}; FREE_K=${3:-0}
 
-    ENODIA_K=$(sz_k $OUR_DIRS)
+    ENODIA_K=$(sz_k "$ENODIA_DIR" "$ENODIA_STATE" "$ENODIA_BIN" "$ENODIA_BOOT")
     BIN_K=$(sum_of bin_targets)
     WEB_K=$(sz_k "$ENODIA_DIR/web")
     SCR_K=$(sum_of sh_targets)
@@ -554,10 +587,15 @@ if [ "$MODE" = json ]; then
     # правды. Поэтому вся разбивка живёт в ОДНОЙ системе координат (du), а df отдаём отдельными
     # полями total/used/free — панель нормирует полосу на data_b, а не на used_b, и ПОДПИСЫВАЕТ
     # обе цифры рядом (иначе сумма по du ≈ ёмкости флеша читается как «занято всё»).
-    DATA_K=$(sz_k /data)
-    SYS_LIST=$(sys_walk /data | while read -r _p; do
-        [ -n "$_p" ] && echo "$(sz_k "$_p") $_p"
-    done | sort -rn)
+    FLASH_MP=$(flash_mount)
+    DATA_K=0
+    SYS_LIST=
+    if [ -n "$FLASH_MP" ]; then
+        DATA_K=$(sz_k "$FLASH_MP")
+        SYS_LIST=$(sys_walk "$FLASH_MP" "$FLASH_MP" | while IFS= read -r _p; do
+            [ -n "$_p" ] && echo "$(sz_k "$_p") $_p"
+        done | sort -rn)
+    fi
     SYS_K=0
     for _v in $(echo "$SYS_LIST" | awk '{print $1}'); do
         case "$_v" in ''|*[!0-9]*) continue ;; esac
@@ -594,7 +632,7 @@ if [ "$MODE" = json ]; then
     done
     printf '],"junk":['
     _first=1
-    junk_targets | while read -r _p; do
+    junk_targets | while IFS= read -r _p; do
         [ "$_first" = 1 ] || printf ','
         _first=0
         printf '{"path":"%s","b":%s}' "$_p" "$(kb "$(sz_k "$_p")")"
@@ -630,20 +668,20 @@ if [ "$MODE" = clean ]; then
     LOG_APART=""; [ -d "$STOCK_LOG_DIR" ] && [ "$(df_mp_at "$STOCK_LOG_DIR")" != "$(df_mp)" ] && LOG_APART=1
     LBEFORE_K=0; if [ -n "$LOG_APART" ]; then set -- $(df_k_at "$STOCK_LOG_DIR"); LBEFORE_K=${3:-0}; fi
 
-    if has_g junk;  then junk_targets | while read -r _p; do rm -rf "$_p" 2>/dev/null; done; fi
-    if has_g snaps; then snap_targets | while read -r _p; do rm -rf "$_p" 2>/dev/null; done; fi
+    if has_g junk;  then junk_targets | while IFS= read -r _p; do clean_unmounted_tree "$_p" && rm -rf "$_p" 2>/dev/null; done; fi
+    if has_g snaps; then snap_targets | while IFS= read -r _p; do clean_unmounted_tree "$_p" && rm -rf "$_p" 2>/dev/null; done; fi
     # Логи не УДАЛЯЕМ, а обрезаем: демон держит дескриптор открытым (`>>`), удалённый файл
     # продолжил бы расти невидимкой до перезапуска демона — место бы не вернулось.
     if has_g ramlogs; then
         freed_ram=$(sum_of ramlog_targets)
-        ramlog_targets | while read -r _p; do : > "$_p" 2>/dev/null; done
+        ramlog_targets | while IFS= read -r _p; do : > "$_p" 2>/dev/null; done
     fi
     # Стоковый лог: ротации удаляем, живой (если он на флеше) обрезаем — см. блок STOCK_LOG_DIR.
     # Выигрыш считает та же дельта df ниже: своей арифметики тут не заводим, иначе она разойдётся
     # с реальностью на сжатии UBIFS (текст жмётся втрое, и «освободил 3.8 МБ» было бы неправдой).
     if has_g stocklogs; then
-        stocklog_rotated | while read -r _p; do rm -f "$_p" 2>/dev/null; done
-        stocklog_live    | while read -r _p; do : > "$_p" 2>/dev/null; done
+        stocklog_rotated | while IFS= read -r _p; do rm -f "$_p" 2>/dev/null; done
+        stocklog_live    | while IFS= read -r _p; do : > "$_p" 2>/dev/null; done
     fi
     # UBIFS пишет лениво: без sync `df` ещё несколько секунд показывает старое «занято»
     # и панель отрапортует «освобождено 0» при успешной чистке.
@@ -690,7 +728,7 @@ echo "=== ТОП потребителей в наших каталогах (KB, 
 # `-x` — тот же инвариант, что и у sz_k выше (см. комментарий там): в /data смонтирована ЧУЖАЯ
 # ФС (/data/etc/config), и без -x её содержимое считается ДВАЖДЫ. Замерено на BE7000:
 # `du -sk /data/etc` = 1582 КБ против `du -xsk` = 1444, сумма по /data/* — 15430 против 15292.
-for _d in $OUR_DIRS; do du -xsk "$_d"/* "$_d"/.[!.]* 2>/dev/null; done | sort -rn | head -25 \
+for _d in "$ENODIA_DIR" "$ENODIA_STATE" "$ENODIA_BIN" "$ENODIA_BOOT"; do du -xsk "$_d"/* "$_d"/.[!.]* 2>/dev/null; done | sort -rn | head -25 \
     | awk '{printf "%8d KB  %s\n",$1,$2}'
 
 echo ""
@@ -703,18 +741,19 @@ echo ""
 # потребитель `enodia-clean.py` вывод не парсит, а печатает как есть — проверено.
 # Заголовок — про ОБА тома: в раскладке «всё» каталоги проекта лежат на накопителе, а обход ниже идёт по флешу роутера, и
 # прежний заголовок с томом кода подписывал содержимое /data именем накопителя (ревью шага 6b, круг 3).
-echo "=== покусочно (KB, du): НАШЕ — каталоги проекта; стоковое — $(df_mp_at /data) ==="
-for _d in $OUR_DIRS; do
+FLASH_MP=$(flash_mount)
+echo "=== покусочно (KB, du): НАШЕ — каталоги проекта; стоковое — $FLASH_MP ==="
+for _d in "$ENODIA_DIR" "$ENODIA_STATE" "$ENODIA_BIN" "$ENODIA_BOOT"; do
     printf "%8d KB  %s  <-- наше\n" "$(sz_k "$_d")" "$_d"
 done
-sys_walk /data | while read -r _p; do
+[ -n "$FLASH_MP" ] && sys_walk "$FLASH_MP" "$FLASH_MP" | while IFS= read -r _p; do
     [ -n "$_p" ] && echo "$(sz_k "$_p") $_p"
 done | sort -rn | head -15 | awk '{printf "%8d KB  %s\n",$1,$2}'
 
 # Удаление одного кандидата (с показом размера). В dryrun только сообщает.
 rm_target() {
     t="$1"
-    [ -e "$t" ] || return 0
+    [ -e "$t" ] && clean_unmounted_tree "$t" || return 0
     sz=$(du -xsk "$t" 2>/dev/null | awk '{print $1}')
     if [ "$DRY" = 1 ]; then
         echo "  [dry] удалил бы: $t (${sz:-?} KB)"
@@ -731,7 +770,7 @@ echo "=== ЧИСТКА (мусор: бэкапы/temp/архивы; конфиг
 free_k() { set -- $(df_k); echo "${3:-}"; }   # третье поле df_k = свободно (второй копии выражения не заводим)
 freed_before=$(free_k)
 
-junk_targets | while read -r t; do rm_target "$t"; done
+junk_targets | while IFS= read -r t; do rm_target "$t"; done
 
 # СТОКОВЫЙ лог показываем, но НЕ трогаем даже в боевом текстовом режиме. Этот режим зовёт
 # `enodia-clean.py` у ТЕСТЕРА, и удалить там чужой системный лог значило бы стереть

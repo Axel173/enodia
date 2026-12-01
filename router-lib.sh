@@ -111,6 +111,41 @@ cpu_busy_pct() {
 		v=(1-di/dt)*100; if(v<0)v=0; if(v>100)v=100; printf "%d", v+0.5 }'
 }
 
+# SoC thermal snapshot: max, min, sensor count, lowest throttle and critical limits.
+# Sysfs attributes are read with shell builtins because status calls this on every poll.
+# Zero denotes an unavailable reading or limit. Ignore raw ADC zones and malformed values.
+router_thermal() {
+	_rtsoc=0; _rtmin=0; _rtn=0; _rthi=0; _rtcrit=0   # no `local`: own _rt* names (project shell rule)
+	for _rtz in /sys/class/thermal/thermal_zone*; do
+		{ IFS= read -r _rtty < "$_rtz/type"; } 2>/dev/null || continue
+		case "$_rtty" in *tsens*|*cpu*|*CPU*|*soc*|*SoC*|*SOC*) ;; *) continue ;; esac
+		{ IFS= read -r _rtx < "$_rtz/temp"; } 2>/dev/null || continue
+		case "$_rtx" in ''|*[!0-9]*) continue ;; esac
+		_rtx=${_rtx#"${_rtx%%[!0]*}"}
+		[ "${#_rtx}" -le 6 ] || continue
+		[ "${_rtx:-0}" -ge 1000 ] && _rtx=$((_rtx / 1000))
+		[ "${_rtx:-0}" -ge 20 ] && [ "$_rtx" -le 130 ] || continue
+		_rtn=$((_rtn + 1))
+		[ "$_rtx" -gt "$_rtsoc" ] && _rtsoc=$_rtx
+		{ [ "$_rtmin" -eq 0 ] || [ "$_rtx" -lt "$_rtmin" ]; } && _rtmin=$_rtx
+		for _rtp in "$_rtz"/trip_point_*_type; do
+			{ IFS= read -r _rtpt < "$_rtp"; } 2>/dev/null || continue
+			case "$_rtpt" in critical|*[Hh]i*|*[Hh]ot*|*passive*) ;; *) continue ;; esac
+			{ IFS= read -r _rtv < "${_rtp%_type}_temp"; } 2>/dev/null || continue
+			case "$_rtv" in ''|*[!0-9]*) continue ;; esac
+			_rtv=${_rtv#"${_rtv%%[!0]*}"}
+			[ "${#_rtv}" -le 6 ] || continue
+			[ "${_rtv:-0}" -ge 1000 ] && _rtv=$((_rtv / 1000))
+			[ "${_rtv:-0}" -ge 40 ] && [ "$_rtv" -le 150 ] || continue
+			case "$_rtpt" in
+				critical) { [ "$_rtcrit" -eq 0 ] || [ "$_rtv" -lt "$_rtcrit" ]; } && _rtcrit=$_rtv ;;
+				*) { [ "$_rthi" -eq 0 ] || [ "$_rtv" -lt "$_rthi" ]; } && _rthi=$_rtv ;;
+			esac
+		done
+	done
+	printf '%s %s %s %s %s\n' "$_rtsoc" "$_rtmin" "$_rtn" "$_rthi" "$_rtcrit"
+}
+
 # lan_if — ЕДИНСТВЕННЫЙ ответ «какой интерфейс держит ОСНОВНУЮ локальную сеть» (мост клиентов).
 #
 # ЗАЧЕМ (внешний аудит dev178): имя `br-lan` было вшито в шесть мест живого кода — LISTEN
