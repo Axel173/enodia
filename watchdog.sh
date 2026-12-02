@@ -809,7 +809,7 @@ road_silent_own() {   # $1 = id ; $2 = cfg ; $3 = fallback ; $4 = transport ; $5
     slot_boot_window || slot_fail_event "$1" "$2" "$3" silent "$4"
 }
 slot_down_confirmed() {
-    if [ -f "$TRANSPORT_SH" ] && sh "$TRANSPORT_SH" slot-down "$1" >>"$LOG" 2>&1; then return 0; fi
+    if [ -f "$TRANSPORT_SH" ] && sh "$TRANSPORT_SH" slot-down "$1" >>"$LOG" 2>&1 && direct_verified "$1"; then return 0; fi
     log "slot-health: teardown for exit #$1 is unconfirmed"
     return 1
 }
@@ -1224,9 +1224,14 @@ EOF
             # Переподъём — ещё не вердикт, и проверяем его СРАЗУ, как у xray/hy2 ниже (ревью с.93, круг 3): выход, снятый из-за
             # мёртвого пути через hev, после паузы поднимается сюда же — и без пробы маршрут 100N вёл бы в тот же мёртвый hev до
             # следующего тика, а каждый цикл паузы стоил бы двух сбросов соединений дома.
-            _rc=1
-            if [ -f "$TRANSPORT_SH" ] && sh "$TRANSPORT_SH" slot-up "$sid" >>"$LOG" 2>&1; then
+            _rc=1; _urc=1
+            if [ -f "$TRANSPORT_SH" ]; then
+                sh "$TRANSPORT_SH" slot-up "$sid" >>"$LOG" 2>&1; _urc=$?
+            fi
+            if [ "$_urc" = 0 ]; then
                 _rc=2; sh "$TRANSPORT_SH" slot-health "$sid" >>"$LOG" 2>&1; _rc=$?
+            elif [ "$_urc" = 4 ]; then
+                _rc=$_urc
             fi
             # 2 — плагин старой версии: подъём удался, судить пробой нечем (как раньше); 4 — путь через hev судить сейчас нельзя (смена транспорта)
             if [ "$_rc" = 0 ] || [ "$_rc" = 2 ] || [ "$_rc" = 4 ]; then
@@ -1264,7 +1269,9 @@ EOF
             case "$ROAD_BACK" in *" $_sroad "*) continue ;; esac
             log "slot-health: $st-выход №$sid ($scfg) не отвечает -> переподнимаю на месте"
             _rc=1
-            if sh "$TRANSPORT_SH" slot-up "$sid" >>"$LOG" 2>&1; then sh "$TRANSPORT_SH" slot-health "$sid" >>"$LOG" 2>&1; _rc=$?; fi
+            sh "$TRANSPORT_SH" slot-up "$sid" >>"$LOG" 2>&1; _urc=$?
+            if [ "$_urc" = 0 ]; then ENODIA_CLIENT_CHECK=1 sh "$TRANSPORT_SH" slot-health "$sid" >>"$LOG" 2>&1; _rc=$?
+            elif [ "$_urc" = 4 ]; then _rc=$_urc; fi
             if [ "$_rc" = 0 ]; then
                 log "slot-health: $st-выход №$sid переподнят"
                 rm -f "$SLOT_RETRY.$sid"
@@ -1286,7 +1293,8 @@ EOF
             continue
         fi
         if [ "$st" = zapret ]; then
-            if ! sh "$TRANSPORT_SH" slot-health "$sid" >/dev/null 2>&1; then
+            _zrc=0; sh "$TRANSPORT_SH" slot-health "$sid" >/dev/null 2>&1 || _zrc=$?
+            if [ "$_zrc" != 0 ] && [ "$_zrc" != 4 ]; then
                 sh "$TRANSPORT_SH" slot-up "$sid" >>"$LOG" 2>&1
             fi
         fi
@@ -1610,7 +1618,7 @@ wd_switch_drop() { [ "$WD_SWL" = 1 ] && rm -f "$SWITCH_LOCK" 2>/dev/null; WD_SWL
 wd_alt_failover() {
     if [ "$1" = trusttunnel ]; then _wd_tt_profile=$(cat "$ENODIA_STATE/.trusttunnel-active" 2>/dev/null); fi
     sh "$TRANSPORT_SH" failover "$1" >>"$LOG" 2>&1; _wd_fo_rc=$?
-    case "$1:$_wd_fo_rc" in trusttunnel:4|hy2:4|xray:4) finish ;; esac
+    case "$1:$_wd_fo_rc" in trusttunnel:4|hy2:4|xray:4|byedpi:4) finish ;; esac
     return "$_wd_fo_rc"
 }
 # A panel selection can complete between a failed probe and escalation.
@@ -2356,6 +2364,7 @@ fo_backoff_bump() {   # $1 — кап (сек) для ЭТОГО вызова; �
     return 0
 }
 fo_backoff_reset() {
+    rm -f "$STATE.dns-warn" 2>/dev/null
     [ -f "$FAILOVER_BACKOFF" ] || return 0
     rm -f "$FAILOVER_BACKOFF" 2>/dev/null
     log "бэкофф перебора сброшен (здоровье вернулось)"
@@ -2396,6 +2405,9 @@ off_retry_same() {
         return 0
     fi
     wd_switch_take "повтор того же сервера $TRANSPORT"
+    if [ -f "$ENODIA_DIR/selection-journal.sh" ]; then
+        sh "$TRANSPORT_SH" select-recover >>"$LOG" 2>&1 || { wd_switch_drop; return 1; }
+    fi
     date +%s > "$FAILOVER_STAMP"
     log "$TRANSPORT режим=off: пробую тот же сервер снова"
     sh "$TRANSPORT_SH" up "$TRANSPORT" >>"$LOG" 2>&1
@@ -2404,7 +2416,7 @@ off_retry_same() {
     # The switching lock is HELD from the raise to the verdict, the probes judge under it (HEALTH_OWN_LOCK — ByeDPI keeps its hands off
     # under a foreign lock). Dropped for the probe (review s.166 r1), it could not be taken back while «Компоненты» held its empty lock
     # for an apply: the tick left its own dead raise up — the route, the tunnel's DNS, an empty verdict (review s.166 r3).
-    if HEALTH_OWN_LOCK=1 HEV_CHECK=1 sh "$TRANSPORT_SH" health "$TRANSPORT" >>"$LOG" 2>&1; then
+    if HEALTH_OWN_LOCK=1 ENODIA_CLIENT_CHECK=1 sh "$TRANSPORT_SH" health "$TRANSPORT" >>"$LOG" 2>&1; then
         wd_switch_drop
         log "$TRANSPORT режим=off: тот же сервер снова везёт — остаюсь на нём"
         return 0
@@ -2415,7 +2427,7 @@ off_retry_same() {
     if [ "$_org" -lt "$OFF_RETRY_SETTLE" ]; then
         sleep $((OFF_RETRY_SETTLE - _org))   # fixed-wait: the carrier's warm-up grace (the healthy branch waits it out the same way), not a start
         off_bail "повтора того же сервера $TRANSPORT"
-        if HEALTH_OWN_LOCK=1 HEV_CHECK=1 sh "$TRANSPORT_SH" health "$TRANSPORT" >>"$LOG" 2>&1; then
+        if HEALTH_OWN_LOCK=1 ENODIA_CLIENT_CHECK=1 sh "$TRANSPORT_SH" health "$TRANSPORT" >>"$LOG" 2>&1; then
             wd_switch_drop
             log "$TRANSPORT режим=off: тот же сервер снова везёт (после прогрева) — остаюсь на нём"
             return 0
@@ -2441,8 +2453,13 @@ off_retry_same() {
     return 0
 }
 
+# Direct DNS verdict of a confirmed direct route (direct_verified rc 0|2): one log line per dead-DNS episode.
+direct_dns_note() {
+    if [ "$1" = 0 ]; then rm -f "$STATE.dns-warn"
+    elif [ ! -f "$STATE.dns-warn" ]; then : > "$STATE.dns-warn"; log "прямой режим: DNS не отвечает"; fi
+}
 ensure_direct_mode() {
-    _ed_rc=0
+    _ed_rc=0; _ed_downed=0; _ed_vrc=0
     if command -v xrd_main_absent >/dev/null 2>&1; then
         xrd_main_absent
         case "$?" in
@@ -2452,15 +2469,18 @@ ensure_direct_mode() {
         esac
     fi
     _ed_read=0; _ed_routes=$(carrier_default_rows) || _ed_read=1
-    if [ -n "$_ed_routes" ] || [ "${2:-}" = force ] || [ "$_ed_read" != 0 ]; then
+    if [ "$_ed_rc:$_ed_read:${2:-}:$_ed_routes" = 0:0:: ]; then direct_verified 0 || _ed_vrc=$?; fi
+    if [ -n "$_ed_routes" ] || [ "${2:-}" = force ] || [ "$_ed_read" != 0 ] || [ "$_ed_vrc" = 1 ]; then
         [ -z "$_ed_routes" ] || log "FAILOPEN: default in table 1000 ($_ed_routes), releasing carrier"
         sh "$TRANSPORT_SH" down "$1" >>"$LOG" 2>&1 || _ed_rc=1
+        _ed_downed=1; _ed_vrc=0
+        [ "$_ed_rc" != 0 ] || direct_verified 0 || _ed_vrc=$?
     fi
-    _ed_after=$(carrier_default_rows) || _ed_rc=1
-    [ -z "$_ed_after" ] || _ed_rc=1
-    if command -v xrd_main_absent >/dev/null 2>&1; then xrd_main_absent || _ed_rc=1; fi
-    if [ "$_ed_rc" != 0 ]; then log "FAILOPEN: снятие несущей или Xray REDIRECT ещё не подтверждено"; return 1; fi
-    [ "${2:-}" != force ] && { [ -n "$_ed_routes" ] || [ "$_ed_read" != 0 ]; } || return 0
+    case "$_ed_rc:$_ed_vrc" in
+        0:0|0:2) direct_dns_note "$_ed_vrc" ;;
+        *) log "FAILOPEN: снятие несущей или Xray REDIRECT ещё не подтверждено"; return 1 ;;
+    esac
+    [ "${2:-}" != force ] && [ "$_ed_downed" = 1 ] || return 0
     echo "FAILOPEN" > "$STATE" && echo FAILED > "$XSTATE" || return 1
     # ВЕРДИКТ ВОЗВРАЩАЕМ СВОИМ ИМЕНЕМ. `down` у КАЖДОГО плагина делает `rm -f` по xstate (штатно:
     # так ручной switch не дерётся со сторожем — см. коммент выше), но здесь down зовём МЫ, и
@@ -2473,8 +2493,16 @@ ensure_direct_mode() {
 }
 
 wd_safety_off() {
-    if [ -f "$SWITCH_VPN" ] && sh "$SWITCH_VPN" safety-off >>"$LOG" 2>&1 &&
-        _wdso_routes=$(carrier_default_rows) && [ -z "$_wdso_routes" ]; then return 0; fi
+    _wdso_rc=1; _wdso_vrc=1
+    if [ -f "$SWITCH_VPN" ]; then
+        _wdso_rc=0; sh "$SWITCH_VPN" safety-off >>"$LOG" 2>&1 || _wdso_rc=$?
+        case "$_wdso_rc" in
+            0|2) _wdso_vrc=0; direct_verified 0 || _wdso_vrc=$? ;;
+        esac
+    fi
+    case "$_wdso_vrc" in
+        0|2) direct_dns_note "$_wdso_vrc"; return 0 ;;
+    esac
     log "FAILOPEN: safety-off did not confirm direct mode"
     finish 1
 }
@@ -2514,7 +2542,7 @@ cross_awg_to_other() {
     [ "$_xafl" = "$other" ] || _xaw=0
     [ "$_xsc" = 0 ] || _xaw=0
     if [ "$_xaw" = 1 ] &&
-        { HEV_CHECK=1 sh "$TRANSPORT_SH" health "$other" >>"$LOG" 2>&1 || wd_alt_failover "$other"; } &&
+        { ENODIA_CLIENT_CHECK=1 sh "$TRANSPORT_SH" health "$other" >>"$LOG" 2>&1 || wd_alt_failover "$other"; } &&
         { [ "${_wf_rc:-}" != 5 ] || doh_probe 2; }; then
         off_bail "перебора резервов $other"
         carrier_client_routing "$other" || finish 1
@@ -2953,6 +2981,12 @@ echo $$ > "$WD_PID"        # «держатель жив?» — вопрос в�
 # Сигнал — ВЫХОД (C121): ловушка без `exit` снимала лок, а тик шёл дальше — следующий тик входил в середину этого.
 trap 'rm -f "$LOCK" "$WD_PID"; wd_switch_drop' EXIT   # лок смены транспорта — только СВОЙ (wd_switch_take)
 trap 'exit 1' INT TERM HUP PIPE
+
+# Orphan recovery belongs to the switch owner.
+if [ -f "$ENODIA_DIR/selection-journal.sh" ]; then
+    sh "$TRANSPORT_SH" select-recover tick "$BOOT_GRACE" >>"$LOG" 2>&1; _sel_rc=$?
+    case "$_sel_rc" in 0) ;; 4) exit 0 ;; *) finish ;; esac
+fi
 
 # --- Режим поддержки: погасить истёкший туннель (до boot-grace — экспайр важнее) ---
 # DRY: watchdog уже бежит cron */2, поэтому reap живёт здесь, а не отдельным демоном. Дёшево
@@ -3600,7 +3634,7 @@ $_fb_tru"
             # запишет здоровая ветка следующего тика (у перехода один владелец; отставание вердикта — один тик).
             log "cross: $other не поднялся, но сам $TRANSPORT снова везёт — остаёмся на нём"
             revived_event "$(transport_label "$other")"
-        elif [ "$_xsw" = 1 ] && AWG_HEALTH_WAIT_FIRST=$_xwait HEV_CHECK=1 sh "$TRANSPORT_SH" health "$other" >>"$LOG" 2>&1; then
+        elif [ "$_xsw" = 1 ] && AWG_HEALTH_WAIT_FIRST=$_xwait ENODIA_CLIENT_CHECK=1 sh "$TRANSPORT_SH" health "$other" >>"$LOG" 2>&1; then
             off_bail "проверки $other"
             # Несущая $other поднята; здоровье — через контракт плагина. Жив → остаёмся.
             carrier_client_routing "$other" || finish 1
@@ -4300,7 +4334,7 @@ elif awg_hs_alive "$age"; then
             _fb_ok=1
             tsw "$home_t" || _fb_ok=0   # оркестратор: релинквиш awg + mark-core + подъём $home_t
             [ "$_fb_ok" = 1 ] && [ "$(cat "$ENODIA_STATE/.transport" 2>/dev/null | tr -d ' \r\n')" = "$home_t" ] || _fb_ok=0
-            if [ "$_fb_ok" = 1 ] && HEV_CHECK=1 sh "$TRANSPORT_SH" health "$home_t" >>"$LOG" 2>&1; then
+            if [ "$_fb_ok" = 1 ] && ENODIA_CLIENT_CHECK=1 sh "$TRANSPORT_SH" health "$home_t" >>"$LOG" 2>&1; then
                 echo HEALTHY > "$XSTATE"; log "home-transport: вернулись на $home_lbl"
                 failback_event transport "$home_lbl"
             else
@@ -4323,7 +4357,7 @@ elif awg_hs_alive "$age"; then
                     log "home-failback: основной '$home' (endpoint $ep) ожил → возврат"
                     # Вернулись ли — по ФАКТУ `.active`, а не по попытке: пинг домашний принял, а рукопожатия
                     # не дал — switch-vpn откатывается на резерв сам (и пишет своё событие об откате).
-                    if sh "$SWITCH_VPN" "$home" >>"$LOG" 2>&1 && [ "$(cat "$ACTIVE_NAME" 2>/dev/null)" = "$home" ]; then
+                    if sh "$SWITCH_VPN" --live-only "$home" >>"$LOG" 2>&1 && [ "$(cat "$ACTIVE_NAME" 2>/dev/null)" = "$home" ]; then
                         failback_event server "$home"
                     fi
                 else

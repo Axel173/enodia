@@ -473,31 +473,13 @@ else
 fi
 
 # ============================================================================
-# 0.1 ПОДГОТОВКА КОНФИГА — чистим пустые I1..I5
-# ============================================================================
-# AmneziaVPN 4.8.12.9+ добавляет в конфиг заготовки I1..I5 даже в Legacy.
-# Если они пустые (I2 = ), awg-tools падает: "Line unrecognized: I2=".
-# Заполненные I1 (например, I1 = <b 0xHEX...>) — НЕ трогаем.
-# ----------------------------------------------------------------------------
-if [ "$HAVE_AWG" = 1 ] && grep -qE '^I[1-5]\s*=\s*$' "$AWG_CONF"; then
-    log "Чищу пустые поля I1..I5 в awg.conf..."
-    sed -i '/^I[1-5]\s*=\s*$/d' "$AWG_CONF"
-    ok "Пустые I-поля удалены"
-fi
-
-# ============================================================================
-# 0.2 СОЗДАЁМ amnezia_for_awg.conf — вендорный awg_setup.sh его ждёт
-# ============================================================================
-# Без этого файла на ПЕРВОМ запуске awg_setup.sh падает с
-# "File amnezia_for_awg.conf not found". На втором запуске сам бы его
-# создал, но первый запуск выглядит для пользователя как FAIL.
-# ----------------------------------------------------------------------------
-if [ "$HAVE_AWG" = 1 ] && [ ! -s "$ENODIA_STATE/amnezia_for_awg.conf" ]; then
-    ENODIA_DIR="$ENODIA_DIR" ENODIA_STATE="$ENODIA_STATE" sh "$ENODIA_DIR/awg_setup.sh" prepare ||
+# 0.1–0.2 Normalize the working pair before starting AWG.
+if [ "$HAVE_AWG" = 1 ]; then
+    ENODIA_DIR="$ENODIA_DIR" ENODIA_STATE="$ENODIA_STATE" sh "$ENODIA_DIR/transport.sh" select-awg-prepare ||
         { err "Не удалось подготовить конфиги AmneziaWG."; exit 1; }
 fi
 
-# ============================================================================
+# =============================================================================
 # 0.2b АРХИТЕКТУРА БИНАРЕЙ: наши bin/*.user vs этот роутер
 # ============================================================================
 # В $ENODIA_DIR/bin/ приезжает набор ОДНОЙ арки: ПК-сторона (enodia.py) опознаёт роутер и
@@ -1407,41 +1389,9 @@ done
 # с ПК через enodia-setup.bat (меню) либо полным путём `sh $ENODIA_DIR/<скрипт>.sh` (см. итог
 # ниже). Раньше тут был тщетный `ln -sf ... /usr/bin/...` — убран как мёртвый код.
 
-# Создаём папку configs/ и кладём туда текущий awg.conf копией,
-# чтобы пользователь сразу мог им управлять через 'vpn'
-mkdir -p "$ENODIA_STATE/configs"
-if [ -f "$AWG_CONF" ] && [ ! -f "$ENODIA_STATE/configs/default.conf" ]; then
-    cp "$AWG_CONF" "$ENODIA_STATE/configs/default.conf"
-    ok "Текущий конфиг сохранён как 'default' (можно переключаться через 'vpn')"
-fi
-# .active — ИМЯ текущего конфига. Сеем 'default', если ещё не задан. ВАЖНО: раньше
-# .active писался ТОЛЬКО внутри блока выше (когда default.conf создавали из awg.conf).
-# Но если пользователь привёз свой configs/default.conf в payload, блок пропускался
-# и .active оставался ПУСТЫМ → failover/статус показывали «активный сервер ?», а
-# watchdog (count_backups/home-failback) считал активный конфиг резервным.
-# …но ТОЛЬКО когда за этим именем стоит ФАЙЛ. На установке «только панель» (INSTALL_PROTO=none)
-# конфигов нет вовсе, и посев «default» означал имя, которого не существует: панель отдавала
-# `.active=default` на роутере, где активировать нечего (замерено на AX3600 16.08.2026). Гейт по
-# самому configs/default.conf, а не по «создали ли мы его выше»: ровно ради случая «пользователь
-# привёз свой default.conf в payload» эта ветка и появилась.
-if [ ! -s "$ENODIA_STATE/.active" ] && [ -s "$ENODIA_STATE/configs/default.conf" ]; then
-    echo "default" > "$ENODIA_STATE/.active"
-fi
-
-# Авто-failover (switch-vpn.sh failover): «основной» конфиг для режима home.
-# Сеем один раз = текущий активный (default при первой установке); не перетираем,
-# если уже есть (пользователь мог выбрать другой через меню). Режим по умолчанию —
-# sticky (файла .failover-mode нет → watchdog считает sticky); менять в vpn-toggle.
-# `|| true` в command-sub — чтобы под `set -e` отсутствующий .active не ронял скрипт.
-# Тот же гард, что и у .active выше: без единого конфига «домашним» назначать нечего, а запись
-# «default» пережила бы установку и указывала бы на несуществующее имя. Появится конфиг — его
-# активация и заведёт оба файла.
-if [ ! -f "$ENODIA_STATE/.failover-home" ] && [ -s "$ENODIA_STATE/.active" ]; then
-    act=$(cat "$ENODIA_STATE/.active" 2>/dev/null || true)
-    [ -n "$act" ] || act="default"
-    echo "$act" > "$ENODIA_STATE/.failover-home"
-    ok "Авто-failover: основной конфиг (home) = '$act', режим по умолчанию sticky"
-fi
+# Seed the initial server name, saved profile and home in one publication.
+ENODIA_DIR="$ENODIA_DIR" ENODIA_STATE="$ENODIA_STATE" sh "$ENODIA_DIR/transport.sh" select-awg-seed ||
+    { err "Не удалось сохранить начальный конфиг AmneziaWG."; exit 1; }
 
 # ============================================================================
 # 7.5 ЧИСТКА ИЗБЫТОЧНЫХ bin/*.user (экономия флеша — /data на стоке всего ~20 МБ)

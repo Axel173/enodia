@@ -819,10 +819,11 @@ xp_meta_stage() {   # private, unchanged file; stdout goes into the import's tem
 }
 xp_meta_kick() {
     [ -f "$ENODIA_DIR/xray-transport.sh" ] && [ -x /bin/nice ] || return 0
+    command -v daemon_exec_nofile >/dev/null 2>&1 || { [ -f "$ENODIA_DIR/daemon-lib.sh" ] && . "$ENODIA_DIR/daemon-lib.sh"; } || return 1
     _xmk_pidfile="$XP_META_CACHE-warm.pid"
     _xmk_pid=$(cat "$_xmk_pidfile" 2>/dev/null | tr -cd '0-9')
     if [ -n "$_xmk_pid" ] && { tr '\000' ' ' < "/proc/$_xmk_pid/cmdline"; } 2>/dev/null | grep -q 'xray-transport\.sh meta-warm'; then return 0; fi
-    ENODIA_UPD_PROG= ENODIA_SWITCH_HOLDER= start-stop-daemon -S -b -m -p "$_xmk_pidfile" \
+    daemon_exec_nofile start-stop-daemon -S -b -m -p "$_xmk_pidfile" \
         -x /bin/nice -- -n 19 /bin/sh "$ENODIA_DIR/xray-transport.sh" meta-warm </dev/null >/dev/null 2>&1 3>&- || :
 }
 xp_meta_file() {   # <file> — `P` (a pool), `R⇥host` (a chain's relay, the address the router dials), `K⇥key⇥value`; 2 — unread

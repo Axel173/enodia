@@ -613,7 +613,7 @@ store_free_b() {
     if store_ready; then fs_free_b "$(store_root)"
     else echo 0; fi
 }
-STORE_RESERVE_B=16777216
+: "${STORE_RESERVE_B:=16777216}"
 # «xray,hy2» → «xray hy2»; «-» и пусто → пусто (панель шлёт «-» для пустой стороны плана).
 norm_list()    { printf '%s' "$1" | tr ',' ' ' | tr -s ' ' | sed 's/^ *//; s/ *$//; s/^-$//'; }
 # Байты → «X.Y МБ» для ЛОГА (человек читает мегабайты, а busybox не умеет float). Знак вручную:
@@ -742,6 +742,29 @@ PKG_XA_MINE=0
 PKG_XA_TOK=""
 INPL_OLD_PFX=/tmp/enodia-inpl-old
 INPL_OLD=""   # the old build kept in RAM during the swap (inpl_swap); dropped here, so the engine's exit (pkg_exit) drops it too
+INPL_DST=""
+INPL_LIVE_REMOVED=0
+inpl_restore_rescue() {
+    [ -n "$INPL_OLD" ] && [ -f "$INPL_OLD" ] && [ -n "$INPL_DST" ] || return 1
+    rm -f "$INPL_DST.dl" 2>/dev/null
+    if cp "$INPL_OLD" "$INPL_DST" 2>/dev/null &&
+        [ "$(md5sum < "$INPL_DST")" = "$(md5sum < "$INPL_OLD")" ] &&
+        chmod 755 "$INPL_DST" 2>/dev/null; then
+        INPL_LIVE_REMOVED=0
+        return 0
+    fi
+    rm -f "$INPL_DST" 2>/dev/null   # a half-written copy is no program
+    log "Сохранена прежняя сборка: $INPL_OLD"
+    case "$INPL_OLD" in
+        "${UPDATE_WS_DIR:-/nonexistent}"/*)
+            UPDATE_WS_KEEP=1
+            if [ -n "${UPDATE_WS_ID:-}" ] && [ "$(update_ws_id "$UPDATE_WS_DIR")" = "$UPDATE_WS_ID" ]; then
+                : > "$UPDATE_WS_DIR/.keep" 2>/dev/null || :
+            fi ;;
+    esac
+    INPL_OLD=""
+    return 1
+}
 pkg_xray_admit_drop() {
     if [ "$PKG_XA_MINE" = 1 ]; then
         if command -v daemon_admit_drop >/dev/null 2>&1 && [ -n "$PKG_XA_TOK" ]; then daemon_admit_drop "$INPL_ADM" "$PKG_XA_TOK"
@@ -750,6 +773,10 @@ pkg_xray_admit_drop() {
     PKG_XA_MINE=0; PKG_XA_TOK=""
 }
 pkg_fetch_bin() {   # $1 = bin, $2 = dst — keep INPL_ADM held via sup.pid while gh-update.sh runs if packages.sh dies (R9-M2)
+    if [ -n "${UPDATE_WS_TOKEN:-}" ]; then
+        update_ws_lease_ok || return 1
+        [ -z "${UPDATE_WS_DIR:-}" ] || update_ws_valid || return 1
+    fi
     _pfb_tok=""
     if [ "$INPL_MINE" = 1 ] && [ -n "$INPL_TOK" ]; then _pfb_tok=$INPL_TOK
     elif [ "$PKG_XA_MINE" = 1 ] && [ -n "$PKG_XA_TOK" ]; then _pfb_tok=$PKG_XA_TOK; fi
@@ -785,6 +812,13 @@ pkg_xray_admit_take() {   # serialize spacious-flash xray fetch-bin against xp_p
     done
 }
 inpl_release() {
+    if [ "${INPL_LIVE_REMOVED:-0}" = 1 ] && [ -n "$INPL_OLD" ]; then
+        if [ -z "$INPL_DST" ] || [ ! -f "$INPL_DST" ] || [ ! -x "$INPL_DST" ]; then
+            inpl_restore_rescue || :
+        else
+            INPL_LIVE_REMOVED=0
+        fi
+    fi
     pkg_xray_admit_drop
     if [ "$INPL_MINE" = 1 ]; then
         if command -v daemon_admit_drop >/dev/null 2>&1 && [ -n "$INPL_TOK" ]; then daemon_admit_drop "$INPL_ADM" "$INPL_TOK"
@@ -792,7 +826,16 @@ inpl_release() {
         rm -f "$INPL_MARK" 2>/dev/null
     fi
     INPL_MINE=0; INPL_TOK=""
-    if [ -n "$INPL_OLD" ]; then rm -f "$INPL_OLD" 2>/dev/null; fi; INPL_OLD=""
+    if [ -n "$INPL_OLD" ]; then
+        if [ "${INPL_LIVE_REMOVED:-0}" != 1 ] || { [ -n "$INPL_DST" ] && [ -f "$INPL_DST" ] && [ -x "$INPL_DST" ]; }; then
+            rm -f "$INPL_OLD" 2>/dev/null
+        else
+            case "$INPL_OLD" in
+                "${UPDATE_WS_DIR:-/nonexistent}"/*) UPDATE_WS_KEEP=1 ;;
+            esac
+        fi
+    fi
+    INPL_OLD=""; INPL_DST=""; INPL_LIVE_REMOVED=0
     return 0
 }
 inpl_admit() {   # → 0 the tests' admission is ours (a live test holds it while its xray starts — seconds)
@@ -879,18 +922,39 @@ inpl_swap() {   # $1 = bin name, $2 = its place on the flash → 0 the new build
     # still holds the old inode, a staged copy failing its sum, no GitHub) puts it back instead of leaving the component absent (review
     # s.166 r3). No room even for that — the old path: a failure leaves the component to be installed again.
     INPL_OLD=$INPL_OLD_PFX.$1
-    if ! { cp "$2" "$INPL_OLD" 2>/dev/null && [ "$(md5sum < "$2")" = "$(md5sum < "$INPL_OLD")" ]; }; then rm -f "$INPL_OLD" 2>/dev/null; INPL_OLD=""; fi
+    _inpl_rok=1
+    if [ -n "${UPDATE_WS_TOKEN:-}" ]; then
+        if [ "${UPDATE_WS_KIND:-}" = RAM ] && [ -n "${UPDATE_WS_DIR:-}" ]; then
+            INPL_OLD=$UPDATE_WS_DIR/rescue.$1
+            update_ws_grow "$(update_ws_round "$PF_RESCUE")" || _inpl_rok=0
+        else
+            update_ws_lease_ok &&
+                update_ws_room "$UPDATE_WS_RAM" RAM "$(update_ws_round "$PF_RESCUE")" "${UPDATE_WS_RAM_BASE:-0}" || _inpl_rok=0
+        fi
+    fi
+    if ! { [ "$_inpl_rok" = 1 ] && cp "$2" "$INPL_OLD" 2>/dev/null &&
+        [ "$(md5sum < "$2")" = "$(md5sum < "$INPL_OLD")" ]; }; then
+        rm -f "$INPL_OLD" 2>/dev/null; INPL_OLD=""
+        if [ -n "${UPDATE_WS_TOKEN:-}" ]; then
+            for u in $_isu; do inpl_start "$u" "$_ist"; done
+            I_WHY="$1: не удалось сохранить прежнюю сборку"; log "$I_WHY"
+            inpl_release; return 1
+        fi
+    fi
+    INPL_DST=$2
+    INPL_LIVE_REMOVED=1
     rm -f "$2"; sync 2>/dev/null
     _isr=0
     if ! pkg_fetch_bin "$1" "$2"; then
         _fw=$(grep '^\[fetch-bin\] FAIL: ' "$LOG" 2>/dev/null | tail -n 1 | sed 's/^\[fetch-bin\] FAIL: //')
-        if [ -n "$INPL_OLD" ] && cp "$INPL_OLD" "$2" 2>/dev/null && [ "$(md5sum < "$2")" = "$(md5sum < "$INPL_OLD")" ] && chmod 755 "$2"; then
+        if inpl_restore_rescue; then
             I_WHY="${_fw:-не поставил $1} — новая сборка не встала, вернул прежнюю: компонент работает как раньше"
         else
-            [ -n "$INPL_OLD" ] && rm -f "$2" 2>/dev/null   # a half-written copy is no program
             I_WHY="${_fw:-не поставил $1} — прежняя сборка уже снята: поставьте компонент заново в «Компонентах»"
         fi
         log "$I_WHY"; _isr=1
+    else
+        INPL_LIVE_REMOVED=0
     fi
     # Back up — on the new build, or (copy failed) the owner refuses and the watchdog keeps the house direct; asked of the owner, not
     # assumed: the screen shows what came back.
@@ -1030,6 +1094,52 @@ plan_calc() {       # $1 = ставим, $2 = снимаем
     fi
 }
 
+pkg_workspace_plan() {
+    PF_LIST=; PF_BYTES=0; PF_RESCUE=0; PF_STAGED=0; PF_BOUND=
+    UPDATE_WS_RAM_BASE=0
+    if [ -n "$P_INS$P_DEL" ] && command -v update_work_alive >/dev/null 2>&1 &&
+        update_work_alive && [ -z "${UPDATE_WS_OWNER:-}" ]; then
+        PF_BOUND=busy
+        P_ERR="$P_ERR Рабочее место занято другой операцией."
+        P_OK=0
+        return 0
+    fi
+    [ "$P_OK" = 1 ] && [ -n "$P_FILES" ] && [ -f "$GH" ] || return 0
+    _pwp_staged=$(sh "$GH" bin-staged 2>/dev/null | tr '\n' ' ')
+    for _pwp_b in $_pwp_staged; do
+        _pwp_n=$(sh "$GH" bin-size "$_pwp_b" 2>/dev/null)
+        case "$_pwp_n" in ''|*[!0-9]*) _pwp_n=0 ;; esac
+        [ "$_pwp_n" -gt 0 ] || continue
+        PF_STAGED=$((PF_STAGED + (_pwp_n + 4095) / 4096 * 4096))
+    done
+    UPDATE_WS_RAM_BASE=$PF_STAGED
+    export UPDATE_WS_RAM_BASE
+    for _pwp_b in $P_FILES; do
+        in_list "$_pwp_b" "$_pwp_staged" && continue
+        _pwp_n=$(sh "$GH" bin-size "$_pwp_b" 2>/dev/null)
+        case "$_pwp_n" in ''|*[!0-9]*) _pwp_n=0 ;; esac
+        PF_LIST="$PF_LIST $_pwp_b"
+        PF_BYTES=$((PF_BYTES + (_pwp_n + 4095) / 4096 * 4096))
+    done
+    for _pwp_b in $P_INPLACE; do
+        _pwp_n=$(stat -c %s "$ENODIA_BIN/$_pwp_b" 2>/dev/null) || _pwp_n=0
+        [ "$_pwp_n" -le "$PF_RESCUE" ] || PF_RESCUE=$_pwp_n
+    done
+    command -v update_ws_parent >/dev/null 2>&1 && command -v daemon_ram_room >/dev/null 2>&1 || return 0
+    if [ "$PF_RESCUE" -gt 0 ] && ! update_ws_room "$UPDATE_WS_RAM" RAM "$(update_ws_round "$PF_RESCUE")" "$UPDATE_WS_RAM_BASE"; then
+        PF_BOUND=$UPDATE_WS_BOUND
+    elif [ "$PF_BYTES" -gt 0 ] && ! update_ws_parent "$PF_BYTES" "$P_NEED" "$P_NEED_ST"; then
+        PF_BOUND=$UPDATE_WS_BOUND
+    elif [ "$PF_RESCUE" -gt 0 ] && [ "$PF_BYTES" -gt 0 ] && [ "$UPDATE_WS_KIND" = RAM ] &&
+        ! update_ws_room "$UPDATE_WS_RAM" RAM "$((PF_BYTES + $(update_ws_round "$PF_RESCUE")))" "$UPDATE_WS_RAM_BASE"; then
+        PF_BOUND=$UPDATE_WS_BOUND
+    fi
+    if [ -n "$PF_BOUND" ] && { [ -n "$P_INPLACE" ] || [ -n "$P_DEL" ]; }; then
+        P_OK=0
+        P_ERR="$P_ERR Не хватает рабочего места для безопасной замены ($PF_BOUND)."
+    fi
+}
+
 # Что МОЖНО снять, чтобы освободить место (панель показывает это списком «сними лишнее»).
 # Только установленное, без гарда и не участвующее в текущем плане.
 # need_b/freed_b/left_b — ПРО /data: панель считает по ним «останется свободно» и рисует полосу
@@ -1038,6 +1148,7 @@ plan_calc() {       # $1 = ставим, $2 = снимаем
 # без него всегда нули.
 cmd_plan() {
     plan_calc "$1" "$2"
+    pkg_workspace_plan
     # upd — какие из «ставим» обновления (имена через пробел): CGI пишет план в журнал операции ДО старта движка, и без этого
     # поля карточка «Идёт установка» первые секунды называла обновление «Поставить» (замер BE7000 29.09.2026).
     printf '{"ok":%s,"free_b":%s,"need_b":%s,"freed_b":%s,"left_b":%s,"reserve_b":%s,"short_b":%s,"mount":"%s","unknown":%s,"upd":"%s"' \
@@ -1046,6 +1157,7 @@ cmd_plan() {
         "$([ "$P_UNK" = 1 ] && echo true || echo false)" "$P_UPD"
     # inplace — the files that go in place of the old copy (tight flash; plan_calc): the screen warns that their programs stop
     printf ',"inplace":"%s"' "$(printf '%s' "$P_INPLACE" | sed 's/^ *//')"
+    printf ',"workspace_bound":"%s"' "$PF_BOUND"
     printf ',"store":%s,"need_store_b":%s,"freed_store_b":%s,"store_free_b":%s' \
         "$(store_ready && echo true || echo false)" "$P_NEED_ST" "$P_FREED_ST" "$P_SFREE"
     printf ',"errors":['
@@ -1239,6 +1351,7 @@ cmd_apply() {
     fi
     printf '%s\t%s\t%s\n' "${1:--}" "${2:--}" "$_pu" > "$PLANF" 2>/dev/null
     plan_calc "$1" "$2"
+    pkg_workspace_plan
     # Третье поле плана — какие из «ставим» на деле ОБНОВЛЕНИЯ: по окончании связка «установлена» в обоих случаях, и отличить
     # «Поставить» от «Обновить» в «Последней операции» задним числом нечем. Пишем ПОСЛЕ plan_calc — он это и решает.
     printf '%s\t%s\t%s\n' "${1:--}" "${2:--}" "$(printf '%s' "${P_UPD:--}" | tr ' ' ',')" > "$PLANF" 2>/dev/null
@@ -1291,18 +1404,19 @@ cmd_apply() {
     # и только потом снятия и установка из скачанного (она сверяет копию ещё раз). Загруженное с компьютера не качаем — оно уже в ОЗУ.
     # Цена — ОЗУ на время операции (xray — 8 МБ); не хватает — прежний порядок, и журнал говорит это словами. Скачанное, но не взятое
     # (отказ, упавшая связка, обрыв) из ОЗУ убирает ловушка выхода — при любом исходе, одна на все дороги.
-    PF_LIST=""; PF_ON=0   # не `_pf`: так зовётся цикл пидфайлов в do_remove, и снятие затирало бы этот список
+    PF_ON=0
     # Хвост операции, убитой без ловушек (SIGKILL, OOM), — вон ДО решения: иначе при нехватке ОЗУ (прежний порядок) установка молча
     # взяла бы его, а журнал писал бы «Скачиваю» (ревью порции «закачка заранее», находка 7).
     [ -f "$GH" ] && sh "$GH" bin-unprefetch >/dev/null 2>&1
-    for b in $P_FILES; do in_list "$b" "$_stg" || PF_LIST="$PF_LIST $b"; done
     if [ -n "$P_INS" ] && [ -f "$GH" ] && [ -n "$PF_LIST" ]; then
-        _pfn=0
-        for b in $PF_LIST; do _pfs=$(sh "$GH" bin-size "$b" 2>/dev/null | tr -d ' \r'); case "$_pfs" in ''|*[!0-9]*) _pfs=0 ;; esac; _pfn=$((_pfn + _pfs)); done
+        _pfn=$PF_BYTES
         _pfr=$(ram_room_b)
-        if [ "$_pfr" -lt $((_pfn + PF_MARGIN_B)) ]; then
+        if [ -n "$PF_BOUND" ] || { [ -z "${UPDATE_WS_OWNER:-}" ] && [ "$_pfr" -lt $((_pfn + PF_MARGIN_B)) ]; }; then
             log "Заранее не скачать: в ОЗУ свободно $(mb "$_pfr") МБ, нужно $(mb "$_pfn") МБ и запас — качаю по ходу установки, как прежде."
         else
+            if [ -n "${UPDATE_WS_OWNER:-}" ] && ! update_ws_open; then
+                set_state FAIL; log "Не удалось создать рабочий каталог. НИЧЕГО не тронул."; return 1
+            fi
             PF_ON=1
             for b in $PF_LIST; do
                 log "Скачиваю заранее: $b…"
@@ -1325,7 +1439,7 @@ cmd_apply() {
     done
     I_WHY=""
     for p in $P_DEL; do
-        if ! do_remove "$p" "$P_DEL"; then
+        if { [ -n "${UPDATE_WS_DIR:-}" ] && ! update_ws_valid; } || ! do_remove "$p" "$P_DEL"; then
             set_state FAIL
             log "Снятие компонентов не завершено: ${I_WHY:-причина в журнале операции}"
             return 1
@@ -1425,6 +1539,14 @@ case "$1" in
                    : > "$LOG"; set_state FAIL; log "Идёт обновление системы — компоненты не трогал; дождитесь его конца и повторите"
                    rm -rf "$LOCK" 2>/dev/null; exit 1
                fi
+               if command -v update_ws_take >/dev/null 2>&1 && command -v daemon_admit_try >/dev/null 2>&1; then
+                   if ! update_ws_take component || store_mode_alive; then
+                       [ -z "${UPDATE_WS_OWNER:-}" ] || update_ws_clean
+                       rm -f "$LOCK/pid"; rmdir "$LOCK"
+                       : > "$LOG"; set_state FAIL; log "Рабочее место занято — компоненты не трогал"
+                       exit 1
+                   fi
+               fi
                SWLOCK=/tmp/enodia-switching.lock; SWMINE=0
                # `restart` takes it itself — with its pid, after waiting for the watchdog and heal (cmd_restart, switch_hold).
                [ "$1" = restart ] || [ -e "$SWLOCK" ] || { : > "$SWLOCK" 2>/dev/null && SWMINE=1; }
@@ -1435,7 +1557,8 @@ case "$1" in
                # `exit 1` в сигнальной: он и зовёт уборку.
                pkg_exit() {
                    inpl_release
-                   [ -f "$GH" ] && sh "$GH" bin-unprefetch >/dev/null 2>&1
+                   if [ -n "${UPDATE_WS_OWNER:-}" ]; then update_ws_clean
+                   else [ -f "$GH" ] && sh "$GH" bin-unprefetch >/dev/null 2>&1; fi
                    rm -rf "$LOCK" 2>/dev/null; [ "$SWMINE" = 1 ] && rm -f "$SWLOCK" 2>/dev/null
                    return 0
                }

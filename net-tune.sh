@@ -2,7 +2,7 @@
 # net-tune.sh — сетевые тумблеры «Настроек» (группа Сеть/MTU). Флаг-driven, переигрывается на буте
 # (heal.sh) и по верб-кнопке (immediate). Оба opt-in, дефолт = поведение стока (ноль регрессий).
 #
-#   .tun-mtu   = число (1280..1500) → MTU туннеля AmneziaWG (awg0). Пусто/нет → не трогаем (деф.
+#   .tun-mtu   = number (1000..1500) → MTU of the main AmneziaWG tunnel (awg0). With no flag, awg_setup sets the MTU.
 #                awg_setup ставит сам). Полезно под CGNAT: понизить при «висящих» больших страницах.
 #                ТОЛЬКО awg0: у xray/hy2/byedpi несущая = xtun (tun2socks, MTU 8500 — это его норма,
 #                трогать НЕЛЬЗЯ). Применяем к awg0, даже если он сейчас не активная несущая (вступит
@@ -42,12 +42,15 @@
 #
 #   net-tune.sh xray-tcp on|off|status — opt in on the next Xray start. Off immediately withdraws the selectors.
 #   net-tune.sh apply|mtu|mtu-flag|ipv6|detect|memlimit-env|memlimit-info   (mtu-flag — READ-ONLY: ручной MTU или пусто)
+#   net-tune.sh mtu-of <config name> — read-only: mtu source road cap exit_mtu exit_source; "-" for absent road/cap.
 
 ENODIA_DIR=${ENODIA_DIR:-/data/usr/app/enodia}
 ENODIA_STATE=${ENODIA_STATE:-/data/usr/app/enodia-state}
 # Ожидание xtables-лока: ipt-lib.sh подменяет команду `iptables` и добавляет `-w`. Лок занят
 # чужим кроном ⇒ без ожидания правило МОЛЧА не встаёт. Нет файла — прежний путь байт-в-байт.
 if [ -f "$ENODIA_DIR/ipt-lib.sh" ]; then . "$ENODIA_DIR/ipt-lib.sh"; fi
+if [ -f "$ENODIA_DIR/label-lib.sh" ]; then . "$ENODIA_DIR/label-lib.sh"; fi
+command -v lbl_conf_mtu >/dev/null 2>&1 || lbl_conf_mtu() { [ -f "$1" ] || return 0; _lcm=$(grep -E '^[[:space:]]*MTU[[:space:]]*=' "$1" 2>/dev/null | head -n 1 | tr -d '\r' | sed 's/^[^=]*=[[:space:]]*//; s/#.*//; s/[[:space:]]*$//'); case "$_lcm" in ''|0*|*[!0-9]*) return 0 ;; esac; printf '%s\n' "$_lcm" | cut -c1-5; }
 
 xray_tcp_off() { xrd_suspend && rm -f "$ENODIA_STATE/.xray-tcp-redirect"; }
 xray_tcp_bridge_prefix() {
@@ -212,14 +215,39 @@ memlimit_info() {
 	echo "total=${t:-0}"
 }
 
-# РУЧНОЙ MTU, КОТОРЫЙ ДЕЙСТВУЕТ: флаг есть и в допустимых 1280..1500 — печатаем, иначе ничего. Один ответ на подъём awg0 (apply_mtu)
-# и на экран сервера в панели (cgi-bin/action::get_config_info — «какой MTU получит этот конфиг»): своей копии проверки там нет.
+# One reader for the manual awg0 MTU. A missing or invalid flag leaves the config's MTU in effect.
 mtu_flag() {
-	m=$(cat "$ENODIA_STATE/.tun-mtu" 2>/dev/null | tr -cd '0-9')
-	[ -n "$m" ] || return 0
-	[ "$m" -ge 1280 ] 2>/dev/null && [ "$m" -le 1500 ] 2>/dev/null || return 0
+	m=$(sed 's/^0*//' "$ENODIA_STATE/.tun-mtu" 2>/dev/null | tr -d '\r')
+	case "$m" in ''|*[!0-9]*) return 0 ;; esac
+	[ "$m" -ge 1000 ] 2>/dev/null && [ "$m" -le 1500 ] 2>/dev/null || return 0
 	printf '%s\n' "$m"
 }
+
+mtu_of() {
+	case "$1" in ''|*[!A-Za-z0-9_.-]*) return 1 ;; esac
+	cfg="$ENODIA_STATE/configs/$1.conf"
+	[ -f "$cfg" ] || return 1
+	# Only awg0 gets the manual setting. An exit on the same config starts from the config line or the project default.
+	config_mtu=$(lbl_conf_mtu "$cfg")
+	exit_mtu=${config_mtu:-1376}; exit_src=config
+	[ -n "$config_mtu" ] || exit_src=default
+	mtu=$(mtu_flag); src=tun
+	[ -n "$mtu" ] || { mtu=$exit_mtu; src=$exit_src; }
+	# The road owner supplies a ceiling only while the road can carry this config.
+	road=""; cap=""
+	if [ -f "$ENODIA_DIR/road.sh" ]; then
+		road=$(sh "$ENODIA_DIR/road.sh" get awg "$1" 2>/dev/null | grep -Ex '[2-7]' | head -n 1)
+		if [ -n "$road" ]; then
+			cap=$(sh "$ENODIA_DIR/road.sh" mtu-cap awg "$1" 2>/dev/null | grep -Ex '[1-9][0-9]{0,4}' | head -n 1)
+		fi
+	fi
+	if [ -n "$cap" ]; then
+		[ "$mtu" -gt "$cap" ] && { mtu=$cap; src=road; }
+		[ "$exit_mtu" -gt "$cap" ] && { exit_mtu=$cap; exit_src=road; }
+	fi
+	printf '%s %s %s %s %s %s\n' "$mtu" "$src" "${road:--}" "${cap:--}" "$exit_mtu" "$exit_src"
+}
+
 apply_mtu() {
 	m=$(mtu_flag)
 	[ -n "$m" ] || return 0
@@ -259,6 +287,7 @@ case "$1" in
 	apply)  apply_mtu; apply_ipv6 ;;
 	mtu)    apply_mtu ;;
 	mtu-flag) mtu_flag ;;
+	mtu-of) mtu_of "$2" ;;
 	ipv6)   apply_ipv6 ;;
 	# Снесён ли запрет IPv6, который обязан стоять: 0 — стоит (или тумблер выключен), 3 — снесён, иное — не знаю («не смог проверить» ≠
 	# «снесено»). Спрашивает сторож при выключенном VPN: чужой reload иначе заметить не по чему (хвост 10 ревью dev233).
@@ -271,5 +300,5 @@ case "$1" in
 	memlimit-env)  memlimit_env ;;
 	memlimit-info) memlimit_info ;;
 	xray-tcp) xray_tcp "$2" ;;
-	*)      echo "usage: net-tune.sh apply|mtu|mtu-flag|ipv6|detect|memlimit-env|memlimit-info|xray-tcp on|off|status" ;;
+	*)      echo "usage: net-tune.sh apply|mtu|mtu-flag|mtu-of <config name>|ipv6|detect|memlimit-env|memlimit-info|xray-tcp on|off|status" ;;
 esac

@@ -27,6 +27,7 @@
 # Мутации реестра (add/del/toggle) мгновенные. Всё на /data — переживает ребут.
 
 ENODIA_DIR=${ENODIA_DIR:-/data/usr/app/enodia}
+if [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi
 if [ -f "$ENODIA_DIR/label-lib.sh" ]; then . "$ENODIA_DIR/label-lib.sh"; fi   # lbl_commit_out: a file replaced whole or not at all
 command -v lbl_commit_out_as >/dev/null 2>&1 || { lbl_commit_out_as() { _lct=$1; _lcf=$2; shift 2; "$@" > "$_lct" && mv -f "$_lct" "$_lcf" && return 0; rm -f "$_lct"; return 1; }; lbl_commit_out() { _lcf=$1; shift; lbl_commit_out_as "$_lcf.$$.new" "$_lcf" "$@"; }; lbl_grep() { grep "$@" || [ "$?" -le 1 ]; }; lbl_without() { if [ -f "$1" ]; then lbl_grep -v -- "$2" "$1" || return 1; fi; [ -z "${3:-}" ] || printf '%s\n' "$3"; }; }   # write-blind: the shim of a missing library is the old line
 ENODIA_STATE=${ENODIA_STATE:-/data/usr/app/enodia-state}
@@ -866,8 +867,8 @@ ALLOW_IP_RE='^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4
 bg_update() {
 	rm -f "/tmp/enodia-lists-$1.pid" 2>/dev/null   # как spawn_bg: протухший пидфайл не должен запретить запуск
 	if command -v start-stop-daemon >/dev/null 2>&1; then
-		start-stop-daemon -S -b -m -p "/tmp/enodia-lists-$1.pid" -x /bin/sh -- "$ENODIA_DIR/lists-update.sh" update "$1" >/dev/null 2>&1
-	else ( sh "$ENODIA_DIR/lists-update.sh" update "$1" >/dev/null 2>&1 & ); fi
+		daemon_exec_nofile start-stop-daemon -S -b -m -p "/tmp/enodia-lists-$1.pid" -x /bin/sh -- "$ENODIA_DIR/lists-update.sh" update "$1" >/dev/null 2>&1
+	else daemon_fork_sh "" "$ENODIA_DIR/lists-update.sh" update "$1"; fi
 	return 0
 }
 allow_set() {  # allow_set <cat> <файл>

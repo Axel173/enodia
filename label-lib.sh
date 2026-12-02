@@ -303,3 +303,16 @@ lbl_cfg_path() {
         *) return 1 ;;
     esac
 }
+
+# One parser for a WireGuard/AmneziaWG config's `MTU =` line (shared by awg_setup.sh,
+# transport-awg.sh, net-tune.sh, and CGI fallback). An inline `#` comment is cut (wg-quick does); garbage, spaces
+# inside digits, or leading zeros are not valid MTU lines -> empty (callers use 1376).
+lbl_conf_mtu() {
+    [ -f "$1" ] || return 0
+    _lcm=$(grep -E '^[[:space:]]*MTU[[:space:]]*=' "$1" 2>/dev/null | head -n 1 | tr -d '\r' | sed 's/^[^=]*=[[:space:]]*//; s/#.*//; s/[[:space:]]*$//')
+    case "$_lcm" in ''|0*|*[!0-9]*) return 0 ;; esac
+    printf '%s\n' "$_lcm" | cut -c1-5
+}
+
+# Active AmneziaWG config name (`.active`, first line without CR/LF). Shared by road.sh and CGI.
+lbl_active_cfg() { head -n1 "${1:-$ENODIA_STATE}/.active" 2>/dev/null | tr -d '\r\n'; }

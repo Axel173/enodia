@@ -295,9 +295,10 @@ ds_proxy() {
  dp_exec >> "$DS_CELL.log" 2>&1
 }
 ds_spawn() {
+ command -v daemon_exec_nofile >/dev/null 2>&1 || { [ -f "$ENODIA_DIR/daemon-lib.sh" ] && . "$ENODIA_DIR/daemon-lib.sh"; } || return 1
  # BusyBox double-forks here; a raw '&' would retain uhttpd's killed CGI group.
  [ -x /sbin/start-stop-daemon ] || return 1
- /sbin/start-stop-daemon -S -b -m -p "$DS_JOB/$1.pid" -x /bin/sh -- "$ENODIA_DIR/dns-scan.sh" "$@" 7>&- </dev/null >/dev/null 2>&1 || return 1
+ daemon_exec_nofile /sbin/start-stop-daemon -S -b -m -p "$DS_JOB/$1.pid" -x /bin/sh -- "$ENODIA_DIR/dns-scan.sh" "$@" 7>&- </dev/null >/dev/null 2>&1 || return 1
  # Do not return a dead launcher with neither child identity published yet.
  # Admission stays locked until the detached child acknowledges its start.
  _ds_spawn_wait=0

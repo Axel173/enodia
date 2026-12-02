@@ -68,7 +68,6 @@ LEGACY_SNAP="$ENODIA_DIR/.gh-backup"      # снимки пофайлового 
 INST_LOG="$ENODIA_STATE/.gh-update-install.log"   # вывод install.sh последнего обновления/отката (разбор у pi_run_installer)
 SWITCH_LOCK=/tmp/enodia-switching.lock
 LOCK_WAIT=${PKG_LOCK_WAIT:-60}
-MINFREE_KB=${PKG_MINFREE_KB:-1024}
 # РАБОЧИЙ КАТАЛОГ — СВОЙ И НЕПРЕДСКАЗУЕМЫЙ (ревью ветки pkg-update, круг 1): `/tmp/…$$` с `mkdir -p` мог заранее создать чужой
 # процесс со своими правами, и root писал бы список замен по его симлинкам. `mktemp -d` создаёт каталог сам (0700) — в cmd_install.
 T=""
@@ -99,25 +98,7 @@ case "$MODE" in rollback) PROG_LIB_DIR=$ENODIA_DIR ;; *) PROG_LIB_DIR=$SRC ;; es
 if [ -f "$PROG_LIB_DIR/prog-lib.sh" ]; then . "$PROG_LIB_DIR/prog-lib.sh"; fi
 command -v prog_stage >/dev/null 2>&1 || { prog_stage() { :; }; prog_count() { :; }; prog_flag() { :; }; prog_ver() { :; }; }
 
-# Путь из манифеста можно ставить на роутер: только относительный, без «..», только код и данные
-# панели. Секреты и настройки (awg.conf, configs/…) в манифест не кладут — а здесь последний заслон,
-# если положат. Это прежний `manifest_safe` пофайлового апдейтера, владелец теперь один.
-pi_safe() {
-    case "$1" in
-        ''|/*|*..*|*[!A-Za-z0-9._/-]*) return 1 ;;
-        awg.conf|notify.conf|xray.json|hysteria.yaml) return 1 ;;
-        configs/*|xray-configs/*|hy2-configs/*) return 1 ;;
-        *.sh|*.conf.example|VERSION|update-manifest.txt|hev.yaml|web/*) return 0 ;;
-        geo-*-catalog.txt|bin-manifest.txt) return 0 ;;
-        nfq-kmods.txt|nfq-kmods/*.tar.gz) return 0 ;; # signed, exact-firmware support data
-        nfq-kmods/README.txt|nfq-kmods/enodia_noflow.c) return 0 ;;
-        amnezia-gw.pem) return 0 ;;   # Amnezia's PUBLIC key for Premium (premium.sh) — by its one name, not «any .pem»
-        *) return 1 ;;
-    esac
-}
-# Исполняемое на роутере — то же правило, что у ПК-сборщика (dev/build-release.py::is_exec).
-pi_exec() { case "$1" in *.sh|web/cgi-bin/*|web/htmlwrap) return 0 ;; *) return 1 ;; esac; }
-
+# Payload path whitelist (update_ws_safe_rel) and exec rule (update_ws_exec_rel) live in store-lib.sh (sourced below).
 # Очищенный список путей манифеста: без CR, пробелов по краям, комментариев и пустых строк.
 pi_list() {
     [ -f "$1" ] || return 0
@@ -129,6 +110,9 @@ pi_name() { sed -n 's/^VERSION=//p' "$1" 2>/dev/null | head -n 1 | tr -d ' \r"\\
 # несуществующему отдаёт один заголовок. Поле — от КОНЦА строки: busybox переносит длинное имя устройства на отдельную строку, и
 # `NR==2{print $4}` давал 0 — гард места отказывал на пустом месте (ревью ветки, круг 1; тот же разбор, что у store-lib.sh::fs_*).
 pi_free_kb() {
+    # UBIFS shows freed blocks only after a commit: right after a crash recovery (snapshot extracted, files removed) AX's /data read
+    # 0 KB free and the next apply was refused, 2692 KB after `sync` (01.12.2026) — measure after sync.
+    sync 2>/dev/null
     _pfa="$1"; while [ -n "$_pfa" ] && [ ! -e "$_pfa" ]; do _pfa="${_pfa%/*}"; done
     df -k "${_pfa:-/}" 2>/dev/null | tail -n 1 | awk 'NF>=5 && $(NF-4)+0>0{print $(NF-2)+0}'
 }
@@ -154,13 +138,19 @@ pi_unlock() {
 pi_cleanup() {
     [ -z "$_pprobe" ] || rm -f "$_pprobe" 2>/dev/null
     if ! pi_abort_snapshots; then
+        pi_keep_rescue
         stop "не удалось вернуть прежние снимки — рабочий каталог сохранён: $T"
         T=""
     fi
     [ -z "$PI_FALLBACK_LOCK" ] || lbl_lock_drop "$PI_FALLBACK_LOCK"
     [ -z "$PI_TT_LOCK" ] || lbl_lock_drop "$PI_TT_LOCK"
     pi_unlock
-    [ -n "$T" ] && rm -rf "$T" 2>/dev/null
+    if [ -n "$T" ] && [ "${PI_KEEP:-0}" != 1 ]; then
+        if [ -z "${PI_T_ID:-}" ] || [ "$(update_ws_id "$T")" = "$PI_T_ID" ]; then
+            rm -rf "$T" 2>/dev/null
+        fi
+    fi
+    if [ "${PI_WS:-0}" = 1 ]; then update_ws_clean; fi
     [ "$PI_OWN" = 1 ] && rm -rf "$PI_LOCKD" 2>/dev/null
     PI_OWN=0
     return 0
@@ -181,7 +171,35 @@ trap 'pi_on_signal' INT TERM
 # Кто ещё жив — у владельцев ответа (daemon-lib.sh рядом с нами: в пакете при установке, в каталоге кода при откате). Шимы — те же
 # строки владельца: старый набор без них не должен лишать нас гарда.
 PI_HERE=${0%/*}; [ "$PI_HERE" = "$0" ] && PI_HERE=.
-if [ -f "$PI_HERE/daemon-lib.sh" ]; then . "$PI_HERE/daemon-lib.sh"; fi
+if [ -f "$PI_HERE/daemon-lib.sh" ]; then . "$PI_HERE/daemon-lib.sh"
+elif [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi
+if [ -f "$PI_HERE/store-lib.sh" ]; then . "$PI_HERE/store-lib.sh"
+elif [ -f "$ENODIA_DIR/store-lib.sh" ]; then . "$ENODIA_DIR/store-lib.sh"; fi
+command -v update_ws_safe_rel >/dev/null 2>&1 || { stop "нет store-lib.sh (белый список путей)"; exit 1; }
+if [ -f "$PI_HERE/label-lib.sh" ]; then . "$PI_HERE/label-lib.sh"
+elif [ -f "$ENODIA_DIR/label-lib.sh" ]; then . "$ENODIA_DIR/label-lib.sh"; fi
+command -v lbl_commit_out >/dev/null 2>&1 || lbl_commit_out() { _lcf=$1; shift; "$@" > "$_lcf.$$.new" && mv -f "$_lcf.$$.new" "$_lcf" && return 0; rm -f "$_lcf.$$.new"; return 1; }   # write-blind: the shim of a missing library is the old line
+pi_mark_pending() {   # $1 = rotate|swap
+    [ "${PI_WS:-0}" = 1 ] && command -v update_ws_mark_pending >/dev/null 2>&1 || return 0
+    _pmp_ps=
+    if command -v proc_start_id >/dev/null 2>&1; then _pmp_ps=$(proc_start_id "$$"); fi
+    _pmp_body=$(printf 'stage=%s\nboot_id=%s\nwork=%s\nwork_id=%s\nws=%s\nws_id=%s\ndir=%s\ndir_id=%s\nstate=%s\nstate_id=%s\nsnap=%s\nmode=%s\nfresh=%s\nram_only=%s\nrotated=%s\npending_snap=%s\ntight_created=%s\nsaved_snaps=%s\npsn=%s\npid=%s\npid_start=%s\nlockd=%s\nswlock=%s' \
+        "$1" "$(update_ws_boot_id)" "$T" "$PI_T_ID" "${UPDATE_WS_DIR:-}" "${UPDATE_WS_ID:-}" "$ENODIA_DIR" "$PI_LIVE_ID" \
+        "$ENODIA_STATE" "$PI_STATE_ID" "$SNAP" "$MODE" "$FRESH" "$RAM_ONLY" "$ROTATED" \
+        "$PI_PENDING_SNAP" "$PI_TIGHT_CREATED" "$PI_SAVED_SNAPS" "${_psn:-}" "$$" "$_pmp_ps" \
+        "$PI_LOCKD" "$SWITCH_LOCK")
+    update_ws_mark_pending "$_pmp_body" "$T" "$PI_T_ID"
+}
+pi_clear_pending() {
+    [ "${PI_WS:-0}" = 1 ] && command -v update_ws_clear_pending >/dev/null 2>&1 || return 0
+    update_ws_clear_pending "$T" "$PI_T_ID" "$UPDATE_WS_DIR" "$UPDATE_WS_ID"
+}
+pi_keep_rescue() {
+    PI_KEEP=1 UPDATE_WS_KEEP=1
+    if [ "${PI_WS:-0}" = 1 ]; then
+        update_ws_rescue_markers .keep "$T" "$PI_T_ID" "$UPDATE_WS_DIR" "$UPDATE_WS_ID" || :
+    fi
+}
 command -v pid_runs >/dev/null 2>&1 || pid_runs() { [ -n "$1" ] && [ -r "/proc/$1/cmdline" ] && tr '\000' ' ' 2>/dev/null < "/proc/$1/cmdline" | grep -qE "$2"; }
 command -v store_mode_alive >/dev/null 2>&1 || store_mode_alive() {
     _sma=$(cat /tmp/enodia-store-mode.pid 2>/dev/null | tr -cd '0-9'); pid_runs "$_sma" 'usb-offload\.sh.* mode'; }
@@ -229,6 +247,76 @@ pi_gate() {
     return 0
 }
 
+pi_ws_fail() {
+    prog_bound "${UPDATE_WS_BOUND:-workspace}"
+    stop "не хватает ОЗУ или места в /tmp либо рабочий том недоступен (${UPDATE_WS_BOUND:-workspace})${DAEMON_RAM_WHY:+: $DAEMON_RAM_WHY}"
+    return 1
+}
+command -v prog_bound >/dev/null 2>&1 || prog_bound() { :; }
+pi_ws_open() {
+    if ! command -v update_ws_take >/dev/null 2>&1; then
+        T=$(mktemp -d /tmp/enodia-pkg-inst.XXXXXX) || return 1
+        return 0
+    fi
+    PI_WS=1
+    UPDATE_WS_RAM_RESCUE=0
+    if [ "$MODE" = install ] && update_ws_ram_rescue; then UPDATE_WS_RAM_RESCUE=1; fi
+    UPDATE_WS_CODE_KB=$(pi_list "$SRC/$MAN" | (
+        update_ws_swap_measure "$SRC"
+        update_ws_swap_need_kb "$UPDATE_WS_SWAP_BYTES"
+    ))
+    if [ -n "${UPDATE_WS_TOKEN:-}" ]; then
+        update_ws_join && update_ws_valid && [ "$SRC" = "$UPDATE_WS_DIR/root" ] || return 1
+    else
+        # Older installed updaters and the PC still pass an unpacked directory.
+        # Charge that directory if it is on tmpfs; its caller owns its lifetime.
+        update_ws_take || return 1
+        if fs_same_volume "$SRC" "$UPDATE_WS_RAM"; then
+            UPDATE_WS_RAM_BASE=$(update_ws_used "$SRC") || return 1
+        fi
+        # Leave room for the archive and any saved rollback point beside the
+        # swap reserve. With low RAM, try the smaller plan and admit real growth.
+        { update_ws_parent 262144 0 0 "$UPDATE_WS_RAM_B" || update_ws_parent 262144; } &&
+            update_ws_open || return 1
+    fi
+    PI_LIVE=$(fs_anchor "$ENODIA_DIR")
+    PI_LIVE_ID=$(update_ws_id "$PI_LIVE") || return 1
+    PI_STATE_ANCHOR=$(fs_anchor "$ENODIA_STATE")
+    PI_STATE_ID=$(update_ws_id "$PI_STATE_ANCHOR") || return 1
+    PI_T_KIND=$UPDATE_WS_KIND
+    if [ "$UPDATE_WS_KIND" != RAM ] && { [ "$UPDATE_WS_RAM_RESCUE" = 1 ] ||
+        { [ "$UPDATE_WS_KIND" = store ] && ! fs_same_volume "$UPDATE_WS_DIR" "$ENODIA_DIR"; }; }; then
+        # Tight-flash rescue stays in RAM. Resident code must also remain
+        # recoverable if its separate staging drive leaves.
+        PI_T_KIND=RAM
+        update_ws_room "$UPDATE_WS_RAM" RAM 262144 "${UPDATE_WS_RAM_BASE:-0}" || return 1
+        T=$(umask 077; mktemp -d "$UPDATE_WS_RAM/enodia-pkg-inst.XXXXXX") || return 1
+    else
+        update_ws_grow 262144 || return 1
+        T="$UPDATE_WS_DIR/work"
+        (umask 077; mkdir "$T") || { T=; return 1; }
+    fi
+    PI_T_ID=$(update_ws_id "$T") || return 1
+    if [ "$T" != "$UPDATE_WS_DIR/work" ]; then
+        daemon_admit_write "$UPDATE_WORK_LOCK" "$UPDATE_WS_TOKEN" work "$T" 5 &&
+            daemon_admit_write "$UPDATE_WORK_LOCK" "$UPDATE_WS_TOKEN" work_id "$PI_T_ID" 5 || return 1
+    fi
+}
+pi_snap_guard() {
+    [ "${PI_WS:-0}" = 1 ] || return 0
+    [ "$(update_ws_id "$PI_STATE_ANCHOR")" = "$PI_STATE_ID" ] &&
+        [ ! -L "$SNAP_DIR" ] && { [ ! -d "$SNAP_DIR" ] || update_ws_id "$SNAP_DIR" >/dev/null; } ||
+        { UPDATE_WS_BOUND=mount; return 1; }
+}
+pi_ws_guard() {
+    [ "${PI_WS:-0}" = 1 ] || return 0
+    if [ "$(update_ws_id "$T")" != "$PI_T_ID" ] ||
+        [ "$(update_ws_id "$PI_LIVE")" != "$PI_LIVE_ID" ]; then
+        UPDATE_WS_BOUND=mount; pi_ws_fail; return 1
+    fi
+    update_ws_valid || pi_ws_fail
+}
+
 # Лок смены транспорта: занят — ждём (смена идёт секунды); не освободился — идём дальше, как ходил
 # и пофайловый апдейтер: записи о держателе у лока нет, и мёртвый держатель запер бы обновление до
 # ребута. Чужой лок НЕ снимаем.
@@ -254,11 +342,11 @@ pi_check_src() {
     [ -f "$SRC/$MAN" ] || { stop "в источнике нет $MAN"; return 1; }
     [ -f "$SRC/VERSION" ] || { stop "в источнике нет VERSION"; return 1; }
     [ -n "$(pi_code "$SRC/VERSION")" ] || { stop "в VERSION источника нет кода"; return 1; }
-    pi_list "$SRC/$MAN" > "$T/man"
+    lbl_commit_out "$T/man" pi_list "$SRC/$MAN" || { stop "не удалось записать список манифеста"; return 1; }
     [ -s "$T/man" ] || { stop "манифест источника пуст"; return 1; }
-    : > "$T/new"
+    : > "$T/new" || return 1
     while IFS= read -r _r || [ -n "$_r" ]; do
-        pi_safe "$_r" || { stop "путь вне белого списка в манифесте: $_r"; return 1; }
+        update_ws_safe_rel "$_r" || { stop "путь вне белого списка в манифесте: $_r"; return 1; }
         if [ ! -f "$SRC/$_r" ]; then
             # Пакет обязан нести ВЕСЬ свой манифест (его собирал ПК). Снимок — нет: он хранит то, что
             # в тот момент лежало на диске, и пропажа файла тогда — не повод запирать откат.
@@ -266,10 +354,10 @@ pi_check_src() {
             log "в снимке нет $_r — оставляю текущий"
             continue
         fi
-        if pi_exec "$_r"; then
+        if update_ws_exec_rel "$_r"; then
             sh -n "$SRC/$_r" 2>/dev/null || { stop "синтаксическая ошибка в $_r — ничего не заменено"; return 1; }
         fi
-        printf '%s\n' "$_r" >> "$T/new"
+        printf '%s\n' "$_r" >> "$T/new" || { stop "не удалось записать список файлов"; return 1; }
     done < "$T/man"
     [ -s "$T/new" ] || { stop "в источнике нет ни одного файла набора"; return 1; }
     return 0
@@ -278,12 +366,12 @@ pi_check_src() {
 # --- 2. снимок установленного набора ---------------------------------------------------------------
 # Что стоит сейчас: $T/old — СТАРЫЙ манифест (его нет — пути нового), $T/have — те его файлы, что есть на диске.
 pi_have() {
-    pi_list "$ENODIA_DIR/$MAN" > "$T/old"
-    [ -s "$T/old" ] || cp "$T/new" "$T/old"
-    : > "$T/have"
+    lbl_commit_out "$T/old" pi_list "$ENODIA_DIR/$MAN" || return 1
+    [ -s "$T/old" ] || cp "$T/new" "$T/old" || return 1
+    : > "$T/have" || return 1
     while IFS= read -r _r || [ -n "$_r" ]; do
-        pi_safe "$_r" || continue
-        [ -f "$ENODIA_DIR/$_r" ] && printf '%s\n' "$_r" >> "$T/have"
+        update_ws_safe_rel "$_r" || continue
+        if [ -f "$ENODIA_DIR/$_r" ]; then printf '%s\n' "$_r" >> "$T/have" || return 1; fi
     done < "$T/old"
     return 0
 }
@@ -295,10 +383,6 @@ pi_cache_bins() {
     if [ "$MODE" = install ] && [ -f "$SRC/gh-update.sh" ]; then _pi_gh="$SRC/gh-update.sh"; fi
     sh "$_pi_gh" bin-status >/dev/null 2>&1 || :
 }
-
-pi_snap_tight() (
-    [ -r "$SRC/store-lib.sh" ] && . "$SRC/store-lib.sh" && data_flash_tight "$SNAP_DIR"
-)
 
 pi_archive_names() { ls -1 "$SNAP_DIR" 2>/dev/null | grep '^[0-9]\{8\}-[0-9]\{6\}\.tar\.gz$'; }
 
@@ -331,6 +415,17 @@ pi_ram_ok() {
 }
 
 pi_ram_room() {
+    if [ "${PI_WS:-0}" = 1 ]; then
+        _prr_used=0
+        pi_ws_guard || return 1
+        if [ "$T" = "$UPDATE_WS_DIR/work" ]; then
+            update_ws_grow "$(($1 * 1024))" || pi_ws_fail
+        else
+            _prr_used=$(update_ws_used "$T") || return 1
+            update_ws_room "$T" "$PI_T_KIND" "$(($1 * 1024))" "$((_prr_used + ${UPDATE_WS_RAM_BASE:-0}))" || pi_ws_fail
+        fi
+        return $?
+    fi
     _prtmp=$(pi_free_kb "$T")
     _prmem=$(awk '/^MemAvailable:/ {avail=$2} /^MemFree:/ {free=$2}
         END {print avail == "" ? free : avail}' /proc/meminfo)
@@ -348,6 +443,22 @@ pi_snapshot() {    # $1 = destination file · $2 = ram (check capacity first)
     # Суммы установленного пакета едут в снимке: откат обязан вернуть и их, иначе «Целостность» сверяла бы
     # возвращённый набор с суммами того, от которого откатились.
     [ -f "$ENODIA_DIR/$SUMS" ] && printf '%s\n' "$SUMS" >> "$T/have"
+    if [ "${PI_WS:-0}" = 1 ]; then
+        _pis_bytes=
+        pi_ws_guard || return 1
+        # Count the actual compressed stream. A raw-size estimate would reject
+        # a package and its compressible rescue on the 8 MiB fallback.
+        _pis_bytes=$( (tar -czf - -C "$ENODIA_DIR" -T "$T/have" || : > "$T/snapshot-error") | wc -c )
+        [ ! -e "$T/snapshot-error" ] && [ "$_pis_bytes" -gt 0 ] || return 1
+        pi_ram_room "$(( (_pis_bytes + 8191) / 1024 ))" || return 1
+        (tar -czf - -C "$ENODIA_DIR" -T "$T/have" || : > "$T/snapshot-error") |
+            update_ws_capture "$((_pis_bytes + 4096))" "$1.part" || return 1
+        [ ! -e "$T/snapshot-error" ] && [ -s "$1.part" ] && pi_ws_guard || return 1
+        mv -f "$1.part" "$1" || return 1
+        SNAP=$1
+        _pisn=$(wc -l < "$T/have"); prog_count "$_pisn" "$_pisn"
+        return 0
+    fi
     if [ "$2" = ram ]; then pi_ram_ok || return 1; fi
     mkdir -p "$(dirname "$1")" 2>/dev/null
     if ! tar -czf "$1.part" -C "$ENODIA_DIR" -T "$T/have" 2>/dev/null || [ ! -s "$1.part" ]; then
@@ -365,6 +476,8 @@ pi_snapshot() {    # $1 = destination file · $2 = ram (check capacity first)
 # роутерах прыгают (RTC нет, на буте они стоят на mtime файла) — только что снятый снимок мог бы получить имя
 # «старше» прежнего и уйти под ротацию вместо него.
 pi_rotate() {
+    pi_ws_guard || return 1
+    pi_snap_guard || return 1
     [ -d "$SNAP_DIR" ] || return 0
     # Недописанный снимок (питание пропало или `kill -9` посреди tar) — ~1 МБ на флеше навсегда: регулярка ниже его не видит, а
     # clean.sh в каталог снимков не заглядывает (ревью ветки, круг 2). Лок установки держим мы — чужого `.part` здесь быть не может.
@@ -381,6 +494,7 @@ pi_rotate() {
 }
 
 pi_save_snaps() {
+    pi_snap_guard || return 1
     [ -d "$SNAP_DIR" ] || return 0
     pi_archive_names > "$T/save-list" || :
     [ -s "$T/save-list" ] || return 0
@@ -391,6 +505,8 @@ pi_save_snaps() {
     pi_ram_room "$_psave_kb" || return 1
     mkdir "$T/saved-snaps" || return 1
     while IFS= read -r _psname; do
+        pi_ws_guard || return 1
+        [ -f "$SNAP_DIR/$_psname" ] && [ ! -L "$SNAP_DIR/$_psname" ] || return 1
         cp -p "$SNAP_DIR/$_psname" "$T/saved-snaps/$_psname" || return 1
     done < "$T/save-list"
     PI_SAVED_SNAPS=1
@@ -398,6 +514,10 @@ pi_save_snaps() {
 
 pi_abort_snapshots() {
     [ -n "$T" ] || return 0
+    if [ -n "${PI_T_ID:-}" ] && [ "$(update_ws_id "$T")" != "$PI_T_ID" ]; then return 1; fi
+    if [ -n "$PI_PENDING_SNAP" ] || [ "$PI_TIGHT_CREATED" = 1 ] || [ "$PI_SAVED_SNAPS" = 1 ]; then
+        pi_snap_guard || return 1
+    fi
     _pabort_rc=0
     if [ -n "$PI_PENDING_SNAP" ]; then
         rm -f "$PI_PENDING_SNAP.part" "$PI_PENDING_SNAP" || _pabort_rc=1
@@ -408,17 +528,11 @@ pi_abort_snapshots() {
         else _pabort_rc=1; fi
     fi
     if [ "$PI_SAVED_SNAPS" = 1 ]; then
-        sync 2>/dev/null
-        while IFS= read -r _psname; do
-            [ -e "$SNAP_DIR/$_psname" ] && continue
-            if ! cp -p "$T/saved-snaps/$_psname" "$SNAP_DIR/$_psname.part" ||
-                ! mv -f "$SNAP_DIR/$_psname.part" "$SNAP_DIR/$_psname"; then
-                rm -f "$SNAP_DIR/$_psname.part"
-                _pabort_rc=1
-            fi
-        done < "$T/save-list"
-        sync 2>/dev/null
-        [ "$_pabort_rc" != 0 ] || PI_SAVED_SNAPS=0
+        if update_ws_restore_snaps "$SNAP_DIR" "$T"; then PI_SAVED_SNAPS=0
+        else _pabort_rc=1; fi
+    fi
+    if [ "$_pabort_rc" = 0 ] && [ "$PHASE" != swap ] && [ "${PI_KEEP:-0}" != 1 ]; then
+        pi_clear_pending
     fi
     return "$_pabort_rc"
 }
@@ -429,11 +543,12 @@ pi_snapshot_fits() {    # $1 = reclaim credit on the snapshot volume
 }
 
 pi_public_snapshot() {
+    pi_snap_guard || { pi_ws_fail; return 1; }
     pi_snapshot "$T/snap.tar.gz" ram || return 1
     _snap_kb=$(stat -c %s "$SNAP") || return 1
     _snap_kb=$(((_snap_kb + 1023) / 1024))
     _psneed=$_snap_kb
-    [ "$_psneed" -ge "$MINFREE_KB" ] || _psneed=$MINFREE_KB
+    [ "$_psneed" -ge "$UPDATE_SWAP_MINFREE_KB" ] || _psneed=$UPDATE_SWAP_MINFREE_KB
     _psfree=$(pi_free_kb "$SNAP_DIR")
     case "$_psfree" in *[!0-9]*) _psfree="" ;; esac
     _pssame=0
@@ -459,10 +574,14 @@ pi_public_snapshot() {
         sleep 1; _pst=$((_pst + 1)); _psn="$SNAP_DIR/$(date +%Y%m%d-%H%M%S).tar.gz"
     done
     if [ "$ROTATED" = 1 ]; then
-        pi_save_snaps && pi_rotate "" || { stop "не удалось заменить прежние точки отката"; return 1; }
+        pi_save_snaps || { stop "не удалось заменить прежние точки отката"; return 1; }
+        pi_mark_pending rotate || { stop "не удалось записать журнал восстановления"; return 1; }
+        pi_rotate "" || { stop "не удалось заменить прежние точки отката"; return 1; }
         sync 2>/dev/null
     fi
     PI_PENDING_SNAP="$_psn"
+    pi_mark_pending rotate || { stop "не удалось записать журнал восстановления"; return 1; }
+    pi_ws_guard && pi_snap_guard || return 1
     if ! cp "$SNAP" "$_psn.part" || ! mv -f "$_psn.part" "$_psn"; then
         stop "снимок не лёг на место — ничего не заменено"
         return 1
@@ -483,32 +602,27 @@ pi_changed() {
     grep -vxF -f "$T/man" "$T/old" > "$T/gone0" || true
     while IFS= read -r _r || [ -n "$_r" ]; do
         [ -n "$_r" ] || continue
-        pi_safe "$_r" || continue
+        update_ws_safe_rel "$_r" || continue
         [ -f "$ENODIA_DIR/$_r" ] && return 0
     done < "$T/gone0"
     return 1
 }
 
 # --- 5. возврат снимка при сбое посреди замены -------------------------------------------------------
-# Файлы, которых ДО нас не было, — убрать: снимок их не содержит и сам не снимет.
-pi_drop_absent() {
-    [ -s "$T/absent" ] || return 0
-    while IFS= read -r _r || [ -n "$_r" ]; do
-        pi_safe "$_r" && rm -f "$ENODIA_DIR/$_r"
-    done < "$T/absent"
-    return 0
-}
 pi_restore() {
+    if [ -n "${PI_T_ID:-}" ] && { [ "$(update_ws_id "$T")" != "$PI_T_ID" ] ||
+        [ "$(update_ws_id "$PI_LIVE")" != "$PI_LIVE_ID" ]; }; then
+        stop "том возврата недоступен"; return 1
+    fi
     # Свежая установка: возвращать нечего — снимаем положенное, и роутер остаётся таким, каким был до нас.
-    [ "$FRESH" = 1 ] && { pi_drop_absent; log "свежая установка не легла — положенное снято, роутер как до установки"; log "итог: заменено 0, удалено 0"; return 0; }
+    if [ "$FRESH" = 1 ]; then
+        update_ws_restore_swap "$ENODIA_DIR" "" "$T" 1
+        log "свежая установка не легла — положенное снято, роутер как до установки"
+        log "итог: заменено 0, удалено 0"
+        return 0
+    fi
     log "возвращаю снимок ${SNAP##*/} — набор не должен остаться смешанным"
-    # НОВЫЕ ФАЙЛЫ — СНАЧАЛА (ревью ветки, круг 1): типичная причина сбоя замены — кончилось место, а распаковка снимка переписывает
-    # набор целиком, пока новые ещё его занимают, — tar падал, и оставался ровно смешанный набор.
-    pi_drop_absent
-    if tar -xzf "$SNAP" -C "$ENODIA_DIR" 2>/dev/null; then
-        while IFS= read -r _r || [ -n "$_r" ]; do
-            pi_exec "$_r" && chmod 755 "$ENODIA_DIR/$_r" 2>/dev/null
-        done < "$T/have"
+    if update_ws_restore_swap "$ENODIA_DIR" "$SNAP" "$T" 0; then
         log "снимок возвращён — работает прежняя версия"
         log "итог: заменено 0, удалено 0"
         return 0
@@ -521,37 +635,75 @@ pi_restore() {
 pi_restore_swap() {
     trap '' INT TERM
     PHASE=""
-    pi_restore || return 1
+    if ! pi_restore; then
+        pi_keep_rescue
+        log "сохранён рабочий каталог возврата: $T"
+        return 1
+    fi
+    pi_clear_pending
     [ "$MODE" = install ] && [ "$FRESH" = 0 ] && [ "$RAM_ONLY" = 0 ] || return 0
     if [ "$ROTATED" = 1 ]; then log "прежние снимки сняты ради места — точка отката: этот набор (${SNAP##*/})"
     else rm -f "$_psn" 2>/dev/null; fi
 }
 
 # --- 3–4. замена и удаление ---------------------------------------------------------------------------
+pi_emit_order() {
+    _peo_idx=0
+    while IFS= read -r _peo_r || [ -n "$_peo_r" ]; do
+        [ -n "$_peo_r" ] || continue
+        if [ "$_peo_r" = 'web/index.html' ]; then _peo_idx=1; continue; fi
+        printf '%s\n' "$_peo_r" || return 1
+    done < "$T/new"
+    if [ "$_peo_idx" = 1 ]; then printf '%s\n' 'web/index.html' || return 1; fi
+    return 0
+}
+pi_order_complete() {
+    awk 'NR==FNR{a[$0]++;n++;next} {if(--a[$0]<0)exit 1;m++} END{if(n!=m || n==0) exit 1}' "$T/new" "$T/order" 2>/dev/null
+}
+pi_emit_gone() {
+    awk 'NR==FNR{m[$0]=1;next} !($0 in m)' "$T/man" "$T/old"
+}
 pi_swap() {
     NREP=0; NDEL=0
-    : > "$T/absent"
-    # Порядок: всё, кроме страницы, потом страница.
-    grep -vxF 'web/index.html' "$T/new" > "$T/order" || true
-    if grep -qxF 'web/index.html' "$T/new"; then printf '%s\n' 'web/index.html' >> "$T/order"; fi
+    : > "$T/absent" || { stop "не удалось подготовить журнал новых файлов"; return 1; }
+    # Порядок: всё, кроме страницы, потом страница. Checked sink + complete-order check before first rename.
+    if ! lbl_commit_out "$T/order" pi_emit_order || ! pi_order_complete; then
+        stop "не удалось записать полный список замен — ничего не заменено"
+        return 1
+    fi
+    if [ -s "$T/old" ]; then
+        if ! lbl_commit_out "$T/gone" pi_emit_gone; then
+            stop "не удалось записать список удаляемых файлов — ничего не заменено"
+            return 1
+        fi
+    else
+        : > "$T/gone" || { stop "не удалось подготовить список удаляемых файлов"; return 1; }
+    fi
     # «N of M» for the screen: every file the loop passes counts, the unchanged ones too — the screen asks how far the swap went,
     # not how much it wrote. About twenty writes a swap whatever M is: the panel asks every 2 s, and a write per file is a fork more
     # per file on the slowest stage (the swap on a USB drive).
     _pim=$(wc -l < "$T/order" 2>/dev/null | tr -cd '0-9'); _pim=${_pim:-0}; _pin=0; _pik=$((_pim / 20 + 1))
     prog_stage swap; prog_count 0 "$_pim"
     while IFS= read -r _r || [ -n "$_r" ]; do
+        pi_ws_guard || return 1
         _pin=$((_pin + 1))
         if [ $((_pin % _pik)) = 0 ]; then prog_count "$_pin" "$_pim"; fi
         # Путь проверен при чтении манифеста, но между проверкой и записью список лежал файлом — перепроверка стоит ноль.
-        pi_safe "$_r" || { stop "путь вне белого списка в списке замен: $_r"; return 1; }
+        update_ws_safe_rel "$_r" || { stop "путь вне белого списка в списке замен: $_r"; return 1; }
         _s="$SRC/$_r"; _d="$ENODIA_DIR/$_r"
-        _m=644; pi_exec "$_r" && _m=755
+        _m=644; update_ws_exec_rel "$_r" && _m=755
         if [ -f "$_d" ] && cmp -s "$_s" "$_d" 2>/dev/null; then
             chmod "$_m" "$_d" 2>/dev/null
             continue
         fi
-        [ -f "$_d" ] || printf '%s\n' "$_r" >> "$T/absent"
+        if [ ! -f "$_d" ]; then
+            printf '%s\n' "$_r" >> "$T/absent" || { stop "не записался журнал новых файлов"; return 1; }
+        fi
         mkdir -p "$(dirname "$_d")" 2>/dev/null
+        if [ "${PI_WS:-0}" = 1 ] &&
+            { [ -L "$_d" ] || [ -L "$_d.new" ] || ! update_ws_id "${_d%/*}" >/dev/null; }; then
+            UPDATE_WS_BOUND=mount; pi_ws_fail; return 1
+        fi
         if cp "$_s" "$_d.new" 2>/dev/null && chmod "$_m" "$_d.new" 2>/dev/null && mv -f "$_d.new" "$_d" 2>/dev/null; then
             NREP=$((NREP + 1))
         else
@@ -564,10 +716,10 @@ pi_swap() {
     # нашлось в источнике: файл, которого нет в снимке, остаётся прежним, а не исчезает. Манифест не пуст
     # (проверено выше) — `grep -f` с пустым файлом совпал бы со всем.
     if [ -s "$T/old" ]; then
-        grep -vxF -f "$T/man" "$T/old" > "$T/gone" || true
         while IFS= read -r _r || [ -n "$_r" ]; do
+            pi_ws_guard || return 1
             [ -n "$_r" ] || continue
-            pi_safe "$_r" || continue
+            update_ws_safe_rel "$_r" || continue
             [ -f "$ENODIA_DIR/$_r" ] || continue
             if rm -f "$ENODIA_DIR/$_r" 2>/dev/null; then NDEL=$((NDEL + 1)); log "снят файл прежней версии: $_r"
             else stop "не удалось снять $_r"; return 1; fi
@@ -577,8 +729,7 @@ pi_swap() {
     return 0
 }
 
-pi_reap_probes() {
-    _pp_removed=0
+pi_reap_probes() {   # freed blocks become visible to the next measure: pi_free_kb syncs first
     for _pp_file in "$ENODIA_DIR"/.enodia-space-probe.*; do
         [ -f "$_pp_file" ] || continue
         _pp_pid=${_pp_file##*.}
@@ -586,22 +737,19 @@ pi_reap_probes() {
             ''|*[!0-9]*|"$$") ;;  # The current installer has yet to create its probe.
             *) pid_runs "$_pp_pid" '(^|[ /])pkg-install\.sh( |$)' && continue ;;
         esac
-        rm -f "$_pp_file" 2>/dev/null && _pp_removed=1
+        rm -f "$_pp_file" 2>/dev/null
     done
-    [ "$_pp_removed" = 0 ] || sync 2>/dev/null
+    return 0
 }
 
 pi_space_ok() {    # $1 = allow RAM-only reclaim; $2 = projected snapshot cost on the code volume, if any
+    pi_ws_guard || return 1
     pi_reap_probes
     _pf=$(pi_free_kb "$ENODIA_DIR"); case "$_pf" in ''|*[!0-9]*) return 0 ;; esac
-    # The largest changed file is copied alongside its predecessor before the swap.
-    _pb=0; _pbig=
-    while IFS= read -r _r || [ -n "$_r" ]; do
-        [ -f "$ENODIA_DIR/$_r" ] && cmp -s "$SRC/$_r" "$ENODIA_DIR/$_r" && continue
-        _sz=$(wc -c < "$SRC/$_r" 2>/dev/null | tr -d ' '); case "$_sz" in ''|*[!0-9]*) _sz=0 ;; esac
-        if [ "$_sz" -gt "$_pb" ]; then _pb=$_sz; _pbig=$_r; fi
-    done < "$T/new"
-    _pneed=$((_pb / 1024 + MINFREE_KB))
+    update_ws_swap_measure "$SRC" < "$T/new"
+    _pbig=$UPDATE_WS_SWAP_FILE
+    _pneed=$(update_ws_swap_need_kb "$UPDATE_WS_SWAP_BYTES")
+    UPDATE_WS_CODE_KB=$_pneed
     _pnet=$((_pf - ${2:-0}))
     [ "$_pnet" -ge "$_pneed" ] && return 0
     _pcredit=0
@@ -611,13 +759,13 @@ pi_space_ok() {    # $1 = allow RAM-only reclaim; $2 = projected snapshot cost o
     [ "$_pnet" -ge "$_pneed" ] && return 0
     # UBIFS can store a compressible replacement in less space than its raw size.
     # Require a measured allocation and keep the full reserve after net growth.
-    if [ "$_pnet" -ge "$MINFREE_KB" ] && [ -n "$_pbig" ] && [ -f "$ENODIA_DIR/$_pbig" ]; then
-        _pold=$(wc -c < "$ENODIA_DIR/$_pbig" 2>/dev/null | tr -d ' ')
-        _pgrowth=0
-        [ "$_pb" -le "${_pold:-0}" ] || _pgrowth=$(((_pb - ${_pold:-0} + 1023) / 1024))
+    _pother=$(((UPDATE_WS_SWAP_GROWTH - UPDATE_WS_SWAP_PROBE_GROWTH + 1023) / 1024))
+    _pgrowth=$(((UPDATE_WS_SWAP_GROWTH + 1023) / 1024))
+    _pother_overlap=$(((UPDATE_WS_SWAP_OTHER + 1023) / 1024))
+    if [ "$_pnet" -ge "$UPDATE_SWAP_MINFREE_KB" ] && [ -n "$_pbig" ]; then
         if [ "$_pcredit" -gt 0 ]; then
             # The RAM-only path measures after rotation, when these blocks are available.
-            [ "$((_pnet - _pgrowth))" -ge "$MINFREE_KB" ] && return 0
+            [ "$((_pnet - _pgrowth))" -ge "$UPDATE_SWAP_MINFREE_KB" ] && return 0
         else
             _pprobe="$ENODIA_DIR/.enodia-space-probe.$$"
             _pf2=
@@ -632,7 +780,7 @@ pi_space_ok() {    # $1 = allow RAM-only reclaim; $2 = projected snapshot cost o
                 ''|*[!0-9]*) ;;
                 *)
                     _pdelta=$((_pf - _pf2))
-                    if [ "$_pdelta" -gt 0 ] && [ "$((_pnet - _pdelta))" -ge 256 ]; then
+                    if [ "$_pdelta" -gt 0 ] && [ "$((_pnet - _pdelta - _pother))" -ge 256 ]; then
                         # Scale the measured allocation by the compressed-size change.
                         _old_gz=$(gzip -c "$ENODIA_DIR/$_pbig" 2>/dev/null | wc -c)
                         _new_gz=$(gzip -c "$SRC/$_pbig" 2>/dev/null | wc -c)
@@ -642,8 +790,10 @@ pi_space_ok() {    # $1 = allow RAM-only reclaim; $2 = projected snapshot cost o
                         elif [ "$_new_gz" -gt "$_old_gz" ]; then
                             _gz_growth_kb=$(( (_pdelta * (_new_gz - _old_gz) + _new_gz - 1) / _new_gz ))
                         fi
+                        _gz_growth_kb=$((_gz_growth_kb + _pother))
                         [ "$_pgrowth" -ge "$_gz_growth_kb" ] || _pgrowth=$_gz_growth_kb
-                        [ "$((_pnet - _pgrowth))" -ge "$MINFREE_KB" ] && return 0
+                        [ "$((_pnet - _pgrowth))" -ge "$UPDATE_SWAP_MINFREE_KB" ] &&
+                            [ "$((_pnet - _pgrowth - _pother_overlap))" -ge 256 ] && return 0
                     fi
                     ;;
             esac
@@ -657,8 +807,15 @@ pi_space_ok() {    # $1 = allow RAM-only reclaim; $2 = projected snapshot cost o
 pi_run_installer() {
     [ -f "$ENODIA_DIR/install.sh" ] || { log "ВНИМАНИЕ: в наборе нет install.sh — cron и бутстрап не пересобраны"; return 1; }
     log "запускаю установщик версии $(pi_name "$ENODIA_DIR/VERSION") (режим «только панель»: транспорт и его правила не трогает)…"
-    ( cd "$ENODIA_DIR" && INSTALL_PROTO=none INSTALL_FROM_PKG=1 sh ./install.sh ) > "$T/inst" 2>&1
-    _pir=$?
+    if [ "${PI_WS:-0}" = 1 ]; then
+        ( cd "$ENODIA_DIR" && INSTALL_PROTO=none INSTALL_FROM_PKG=1 sh ./install.sh
+          echo $? > "$T/installer-exit" ) 2>&1 |
+            ( head -c 131072 > "$T/inst"; cat >/dev/null )
+        _pir=$(cat "$T/installer-exit" 2>/dev/null) || _pir=1
+    else
+        ( cd "$ENODIA_DIR" && INSTALL_PROTO=none INSTALL_FROM_PKG=1 sh ./install.sh ) > "$T/inst" 2>&1
+        _pir=$?
+    fi
     # Вывод установщика — СВОИМ файлом, а не в журнал обновления: его ~40 строк вытеснили бы из журнала экрана (последние 60
     # строк) то, что человеку важно, — подпись, замены, итог. В журнал — одна строка, а при сбое — хвост с причиной. Цвета
     # старого установщика (он не знает INSTALL_FROM_PKG) — мусор, снимаем.
@@ -678,9 +835,11 @@ pi_run_installer() {
 }
 
 cmd_install() {
-    T=$(mktemp -d /tmp/enodia-pkg-inst.XXXXXX 2>/dev/null) || T=""
-    [ -n "$T" ] && [ -d "$T" ] || { T=""; stop "не создать рабочий каталог в /tmp"; return 1; }
+    pi_ws_open || { pi_ws_fail; return 1; }
     pi_gate || return 1
+    if [ "${PI_WS:-0}" = 1 ] && [ -f "${UPDATE_RECOVERY_FILE:-}" ] && command -v update_ws_recover >/dev/null 2>&1; then
+        update_ws_recover || { stop "не удалось завершить восстановление прежней установки"; return 1; }
+    fi
     prog_stage chk        # the updater's checks go on here (manifest, paths, syntax) — the same stage, its time counts on
     pi_check_src || return 1
     _nn=$(pi_name "$SRC/VERSION"); _nc=$(pi_code "$SRC/VERSION")
@@ -699,11 +858,11 @@ cmd_install() {
         pi_have
         if [ -s "$T/have" ]; then
             if ! pi_changed; then NOSNAP=1
-            elif [ "$PKG_SNAP_ACK" = 1 ] && pi_snap_tight; then RAM_ONLY=1
+            elif [ "$UPDATE_WS_RAM_RESCUE" = 1 ]; then RAM_ONLY=1
             fi
         fi
     fi
-    # Equal files skip the adjacent copies that the largest-file gate budgets for.
+    # Equal files skip the adjacent copies that the swap-space gate budgets for.
     [ "$NOSNAP" = 1 ] || pi_space_ok "$RAM_ONLY" || return 1
     prog_stage snap
     if [ "$MODE" = rollback ]; then
@@ -716,6 +875,7 @@ cmd_install() {
     else
         # Снимки пофайлового апдейтера — несжатые копии по ~3 МБ в каталоге кода, откатывать к ним
         # новый путь не умеет. Убираем ДО снимка: на 20-МБ флеше это и есть место под него.
+        pi_ws_guard || return 1
         if [ -d "$LEGACY_SNAP" ]; then rm -rf "$LEGACY_SNAP" && log "сняты снимки прежнего апдейтера ($LEGACY_SNAP)"; fi
         if [ ! -s "$T/have" ]; then
             # ОБНОВЛЕНИЕ, НЕ НАШЕДШЕЕ НАБОРА, — АНОМАЛИЯ, а не свежая установка (ревью ветки, круг 1): каталог кода мог уехать
@@ -756,11 +916,15 @@ cmd_install() {
             stop "не удалось взять лок смены транспорта — повторите обновление позже"
             return 1
         fi
+        pi_snap_guard || { pi_ws_fail; return 1; }
         mkdir -p "$SNAP_DIR" 2>/dev/null; chmod 700 "$SNAP_DIR" 2>/dev/null
         pi_save_snaps || { stop "не удалось сохранить прежние точки отката"; return 1; }
         # Record the reason before unlinking. Status only uses it when no archive exists.
         if [ ! -e "$SNAP_DIR/.tight-flash" ]; then
             PI_TIGHT_CREATED=1
+        fi
+        pi_mark_pending rotate || { stop "не удалось записать журнал восстановления"; return 1; }
+        if [ "$PI_TIGHT_CREATED" = 1 ]; then
             touch "$SNAP_DIR/.tight-flash" || return 1
         fi
         if ! pi_rotate ""; then
@@ -805,9 +969,16 @@ cmd_install() {
         PI_FALLBACK_LOCK=/tmp/enodia-fallback-handover.lock
         sh "$ENODIA_DIR/slots.sh" downgrade-fallbacks || { stop 'не удалось убрать цепочки запасных выходов'; return 1; }
     fi
+    # Admit install-log RAM growth BEFORE replacing any live file.
+    if [ "${PI_WS:-0}" = 1 ]; then
+        pi_ram_room 128 || return 1
+    fi
     # Без снимка (набор не менялся) возвращать нечем — и незачем: замена свелась бы к правам. Сбой в такой замене — гонка с чужой
     # записью, и честнее сказать о ней, чем «вернуть» несуществующий снимок.
-    [ "$NOSNAP" = 1 ] || PHASE=swap PI_PENDING_SNAP= PI_SAVED_SNAPS=0 PI_TIGHT_CREATED=0
+    if [ "$NOSNAP" != 1 ]; then
+        PHASE=swap PI_PENDING_SNAP= PI_SAVED_SNAPS=0 PI_TIGHT_CREATED=0
+        pi_mark_pending swap || { PHASE=""; stop "не удалось записать журнал восстановления"; return 1; }
+    fi
     if ! pi_swap; then
         [ "$NOSNAP" = 1 ] || pi_restore_swap
         PHASE=""
@@ -819,7 +990,12 @@ cmd_install() {
     if [ -f "$ENODIA_DIR/gh-update.sh" ]; then
         sh "$ENODIA_DIR/gh-update.sh" bin-purge || :
     fi
-    pi_unlock
+    # Re-check install-log RAM before committing sums/rotating snapshots; on refusal recover while rescue is intact.
+    if [ "${PI_WS:-0}" = 1 ] && ! pi_ram_room 128; then
+        [ "$NOSNAP" = 1 ] || pi_restore_swap
+        PHASE=""
+        return 1
+    fi
     if [ "$MODE" != rollback ] && [ "$FRESH" = 0 ] && [ "$NOSNAP" = 0 ] && [ "$RAM_ONLY" = 0 ]; then
         if [ "$NREP" = 0 ] && [ "$NDEL" = 0 ] && [ "$ROTATED" = 0 ]; then
             # Сухая сверка сказала «изменится», а замена не тронула ничего — кто-то успел положить те же файлы: снимок лишний.
@@ -845,6 +1021,8 @@ cmd_install() {
     fi
     log "итог: заменено $NREP, удалено $NDEL"
     PHASE=""
+    pi_clear_pending
+    pi_unlock
     prog_stage apply      # the new version's installer: the rules with the new code, then the replay of the settings
     if ! pi_run_installer; then
         if [ "$FRESH" = 1 ] || [ "$RAM_ONLY" = 1 ]; then

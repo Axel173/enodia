@@ -86,6 +86,7 @@ jok() { printf '{"ok":true%s}\n' "${1:+,$1}"; }
 jfail() { printf '{"ok":false,"msg":"%s"%s}\n' "$(jstr "$1" 400)" "${2:+,$2}"; exit 0; }
 # the ONE form of an id: no leading zero (`t01` and `t1` would be two files of one number), at most six digits
 id_ok() { printf '%s' "$1" | grep -qE '^t[1-9][0-9]{0,5}$'; }
+tk_ref_ok() { [ "$1" = stock-svc ] || id_ok "$1"; }
 # a decimal of at most 6 digits without leading zeros, else $2: `010` is octal in ash arithmetic (an archive's counter gave t9 and
 # overwrote it), `08` a fatal error — review s.113, the twin of access-sched.sh's sc_new_id
 tk_dec() {
@@ -328,6 +329,12 @@ tk_defaults() {
 }
 tk_load() {   # tk_load <id> -> T_* ; rc 1 when there is no such task
 	tk_defaults
+	if [ "$1" = stock-svc ]; then
+		tk_stock_scheduled || return 1
+		T_NAME="Службы Xiaomi"; T_KIND=cmd; T_TARGET="sh $(tk_sq "$CRON_RUN") stock-svc.sh apply"
+		T_SCHED='0 */3 * * *'; T_BOOT=1; T_DELAY=120; T_CLOCK=0; T_MAIL=never
+		return 0
+	fi
 	[ -f "$TK_DIR/$1.task" ] || return 1
 	while IFS= read -r _tl || [ -n "$_tl" ]; do
 		_tl=${_tl%"$TK_CR"}; _tv=${_tl#*=}   # a hand edit or an imported archive may carry CR; it would go raw into the JSON
@@ -372,6 +379,33 @@ tk_write() {   # tk_write <id> — registry file atomically (write next to it + 
 # The staging name is this process's own: `root.new` is uninstall's draft beside the crontab, and a refused copy removed it (round 5).
 tk_put() { cp "$1" "$2.tk$$" 2>/dev/null && cmp -s "$1" "$2.tk$$" && mv -f "$2.tk$$" "$2" && return 0; rm -f "$2.tk$$"; return 1; }
 tk_ids() { for _f in "$TK_DIR"/t*.task; do [ -f "$_f" ] || continue; _b=${_f##*/}; echo "${_b%.task}"; done | grep -E '^t[1-9][0-9]{0,5}$' | sed 's/^t//' | sort -n | sed 's/^/t/'; }
+tk_stock_scheduled() {
+	[ -s "$ENODIA_STATE/.stock-svc" ] && [ -f "$ENODIA_DIR/stock-svc.sh" ] &&
+		sh "$ENODIA_DIR/stock-svc.sh" scheduled
+}
+tk_sched_line() { TK_SCHED_LINE="$T_SCHED $CRON_RUN tasks.sh run $1 sched >/dev/null 2>&1"; }
+tk_stock_in_cron() {
+	tk_sched_line stock-svc
+	tk_sys_on "$CRON" && grep -qxF "$TK_SCHED_LINE" "$CRON"
+}
+tk_stock_cron_matches() {
+	_tsc_count=$(grep -cF "${TK_SIG}stock-svc sched " "$CRON" 2>/dev/null); _tsc_count=${_tsc_count:-0}
+	if tk_load stock-svc && tk_sys_on "$CRON"; then
+		[ "$_tsc_count" = 1 ] && tk_stock_in_cron
+	else
+		[ "$_tsc_count" = 0 ]
+	fi
+}
+cmd_reconcile_stock() {
+	# Compare under the writer's lock. An apply that already derived an older
+	# intent can still publish its line after an unlocked comparison succeeds.
+	tk_lock soft || return 1
+	_tsc_rc=0
+	tk_stock_cron_matches || tk_apply || _tsc_rc=1
+	tk_unlock
+	return "$_tsc_rc"
+}
+tk_all_ids() { tk_ids; printf '%s\n' stock-svc; }
 tk_new_id() {   # under the lock; the highest id ever given (`.last-id`) + 1, never a deleted one's
 	_ni=$(tk_ids | sed 's/^t//' | tail -n 1); _nl=$(tk_dec "$(cat "$TK_DIR/.last-id" 2>/dev/null)" 0)
 	[ "${_ni:-0}" -ge "$_nl" ] || _ni=$_nl
@@ -499,7 +533,7 @@ tk_derive() {
 			else case "$_dl" in '#'*) _dwa=0 ;; *) _dwa=1 ;; esac; printf '%s\tgone\t%s\n' "$_di" "$_dwa" >> "$_dst"; fi
 		done < "$TK_OFF"
 	fi
-	for _ai in $(tk_ids); do
+	for _ai in $(tk_all_ids); do
 		tk_load "$_ai" || continue
 		if [ -n "$T_ORIGIN" ]; then
 			tk_plain "$_ai"
@@ -549,7 +583,8 @@ tk_derive() {
 		if [ -n "$T_ORIGIN" ]; then
 			tk_drop_all "$_dtk" "$TKM"
 		fi
-		printf '%s %s tasks.sh run %s sched >/dev/null 2>&1\n' "$T_SCHED" "$CRON_RUN" "$_ai" >> "$_dtk"; _dadd=$((_dadd + 1))
+		tk_sched_line "$_ai"
+		printf '%s\n' "$TK_SCHED_LINE" >> "$_dtk"; _dadd=$((_dadd + 1))
 	done
 	_dgot=$(( $(wc -l < "$_dtk" 2>/dev/null || echo -1) ))
 	if [ "${_dgot:-x}" != "$((_dn - _dsig - TKD + _dadd))" ]; then
@@ -659,11 +694,13 @@ tk_running_json() {
 }
 tk_num_or() { case "$1" in ''|*[!0-9-]*) echo "$2" ;; *) echo "$1" ;; esac; }
 cmd_list_json() {
+	tk_stock_cron_matches || cmd_reconcile_stock >&2 || :
 	# form: «off» = Enodia is off the schedule (deactivated) — no task runs, adopted ones live as plain lines; the panel says so
 	printf '{"ok":true,"now":"%s","langs":[%s],"form":"%s","tasks":[' "$(now_local)" "$(tk_langs)" "$(tk_sys_on "$CRON" && echo on || echo off)"
 	_lf=1
-	for _li in $(tk_ids); do
+	for _li in $(tk_all_ids); do
 		tk_load "$_li" || continue
+		if [ "$_li" = stock-svc ]; then tk_stock_in_cron || T_ENABLED=0; fi
 		[ "$_lf" = 1 ] || printf ','; _lf=0
 		printf '{"id":"%s","name":"%s","enabled":%s,"kind":"%s","lang":"%s","sched":"%s","boot":%s,"next":%s' \
 			"$_li" "$(jstr "$T_NAME" 400)" "$([ "$T_ENABLED" = 1 ] && echo true || echo false)" "$T_KIND" "$T_LANG" \
@@ -715,9 +752,14 @@ cmd_list_json() {
 	printf ']}\n'
 }
 cmd_get_json() {
-	id_ok "$1" && tk_load "$1" || jfail "такой задачи нет"
+	if [ "$1" = stock-svc ]; then tk_stock_cron_matches || cmd_reconcile_stock >&2 || :; fi
+	tk_ref_ok "$1" && tk_load "$1" || jfail "такой задачи нет"
 	_body=""; [ -f "$TK_DIR/$1.body" ] && _body=$(b64 < "$TK_DIR/$1.body")
 	_env=""; [ -f "$TK_DIR/$1.env" ] && _env=$(b64 < "$TK_DIR/$1.env")
+	if [ "$1" = stock-svc ]; then
+		_body=; _env=
+		tk_stock_in_cron || T_ENABLED=0
+	fi
 	printf '{"ok":true,"now":"%s","langs":[%s],"task":{"id":"%s","name":"%s","enabled":%s,"kind":"%s","lang":"%s",' \
 		"$(now_local)" "$(tk_langs)" "$1" "$(jstr "$T_NAME" 400)" "$([ "$T_ENABLED" = 1 ] && echo true || echo false)" "$T_KIND" "$T_LANG"
 	printf '"target":"%s","args":"%s","workdir":"%s","sched":"%s","boot":%s,"delay":%s,"timeout":%s,"overlap":"%s",' \
@@ -726,6 +768,7 @@ cmd_get_json() {
 	printf '"prio":"%s","clockwait":%s,"keep":%s,"mail":"%s","journal":%s,"adopted":%s,"body":"%s","env":"%s"},' \
 		"$T_PRIO" "$([ "$T_CLOCK" = 1 ] && echo true || echo false)" "$(tk_num_or "$T_KEEP" 5)" "$T_MAIL" \
 		"$([ "$T_JOURNAL" = 1 ] && echo true || echo false)" "$([ -n "$T_ORIGIN" ] && echo true || echo false)" "$_body" "$_env"
+	if [ "$1" = stock-svc ]; then printf '"scheduled":%s,' "$([ "$T_ENABLED" = 1 ] && echo true || echo false)"; fi
 	printf '"next":%s,"running":%s,"runs":[' "$([ "$T_ENABLED" = 1 ] && tk_next_json "$T_SCHED" 3 || printf '[]')" "$(tk_running_json "$1" out)"
 	_gf=1
 	# newest first; a run's output is there only while its file lives (keep setting, RAM)
@@ -1175,8 +1218,9 @@ $_ntail}"
 }
 cmd_run() {
 	_id=$1; _trig=${2:-manual}
-	id_ok "$_id" && tk_load "$_id" || exit 1
+	tk_ref_ok "$_id" && tk_load "$_id" || exit 1
 	case "$_trig" in sched|boot|manual) ;; *) _trig=manual ;; esac
+	if [ "$_id" = stock-svc ] && [ "$_trig" != manual ]; then tk_stock_in_cron || exit 0; fi
 	[ "$_trig" != manual ] && [ "$T_ENABLED" != 1 ] && exit 0
 	tk_rundir || exit 1
 	_ts=$(date '+%Y-%m-%d %H:%M:%S')
@@ -1227,7 +1271,7 @@ cmd_run() {
 	_up0=$(uptime_s)
 	(
 		cd "$_wd" 2>/dev/null || { echo "нет рабочего каталога: $_wd"; echo 126 > "$_rcf"; exit 126; }
-		if [ -f "$TK_DIR/$_id.env" ]; then
+		if [ "$_id" != stock-svc ] && [ -f "$TK_DIR/$_id.env" ]; then
 			while IFS= read -r _ev || [ -n "$_ev" ]; do case "$_ev" in [A-Za-z_]*=*) export "$_ev" ;; esac; done < "$TK_DIR/$_id.env"
 		fi
 		$_nice sh -c "$_cl" </dev/null; echo $? > "$_rcf"
@@ -1275,15 +1319,15 @@ cmd_run() {
 # background start for the panel and boot: start-stop-daemon -b (no nohup/setsid here), -m -p MANDATORY (else -x /bin/sh
 # matches every sh); `quiet` = called from save, which prints its own JSON
 cmd_run_bg() {
-	id_ok "$1" && [ -f "$TK_DIR/$1.task" ] || { [ "$2" = quiet ] && return 0; jfail "такой задачи нет"; }
+	tk_ref_ok "$1" && tk_load "$1" || { [ "$2" = quiet ] && return 0; jfail "такой задачи нет"; }
 	tk_rundir || { [ "$2" = quiet ] && return 0; jfail "не удалось создать каталог задач в памяти"; }
 	_bp="$TK_RUN/$1.bg.pid"
 	if tk_cur "$1"; then
 		[ "$2" = quiet ] && return 0; jfail "задача уже выполняется"
 	fi
 	rm -f "$_bp"
-	start-stop-daemon -S -b -m -p "$_bp" -x /bin/sh -- "$ENODIA_DIR/tasks.sh" run "$1" "${3:-manual}" >/dev/null 2>&1 \
-		|| ( sh "$ENODIA_DIR/tasks.sh" run "$1" "${3:-manual}" >/dev/null 2>&1 & )
+	daemon_exec_nofile start-stop-daemon -S -b -m -p "$_bp" -x /bin/sh -- "$ENODIA_DIR/tasks.sh" run "$1" "${3:-manual}" >/dev/null 2>&1 \
+		|| daemon_fork_sh "" "$ENODIA_DIR/tasks.sh" run "$1" "${3:-manual}"
 	# Answer once the run has REGISTERED (or its runner is already gone — refused, skipped): the panel asks for the task right
 	# after this answer, and a run not yet registered read as «not running», so the screen never followed it (review s.106).
 	# The wait is the runner's life, not a stopwatch; the ceiling only bounds a runner that hangs before registering.
@@ -1298,7 +1342,7 @@ cmd_run_bg() {
 	jok '"msg":"задача запущена"'
 }
 cmd_stop() {   # every run started so far: the flag holds the last run number (see the runner)
-	id_ok "$1" || jfail "такой задачи нет"
+	tk_ref_ok "$1" || jfail "такой задачи нет"
 	tk_cur "$1" || jfail "задача сейчас не выполняется"
 	cat "$TK_RUN/$1.seq" > "$TK_RUN/$1.stop" 2>/dev/null
 	jok '"msg":"останавливаю задачу"'
@@ -1307,12 +1351,18 @@ cmd_boot() {   # heal.sh at boot: every enabled task with «at boot» — each i
 	# the «off» form: nothing of ours runs, «at boot» neither — heal reaches here on a deactivated router too (a USB drive plugged in
 	# runs it from hotplug in the `full` layout; review s.106, round 4)
 	tk_sys_on "$CRON" || { echo "Enodia снята с расписания — задачи «при загрузке» не запускаются"; return 0; }
-	for _bi in $(tk_ids); do
+	for _bi in $(tk_all_ids); do
 		tk_load "$_bi" || continue
 		[ "$T_ENABLED" = 1 ] && [ "$T_BOOT" = 1 ] || continue
+		_bd=$(tk_num_or "$T_DELAY" 60)
+		if [ "$_bi" = stock-svc ]; then
+			tk_stock_in_cron || continue
+			# The stock task is due on the boot clock. If heal was slower, run as soon as it reaches this stage.
+			_bd=$((_bd - $(uptime_s))); [ "$_bd" -ge 0 ] || _bd=0
+		fi
 		tk_rundir || return 0; rm -f "$TK_RUN/$_bi.boot.pid"
-		start-stop-daemon -S -b -m -p "$TK_RUN/$_bi.boot.pid" -x /bin/sh -- "$ENODIA_DIR/tasks.sh" run-delayed "$_bi" "$(tk_num_or "$T_DELAY" 60)" >/dev/null 2>&1
-		echo "задача $_bi «$T_NAME»: запуск через $(tk_num_or "$T_DELAY" 60) с"
+		daemon_exec_nofile start-stop-daemon -S -b -m -p "$TK_RUN/$_bi.boot.pid" -x /bin/sh -- "$ENODIA_DIR/tasks.sh" run-delayed "$_bi" "$_bd" >/dev/null 2>&1
+		echo "задача $_bi «$T_NAME»: запуск через $_bd с"
 	done
 	return 0
 }
@@ -1321,6 +1371,7 @@ case "$1" in run|run-delayed) ;; *) trap tk_exit EXIT; trap 'exit 1' INT TERM HU
 case "$1" in
 	list-json)   cmd_list_json ;;
 	get-json)    cmd_get_json "$2" ;;
+	reconcile-stock) cmd_reconcile_stock ;;
 	explain)     cmd_explain "$2" ;;
 	raw-get)     cmd_raw_get ;;
 	save)        cmd_save "$2" ;;

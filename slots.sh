@@ -283,22 +283,12 @@ publish_restored_registry() {
 import_exit_files() (
     [ -n "$1" ] || exit 0
     umask 077
-    for _ip_dir in configs xray-configs hy2-configs trusttunnel-configs; do
-        [ -d "$1/$_ip_dir" ] || continue
-        mkdir -p "$ENODIA_STATE/$_ip_dir" || exit 1
-        if [ "$_srr_off" = 0 ]; then
-            cp -rp "$1/$_ip_dir/." "$ENODIA_STATE/$_ip_dir/" || exit 1
-        else
-            for _ip_src in "$1/$_ip_dir"/* "$1/$_ip_dir"/.[!.]* "$1/$_ip_dir"/..?*; do
-                [ -e "$_ip_src" ] || continue
-                if [ -d "$_ip_src" ]; then
-                    cp -rp "$_ip_src" "$ENODIA_STATE/$_ip_dir/" || exit 1
-                else
-                    lbl_commit_out "$ENODIA_STATE/$_ip_dir/${_ip_src##*/}" cat "$_ip_src" || exit 1
-                fi
-            done
-        fi
-    done
+    sh "$ENODIA_DIR/transport.sh" select-import-members "$1"; _ip_members=$?
+    case "$_ip_members" in
+        0) sh "$ENODIA_DIR/transport.sh" select-import "$1" || exit 1 ;;
+        1) ;;
+        *) exit 1 ;;
+    esac
     for _ip_src in "$1"/.byedpi-args "$1"/.byedpi-args-s[2-7] "$1"/.zapret-args; do
         [ ! -f "$_ip_src" ] || lbl_commit_out "$ENODIA_STATE/${_ip_src##*/}" cat "$_ip_src" || exit 1
     done

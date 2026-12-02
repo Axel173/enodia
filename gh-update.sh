@@ -311,18 +311,18 @@ gh_pin_curl() {   # route, max time, URL, CA option, output, then resolve argume
     shift 5
     if [ "$out" = /dev/null ]; then opts='-s --connect-timeout 8'; else opts="-fsSL $CURL_OPTS --proto-redir =https"; fi
     if [ "$mode" != wan ]; then
-        curl --max-time "$limit" $ca $opts -w '%{http_code}' -o "$out" "$@" "$url"
+        gh_curl_out "$out" curl --max-time "$limit" $ca $opts -w '%{http_code}' "$@" "$url"
         return $?
     fi
     ca=$(gh_ca_opt)
-    code=$(gh_wan_curl "$limit" "$url" $ca $opts -w '%{http_code}' -o "$out" "$@"); rc=$?
+    code=$(gh_curl_out "$out" gh_wan_curl "$limit" "$url" $ca $opts -w '%{http_code}' "$@"); rc=$?
     case "$rc" in
         60|77)
             # Probe trust on the same pins, through the same UID. HEAD avoids downloading the package twice.
             if [ -z "$ca" ] && command -v curl_ca_opt_via >/dev/null 2>&1; then
                 ca=$(curl_ca_opt_via gh_wan_curl "$url" -IL --proto-redir '=https' "$@")
                 if [ -n "$ca" ]; then
-                    gh_wan_curl "$limit" "$url" $ca $opts -w '%{http_code}' -o "$out" "$@"
+                    gh_curl_out "$out" gh_wan_curl "$limit" "$url" $ca $opts -w '%{http_code}' "$@"
                     return $?
                 fi
             fi ;;
@@ -330,6 +330,31 @@ gh_pin_curl() {   # route, max time, URL, CA option, output, then resolve argume
     printf '%s' "$code"
     return "$rc"
 }
+gh_curl_out() (   # output, command, curl arguments (normal: URL last)
+    _gco_out=$1; _gco_cmd=$2; _gco_pipe=; _gco_reader=; _gco_rc=0
+    shift 2
+    if [ -z "$GH_GET_LIMIT" ]; then
+        if [ "$_gco_cmd" = curl ]; then "$_gco_cmd" -o "$_gco_out" "$@"; else "$_gco_cmd" "$@" -o "$_gco_out"; fi
+        return $?
+    fi
+    _gco_pipe="$_gco_out.pipe"
+    [ "$_gco_cmd" != gh_wan_curl ] || _gco_pipe="$GH_WAN_BODY"
+    (umask 077; mkfifo "$_gco_pipe") || return 1
+    trap 'rm -f "$_gco_pipe"' EXIT
+    trap 'exit 1' INT TERM HUP PIPE
+    if [ "$_gco_cmd" = gh_wan_curl ]; then
+        chown "0:$GH_WAN_GID" "$_gco_pipe" && chmod 660 "$_gco_pipe" || return 1
+    fi
+    update_ws_capture "$GH_GET_LIMIT" "$_gco_out" < "$_gco_pipe" &
+    _gco_reader=$!
+    # Keep one writer open until curl returns, including DNS/HTTP failures.
+    exec 8>"$_gco_pipe" || return 1
+    if [ "$_gco_cmd" = curl ]; then "$_gco_cmd" -o "$_gco_pipe" "$@" 8>&- || _gco_rc=$?
+    else "$_gco_cmd" "$@" -o "$_gco_pipe" 8>&- || _gco_rc=$?; fi
+    exec 8>&-
+    if ! wait "$_gco_reader"; then : > "$GH_TMP/limit"; return 63; fi
+    return "$_gco_rc"
+)
 gh_get_round() {   # url output CA-option [wan]
     local url=$1 out=$2 ca=$3 mode=$4 pins ips webs=__dns__ web ip host code rc=1 badca=0 limit
     pins=$(gh_pin_hosts "$url")
@@ -355,6 +380,7 @@ gh_get_round() {   # url output CA-option [wan]
             rc=$?
             gh_code_note "$code"
             [ "$rc" = 0 ] && return 0
+            [ -e "$GH_TMP/limit" ] && return 63
             [ "$rc" = 60 ] && badca=1
             [ "$mode" = wan ] || rm -f "$out"
             gh_code_refused && break 2
@@ -364,6 +390,10 @@ gh_get_round() {   # url output CA-option [wan]
     return "$rc"
 }
 gh_wan_get() {
+    if [ -n "$GH_GET_LIMIT" ]; then
+        gh_get_round "$1" "$2" "" wan
+        return $?
+    fi
     (umask 077; : > "$GH_WAN_BODY") &&
         chown "0:$GH_WAN_GID" "$GH_WAN_BODY" && chmod 660 "$GH_WAN_BODY" || return 1
     # The panel can size the package through its private path during an unprivileged download.
@@ -377,20 +407,35 @@ gh_wan_get() {
     return 1
 }
 gh_get() {
-    local url=$1 out=$2 GH_DL_TOTAL=$3 GH_DL_PATH=$2 ca rc
+    _gg_url=$1; _gg_out=$2; _gg_rc=0; _gg_ca=
+    _gg_old_tot=${GH_DL_TOTAL:-}; _gg_old_path=${GH_DL_PATH:-}; _gg_old_lim=${GH_GET_LIMIT:-}
+    GH_DL_TOTAL=$3; GH_DL_PATH=$2; GH_GET_LIMIT=${4:-$3}
+    rm -f "$GH_TMP/limit" 2>/dev/null
     gh_code_reset
-    ca=$(gh_ca_opt)
-    gh_get_round "$url" "$out" "$ca" && return 0
-    rc=$?
-    if [ "$rc" = 60 ] && [ -z "$ca" ] && gh_ca_probe "$url"; then
-        ca=$(gh_ca_opt)
-        gh_get_round "$url" "$out" "$ca" && return 0
-        rc=$?
+    _gg_ca=$(gh_ca_opt)
+    if gh_get_round "$_gg_url" "$_gg_out" "$_gg_ca"; then
+        GH_DL_TOTAL=$_gg_old_tot; GH_DL_PATH=$_gg_old_path; GH_GET_LIMIT=$_gg_old_lim
+        return 0
     fi
-    [ "$rc" != 22 ] && ! gh_code_refused && [ -n "$(gh_pin_hosts "$url")" ] || return 1
-    # Leave the synchronous check time for the pinned WAN round after trying the ordinary route.
-    if [ -n "$GH_CHECK_END" ]; then DNS_SEED_DEADLINE=$GH_CHECK_END; fi
-    gh_wan_run gh_wan_get "$url" "$out"
+    _gg_rc=$?
+    if [ "$_gg_rc" = 60 ] && [ -z "$_gg_ca" ] && gh_ca_probe "$_gg_url"; then
+        _gg_ca=$(gh_ca_opt)
+        if gh_get_round "$_gg_url" "$_gg_out" "$_gg_ca"; then
+            GH_DL_TOTAL=$_gg_old_tot; GH_DL_PATH=$_gg_old_path; GH_GET_LIMIT=$_gg_old_lim
+            return 0
+        fi
+        _gg_rc=$?
+    fi
+    if [ "$_gg_rc" != 22 ] && [ ! -e "$GH_TMP/limit" ] && ! gh_code_refused && [ -n "$(gh_pin_hosts "$_gg_url")" ]; then
+        # Leave the synchronous check time for the pinned WAN round after trying the ordinary route.
+        if [ -n "$GH_CHECK_END" ]; then DNS_SEED_DEADLINE=$GH_CHECK_END; fi
+        gh_wan_run gh_wan_get "$_gg_url" "$_gg_out"
+        _gg_rc=$?
+    else
+        _gg_rc=1
+    fi
+    GH_DL_TOTAL=$_gg_old_tot; GH_DL_PATH=$_gg_old_path; GH_GET_LIMIT=$_gg_old_lim
+    return "$_gg_rc"
 }
 
 # ФОНОВАЯ ЗАКАЧКА (fetch_bin_one) — ТОЖЕ в уборке выхода: сигнал теперь выходит (C121), а `curl` — внук, подоболочку gh_get
@@ -748,6 +793,9 @@ bin_sf_names() {
 }
 
 bin_stage_guard() {
+    if [ -n "${UPDATE_WS_DIR:-}" ]; then
+        update_ws_valid || { pkg_bound apply; return 1; }
+    fi
     # An empty staging directory needs no verdict, even during package replay.
     for _sf_file in "$ENODIA_DIR"/bin/*.user; do
         if [ -f "$_sf_file" ] || [ -L "$_sf_file" ]; then break; fi
@@ -963,6 +1011,7 @@ BIN_STAGE=/tmp/enodia-bin-stage
 # перечень `bin-staged` (панель: «загружено с компьютера») его не видит; гарды — те же (bstage_ok/bstage_dir с каталогом аргументом),
 # а установка сверяет копию с манифестом ещё раз — тем же fetch_bin_staged.
 BIN_PREFETCH=/tmp/enodia-bin-prefetch
+if [ -n "${UPDATE_WS_DIR:-}" ]; then BIN_PREFETCH=$UPDATE_WS_DIR/prefetch; fi
 # «Каталог наш» (наш uid, 0700, не симлинк) — ТОЛЬКО ЧИТАЕТ, и спрашивают его ВСЕ потребители. Для перечня и установки чужой
 # каталог = «ничего не загружено»: его файлы не в счёт и не трогаются. Прежде проверял только приём, и симлинк хранилища на каталог
 # бинарей превращал установочное «не сошлось — убрать из хранилища» в удаление СТОЯЩЕГО бинаря (ревью с.88, подтверждено песочницей).
@@ -1070,6 +1119,12 @@ cmd_bin_unstage() {   # [$1 = каталог]
 # у закачки: её поднимает движок.
 cmd_bin_prefetch() {
     case "$1" in ''|*[!a-z0-9-]*) log "[fetch-bin] FAIL: имя компонента не по форме"; return 1 ;; esac
+    if [ -n "${UPDATE_WS_TOKEN:-}" ]; then
+        _cbp_sz=$(bin_size "$1")
+        if [ "$_cbp_sz" -le 0 ] || ! update_ws_grow "$(update_ws_round "$_cbp_sz")"; then
+            log "[fetch-bin] FAIL: предел рабочего места (${UPDATE_WS_BOUND:-size})"; return 1
+        fi
+    fi
     bstage_dir "$BIN_PREFETCH" || { log "[fetch-bin] FAIL: не завести каталог для закачки заранее в /tmp (место в ОЗУ?)"; return 1; }
     rm -f "$BIN_PREFETCH/$1"
     FB_NOLOCAL=1; FB_NOSEED=1
@@ -1150,7 +1205,9 @@ fetch_bin_one() {
     # цикл без строк прогресса — норма. Мёртвый IP даст «0 КБ» на ≤8с, затем gh_get берёт живой.
     t0=$(date +%s)
     gh_code_reset          # чтобы ответ прошлого канала не выдали за причину этого
-    gh_get "$url" "$dst.dl" &
+    _fbo_cap=
+    if command -v update_ws_capture >/dev/null 2>&1; then _fbo_cap=$FB_SIZE; fi
+    gh_get "$url" "$dst.dl" "" "$_fbo_cap" &
     cpid=$!; GH_BGPID=$cpid; GH_BGDL="$dst.dl"
     while kill -0 "$cpid" 2>/dev/null; do
         sleep 2
@@ -1192,7 +1249,9 @@ fetch_bin_one() {
 
 # --- Версии. CODE — целое для busybox-сравнения; VERSION — человекочитаемое имя. ----
 local_code() { c=$(sed -n 's/^CODE=//p' "$ENODIA_DIR/VERSION" 2>/dev/null | head -1 | tr -d ' \r'); case "$c" in ''|*[!0-9]*) echo 0;; *) echo "$c";; esac; }
-local_name() { sed -n 's/^VERSION=//p' "$ENODIA_DIR/VERSION" 2>/dev/null | head -1 | tr -d ' \r"\\'; }
+# A VERSION file's name — one parse for the installed set and a package (test releases quote it: VERSION="x").
+ver_name_of() { sed -n 's/^VERSION=//p' "$1" 2>/dev/null | head -1 | tr -d ' \r"\\'; }
+local_name() { ver_name_of "$ENODIA_DIR/VERSION"; }
 # --- ПАКЕТНОЕ ОБНОВЛЕНИЕ КОДА -------------------------------------------------------------------------
 # КОНТРАКТ (формат 1) — его держит КАЖДЫЙ установленный апдейтер, поэтому менять его НЕЛЬЗЯ; ПК-половина —
 # dev/build-release.py, там же подробный разбор. Коротко:
@@ -1252,11 +1311,13 @@ rel_sig_ok() {
 # не должна становиться запросом «куда-то не туда».
 rel_load() {
     REL_STATE=fail; REL_WHY=""; REL_VERSION=""; REL_CODE=""; REL_TAG=""; REL_PKG=""; REL_SIZE=""; REL_SHA=""
-    _rd=$(mktemp -d /tmp/enodia-pkg.XXXXXX 2>/dev/null) || _rd=""
-    [ -n "$_rd" ] || { REL_WHY="не создать рабочий каталог в /tmp"; return 1; }
-    _rt="$_rd/rel"
-    if ! gh_get "$RAW/$REL_REL" "$_rt" || [ ! -s "$_rt" ]; then
-        rm -rf "$_rd"
+    _rt="$GH_TMP/rel"; _rc=
+    if ! gh_get "$RAW/$REL_REL" "$_rt" "" 8192 || [ ! -s "$_rt" ]; then
+        if [ -e "$GH_TMP/limit" ]; then
+            REL_STATE=bad; REL_WHY="описание релиза превышает предел 8 КиБ"
+            prog_bound metadata_size
+            return 1
+        fi
         _rc=$(gh_code_get)
         case "$_rc" in
             404)     REL_STATE=none ;;
@@ -1266,31 +1327,36 @@ rel_load() {
         return 1
     fi
     if ! command -v openssl >/dev/null 2>&1; then
-        rm -rf "$_rd"; REL_STATE=nossl
+        REL_STATE=nossl
         REL_WHY="на роутере нет openssl — подпись релиза проверить нечем, а без проверки не ставим; обновите с компьютера"
         return 1
     fi
     # Тело = файл без строки подписи, байт в байт (у сборщика каждая строка кончается LF).
-    grep -v '^SIG=' "$_rt" > "$_rt.body" 2>/dev/null
-    sed -n 's/^SIG=//p' "$_rt" | head -n 1 | tr -d ' \r\n' > "$_rt.b64"
+    sed '$d' "$_rt" > "$_rt.body" 2>/dev/null
+    tail -n 1 "$_rt" | sed -n 's/^SIG=\([A-Za-z0-9+\/=]*\)$/\1/p' | tr -d '\n' > "$_rt.b64"
     openssl base64 -d -A -in "$_rt.b64" -out "$_rt.sig" 2>/dev/null
     if [ ! -s "$_rt.sig" ] || ! rel_sig_ok "$_rt.body" "$_rt.sig"; then
-        rm -rf "$_rd"; REL_STATE=badsig
+        REL_STATE=badsig
         REL_WHY="подпись релиза на GitHub не сошлась — такой релиз не ставим (подмена или ошибка публикации)"
         return 1
     fi
     _rf() { sed -n "s/^$1=//p" "$_rt.body" | head -n 1; }
     _rfm=$(_rf FORMAT); REL_VERSION=$(_rf VERSION); REL_CODE=$(_rf CODE); REL_TAG=$(_rf TAG)
     REL_PKG=$(_rf PKG); REL_SIZE=$(_rf SIZE); REL_SHA=$(_rf SHA256)
-    rm -rf "$_rd"
     if [ "$_rfm" != 1 ]; then
         REL_STATE=newfmt
         REL_WHY="релиз опубликован в формате «$_rfm», а этот апдейтер знает формат 1 — обновите с компьютера"
         return 1
     fi
     _rbad=""
-    case "$REL_CODE" in ''|*[!0-9]*) _rbad=" CODE" ;; esac
-    case "$REL_SIZE" in ''|*[!0-9]*) _rbad="$_rbad SIZE" ;; esac
+    awk -F= '/^(FORMAT|VERSION|CODE|TAG|PKG|SIZE|SHA256|SIG)=/ {if (seen[$1]++ || $1=="SIG") exit 1}' "$_rt.body" ||
+        _rbad=" duplicate"
+    case "$REL_CODE" in ''|*[!0-9]*) _rbad="$_rbad CODE" ;; esac
+    case "$REL_SIZE" in ''|0*|*[!0-9]*) _rbad="$_rbad SIZE" ;; esac
+    [ "${#REL_CODE}" -le 9 ] || _rbad="$_rbad CODE"
+    if [ "${#REL_SIZE}" -gt 8 ] || { [ -z "$_rbad" ] && [ "$REL_SIZE" -gt "$UPDATE_WS_MAX_B" ]; }; then
+        _rbad="$_rbad SIZE"
+    fi
     case "$REL_TAG" in ''|*[!A-Za-z0-9._-]*|.*) _rbad="$_rbad TAG" ;; esac
     case "$REL_VERSION" in ''|*[!A-Za-z0-9._+-]*) _rbad="$_rbad VERSION" ;; esac
     [ "${#REL_SHA}" = 64 ] || _rbad="$_rbad SHA256"
@@ -1323,7 +1389,18 @@ cmd_check() {
 # Порядок: описание релиза (подпись) → даунгрейд-гард → место в ОЗУ → пакет (размер, sha256 из
 # ПОДПИСАННОГО описания) → состав архива → распаковка в /tmp → версия внутри = версия описания →
 # установщик ИЗ ПАКЕТА. Всё до последнего шага ничего на роутере не меняет.
-pkg_cleanup() { if [ -n "$PKG_TMP" ]; then rm -rf "$PKG_TMP" 2>/dev/null; fi; PKG_TMP=""; }
+pkg_cleanup() {
+    if [ -f "${UPDATE_RECOVERY_FILE:-}" ] && command -v update_ws_recover >/dev/null 2>&1; then
+        update_ws_recover || :
+    fi
+    update_ws_clean
+    PKG_TMP=""
+}
+pkg_bound() {
+    prog_bound "${UPDATE_WS_BOUND:-workspace}"
+    log "[$1] СТОП: предел рабочего места (${UPDATE_WS_BOUND:-workspace})${DAEMON_RAM_WHY:+: $DAEMON_RAM_WHY}"
+    return 1
+}
 pkg_handoff() (
     _tt_hand=''; _hand=''
     trap '[ -z "$_tt_hand" ] || lbl_lock_drop "$_tt_hand"; [ -z "$_hand" ] || lbl_lock_drop "$_hand"' EXIT
@@ -1343,10 +1420,106 @@ pkg_handoff() (
     ENODIA_DIR="$ENODIA_DIR" ENODIA_STATE="$ENODIA_STATE" ENODIA_BIN="$ENODIA_BIN" ENODIA_BOOT="$ENODIA_BOOT" PKG_NEED_PRIOR=1 \
         sh "$PKG_TMP/root/pkg-install.sh" install "$PKG_TMP/root"
 )
-pkg_mkdir() {   # свой рабочий каталог (см. PKG_TMP); 1 — не создан
-    PKG_TMP=$(mktemp -d /tmp/enodia-pkg.XXXXXX 2>/dev/null) || PKG_TMP=""
-    [ -n "$PKG_TMP" ] && mkdir "$PKG_TMP/root" 2>/dev/null && return 0
-    pkg_cleanup; return 1
+pkg_mkdir() {   # archive growth (zero for rollback), compressed archive bytes
+    _pm_floor=$(( $1 + 131072 )); _pm_persist=$UPDATE_WS_RAM_B
+    [ "$_pm_persist" -ge "$_pm_floor" ] || _pm_persist=$_pm_floor
+    UPDATE_WS_CODE_KB=$(update_ws_swap_preflight_kb "$2")
+    update_ws_parent "$_pm_floor" 0 0 "$_pm_persist" || return 1
+    update_ws_open || return 1
+    PKG_TMP=$UPDATE_WS_DIR
+    mkdir "$PKG_TMP/root" || return 1
+}
+
+# BusyBox and GNU tar place the size in field 3, with owner/group in
+# field 2. Require an unambiguous pathname from each regular member.
+pkg_members() {
+    _pme_arch=$1
+    rm -f "$PKG_TMP/list-error"
+    ( LC_ALL=C tar -tvzf "$_pme_arch" || : > "$PKG_TMP/list-error" ) |
+        update_ws_capture "$UPDATE_WS_OVERHEAD_B" "$PKG_TMP/lsv" || return 1
+    [ ! -e "$PKG_TMP/list-error" ] || return 1
+    LC_ALL=C awk -v out="$PKG_TMP/ls" -v limit="$UPDATE_WS_MAX_B" '
+        {
+            # GNU: mode owner/group size date time name. BusyBox: its date and
+            # time also precede the name (some versions include seconds).
+            p=$NF
+            if ($1 !~ /^-/ || $3 !~ /^[0-9]+$/ || NF!=6 || p !~ /^[A-Za-z0-9._\/-]+$/ ||
+                p ~ /\.\.|(^|\/)\.(\/|$)|^\/|\/\/|\/$/ || seen[p]++ || ++n>1024) {bad=1; exit}
+            # Page-round file data. Charge inode/dirent metadata separately
+            # instead of charging a second full data page per file.
+            total+=int(($3+4095)/4096)*4096+512
+            if (total>limit) {bad=1; exit}
+            print p > out
+            levels=split(p, parts, "/")
+            d=parts[1]
+            for (i=2; i<=levels; i++) {dirs[d]=1; d=d "/" parts[i]}
+        }
+        END {
+            for (p in dirs) {if (p in seen) bad=1; total+=4096}
+            if (bad || !n || total>limit) exit 1
+            printf "%.0f\n",total
+        }' "$PKG_TMP/lsv"
+}
+pkg_payload() {   # exact FORMAT=1 manifest and each payload digest
+    _pp_root=$1
+    [ -f "$_pp_root/update-manifest.txt" ] && [ -f "$_pp_root/pkg-sums.txt" ] &&
+        sh -n "$_pp_root/pkg-install.sh" 2>/dev/null && sh -n "$_pp_root/install.sh" 2>/dev/null || return 1
+    awk 'NF && $1 !~ /^#/ {if (NF!=1 || seen[$1]++) exit 1; print $1}' \
+        "$_pp_root/update-manifest.txt" > "$PKG_TMP/manifest" || return 1
+    awk 'NF!=2 || length($1)!=64 || $1 ~ /[^0-9a-f]/ || seen[$2]++ {exit 1} {print $2}' \
+        "$_pp_root/pkg-sums.txt" > "$PKG_TMP/sums-list" || return 1
+    sort "$PKG_TMP/manifest" > "$PKG_TMP/expected"
+    sort "$PKG_TMP/sums-list" > "$PKG_TMP/actual"
+    cmp -s "$PKG_TMP/expected" "$PKG_TMP/actual" || return 1
+    printf 'pkg-sums.txt\n' >> "$PKG_TMP/expected"
+    sort "$PKG_TMP/expected" > "$PKG_TMP/all"
+    sort "$PKG_TMP/ls" > "$PKG_TMP/actual"
+    cmp -s "$PKG_TMP/all" "$PKG_TMP/actual" || return 1
+    while read -r _pp_hash _pp_path; do
+        [ "$(file_sha256 "$_pp_root/$_pp_path")" = "$_pp_hash" ] || return 1
+    done < "$_pp_root/pkg-sums.txt"
+}
+pkg_unpack() {
+    _pu_arch=$1; _pu_mode=$2; _pu_growth=
+    update_ws_grow 131072 || { pkg_bound "$_pu_mode"; return 1; }
+    if ! _pu_growth=$(pkg_members "$_pu_arch"); then
+        prog_bound archive_members
+        log "[$_pu_mode] СТОП: в пакете состав или путь вне правил — только обычные файлы"
+        return 1
+    fi
+    UPDATE_WS_CODE_KB=$(awk '{print $3, $NF}' "$PKG_TMP/lsv" | (
+        update_ws_swap_measure ""
+        update_ws_swap_need_kb "$UPDATE_WS_SWAP_BYTES"
+    ))
+    update_ws_grow "$_pu_growth" || { pkg_bound "$_pu_mode"; return 1; }
+    if ! tar -xzf "$_pu_arch" -C "$PKG_TMP/root" 2>/dev/null; then
+        log "[$_pu_mode] СТОП: архив не распаковался"
+        return 1
+    fi
+    update_ws_valid || { pkg_bound "$_pu_mode"; return 1; }
+}
+pkg_begin() {
+    update_ws_take || { pkg_bound "$1"; return 1; }
+    trap 'gh_exit; pkg_cleanup' EXIT
+    trap 'exit 1' INT TERM HUP
+    upd_store_busy "$1" && return 1
+    if pkg_install_alive; then
+        prog_bound busy
+        log "[$1] СТОП: другая установка кода уже идёт — дождитесь её конца и повторите"
+        return 1
+    fi
+    if [ -f "$ENODIA_DIR/packages.sh" ] && sh "$ENODIA_DIR/packages.sh" busy >/dev/null 2>&1; then
+        prog_bound busy
+        log "[$1] СТОП: идёт операция с компонентами — дождитесь её конца и повторите"
+        return 1
+    fi
+    if [ -f "${UPDATE_RECOVERY_FILE:-}" ] && command -v update_ws_recover >/dev/null 2>&1; then
+        if ! update_ws_recover; then
+            log "[$1] СТОП: не удалось завершить восстановление прежнего обновления — рабочий каталог сохранён"
+            return 1
+        fi
+    fi
+    return 0
 }
 # СМЕНА РАСКЛАДКИ ИДЁТ — ОБНОВЛЕНИЕ И ОТКАТ ОТКАЗЫВАЮТ (ревью ветки pkg-update, круг 1): переезд сносит каталог кода, в который
 # они пишут, и на флеше вырастала вторая, пустая система. Ответ — у владельца (daemon-lib.sh::store_mode_alive; сорсится ниже, до
@@ -1372,7 +1545,7 @@ cmd_apply() {
             --no-rollback) export PKG_SNAP_ACK=1 ;;
         esac
     done
-    upd_store_busy apply && return 1
+    pkg_begin apply || return 1
     # The download stage opens with the release description: it is the first network step, and the screen's first line must not
     # wait for the first byte of the package.
     prog_stage dl
@@ -1392,21 +1565,19 @@ cmd_apply() {
         log "[apply] на GitHub код $REL_CODE <= локального $lc — это даунгрейд, отмена (--force чтобы всё равно)"; return 1
     fi
     prog_ver "$(local_name)" "$lc" "$REL_VERSION" "$REL_CODE"
-    # Пакет и его распаковка живут в ОЗУ (флеш 20 МБ, важен ПИК): текст жмётся примерно вчетверо.
-    _tf=$(df -k /tmp 2>/dev/null | awk 'NR==2{print $4+0}'); case "$_tf" in ''|*[!0-9]*) _tf=0 ;; esac
-    _tneed=$((REL_SIZE * 6 / 1024 + 2048))
-    if [ "$_tf" -lt "$_tneed" ]; then
-        log "[apply] СТОП: под распаковку пакета в /tmp свободно ${_tf} КБ, нужно ≥ ${_tneed} — обновление отменено"; return 1
-    fi
-    pkg_cleanup
-    pkg_mkdir || { log "[apply] СТОП: не создать рабочий каталог в /tmp — обновление отменено"; return 1; }
-    trap 'gh_exit; pkg_cleanup' EXIT
-    trap 'exit 1' INT TERM HUP
+    UPDATE_WS_RAM_RESCUE=0
+    if update_ws_ram_rescue; then UPDATE_WS_RAM_RESCUE=1; fi
+    pkg_mkdir "$(update_ws_round "$REL_SIZE")" "$REL_SIZE" || { pkg_bound apply; return 1; }
     _pu="https://github.com/$REPO/releases/download/$REL_TAG/$REL_PKG"
     log "[apply] релиз $REL_VERSION (код $REL_CODE): подпись сошлась, качаю $REL_PKG ($REL_SIZE байт)"
     # curl writes the package straight to this path, so the screen's bytes and speed are the file's own size (no write per chunk).
     prog_dl "$REL_SIZE" "$PKG_TMP/pkg.tar.gz"
     if ! gh_get "$_pu" "$PKG_TMP/pkg.tar.gz" "$REL_SIZE"; then
+        if [ -e "$GH_TMP/limit" ]; then
+            prog_bound signed_size
+            log "[apply] СТОП: пакет превысил предел подписанного размера (signed_size) — ничего не заменено"
+            return 1
+        fi
         _pr=$(gh_code_reason "$(gh_code_get)")
         log "[apply] СТОП: пакет не скачался: ${_pr:-нет связи с GitHub} — ничего не заменено"; pkg_cleanup; return 1
     fi
@@ -1419,40 +1590,23 @@ cmd_apply() {
     if [ -z "$_ph" ] || [ "$_ph" != "$REL_SHA" ]; then
         log "[apply] СТОП: sha256 пакета не совпал с подписанным описанием — ничего не заменено"; pkg_cleanup; return 1
     fi
-    # Состав: только обычные файлы с безопасными путями. Пакет подписан, но распаковывает его root, и
-    # эта проверка — последняя линия, если подпись когда-нибудь прикроет ошибку сборки (ссылка, «..»).
-    if ! tar -tvzf "$PKG_TMP/pkg.tar.gz" > "$PKG_TMP/lsv" 2>/dev/null || ! tar -tzf "$PKG_TMP/pkg.tar.gz" > "$PKG_TMP/ls" 2>/dev/null; then
-        log "[apply] СТОП: архив пакета не читается — ничего не заменено"; pkg_cleanup; return 1
-    fi
-    # ХАРДЛИНК busybox печатает с режимом ОБЫЧНОГО файла и стрелкой в конце (`-rw-r--r-- … ./a -> ./b`, замер BE7000 23.08.2026 —
-    # тот же разбор у импорта бэкапа), и проверка по первой букве его пропускала; GNU tar стенда метит его `h` — стенд этого не видел
-    # (ревью ветки pkg-update, круг 1). Признак обоих видов ссылок — стрелка; сборщик пишет только обычные файлы.
-    if grep -qv '^-' "$PKG_TMP/lsv" || grep -q ' -> ' "$PKG_TMP/lsv"; then
-        log "[apply] СТОП: в пакете есть не только обычные файлы — не ставим"; pkg_cleanup; return 1
-    fi
-    while IFS= read -r _pe || [ -n "$_pe" ]; do
-        case "$_pe" in ''|/*|*..*|*[!A-Za-z0-9._/-]*) log "[apply] СТОП: в пакете путь вне правил: $_pe"; pkg_cleanup; return 1 ;; esac
-    done < "$PKG_TMP/ls"
-    if ! tar -xzf "$PKG_TMP/pkg.tar.gz" -C "$PKG_TMP/root" 2>/dev/null; then
-        log "[apply] СТОП: пакет не распаковался (мало памяти?) — ничего не заменено"; pkg_cleanup; return 1
-    fi
-    rm -f "$PKG_TMP/pkg.tar.gz"
-    _pvc=$(sed -n 's/^CODE=//p' "$PKG_TMP/root/VERSION" 2>/dev/null | head -n 1 | tr -cd '0-9')
+    pkg_unpack "$PKG_TMP/pkg.tar.gz" apply || return 1
+    rm -f "$PKG_TMP/pkg.tar.gz" || return 1
+    _pvc=$(sed -n 's/^CODE=//p' "$PKG_TMP/root/VERSION" 2>/dev/null)
     if [ "$_pvc" != "$REL_CODE" ]; then
         log "[apply] СТОП: версия внутри пакета (${_pvc:-нет}) не та, что в описании ($REL_CODE) — не ставим"; pkg_cleanup; return 1
     fi
-    if [ ! -f "$PKG_TMP/root/pkg-install.sh" ]; then
-        log "[apply] СТОП: в пакете нет установщика pkg-install.sh — не ставим"; pkg_cleanup; return 1
+    if [ "$(ver_name_of "$PKG_TMP/root/VERSION")" != "$REL_VERSION" ] ||
+        ! pkg_payload "$PKG_TMP/root"; then
+        log "[apply] СТОП: VERSION, установщик, манифест или суммы файлов пакета не сошлись"; return 1
     fi
     pkg_bin_guard "$PKG_TMP/root" apply || { pkg_cleanup; return 1; }
     log "[apply] пакет проверен (подпись, sha256, состав, версия) — передаю установщику из пакета"
     # Установщик ИЗ ПАКЕТА — в этом весь смысл: его правила приехали вместе с кодом. Пути — явно: нас
     # зовут и из CGI, и из cron-бутстрапа, и наследование окружения не должно решать, куда ставить.
     # PKG_NEED_PRIOR — обновление не ставит систему с нуля: пустой каталог кода у нас = он уехал (смена раскладки), а не «свежая».
+    update_ws_valid || { pkg_bound apply; return 1; }
     pkg_handoff
-    _prc=$?
-    pkg_cleanup
-    return "$_prc"
 }
 
 # Code replacement retains bins. Both apply and rollback must keep the ability
@@ -1524,26 +1678,34 @@ snap_list() { ls -1 "$SNAP_DIR" 2>/dev/null | grep '^[0-9]\{8\}-[0-9]\{6\}\.tar\
 # до первой замены, тот же самовозврат при сбое, удаление файлов, которых в снимке нет, и установщик
 # ВОЗВРАЩЁННОЙ версии. Установщик берём УСТАНОВЛЕННЫЙ: в снимке его может не быть вовсе.
 cmd_rollback() {
-    upd_store_busy rollback && return 1
+    pkg_begin rollback || return 1
     prog_stage chk        # opening the snapshot and its guard — the rollback's «check» (prog-lib.sh::prog_plan)
     last=$(snap_list | tail -n 1)
     [ -n "$last" ] || { log "[rollback] нет снимков в $SNAP_DIR"; return 1; }
     [ -f "$ENODIA_DIR/pkg-install.sh" ] || { log "[rollback] нет $ENODIA_DIR/pkg-install.sh — откатывать нечем; переустановите с компьютера"; return 1; }
-    pkg_cleanup
-    pkg_mkdir || { log "[rollback] СТОП: не создать рабочий каталог в /tmp"; return 1; }
-    trap 'gh_exit; pkg_cleanup' EXIT
-    trap 'exit 1' INT TERM HUP
-    if ! tar -xzf "$SNAP_DIR/$last" -C "$PKG_TMP/root" 2>/dev/null; then
-        pkg_cleanup; log "[rollback] не открыть снимок ${last%.tar.gz} (повреждён?)"; return 1
-    fi
-    rb_guard "$PKG_TMP/root" || { pkg_cleanup; return 1; }
+    _rb_snap="$SNAP_DIR/$last"; _rb_dir_id=; _rb_id=; _rb_size=
+    _rb_dir_id=$(update_ws_id "$SNAP_DIR") &&
+        [ -f "$_rb_snap" ] && [ ! -L "$_rb_snap" ] &&
+        _rb_id=$(stat -c '%d:%i:%s:%Y' "$_rb_snap") || return 1
+    _rb_size=$(stat -c %s "$_rb_snap") || return 1
+    [ "$_rb_size" -gt 0 ] && [ "$_rb_size" -le "$UPDATE_WS_MAX_B" ] || {
+        UPDATE_WS_BOUND=rollback_size; pkg_bound rollback; return 1;
+    }
+    UPDATE_WS_RAM_RESCUE=0
+    pkg_mkdir 0 "$_rb_size" || { pkg_bound rollback; return 1; }
+    pkg_unpack "$_rb_snap" rollback || return 1
+    [ "$(update_ws_id "$SNAP_DIR")" = "$_rb_dir_id" ] &&
+        [ "$(stat -c '%d:%i:%s:%Y' "$_rb_snap")" = "$_rb_id" ] || { UPDATE_WS_BOUND=mount; pkg_bound rollback; return 1; }
+    rb_guard "$PKG_TMP/root" || return 1
     log "[rollback] откат к снимку ${last%.tar.gz}"
     ENODIA_DIR="$ENODIA_DIR" ENODIA_STATE="$ENODIA_STATE" ENODIA_BIN="$ENODIA_BIN" ENODIA_BOOT="$ENODIA_BOOT" \
         sh "$ENODIA_DIR/pkg-install.sh" rollback "$PKG_TMP/root"
     _prc=$?
-    pkg_cleanup
     # Снимок, к которому откатились, — теперь ТЕКУЩИЙ набор: второй «Откатить» откатывал бы к тому, что уже стоит (ревью ветки, круг 1).
-    if [ "$_prc" = 0 ]; then rm -f "$SNAP_DIR/$last" && log "[rollback] снимок ${last%.tar.gz} использован — снят"; fi
+    if [ "$_prc" = 0 ] && [ "$(update_ws_id "$SNAP_DIR")" = "$_rb_dir_id" ] &&
+        [ "$(stat -c '%d:%i:%s:%Y' "$_rb_snap")" = "$_rb_id" ]; then
+        rm -f "$SNAP_DIR/$last" && log "[rollback] снимок ${last%.tar.gz} использован — снят"
+    fi
     return "$_prc"
 }
 
@@ -1669,6 +1831,7 @@ GH_UPD_STATE="$ENODIA_STATE/.gh-update.state"
 GH_UPD_LOG="$ENODIA_STATE/.gh-update.log"
 GH_UPD_PID=/tmp/enodia-gh-update.pid
 upd_running() {
+    if command -v update_work_alive >/dev/null 2>&1 && update_work_alive code; then return 0; fi
     # RBRUN — идёт откат (CGI `gh_rollback` держит пидфайл своим pid на время отката): для гарда кнопок это то же «занято» —
     # обновление поверх отката и второй откат перемешали бы наборы (ревью шага 6c, круг 2).
     case "$(cat "$GH_UPD_STATE" 2>/dev/null | tr -cd 'A-Z')" in RUNNING|RBRUN) : ;; *) return 1 ;; esac
@@ -1777,6 +1940,11 @@ cmd_status_json() {
     printf ']}}\n'
 }
 
+if [ -f "$ENODIA_DIR/store-lib.sh" ]; then . "$ENODIA_DIR/store-lib.sh"; fi
+command -v prog_bound >/dev/null 2>&1 || prog_bound() { :; }
+case "$1" in fetch-bin|bin-prefetch)
+    if [ -n "${UPDATE_WS_TOKEN:-}" ]; then update_ws_join || exit 1; fi
+esac
 case "$1" in
     fetch-bin)     fetch_bin "$2" "$3" "$4" ;;
     # Загрузка бинаря с компьютера (разбор у cmd_bin_stage): принять файл · что принято · арка роутера (имя файла для двери панели).

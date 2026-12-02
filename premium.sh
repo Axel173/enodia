@@ -158,8 +158,8 @@ BUSY_MSG="[premium] другая работа с Amnezia Premium уже идёт
 start() {
     say "начинаю"
     if [ -x /sbin/start-stop-daemon ]; then
-        start-stop-daemon -S -b -m -p "$PIDF" -x /bin/sh -- "$ENODIA_DIR/premium.sh" "$@" >/dev/null 2>&1
-    else ( sh "$ENODIA_DIR/premium.sh" "$@" >/dev/null 2>&1 & echo $! > "$PIDF" ); fi
+        daemon_exec_nofile start-stop-daemon -S -b -m -p "$PIDF" -x /bin/sh -- "$ENODIA_DIR/premium.sh" "$@" >/dev/null 2>&1
+    else daemon_fork_sh "$PIDF" "$ENODIA_DIR/premium.sh" "$@"; fi
     # fixed-wait: not a daemon's start — the pidfile written by start-stop-daemon's child; a job that has already ended is not waited for longer.
     _psw=0
     while ! job_alive "$PIDF" && [ "$_psw" -lt 20 ]; do
@@ -764,8 +764,8 @@ cmd_drop() {
     _pdf=$(umask 077; mktemp /tmp/enodia-premium-give.XXXXXX 2>/dev/null) || return 0
     printf '%s\n' "$_pdu" > "$_pdf" || { rm -f "$_pdf"; return 0; }
     if [ -x /sbin/start-stop-daemon ]; then
-        start-stop-daemon -S -b -m -p "$_pdf.pid" -x /bin/sh -- "$ENODIA_DIR/premium.sh" run-revoke-own "$_pdf" >/dev/null 2>&1
-    else ( sh "$ENODIA_DIR/premium.sh" run-revoke-own "$_pdf" </dev/null >/dev/null 2>&1 & ); fi
+        daemon_exec_nofile start-stop-daemon -S -b -m -p "$_pdf.pid" -x /bin/sh -- "$ENODIA_DIR/premium.sh" run-revoke-own "$_pdf" >/dev/null 2>&1
+    else daemon_fork_sh "" "$ENODIA_DIR/premium.sh" run-revoke-own "$_pdf"; fi
     return 0
 }
 # run-revoke-own <file> — BEST EFFORT, as every give-back: no answer — the place simply stays taken (the app's device list frees it).

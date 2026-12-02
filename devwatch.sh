@@ -24,6 +24,7 @@
 #   • busybox awk без index()/split()/user-функций → парсим полями ($i), без них.
 
 ENODIA_DIR=${ENODIA_DIR:-/data/usr/app/enodia}
+if [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi
 ENODIA_STATE=${ENODIA_STATE:-/data/usr/app/enodia-state}
 # Сброс УЖЕ УСТАНОВЛЕННЫХ соединений — только через ct-lib.sh: на ядре 4.4 (AX3600/BE3600)
 # утилиты conntrack в прошивке НЕТ ВООБЩЕ, и прежний `conntrack -F || true` был тихим no-op —
@@ -111,7 +112,7 @@ start() {
 	# бампит UNTIL; старая сплилка проснётся, увидит UNTIL в будущем и НЕ тронет — стоп сделает
 	# только та, что проснулась после реального UNTIL). Без -m -p матч всех sh → берём уник. имя.
 	rm -f /tmp/enodia-devwatch-stop.*.pid 2>/dev/null
-	start-stop-daemon -S -b -m -p "/tmp/enodia-devwatch-stop.$$.pid" -x /bin/sh -- "$SELF" _autostop "$s" 2>/dev/null
+	daemon_exec_nofile start-stop-daemon -S -b -m -p "/tmp/enodia-devwatch-stop.$$.pid" -x /bin/sh -- "$SELF" _autostop "$s" 2>/dev/null
 	printf '{"ok":true,"watching":true,"secs_left":%d}\n' "$s"
 }
 

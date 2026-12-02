@@ -42,7 +42,7 @@ from collections import namedtuple
 
 # Версия PC-стороны проекта. Держится В СИНХРОНЕ с `version` в pyproject.toml и requirements.txt
 # (копии сознательные — uv-путь и pip-путь; разъезд ловит C35). См. CHANGELOG.md.
-PROJECT_VERSION = "1.4.2"
+PROJECT_VERSION = "1.5.0"
 
 # --- Зависимость paramiko (in-process SSH) — с авто-доустановкой ---
 # paramiko ОБЯЗАТЕЛЕН (in-process SSH). Если его нет — НЕ падаем молча с кодом 1: на
@@ -3709,6 +3709,9 @@ WIZARD_ASSETS = {"panel.css": "text/css; charset=utf-8",
 WIZARD_MODELS = {
     "RC06":  "Xiaomi BE7000",
     "RC01":  "Xiaomi BE10000",
+    "RP04":  "Xiaomi BE10000 Pro",
+    "RN02":  "Xiaomi BE6500",
+    "RD08":  "Xiaomi BE6500 Pro",
     "RD15":  "Xiaomi BE3600 2.5G",
     "RN06":  "Xiaomi BE3600 2.5G",
     "RD16":  "Xiaomi BE3600 1G",
@@ -4833,6 +4836,73 @@ def _patcher_says_already(out):
     return any(m in low for m in _PATCHER_ALREADY)
 
 
+# Служебный вход после `connect.py` (GitHub #4, BE6500 RN02 / 1.0.64): утилита перебирает способы,
+# ловит отказ каждого как WARN и, перебрав ВСЕ, доходит до конца скрипта с кодом 0. Ноль тут не
+# свидетель — свидетель канал, по которому пойдут резервная копия и install_ssh: каждый удачный
+# способ кончается запуском dropbear на 22, промежуточный путь утилиты — telnet на 23. Ждём, а не
+# спрашиваем раз: dropbear поднимается последней командой эксплойта, порт открывается не сразу.
+ACCESS_CHANNEL_WAIT = 15
+# Порты — ТЕ ЖЕ, где их ищут копия и install_ssh (gateway.py `_detect_ssh`): 22, и 122 у старых моделей
+# (эксплойт c_upload поднимает SSH там). Свой ssh_port утилита держит в памяти СВОЕГО процесса, а мы зовём
+# каждый скрипт отдельно — у них всегда умолчание. Порядок = предпочтение; стенд подставляет свои.
+ACCESS_CHANNEL_PORTS = ((22, "ssh"), (122, "ssh"), (23, "telnet"))
+
+
+def _channel_kind(hello):
+    """По первым байтам сервера: «ssh» (строка `SSH-`), «telnet» (IAC-переговоры busybox telnetd, `login:` или
+    приглашение XiaoQiang — то, чего ждёт gateway.get_telnet) или «» — заговорил, но не тем (HTTP и прочее)."""
+    if hello.startswith(b"SSH-"):
+        return "ssh"
+    if hello[:1] == b"\xff" or b"login:" in hello.lower() or b"@XiaoQiang" in hello:
+        return "telnet"
+    return ""
+
+
+def _access_channel(ip, wait=ACCESS_CHANNEL_WAIT):
+    """Какой служебный вход ОТВЕЧАЕТ на портах утилиты: «ssh», «telnet» или «» — нет ни того, ни другого.
+    Открытый порт без ответа не канал: судим по первым байтам, и строку дочитываем — TCP вправе отдать её кусками."""
+    import time
+
+    def _hello(port):
+        try:
+            s = socket.create_connection((ip, port), timeout=2)
+        except Exception:
+            return b""
+        got = b""
+        try:
+            s.settimeout(1)
+            stop = time.monotonic() + 3
+            # До узнавания или конца строки: telnetd шлёт IAC без перевода строки — ждать 3 с незачем.
+            while not _channel_kind(got) and b"\n" not in got and len(got) < 255 and time.monotonic() < stop:
+                try:
+                    part = s.recv(255 - len(got))
+                except socket.timeout:
+                    continue
+                if not part:
+                    break
+                got += part
+        except Exception:
+            pass
+        finally:
+            s.close()
+        return got
+
+    deadline = time.monotonic() + wait
+    while True:
+        for port, kind in ACCESS_CHANNEL_PORTS:
+            if _channel_kind(_hello(port)) == kind:
+                return kind
+        if time.monotonic() >= deadline:
+            return ""
+        time.sleep(1)
+
+
+def _patcher_warns(out, n=3):
+    """Почему не сработал каждый способ — строки WARN утилиты, последние `n`, без префикса."""
+    w = [ln.strip()[5:].strip() for ln in (out or "").splitlines() if ln.strip().startswith("WARN:")]
+    return w[-n:]
+
+
 def wizard_open_access(ip, do_backup=True, do_lang=False, root_pw=""):
     """Шаг «открыть доступ»: зовём утилиту как чёрный ящик и показываем её вывод. Её саму сюда
     достаёт `_patcher_ensure()` — в репозитории её НЕТ, качается из нашего форка по нужде.
@@ -4902,6 +4972,24 @@ def wizard_open_access(ip, do_backup=True, do_lang=False, root_pw=""):
             # браузере остаётся крутиться на упавшем шаге. Дальше исключение ловит _wizard_job_run.
             print(f"::STEP::{sid}::fail")
             raise
+        if sid == "connect" and (rc == 0 or _patcher_says_already(out)):
+            # Вход проверяем ДО того, как красить шаг и звать копию/SSH: иначе отказ всплывал
+            # шагом позже чужой ошибкой («Can't found valid SSH server»), а настоящая причина —
+            # «ни один способ не сработал» — терялась в выводе выше (GitHub #4).
+            chan = _access_channel(ip)
+            if not chan:
+                print(f"::STEP::{sid}::fail")
+                why = _patcher_warns(out)
+                return {"ok": False, "stage": sid, "error": L(
+                    "служебный вход не открылся: утилита перебрала способы, но ни SSH (порты 22, 122), ни telnet "
+                    "(порт 23) не отвечают. Резервную копию и установку не запускали."
+                    + (" Ответы способов: " + "; ".join(why) if why else " Подробности — в выводе выше."),
+                    "service access did not open: the tool tried its methods, but neither SSH (ports 22, 122) nor "
+                    "telnet (port 23) answers. The backup and installation were not started."
+                    + (" The methods reported: " + "; ".join(why) if why else " Details are in the output above."))}
+            info(L(f"Служебный вход открыт: {chan}", f"Service access is open: {chan}"))
+            print(f"::STEP::{sid}::ok")
+            continue
         if rc != 0:
             if _patcher_says_already(out):
                 # «Уже стоит» = ровно то состояние, которого мы добивались. Красить шаг в отказ

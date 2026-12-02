@@ -44,7 +44,6 @@ _ip_probe_now() {
 # Curl treats zero as unlimited. Return a positive decimal number of seconds,
 # clipped to the caller's absolute deadline when it supplied one.
 _ip_probe_timeout() {
-    local _ip_wait _ip_left
     _ip_wait=${1#"${1%%[!0]*}"}
     case "$_ip_wait" in ''|*[!0-9]*) _ip_wait=${2:-7} ;; esac
     if [ -n "${IP_PROBE_END:-}" ]; then
@@ -67,7 +66,6 @@ _ip_from_body() {
 
 # A timed-out or truncated transfer can still print a complete ip= line.
 _ip_probe_url() {
-    local _ipu_body _ipu_wait
     _ipu_wait=$(_ip_probe_timeout "$2") || return 1
     # The bind argument contains the option and its value.
     _ipu_body=$(curl -s -k $1 --max-time "$_ipu_wait" "$3" 2>/dev/null) || return 1
@@ -89,7 +87,6 @@ _ip_probe_url() {
 probe_ext_ip() {
     _pa="$1"; _pt="${2:-7}"; _url="${3:-$IP_PROBE_URL}"; _pn="${4:-1}"
     [ -n "$_url" ] || _url="$IP_PROBE_TRACE"
-    local _ip_first
     _ip_first=$_pt
     if [ "$_url" != "$IP_PROBE_TRACE" ] && [ -n "${IP_PROBE_END:-}" ]; then
         _ip_first=$(_ip_probe_timeout "$_pt") || return 0
@@ -116,57 +113,126 @@ probe_ext_ip() {
 
 # An alternate proves reachability with a complete HTTP response, including 4xx/5xx.
 _ip_probe_alt_ok() {
-    local _ipa_wait _ipa_code
     _ipa_wait=$(_ip_probe_timeout "$2") || return 1
     _ipa_code=$(curl -s -k -o /dev/null -w '%{http_code}' $1 --max-time "$_ipa_wait" "$3" 2>/dev/null) || return 1
-    case "$_ipa_code" in [1-5][0-9][0-9]) PROBE_EGRESS_LAST=$3; return 0 ;; esac
-    return 1
+    case "$_ipa_code" in [1-5][0-9][0-9]) printf '%s\n' "$3" ;; *) return 1 ;; esac
 }
-
+_ip_probe_alternates() (
+    for _ipas_url in $IP_PROBE_ALT_URLS; do
+        [ "$_ipas_url" != "${4:-}" ] || continue
+        if [ "$3" = wide ]; then _ip_probe_alt_ok "$1" "$2" "$_ipas_url" &
+        else _ip_probe_alt_ok "$1" "$2" "$_ipas_url" && return 0; fi
+    done
+    wait
+)
 # probe_egress_ok <bind> [seconds] [alternates] [preferred alternate URL]
-# A SOCKS winner can be passed explicitly to its paired TUN check. An empty
-# PROBE_EGRESS_LAST means the primary won or no operator answered.
+# The SOCKS winner makes the marked check try both alternatives first.
+# Each runs within its own slice of the same deadline, even when another
+# operator answers over SOCKS but blackholes the marked flow.
 probe_egress_ok() {
-    local _pe_now _pe_total _pe_primary _pe_alt _pe_count _pe_url _pe_wait _pe_hint
-    PROBE_EGRESS_LAST=
+    PROBE_EGRESS_LAST=$(_ip_probe_egress "$@") || return 1
+    PROBE_EGRESS_LAST=${PROBE_EGRESS_LAST%%'
+'*}
+}
+_ip_probe_egress() (
     _pe_now=$(_ip_probe_now)
     _pe_total=$(_ip_probe_timeout "${2:-7}" 7 "$_pe_now") || return 1
-    local IP_PROBE_END=$((_pe_now + _pe_total))
-    _pe_primary=$_pe_total
-    _pe_count=0; _pe_hint=
+    IP_PROBE_END=$((_pe_now + _pe_total))
+    _pe_primary=$_pe_total _pe_count=0 _pe_hint=
     if [ "${3:-1}" = 1 ]; then
         for _pe_url in $IP_PROBE_ALT_URLS; do
             _pe_count=$((_pe_count + 1))
             [ "$_pe_url" != "${4:-}" ] || _pe_hint=$_pe_url
         done
     fi
+    _pe_wide=
     if [ "$_pe_count" -gt 0 ]; then
-        _pe_alt=$(_ip_probe_timeout "$IP_PROBE_ALT_TIMEOUT" 2 "$_pe_now") || return 1
-        _pe_wait=$(((_pe_total - 1) / _pe_count))
-        [ "$_pe_wait" -ge 1 ] || _pe_wait=1
-        [ "$_pe_alt" -le "$_pe_wait" ] || _pe_alt=$_pe_wait
-        _pe_primary=$((_pe_total - _pe_count * _pe_alt))
-        [ "$_pe_primary" -ge 1 ] || _pe_primary=1
-        # Give both the configured URL and the DNS-free trace a turn.
-        if [ "$IP_PROBE_URL" != "$IP_PROBE_TRACE" ] && [ "$_pe_total" -ge 4 ] && [ "$_pe_primary" -lt 2 ]; then
-            _pe_primary=2
+        if [ "${IP_PROBE_WIDE:-0}" = 1 ]; then
+            _pe_wide=wide
+            _pe_alt=8
+            _pe_primary=$((_pe_total > 8 ? _pe_total - 8 : 1))
+        else
+            _pe_alt=$(_ip_probe_timeout "$IP_PROBE_ALT_TIMEOUT" 2 "$_pe_now") || return 1
+            _pe_limit=$(((_pe_total - 1) / _pe_count))
+            [ "$_pe_limit" -ge 1 ] || _pe_limit=1
+            [ "$_pe_alt" -le "$_pe_limit" ] || _pe_alt=$_pe_limit
+            _pe_primary=$((_pe_total - _pe_count * _pe_alt))
+            [ "$_pe_primary" -ge 1 ] || _pe_primary=1
+            # Give both the configured URL and the DNS-free trace a turn.
+            if [ "$IP_PROBE_URL" != "$IP_PROBE_TRACE" ] && [ "$_pe_total" -ge 4 ] && [ "$_pe_primary" -lt 2 ]; then
+                _pe_primary=2
+            fi
         fi
     fi
     if [ -n "$_pe_hint" ]; then
-        _pe_wait=$_pe_alt
-        [ "$_pe_wait" -le 2 ] || _pe_wait=2
-        _ip_probe_alt_ok "$1" "$_pe_wait" "$_pe_hint" && return 0
+        if [ -n "$_pe_wide" ]; then
+            _pe_result=$(_ip_probe_alternates "$1" "$_pe_alt" "$_pe_wide")
+            if [ -n "$_pe_result" ]; then printf '%s\n' "$_pe_result"; return 0; fi
+            _pe_count=0
+        else
+            # Ordinary health keeps its short preferred-operator try.
+            _pe_limit=$((_pe_alt > 2 ? 2 : _pe_alt))
+            _ip_probe_alt_ok "$1" "$_pe_limit" "$_pe_hint" && return 0
+        fi
         _pe_now=$(_ip_probe_now)
         _pe_primary=$(_ip_probe_timeout "$_pe_primary" 1 "$_pe_now") || return 1
     fi
     [ -n "$(IP_PROBE_END=$((_pe_now + _pe_primary)) probe_ext_ip "$1" "$_pe_primary")" ] && return 0
     [ "$_pe_count" -gt 0 ] || return 1
-    for _pe_url in $IP_PROBE_ALT_URLS; do
-        [ "$_pe_url" != "$_pe_hint" ] || continue
-        _ip_probe_alt_ok "$1" "$_pe_alt" "$_pe_url" && return 0
-    done
-    return 1
+    _pe_result=$(_ip_probe_alternates "$1" "$_pe_alt" "$_pe_wide" "$_pe_hint")
+    [ -n "$_pe_result" ] && printf '%s\n' "$_pe_result"
+)
+
+# One attempt clock, shared by the readiness and client-path probes and by
+# reserves tried in one watchdog dispatch. Route and interface must agree.
+probe_attempt_end() {
+    _pa_end=$(( $(_ip_probe_now) + 16 ))
+    [ -z "${IP_PROBE_END:-}" ] || [ "$IP_PROBE_END" -gt "$_pa_end" ] || _pa_end=$IP_PROBE_END
+    printf '%s\n' "$_pa_end"
 }
+probe_reserve_order() { # cursor file, newline-delimited candidate paths
+    _pr_after=$(cat "$1" 2>/dev/null)
+    [ -n "$_pr_after" ] || { printf '%s\n' "$2"; return; }
+    printf '%s\n' "$2" | awk -v after="$_pr_after" '
+        $0==after {last=$0 "\n"; found=1; next} found {print; next} {before=before $0 "\n"}
+        END {printf "%s%s",before,last}'
+}
+_probe_client_rule() {
+    _pc_op=$1; shift
+    iptables -t mangle "$_pc_op" OUTPUT -s "$_pc_src" -p tcp --sport "$_pc_port" \
+        -m comment --comment "enodia-client-probe:$_pc_pid" -j "$@"
+}
+_probe_client_drop() {
+    _probe_client_rule -D MARK --set-mark "$_pc_mark" 2>/dev/null
+    _probe_client_rule -D RETURN 2>/dev/null
+}
+probe_client_path() ( # interface, table, mark, optional SOCKS host:port
+    if ! command -v ipt_delete_all >/dev/null 2>&1 && [ -f "$ENODIA_DIR/ipt-lib.sh" ]; then . "$ENODIA_DIR/ipt-lib.sh"; fi
+    IP_PROBE_END=$(probe_attempt_end) PROBE_EGRESS_LAST=
+    ip route show table "$2" | awk -v d="$1" '$1=="default" && $2=="dev" && $3==d {found=1} END {exit !found}' || return 1
+    ip route get 1.1.1.1 mark "$3" | awk -v d="$1" '{for(i=1;i<NF;i++) if($i=="dev" && $(i+1)==d) found=1} END {exit !found}' || return 1
+    if [ -n "${4:-}" ]; then
+        # Leave half of the attempt for the marked confirmation. A fast
+        # SOCKS winner hands back its unused time and the winning URL.
+        _pc_left=$(_ip_probe_timeout 16) || return 1
+        [ "$_pc_left" -ge 2 ] || return 1
+        IP_PROBE_WIDE=1 probe_egress_ok "--socks5-hostname $4" "$((_pc_left / 2))" "${HEALTH_ALT:-1}" || return 1
+    fi
+    _pc_wait=$(_ip_probe_timeout 16) || return 1
+    read -r _pc_pid _ < /proc/self/stat || return 1
+    _pc_low=$((20000 + (_pc_pid % 1500) * 8)); _pc_high=$((_pc_low + 7)); _pc_port="$_pc_low:$_pc_high"
+    _pc_src=$(ip -4 addr show dev "$1" | awk '$1=="inet" {sub(/\/.*/,"",$2); print $2; exit}')
+    [ -n "$_pc_src" ] || return 1
+    _pc_mark=$3
+    # Stock curl 7.60 skipped the requested port with an interface name on AX.
+    # Bind the interface's address and mark this port range before other rules.
+    _pc_bind="-4 --interface $_pc_src --local-port $_pc_low-$_pc_high"
+    trap '_probe_client_drop' EXIT
+    trap 'exit 1' INT TERM HUP PIPE
+    _probe_client_rule -I RETURN && _probe_client_rule -I MARK --set-mark "$_pc_mark" || return 1
+    no_proxy='*' NO_PROXY='*' IP_PROBE_WIDE=1 probe_egress_ok "$_pc_bind" "$_pc_wait" "${HEALTH_ALT:-1}" "${PROBE_EGRESS_LAST:-${PROBE_EGRESS_HINT:-}}" &&
+        iptables -t mangle -nvxL OUTPUT | awk -v tag="enodia-client-probe:$_pc_pid" '$1>0 && $3=="MARK" && index($0,"/* " tag " */") {ok=1} END {exit !ok}'
+)
 
 # is_private_ip <ipv4> — 0, если адрес приватный/CGNAT/link-local/loopback (т.е. НЕ настоящий
 # публичный WAN). Нужно, чтобы понять, стоит ли ради «реального WAN» делать сетевую пробу: если
@@ -294,6 +360,24 @@ ip_routes_absent() (
                 }' ;;
         *) return 1 ;;
     esac
+)
+
+# Verify direct mode: table clear, no Xray REDIRECT, main (slot 0) also checks resolver marks + DNS (0 ok, 1 route/mark/redirect, 2 DNS).
+direct_verified() (
+    _dv_slot=${1:-0}
+    ip_routes_absent "100$_dv_slot" || return 1
+    if ! command -v xrd_main_absent >/dev/null 2>&1 && [ -n "${ENODIA_DIR:-}" ] && [ -f "$ENODIA_DIR/ipt-lib.sh" ]; then . "$ENODIA_DIR/ipt-lib.sh" || return 1; fi
+    if [ "$_dv_slot" != 0 ]; then { ! command -v xrd_absent >/dev/null 2>&1 || xrd_absent "$_dv_slot"; } || return 1; return 0; fi
+    if command -v xrd_main_absent >/dev/null 2>&1; then xrd_main_absent || return 1; fi
+    if ! command -v doh_probe >/dev/null 2>&1 && [ -n "${ENODIA_DIR:-}" ] && [ -f "$ENODIA_DIR/doh-lib.sh" ]; then . "$ENODIA_DIR/doh-lib.sh" || return 1; fi
+    _dv_rules=$(iptables -t mangle -S OUTPUT) || return 1
+    _dv_ips="1.1.1.1 8.8.8.8"
+    if command -v doh_eff >/dev/null 2>&1 && command -v doh_resolver_ips >/dev/null 2>&1; then _dv_ips="$_dv_ips $(doh_resolver_ips "$(doh_eff)")"; fi
+    printf '%s\n' "$_dv_rules" | awk -v ips="$_dv_ips" 'BEGIN { n=split(ips,a); for(k=1;k<=n;k++) bad[a[k]]=1 }
+        $1=="-A" && $2=="OUTPUT" && / -j MARK --set-(x)?mark 0x1(\/| |$)/ {
+            for(i=3;i<NF;i++) if($i=="-d") { d=$(i+1); sub(/\/32$/,"",d); if(d in bad) exit 1 }
+        }' || return 1
+    command -v doh_probe >/dev/null 2>&1 && doh_probe "${2:-1}" || return 2
 )
 
 # carrier_iface — устройство несущей = dev у `default` в боевой table 1000 (awg0 / xtun / tt0). Ставит

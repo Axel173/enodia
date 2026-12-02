@@ -52,7 +52,7 @@ TABLE=1000
 IFACE=awg0
 FWMARK=0x1
 TRANSPORT_FLAG="$ENODIA_STATE/.transport"
-ACTIVE_CONF="$ENODIA_STATE/awg.conf"
+ACTIVE_CONF="${ENODIA_SELECTION_INPUT:-$ENODIA_STATE}/awg.conf"
 SWITCH="$ENODIA_DIR/switch-vpn.sh"
 AWG_SETUP="$ENODIA_DIR/awg_setup.sh"
 NOTIFY_EVENT="$ENODIA_DIR/notify-event.sh"
@@ -98,6 +98,7 @@ command -v carrier_run >/dev/null 2>&1 || carrier_run() { [ "$1" != -s ] || shif
 # library — the probe refuses in words, everything else works as before.
 command -v pid_runs >/dev/null 2>&1 || pid_runs() { [ -n "$1" ] && [ -r "/proc/$1/cmdline" ] && tr '\000' ' ' 2>/dev/null < "/proc/$1/cmdline" | grep -qE "$2"; }
 if [ -f "$ENODIA_DIR/label-lib.sh" ]; then . "$ENODIA_DIR/label-lib.sh"; fi
+command -v lbl_conf_mtu >/dev/null 2>&1 || lbl_conf_mtu() { [ -f "$1" ] || return 0; _lcm=$(grep -E '^[[:space:]]*MTU[[:space:]]*=' "$1" 2>/dev/null | head -n 1 | tr -d '\r' | sed 's/^[^=]*=[[:space:]]*//; s/#.*//; s/[[:space:]]*$//'); case "$_lcm" in ''|0*|*[!0-9]*) return 0 ;; esac; printf '%s\n' "$_lcm" | cut -c1-5; }
 # Смерть демона ждём по процессу с шагом 0.1 с (daemon-lib.sh). Нет библиотеки — прежний секундный шаг.
 # The short poll's step (daemon-lib.sh). No library — whole seconds.
 command -v daemon_step >/dev/null 2>&1 || { daemon_step_init() { DAEMON_STEP_Q=1; }; daemon_step() { sleep 1; }; }
@@ -258,7 +259,7 @@ ensure_carrier() {
         ip link del "$IFACE" 2>/dev/null
     fi
     for s in /etc/init.d/awg /etc/init.d/amneziawg /etc/init.d/amnezia; do
-        [ -x "$s" ] && { "$s" start >/dev/null 2>&1; break; }
+        [ -z "${ENODIA_SELECTION_INPUT:-}" ] && [ -x "$s" ] && { "$s" start >/dev/null 2>&1; break; }
     done
     if ! ip link show "$IFACE" >/dev/null 2>&1 && [ -f "$AWG_SETUP" ]; then
         _ec_gen=$(fw3_gen)
@@ -296,6 +297,9 @@ apply_awg_routing() {
     ip link set "$IFACE" up 2>/dev/null || return 1
     awg_firewall "$IFACE" || return 1
     # СВАП дефолта в боевой таблице на awg0 (маркировку/ip rule mark-core НЕ трогаем)
+    if [ -n "${ENODIA_SELECTION_TOKEN:-}" ]; then
+        carrier_trial_track awg 0 "$IFACE" "$(awg_daemon_pids "$IFACE" | head -n1)" amneziawg-go || return 1
+    fi
     ip route replace default dev "$IFACE" table "$TABLE"
 }
 
@@ -377,7 +381,7 @@ slot_gen_conf() {   # $1 = src_conf, $2 = dst iface-conf
     local _gen_tmp
     _src="$1"; _dst="$2"
     _addr=$(grep -E '^[[:space:]]*Address[[:space:]]*=' "$_src" | head -1 | sed 's/^[^=]*=[[:space:]]*//' | cut -d',' -f1 | tr -d ' \t\r')
-    _mtu=$(grep -E '^[[:space:]]*MTU[[:space:]]*=' "$_src" | head -1 | sed 's/^[^=]*=[[:space:]]*//' | tr -d ' \t\r')
+    _mtu=$(lbl_conf_mtu "$_src")
     # ListenPort — тоже вон (в отличие от прочего он setconf'у ВАЛИДЕН): клиенту фиксированный порт не нужен, а у второго
     # демона с тем же портом (основной awg0, другой выход, «доступ домой») порт уже занят — рукопожатия не будет НИКОГДА.
     # Имя ключа — БЕЗ учёта регистра: парсер wg читает `listenport=` так же, как `ListenPort=`, и строчная запись проходила фильтр
@@ -955,7 +959,9 @@ cmd_up() {
     apply_awg_routing || { cmd_down; replay_fw3 rules; return 1; }
     # The caller owns rollback. Keep the restored upstream while it puts A back.
     restore_vpn_dns || { remove_awg_routing; replay_fw3 rules; return 1; }
-    [ "$(cat "$TRANSPORT_FLAG" 2>/dev/null | tr -d ' \r\n')" = awg ] || echo awg > "$TRANSPORT_FLAG"
+    if [ -z "${ENODIA_SELECTION_TOKEN:-}" ] && [ "$(cat "$TRANSPORT_FLAG" 2>/dev/null | tr -d ' \r\n')" != awg ]; then
+        echo awg > "$TRANSPORT_FLAG"
+    fi
     replay_fw3 repair       # только ПОСЛЕ записи флага: repair поднимает несущую по .transport
     # Ручная/оркестраторная смена транспорта = новый «эпизод» для авто-failover.
     rm -f /tmp/enodia-watchdog.xstate /tmp/enodia-failover-episode 2>/dev/null
@@ -1042,7 +1048,7 @@ cmd_health() {
         log "health: handshake устарел (${age}с >= ${HS_MAX}с)"
         return 1
     fi
-    return 0
+    [ "${ENODIA_CLIENT_CHECK:-0}" != 1 ] || probe_client_path "$IFACE" "$TABLE" "$FWMARK"
 }
 
 # Перебор awg-резервов делегируем в switch-vpn.sh failover — ЕДИНЫЙ источник правды
@@ -1114,6 +1120,7 @@ case "$1" in
     # по ходу, отпускает поднятое. Перебор серверов (failover) проверяет флаг и сам — на каждом кандидате (switch-vpn.sh).
     up)       carrier_run carrier_undo cmd_up ;;
     down)     cmd_down ;;
+    selection-release) carrier_trial_down "$(awg_daemon_pids "$IFACE" | head -n1)" amneziawg-go "$TABLE" carrier_undo "$3" ;;
     cold)     cmd_cold ;;                 # «выключили VPN» — гасим демон, тёплый резерв не нужен
     # тёплый резерв на установленной сборке (перезапуск в «Компонентах»); отпускаем поднятое тем же холодным снятием, не `down`:
     # `down` снял бы маршрут и DNS — а они чужие, активного транспорта

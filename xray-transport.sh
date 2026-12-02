@@ -78,7 +78,7 @@ SOCKS_ADDR=127.0.0.1
 SOCKS_PORT=10808
 XRAY=$(bin_path xray)
 HEV=$(bin_path hev)
-XRAY_JSON="$ENODIA_STATE/xray.json"
+XRAY_JSON="${ENODIA_SELECTION_INPUT:-$ENODIA_STATE}/xray.json"
 HEV_YAML="$ENODIA_DIR/hev.yaml"
 XRAY_PID=/tmp/enodia-xray.pid
 HEV_PID=/tmp/enodia-hev.pid
@@ -639,6 +639,8 @@ start_daemons() {
     xray_endpoint_run '' stop_daemons start_daemons_impl
 }
 start_daemons_impl() {
+    local XRAY_JSON=$XRAY_JSON
+    if [ -n "${ENODIA_SELECTION_INPUT:-}" ]; then XRAY_JSON="$ENODIA_SELECTION_INPUT/xray.json"; fi
     [ -x "$XRAY" ] || { log "НЕТ бинаря $XRAY — поставьте его в панели: «Компоненты»"; return 1; }
     [ -x "$HEV" ]  || { log "НЕТ бинаря $HEV"; return 1; }
     [ -s "$XRAY_JSON" ] || { log "НЕТ конфига $XRAY_JSON — добавьте xray-конфиг (меню)"; return 1; }
@@ -727,10 +729,13 @@ restart_xray() {   # [config, name (empty if restored), seed retire mode]
         proc_alive "$XRAY_PID" || xray_endpoints clear ''
         return 2
     }
+    if [ -n "${2:-}" ]; then sel_trial xray "$2" "$1" || return 1; fi
     xray_endpoint_run '' stop_xray restart_xray_impl "$@" "$_xfr_rows"
     case "$?" in 0) return 0 ;; 2) return 3 ;; *) return 1 ;; esac
 }
 restart_xray_impl() {
+    local XRAY_JSON=$XRAY_JSON
+    if [ -n "${ENODIA_SELECTION_INPUT:-}" ]; then XRAY_JSON="$ENODIA_SELECTION_INPUT/xray.json"; fi
     # ГОНКА РЕСТАРТА (поймана на ciadpi слота, dev43; здесь ТОТ ЖЕ класс). Демон умирает по
     # SIGTERM не мгновенно, а бинд отпускает ещё позже. Прежний порядок «убить → подождать
     # освобождения порта (4 с) → спавнить → порт слушает = успех» давал ЛОЖНЫЙ УСПЕХ двумя путями:
@@ -748,15 +753,15 @@ restart_xray_impl() {
     rm -f "$XRAY_PID" "$XRAY_PID.pool-ready" 2>/dev/null
     free_foreign_socks
     if [ "$#" -eq 3 ]; then
-        if [ -n "$2" ]; then
-            lbl_pair_replace "$XRAY_JSON" "$1" "$ENODIA_STATE/.xray-active" "$2" || return 1
-        fi
         seed_server_dns "$XRAY_JSON" "$SEED_CONF" "$3" || return 1
     fi
     spawn_xray seeded || {
         [ "$?" != 2 ] || return 2
         log "restart_xray: xray не запущен"; return 1
     }
+    if [ -n "${ENODIA_SELECTION_TOKEN:-}" ] && ip link show "$TUN" >/dev/null 2>&1; then
+        carrier_trial_track xray 0 "$TUN" "$(cat "$XRAY_PID" 2>/dev/null)" xray || return 1
+    fi
     daemon_wait_port "$XRAY_PID" xray 8 "$SOCKS_ADDR" "$SOCKS_PORT" || { log "restart_xray: $DAEMON_WAIT_WHY"; return 1; }
     daemon_xray_ready "$XRAY_PID" "$XRAY_JSON" "$SOCKS_PORT" || return 1
     socks_ours || return 1
@@ -792,9 +797,8 @@ health_warm() {
 # Возврат: 0 — встали на рабочий xray-резерв (.xray-active обновлён); 1 — ни один не
 # поднялся (вызывающий watchdog эскалирует: cross→awg или прямой режим).
 cmd_failover() {
-    lbl_pair_recover "$XRAY_JSON" "$ENODIA_STATE/.xray-active" || return 1
     local HEALTH_ALT=1
-    _xfr_original=
+    local ENODIA_CLIENT_CHECK=1 IP_PROBE_END=$(probe_attempt_end)
     # Путь клиентов через hev мёртв, и перезапуск hev не помог (slot-tun-lib.sh::hev_path_dead) — сменой сервера его не вылечить, а
     # «уже здоров» ниже (socks-проба) крутило бы лестницу по кругу, не доходя до cross и прямого режима (ревью с.93, круг 2).
     if command -v hev_path_dead >/dev/null 2>&1 && hev_path_dead main; then
@@ -815,7 +819,7 @@ cmd_failover() {
 
     # Уже здоров? Ни чинить, ни перебирать нечего (watchdog иногда зовёт failover после разовой
     # осечки, которая уже сама прошла) — не трогаем рабочий транспорт.
-    if cmd_health; then log "xray-failover: транспорт уже здоров — нечего делать"; return 0; fi
+    if IP_PROBE_END=$(( $(_ip_probe_now) + 4 )) cmd_health; then log "xray-failover: транспорт уже здоров — нечего делать"; return 0; fi
     local DNS_SEED_DEADLINE=$(($(uptime_s) + 12))
 
     # ФАЗА 0 — ПОЧИНКА ОБЩЕЙ НЕСУЩЕЙ, а НЕ перебор серверов. hev (tun2socks/xtun) и socks 10808
@@ -835,7 +839,7 @@ cmd_failover() {
         if start_daemons; then
             xray_restore_routing || return 1
             ct_flush_route "$FWMARK" "$TABLE"   # the server changed, the transport did not: only the flows riding table $TABLE (ct-lib.sh)
-            if health_warm; then
+            if health_warm && set_xray_dns; then
                 log "xray-failover: несущая восстановлена на текущем сервере ${cur:-?} — перебор серверов не понадобился"
                 return 0
             fi
@@ -858,7 +862,10 @@ cmd_failover() {
     else
         _xf_files=$(printf '%s\n' "$ENODIA_STATE"/xray-configs/*.json)
     fi
+    _xfr_cursor="$XRAY_PID.reserve-cursor"
+    _xf_files=$(probe_reserve_order "$_xfr_cursor" "$_xf_files")
     while IFS= read -r f <&8; do
+        _ip_probe_timeout 16 >/dev/null || break
         [ -f "$f" ] || continue
         # VPN выключили вручную посреди перебора — дальше не пробуем: каждый кандидат поднимал бы демон при «выключенном» VPN.
         # Конфиг возвращаем исходный (ниже), демон не поднимаем; поднятое снимет обёртка верба (carrier_run).
@@ -873,17 +880,15 @@ cmd_failover() {
             log "xray-failover: пропускаю $name — сервер задан именем, а DNS сейчас мёртв"
             continue
         fi
-        if [ -z "$_xfr_original" ]; then
-            _xfr_original=$(mktemp -d "$ENODIA_STATE/.select.XXXXXX") || return 1
-            lbl_pair_save "$XRAY_JSON" "$ENODIA_STATE/.xray-active" "$_xfr_original" || { rmdir "$_xfr_original"; return 1; }
-        fi
         log "xray-failover: пробую $name…"
-        HEALTH_ALT=0 restart_xray "$f" "$name" defer; rc=$?
+        ( umask 077; printf '%s\n' "$f" > "$_xfr_cursor" )
+        DAEMON_WAIT_END=$IP_PROBE_END restart_xray "$f" "$name" defer; rc=$?
         [ "$rc" = 2 ] || _xfr_touched=1
         [ "$rc" != 3 ] || break
         [ "$rc" = 2 ] && { dns_dead=1; log "xray-failover: $name не резолвится — DNS мёртв (upstream заперт в несущей)"; }
-        if [ "$rc" = 0 ] && HEALTH_ALT=0 health_warm; then
-            lbl_pair_discard "$_xfr_original"
+        if [ "$rc" = 0 ] && { ip link show "$TUN" >/dev/null 2>&1 || { start_daemons && xray_restore_routing; }; } &&
+            health_warm && set_xray_dns && sel_trial_accept; then
+            rm -f "$_xfr_cursor"
             seed_dns_reload_pending   # A literal winner can have no new seed to publish.
             ct_flush_route "$FWMARK" "$TABLE"
             ip=$(probe_ext_ip "--socks5-hostname $SOCKS_ADDR:$SOCKS_PORT" "$XRAY_EGRESS_TIMEOUT")
@@ -903,6 +908,7 @@ xray-конфиг: $name — VPN снова работает. Внешний IP:
             fi
             return 0
         fi
+        sel_trial_recover || return 4
         tried="$tried $name"
         if [ "$_xfw" = 1 ] && ! wan_probe_ok && ! wan_recheck; then
             _xfwl=1; log "xray-failover: интернет через WAN пропал посреди перебора — прерываю (недостижим любой сервер)"; break
@@ -910,15 +916,6 @@ xray-конфиг: $name — VPN снова работает. Внешний IP:
     done 8<<EOF
 $_xf_files
 EOF
-    # Ни один резерв не встал. Если мы что-то пробовали (xray.json уже перезаписан
-    # дохлым кандидатом) — вернём исходный активный, чтобы down/мониторинг шли по нему.
-    # Если резервов не было вовсе ($tried пуст) — xray.json не трогали, рестарт не нужен.
-    if [ -n "$_xfr_original" ] && [ "$_xfr_touched" = 1 ]; then
-        lbl_pair_restore "$XRAY_JSON" "$ENODIA_STATE/.xray-active" "$_xfr_original" ||
-            { log "xray-failover: не удалось вернуть исходный конфиг и выбор ($_xfr_original)"; return 1; }
-        carrier_barred || [ ! -s "$XRAY_JSON" ] || restart_xray "$XRAY_JSON" ''
-    fi
-    lbl_pair_discard "$_xfr_original"
     [ "$_xfr_touched" = 0 ] || seed_dns_reload_pending
     carrier_barred && { log "xray-failover: перебор прерван — VPN выключен вручную, несущую не поднимаю"; return 1; }
     # Формулировка РАЗНАЯ на два разных исхода. «FAIL: ни один резерв не поднялся (пробовал: нет)»
@@ -943,6 +940,9 @@ apply_xray_routing() {
     ipt_top FORWARD -o "$TUN" -j ACCEPT || return 1
     ipt_top FORWARD -i "$TUN" -j ACCEPT || return 1
     # СВАП дефолта в боевой таблице: awg0 -> xtun (маркировку/ip rule НЕ трогаем)
+    if [ -n "${ENODIA_SELECTION_TOKEN:-}" ]; then
+        carrier_trial_track xray 0 "$TUN" "$(cat "$XRAY_PID" 2>/dev/null)" xray || return 1
+    fi
     ip route replace default dev "$TUN" table "$TABLE" || return 1
     xray_redir_refresh 1
 }
@@ -956,7 +956,6 @@ xray_restore_routing() {
 
 # ============================================================
 cmd_up() {
-    lbl_pair_recover "$XRAY_JSON" "$ENODIA_STATE/.xray-active" || return 1
     if ! start_daemons; then
         log "запуск не удался — остаюсь на awg"
         return 1
@@ -1051,6 +1050,7 @@ cmd_health() {
     proc_alive "$HEV_PID"  || { log "health: hev не жив"; return 1; }
     ip link show "$TUN" >/dev/null 2>&1 || { log "health: нет $TUN"; return 1; }
     daemon_xray_ready "$XRAY_PID" "$XRAY_JSON" "$SOCKS_PORT" || return 1
+    if [ "${ENODIA_CLIENT_CHECK:-0}" = 1 ]; then hev_accept; return; fi
     # проба реального выхода через прокси (детектит смерть VPS / блок Reality)
     probe_egress_ok "--socks5-hostname $SOCKS_ADDR:$SOCKS_PORT" "$XRAY_EGRESS_TIMEOUT" "${HEALTH_ALT:-1}" || { log "health: проба egress пуста"; return 1; }
     # The bound TCP probe is router OUTPUT, which still traverses hev even with REDIRECT on LAN ingress.
@@ -1206,6 +1206,7 @@ case "$1" in
     # по ходу, отпускает поднятое (снятие — тот же `down`, что зовёт `vpn-toggle off`).
     up)       carrier_run cmd_down cmd_up ;;
     down)     cmd_down ;;
+    selection-release) carrier_trial_down "$(cat "$XRAY_PID" 2>/dev/null)" xray "$TABLE" cmd_down "$3" ;;
     cold)     xray_cold ;;                # orphaned Xray listener only; the shared hev, route and DNS belong to down
     status)   cmd_status ;;
     health)   carrier_run cmd_down cmd_health ;;   # залипший hev перезапускает на месте (hev_path_check) — берёт несущую

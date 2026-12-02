@@ -1247,6 +1247,16 @@ cmd_deactivate() {
     return 0
 }
 
+step_stocksvc() {
+    [ -s "$ENODIA_STATE/.stock-svc" ] || return 0
+    if [ -f "$ENODIA_DIR/stock-svc.sh" ] && sh "$ENODIA_DIR/stock-svc.sh" return-all >> "$REPORT" 2>&1; then
+        return 0
+    fi
+    log "Не удалось вернуть службы прошивки. Повторите удаление."
+    set_state FAIL
+    return 1
+}
+
 cmd_purge() {
     # Гард — и до прыжка в /tmp (копия не нужна, если снимать нельзя), и после: exec сохраняет pid, а пидфайл перепишется тем же.
     un_gate "полное удаление" || return 4
@@ -1268,6 +1278,7 @@ cmd_purge() {
         : > "$ENODIA_STATE/.vpn-deactivated" || { set_state FAIL; return 1; }
     fi
     step_jobs || { set_state FAIL; return 1; }           # ПЕРВЫМ: иначе доживающая задача пересоздаёт сеты и сниппеты ПОСЛЕ нас
+    step_stocksvc || return 1
     step_rules
     step_sweep          # то, что владелец не снял (его может не быть — ранние версии)
     step_daemons "$DAEMONS_PURGE"

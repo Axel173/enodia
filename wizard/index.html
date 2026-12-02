@@ -796,8 +796,8 @@ function showProbe(p){
                           d: T('узнал по ответу морды, без пароля',
                                'read from the web interface, no password needed'), v: p.model}
                        : {mk: 'wr', t: T('Модель нам незнакома', 'Unfamiliar model'),
-                          d: T('проверено на BE7000, BE10000, BE3600 и AX3600 — но попробовать можно',
-                               'tested on BE7000, BE10000, BE3600 and AX3600 — you can still try'), v: p.model})
+                          d: T('распознаются BE7000, BE10000, BE10000 Pro, BE6500, BE6500 Pro, BE5000, BE3600 и AX3600. С этой моделью тоже можно попробовать',
+                               'recognizes BE7000, BE10000, BE10000 Pro, BE6500, BE6500 Pro, BE5000, BE3600 and AX3600. You can still try this model'), v: p.model})
              : {mk: 'wr', t: T('Модель определить не вышло', 'Could not identify the model'),
                 d: T('спрошу у самого роутера после подключения',
                      'I will ask the router itself after connecting'), v: '—'},

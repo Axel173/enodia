@@ -23,6 +23,7 @@
 #   cheburcheck.sh get <ipv4>           — the cached result as one JSON object (state none|running|done|error)
 #   cheburcheck.sh run <ipv4>           — the check itself, in the foreground (what `check` starts)
 ENODIA_DIR=${ENODIA_DIR:-/data/usr/app/enodia}
+if [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi
 ENODIA_STATE=${ENODIA_STATE:-/data/usr/app/enodia-state}
 API=https://cheburcheck.ru/api/v1
 C=/tmp/enodia-chebur                 # RAM: answers live 3 h at the service anyway, a reboot just asks again
@@ -62,9 +63,9 @@ cmd_check() {   # $1 = ip
     if [ "${2:-}" != force ] && fresh "$1" && grep -qE '"state":"(done|error)"' "$C/$1.json" 2>/dev/null; then echo "[chebur] свежий ответ уже есть"; return 0; fi
     put "$1" "{\"state\":\"running\",\"up\":$(uptime_s)}"
     if [ -x /sbin/start-stop-daemon ]; then
-        start-stop-daemon -S -b -m -p "$C/$1.pid" -x /bin/sh -- "$ENODIA_DIR/cheburcheck.sh" run "$1" >/dev/null 2>&1
+        daemon_exec_nofile start-stop-daemon -S -b -m -p "$C/$1.pid" -x /bin/sh -- "$ENODIA_DIR/cheburcheck.sh" run "$1" >/dev/null 2>&1
     else
-        ( sh "$ENODIA_DIR/cheburcheck.sh" run "$1" >/dev/null 2>&1 & )
+        daemon_fork_sh "" "$ENODIA_DIR/cheburcheck.sh" run "$1"
     fi
     echo "[chebur] проверка запущена — до полутора минут"
 }

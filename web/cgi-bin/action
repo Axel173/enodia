@@ -93,6 +93,7 @@ command -v jesc >/dev/null 2>&1 || {
 # partition with no free block — the list of subscriptions gone on a rename.
 if [ -f "$ENODIA_DIR/label-lib.sh" ]; then . "$ENODIA_DIR/label-lib.sh"; fi   # lbl_commit_out: a file replaced whole or not at all
 command -v lbl_commit_out_as >/dev/null 2>&1 || { lbl_commit_out_as() { _lct=$1; _lcf=$2; shift 2; "$@" > "$_lct" && mv -f "$_lct" "$_lcf" && return 0; rm -f "$_lct"; return 1; }; lbl_commit_out() { _lcf=$1; shift; lbl_commit_out_as "$_lcf.$$.new" "$_lcf" "$@"; }; lbl_grep() { grep "$@" || [ "$?" -le 1 ]; }; lbl_without() { if [ -f "$1" ]; then lbl_grep -v -- "$2" "$1" || return 1; fi; [ -z "${3:-}" ] || printf '%s\n' "$3"; }; }   # write-blind: the shim of a missing library is the old line
+command -v lbl_conf_mtu >/dev/null 2>&1 || lbl_conf_mtu() { [ -f "$1" ] || return 0; _lcm=$(grep -E '^[[:space:]]*MTU[[:space:]]*=' "$1" 2>/dev/null | head -n 1 | tr -d '\r' | sed 's/^[^=]*=[[:space:]]*//; s/#.*//; s/[[:space:]]*$//'); case "$_lcm" in ''|0*|*[!0-9]*) return 0 ;; esac; printf '%s\n' "$_lcm" | cut -c1-5; }
 # The subscriptions' registry (`.subs`, tag⇥url⇥label, mode 600 — the links carry their tokens) with this tag's line replaced —
 # the three verbs that write it; subs_drop — without it (remove_sub). Written under umask 077: the temp file a line goes through IS
 # the registry after `mv`, and under uhttpd's umask it went 644 for a moment (subs_put's chmod) or for good (the removal's rewrite
@@ -201,44 +202,13 @@ hold_switch() {
 	if [ "$SWITCH_LOCK_MINE" = 1 ]; then ENODIA_SWITCH_HOLDER=$_hs_owner; export ENODIA_SWITCH_HOLDER; fi
 	trap 'drop_switch' EXIT
 	trap 'exit 1' INT TERM HUP PIPE
+	if [ -f "$ENODIA_DIR/selection-journal.sh" ]; then
+		sh "$ENODIA_DIR/transport.sh" select-recover >/dev/null 2>&1 ||
+			fail 'Выбор сервера ещё восстанавливается.'
+	fi
 }
 drop_switch() {
 	_rc=$?
-	if [ "${_RAW_MID_RESTART:-0}" = 1 ]; then
-		_RAW_MID_RESTART=0
-		_ds_up_ok=1
-		if [ "${_RAW_RB_SKIP:-0}" = 1 ]; then
-			_ds_up_ok=0; _ds_rb_cfg=0; _ds_rb_live=0
-			if command -v lbl_commit_out >/dev/null 2>&1; then
-				if [ -n "${_RAW_RB_PREV_CFG:-}" ] && [ -f "$_RAW_RB_PREV_CFG" ]; then
-					( umask 077; lbl_commit_out "$_RAW_RB_CFG" cat "$_RAW_RB_PREV_CFG" ) 2>/dev/null && chmod 600 "$_RAW_RB_CFG" 2>/dev/null && cmp -s "$_RAW_RB_PREV_CFG" "$_RAW_RB_CFG" && _ds_rb_cfg=1
-				fi
-				if [ -n "${_RAW_RB_PREV_LIVE:-}" ] && [ -f "$_RAW_RB_PREV_LIVE" ]; then
-					( umask 077; lbl_commit_out "$_RAW_RB_LIVE" cat "$_RAW_RB_PREV_LIVE" ) 2>/dev/null && chmod 600 "$_RAW_RB_LIVE" 2>/dev/null && cmp -s "$_RAW_RB_PREV_LIVE" "$_RAW_RB_LIVE" && _ds_rb_live=1
-				elif [ -z "${_RAW_RB_PREV_LIVE:-}" ] && [ -n "${_RAW_RB_LIVE:-}" ] && [ "$_ds_rb_cfg" = 1 ]; then
-					( umask 077; lbl_commit_out "$_RAW_RB_LIVE" cat "$_RAW_RB_CFG" ) 2>/dev/null && chmod 600 "$_RAW_RB_LIVE" 2>/dev/null && cmp -s "$_RAW_RB_CFG" "$_RAW_RB_LIVE" && _ds_rb_live=1
-				elif [ -z "${_RAW_RB_LIVE:-}" ]; then
-					_ds_rb_live=1
-				fi
-			else
-				if [ -n "${_RAW_RB_PREV_CFG:-}" ] && [ -f "$_RAW_RB_PREV_CFG" ]; then
-					cp "$_RAW_RB_PREV_CFG" "$_RAW_RB_CFG" 2>/dev/null && chmod 600 "$_RAW_RB_CFG" 2>/dev/null && cmp -s "$_RAW_RB_PREV_CFG" "$_RAW_RB_CFG" && _ds_rb_cfg=1
-				fi
-				if [ -n "${_RAW_RB_PREV_LIVE:-}" ] && [ -f "$_RAW_RB_PREV_LIVE" ]; then
-					cp "$_RAW_RB_PREV_LIVE" "$_RAW_RB_LIVE" 2>/dev/null && chmod 600 "$_RAW_RB_LIVE" 2>/dev/null && cmp -s "$_RAW_RB_PREV_LIVE" "$_RAW_RB_LIVE" && _ds_rb_live=1
-				elif [ -z "${_RAW_RB_PREV_LIVE:-}" ] && [ -n "${_RAW_RB_LIVE:-}" ] && [ "$_ds_rb_cfg" = 1 ]; then
-					cp "$_RAW_RB_CFG" "$_RAW_RB_LIVE" 2>/dev/null && chmod 600 "$_RAW_RB_LIVE" 2>/dev/null && cmp -s "$_RAW_RB_CFG" "$_RAW_RB_LIVE" && _ds_rb_live=1
-				elif [ -z "${_RAW_RB_LIVE:-}" ]; then
-					_ds_rb_live=1
-				fi
-			fi
-			# Keep any backup whose restore failed, and never start the carrier on unverified live bytes (R7-H3 / R8-H2).
-			[ "$_ds_rb_cfg" != 1 ] || [ -z "${_RAW_RB_PREV_CFG:-}" ] || rm -f "$_RAW_RB_PREV_CFG" 2>/dev/null
-			[ "$_ds_rb_live" != 1 ] || [ -z "${_RAW_RB_PREV_LIVE:-}" ] || rm -f "$_RAW_RB_PREV_LIVE" 2>/dev/null
-			[ "$_ds_rb_live" != 1 ] || _ds_up_ok=1
-		fi
-		[ "$_ds_up_ok" != 1 ] || [ -z "${_RAW_RB_TNAME:-}" ] || sh "$ENODIA_DIR/transport.sh" up "$_RAW_RB_TNAME" >/dev/null 2>&1
-	fi
 	[ -z "${_RAW_UP_DIR:-}" ] || rm -rf "$_RAW_UP_DIR" 2>/dev/null
 	if command -v xp_admit_drop >/dev/null 2>&1; then xp_admit_drop; fi
 	if [ "$ROW_LOCK_MINE" = 1 ]; then sh "$ENODIA_DIR/subs-import.sh" row-unlock "$$" >/dev/null 2>&1; fi
@@ -346,57 +316,16 @@ tt_form_input() (
 	# writer check both the decoder and the sink before validating the bytes.
 	urldecode "$(field content)" | lbl_commit_out "$1" base64 -d
 )
-tt_restart_live() {
-	[ "$(cat "$ENODIA_STATE/.trusttunnel-active")" = "$1" ] &&
-		[ "$(cat "$ENODIA_STATE/.transport")" = trusttunnel ] &&
-		sh "$ENODIA_DIR/transport.sh" up trusttunnel >/dev/null 2>&1 &&
-		sh "$ENODIA_DIR/transport-trusttunnel.sh" health "$1" >/dev/null 2>&1 &&
-		[ "$(cat "$ENODIA_STATE/.trusttunnel-active")" = "$1" ]
-}
-tt_apply_instances() (
-	_tt_failed=0
-	if [ "$_tt_main" = 1 ]; then tt_restart_live "$1" || _tt_failed=1; fi
-	for _tt_id in $_tt_slots; do
-		sh "$ENODIA_DIR/transport.sh" slot-up "$_tt_id" carrier >/dev/null 2>&1 &&
-			sh "$ENODIA_DIR/transport-trusttunnel.sh" slot-health "$_tt_id" --expect "$1" >/dev/null 2>&1 || _tt_failed=1
-	done
-	return "$_tt_failed"
-)
-tt_trial_active() ( # normalized draft, destination, profile name; caller owns the switch lock
-	umask 077
-	_tt_target=$2; _tt_profile=$3
-	_tt_main=0; _tt_slots=
-	if [ "$(cat "$ENODIA_STATE/.transport" 2>/dev/null)" = trusttunnel ] && ! vpn_is_off &&
-		[ "$(cat "$ENODIA_STATE/.trusttunnel-active" 2>/dev/null)" = "$3" ]; then _tt_main=1; fi
+tt_trial_active() ( # normalized draft, destination, profile name
+	_tt_slots=
 	if [ -s "$ENODIA_STATE/.slots" ]; then
 		_tt_ids=$(sh "$ENODIA_DIR/slots.sh" holders trusttunnel "$3" on) || return 4
 		for _tt_id in $(printf '%s' "$_tt_ids" | tr ',' ' '); do
 			sh "$ENODIA_DIR/transport-trusttunnel.sh" slot-running "$_tt_id"
-			case "$?" in 0) _tt_slots="$_tt_slots $_tt_id" ;; 1) : ;; *) return 4 ;; esac
+			case "$?" in 0) _tt_slots="$_tt_slots$_tt_id" ;; 1) : ;; *) return 4 ;; esac
 		done
 	fi
-	if [ "$_tt_main" = 0 ] && [ -z "$_tt_slots" ]; then mv "$1" "$2" || return 4; return 0; fi
-	_tt_prev=$(mktemp "${2%/*}/.tt-previous.XXXXXX") || return 4
-	lbl_commit_out "$_tt_prev" cat "$2" || { rm -f "$_tt_prev"; return 4; }
-	_tt_restore=0
-	tt_finish() {
-		_tt_rc=$1
-		trap - EXIT
-		trap '' HUP INT TERM PIPE
-		if [ "$_tt_restore" = 1 ]; then
-			mv "$_tt_prev" "$_tt_target" || exit 2
-			tt_apply_instances "$_tt_profile" || exit 3
-			exit 1
-		fi
-		rm -f "$_tt_prev"
-		exit "$_tt_rc"
-	}
-	trap 'tt_finish "$?"' EXIT
-	trap 'exit 1' HUP INT TERM PIPE
-	_tt_restore=1
-	mv "$1" "$2" || { _tt_restore=0; exit 4; }
-	tt_apply_instances "$_tt_profile" || exit 1
-	_tt_restore=0
+	sh "$ENODIA_DIR/transport.sh" select-tt-edit "$3" "$1" "$_tt_slots"
 )
 tt_trial_locked() (
 	# A slot can be added or rebound while a profile is being tested. Keep its
@@ -563,13 +492,6 @@ slot_ids_of() {
 # holds the switch lock, and runs it only through cfg_mv_run (its own child: the steps must not stop halfway). It SAYS its result:
 # «slots N» (exits rebound) and maybe «warn …» (the display name was not written, the owner's words), code 0; «err …» (the
 # registry's own words, or the file system's refusal), code 1.
-cfg_move_file() {
-	if [ "$(printf '%s' "$1" | tr 'A-Z' 'a-z')" = "$(printf '%s' "$2" | tr 'A-Z' 'a-z')" ]; then
-		mv "$1" "$_md/.enodia-rn.$$" && { mv "$_md/.enodia-rn.$$" "$2" || { mv "$_md/.enodia-rn.$$" "$1"; return 1; }; }
-	else
-		mv "$1" "$2"
-	fi
-}
 cfg_mv() {
 	. "$ENODIA_DIR/label-lib.sh" || return 1
 	_mk=$1; _mo=$2; _mn=$3; _msl=0; _mlock=
@@ -594,23 +516,30 @@ cfg_mv() {
 		_ms=$(sh "$ENODIA_DIR/slots.sh" rename-config "$_mk" "$_mo" "$_mn" 2>&1) || { echo "err $(printf '%s' "$_ms" | tail -n 1 | sed 's/^\[slots\] //')"; return 1; }
 		_msl=$(printf '%s' "$_ms" | tail -n 1 | tr -cd '0-9'); [ -n "$_msl" ] || _msl=0
 	fi
-	# Смена только регистра — через временное имя: на ФС без регистра прямой `mv` ничего не сделал бы.
-	if ! cfg_move_file "$_md/$_mo.$_me" "$_md/$_mn.$_me"; then
-		[ "$_msl" -gt 0 ] && sh "$ENODIA_DIR/slots.sh" rename-config "$_mk" "$_mn" "$_mo" >/dev/null 2>&1
+	_mmarks=${_ma##*/}
+	[ "$_mk" != awg ] || _mmarks="$_mmarks .failover-home .last.bak.name"
+	_mprofile="${_md##*/}/$_mo.$_me"
+	if ! _mtmp=$(mktemp /tmp/enodia-rename.XXXXXX); then
+		[ "$_msl" -le 0 ] || sh "$ENODIA_DIR/slots.sh" rename-config "$_mk" "$_mn" "$_mo" >/dev/null 2>&1
+		return 1
+	fi
+	_mrc=0
+	(
+		printf '%s\n' "$_mn" > "$_mtmp" || exit 1
+		set -- "$_mprofile" - "${_md##*/}/$_mn.$_me" "$ENODIA_STATE/$_mprofile"
+		for _mf in $_mmarks; do
+			[ "$(cat "$ENODIA_STATE/$_mf" 2>/dev/null | tr -d ' \r\n')" = "$_mo" ] || continue
+			set -- "$@" "$_mf" "$_mtmp"
+		done
+		_mverb=select-edit
+		if [ "$(printf '%s' "$_mo" | tr A-Z a-z)" = "$(printf '%s' "$_mn" | tr A-Z a-z)" ]; then _mverb=select-rename-case; fi
+		sh "$ENODIA_DIR/transport.sh" "$_mverb" "$@"
+	) || _mrc=1
+	rm -f "$_mtmp"
+	if [ "$_mrc" != 0 ]; then
+		[ "$_msl" -le 0 ] || sh "$ENODIA_DIR/slots.sh" rename-config "$_mk" "$_mn" "$_mo" >/dev/null 2>&1
 		echo "err не удалось переименовать файл"; return 1
 	fi
-	_mmarks=${_ma##*/}; _mwritten=
-	[ "$_mk" != awg ] || _mmarks="$_mmarks .failover-home .last.bak.name"
-	for _mf in $_mmarks; do
-		[ "$(cat "$ENODIA_STATE/$_mf" 2>/dev/null | tr -d ' \r\n')" = "$_mo" ] || continue
-		if lbl_commit "$ENODIA_STATE/$_mf" "$_mn"; then _mwritten="$_mf $_mwritten"; continue; fi
-		_mundo=0
-		for _mf in $_mwritten; do lbl_commit "$ENODIA_STATE/$_mf" "$_mo" || _mundo=1; done
-		cfg_move_file "$_md/$_mn.$_me" "$_md/$_mo.$_me" || _mundo=1
-		if [ "$_msl" -gt 0 ]; then sh "$ENODIA_DIR/slots.sh" rename-config "$_mk" "$_mn" "$_mo" >/dev/null || _mundo=1; fi
-		[ "$_mundo" = 0 ] || { echo "err не удалось полностью отменить переименование"; return 1; }
-		echo "err не удалось обновить выбор сервера — переименование отменено"; return 1
-	done
 	# Release the slot registry lock before invoking road.sh mv to prevent lock-order inversion with road.sh import.
 	if [ -n "$_mlock" ]; then
 		lbl_lock_drop "$_mlock"; _mlock=; unset ENODIA_SLOTS_OWNER
@@ -719,14 +648,15 @@ run() {
 # ОБЯЗАТЕЛЬНЫ: без них -x /bin/sh матчит ВСЕ процессы sh и даёт ложное «already
 # running». Пид-файл чистим перед стартом (защита от устаревшего). Фолбэк — ( … & ).
 spawn_bg() {  # spawn_bg <pidfile> <argv для /bin/sh…>:  spawn_bg /tmp/enodia-x.pid scr.sh apply X  |  spawn_bg /tmp/enodia-x.pid -c "cmd"
+	command -v daemon_exec_nofile >/dev/null 2>&1 || { [ -f "$ENODIA_DIR/daemon-lib.sh" ] && . "$ENODIA_DIR/daemon-lib.sh"; } || return 1
 	pf="$1"; shift
 	rm -f "$pf" 2>/dev/null
 	if [ -x /sbin/start-stop-daemon ]; then
-		start-stop-daemon -S -b -m -p "$pf" -x /bin/sh -- "$@" >/dev/null 2>&1
+		daemon_exec_nofile start-stop-daemon -S -b -m -p "$pf" -x /bin/sh -- "$@" >/dev/null 2>&1
 	else
 		# Фолбэк тоже пишет пидфайл: по нему «идёт ли» судят гарды кнопок (`upd-busy`, `packages.sh busy`), и без него на прошивке
 		# без start-stop-daemon они не срабатывали никогда (ревью шага 6c, круг 2).
-		( sh "$@" >/dev/null 2>&1 & echo $! > "$pf" )
+		daemon_fork_sh "$pf" "$@"
 	fi
 	# The daemonizing child writes the pidfile after the parent has returned.
 	# fixed-wait: the file is the handshake, before the worker's life can be judged.
@@ -1261,8 +1191,16 @@ check_xray() {
 	printf '%s\n' "$_check_reply"
 }
 
+vpn_action_prepare() {
+	sh "$ENODIA_DIR/transport.sh" select-admit "$PJ_ID" "$1" "$(field name)" "$(field rev)" "$$"
+}
 vpn_action_execute() {
 case "$1" in
+	set_server|set_xray_server|set_hy2_server|set_trusttunnel_server)
+		sh "$ENODIA_DIR/transport.sh" select-worker "$PJ_ID" >&2
+		sh "$ENODIA_DIR/transport.sh" select-status "$PJ_ID" && return
+		if sh "$ENODIA_DIR/transport.sh" select-pending "$PJ_ID"; then return 1; fi
+		pj_vpn_error "Не удалось завершить выбор сервера." ;;
 	switch_awg|switch_xray|switch_hy2|switch_trusttunnel|switch_byedpi)
 		hold_switch; run transport.sh switch "${1#switch_}" --home ;;
 	vpn_on)      run vpn-toggle.sh on ;;
@@ -1335,6 +1273,26 @@ fi
 action_check_form
 
 case "$act" in
+	set_server|set_xray_server|set_hy2_server|set_trusttunnel_server)
+		[ "$(field async)" = 1 ] && command -v pj_vpn_admit >/dev/null 2>&1 || fail "Обновите страницу для выбора сервера."
+		pj_vpn_admit "$act"; exit $? ;;
+	stock_svc)
+		[ -f "$ENODIA_DIR/stock-svc.sh" ] && command -v pj_root >/dev/null 2>&1 || fail "обновите скрипты роутера"
+		_sv=$(field verb); _si=$(field id)
+		case "$_sv" in
+			status) sh "$ENODIA_DIR/stock-svc.sh" job-status "$_si"; exit 0 ;;
+			stop|return)
+				case "$_si" in cloud|telemetry|broker|mesh|roam|discovery|controller|miio|web|wifi) ;;
+					*) fail "неизвестная служба" ;; esac
+				if [ "$_sv:$_si" = stop:web ] && [ "$(field confirmed)" != 1 ]; then fail "подтвердите остановку веб-панели Xiaomi"; fi ;;
+			stop-safe|return-all) _si= ;;
+			*) fail "неизвестное действие" ;;
+		esac
+		pj_root || fail "не удалось создать задачу"
+		pj_sweep "$PJ_ROOT/stock-svc" false
+		_sjob=$(pj_new stock-svc) || fail "не удалось создать задачу"
+		spawn_bg "$_sjob/pid" "$ENODIA_DIR/stock-svc.sh" job "${_sjob##*.}" "$_sv" "$_si"
+		printf '{"ok":true,"job":"%s"}\n' "${_sjob##*.}" ;;
 	dns_scan_start)
 		[ -f "$ENODIA_DIR/dns-scan.sh" ] || fail "Проверяльщик DNS не установлен (обновите скрипты)"
 		# Raw fields are validated by the owner, never silently stripped/coerced.
@@ -1375,7 +1333,8 @@ case "$act" in
 		# 07.10.2026; the mock server validated in Python and never ran this line). A newline is outside the class too.
 		b64f() { case "$1" in *[!A-Za-z0-9+/=]*) return 1 ;; esac; return 0; }
 		tid=$(field id)
-		case "$act" in task_save) ;; task_del|task_toggle|task_dup|task_run|task_stop|task_get)
+		case "$act:$tid" in task_run:stock-svc|task_stop:stock-svc|task_get:stock-svc|task_save:*) ;;
+		task_del:*|task_toggle:*|task_dup:*|task_run:*|task_stop:*|task_get:*)
 			printf '%s' "$tid" | grep -qE '^t[0-9]{1,6}$' || fail "неверный номер задачи" ;; esac
 		# private input dir (in_dir above) — only the verbs that write a file there
 		case "$act" in task_save|cron_raw_save|task_file_put) in_dir; tkin=$IN_DIR ;; esac
@@ -1704,9 +1663,17 @@ case "$act" in
 	# применяет флаги (.tun-mtu / .ipv6-block) и переигрывается heal.sh на буте.
 	set_tun_mtu)
 		[ -f "$ENODIA_DIR/net-tune.sh" ] || fail "net-tune.sh не установлен (обновите панель)"
-		mtu=$(field mtu | tr -cd '0-9')
+		mtu=$(field mtu)
 		[ -n "$mtu" ] || fail "нет значения MTU"
-		{ [ "$mtu" -ge 1280 ] && [ "$mtu" -le 1500 ]; } 2>/dev/null || fail "MTU вне диапазона 1280..1500"
+		case "$mtu" in *[!0-9]*) fail "MTU вне диапазона 1000..1500" ;; esac
+		mtu=$(printf '%s\n' "$mtu" | sed 's/^0*//')
+		{ [ "$mtu" -ge 1000 ] && [ "$mtu" -le 1500 ]; } 2>/dev/null || fail "MTU вне диапазона 1000..1500"
+		if [ "$mtu" -lt 1280 ]; then
+			in_dir
+			echo "$mtu" > "$IN_DIR/.tun-mtu"
+			_tm_ack=$(ENODIA_STATE="$IN_DIR" sh "$ENODIA_DIR/net-tune.sh" mtu-flag 2>/dev/null | grep -Ex '[1-9][0-9]{3}' | head -n 1)
+			[ "$_tm_ack" = "$mtu" ] || fail "MTU вне диапазона 1280..1500"
+		fi
 		echo "$mtu" > "$ENODIA_STATE/.tun-mtu"
 		sh "$ENODIA_DIR/net-tune.sh" mtu >/dev/null 2>&1
 		printf '{"ok":true,"code":0,"msg":"MTU awg0 = %s"}\n' "$mtu"; exit 0 ;;
@@ -2314,15 +2281,15 @@ EOF
 		printf '{"ok":true,"code":0,"msg":"пул проб сохранён: %s","n":%s}\n' "$n" "$n"; exit 0 ;;
 	set_byedpi_args)
 		bsl=$(field slot); case "$bsl" in ''|[2-7]) ;; *) fail "битый id выхода" ;; esac
-		af="$ENODIA_STATE/.byedpi-args"; [ -n "$bsl" ] && af="$ENODIA_STATE/.byedpi-args-s$bsl"
+		_bd_args_file="$ENODIA_STATE/.byedpi-args"; [ -n "$bsl" ] && _bd_args_file="$ENODIA_STATE/.byedpi-args-s$bsl"
 		args=$(urldecode "$(field args)")
 		args=$(printf '%s' "$args" | tr '\r\n' '  ' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//; s/[[:space:]]\{1,\}/ /g')
 		if [ -z "$args" ]; then
-			rm -f "$af"
+			rm -f "$_bd_args_file"
 			msg="Десинк-аргументы сброшены на авто-набор"
 		else
 			echo "$args" | grep -qE '^[A-Za-z0-9 +,.:/=_-]+$' || fail "недопустимые символы — разрешены только флаги ciadpi (буквы, цифры, пробел, + , . : / = _ -)"
-			printf '%s\n' "$args" > "$af.new" && mv "$af.new" "$af" || fail "не удалось сохранить аргументы"
+			printf '%s\n' "$args" > "$_bd_args_file.new" && mv "$_bd_args_file.new" "$_bd_args_file" || fail "не удалось сохранить аргументы"
 			msg="Десинк-аргументы сохранены"
 			# Ядро BE7000 без CONFIG_TCP_MD5SIG → -S/md5sig вырезается плагином при запуске (см.
 			# transport-byedpi.sh strip_unsupported). Предупреждаем, чтобы не было сюрприза.
@@ -2349,96 +2316,6 @@ EOF
 			fi
 		fi
 		printf '{"ok":true,"code":0,"msg":"%s"}\n' "$msg"; exit 0 ;;
-	set_server)
-		name=$(field name)
-		echo "$name" | grep -qE '^[A-Za-z0-9_.-]+$' || fail "недопустимое имя сервера"
-		[ -f "$ENODIA_STATE/configs/$name.conf" ] || fail "нет конфига $name"
-		# ТРАФИК СЕЙЧАС НЕСЁТ ДРУГОЙ ТРАНСПОРТ ⇒ СТЕЙДЖИМ, а не переключаем. Ровно так уже
-		# ведут себя соседи (set_xray_server/set_hy2_server: «НЕ роняет чужую несущую»), и
-		# AmneziaWG был единственным исключением — а цена исключения высокая. switch-vpn.sh
-		# СНАЧАЛА отпускает текущую несущую и лишь потом поднимает awg; не поднялся — откат
-		# невозможен, если прежнего awg.conf не было (типовой случай: awg только что доставили
-		# из «Компонентов»), и остаётся safety_off, то есть НИ ОДНОГО работающего транспорта.
-		# Разбор с тестером 14.08.2026: «после попытки установить авг теперь даже хистерия не
-		# запускается», а панель при этом продолжала писать «нужен конфиг» — потому что awg.conf
-		# так и не появился, и `transport_ready awg` оставался false.
-		# Включение самого транспорта — отдельный, ЯВНЫЙ жест в «Транспорт VPN» наверху панели.
-		# ПОД ЛОКОМ СМЕНЫ, как соседи (set_xray_server/set_hy2_server, switch_*): switch-vpn.sh при занятом локе идёт дальше БЕЗ него
-		# (вложенные вызовы — failover сторожа, transport.sh — держат лок за него), и две вкладки, выбравшие сервер разом, вели две
-		# смены поверх друг друга, а тик сторожа — свою лестницу поверх ручной (замер BE7000 04.10.2026: смена AWG-сервера из
-		# панели шла без лока вовсе). Раскладка конфигов — под тем же: она пишет те же файлы, что смена.
-		hold_switch
-		row_expect awg "$name"
-		_ct=$(cat "$ENODIA_STATE/.transport" 2>/dev/null | tr -d ' \r\n')
-		if { [ -n "$_ct" ] && [ "$_ct" != awg ]; } || vpn_is_off; then
-			cap_run switch-vpn.sh stage "$name"; code=$?; raw=$CAP_OUT
-			msg=$(printf '%s' "$raw" | jesc 600)
-			if [ "$code" -eq 0 ]; then
-				# УСПЕХ СО СЛОВАМИ. Раскладка умеет закончиться нулём И предупреждением («имя
-				# активного конфига не записалось — считаем неизвестным»): конфиги легли, а
-				# `.active` пуст, и карточка не покажет сервер активным. Свой литерал выбрасывал
-				# этот текст целиком, и человек оставался с обещанием без оговорки (ревью 8).
-				# Every [warn] line, not the first only: the layout's and the warm reserve's (switch-vpn.sh stage) can both stand (review s.152).
-				_warn=$(printf '%s' "$raw" | grep -F '[warn]' | head -3 | jesc 600)
-				[ -n "$_warn" ] && _warn=" $_warn"
-				if vpn_is_off; then
-					printf '{"ok":true,"code":0,"msg":"Конфиг %s выбран. VPN сейчас выключен тумблером — включите его в шапке панели, и роутер пойдёт через этот сервер.%s"}\n' "$name" "$_warn"
-					exit 0
-				fi
-				printf '{"ok":true,"code":0,"msg":"Конфиг %s выбран для AmneziaWG. Чтобы пойти через него, включите AmneziaWG в «Транспорт VPN» наверху панели.%s"}\n' "$name" "$_warn"
-			else
-				printf '{"ok":false,"code":%s,"msg":"%s"}\n' "$code" "$msg"
-			fi
-			exit 0
-		fi
-		run switch-vpn.sh "$name" ;;
-
-	# --- Активировать xray/hy2-конфиг по имени (зеркало Set-ActiveXray/Hy2Config). --
-	# Копируем выбранный конфиг в рабочий (xray.json / hysteria.yaml) + пишем .*-active.
-	# Несущую ПЕРЕЗАПУСКАЕМ только если этот транспорт сейчас активен (иначе просто
-	# стейджим конфиг — применится при switch на него). НЕ роняет чужую несущую.
-	set_xray_server)
-		name=$(field name)
-		echo "$name" | grep -qE '^[A-Za-z0-9_.-]+$' || fail "недопустимое имя"
-		[ -f "$ENODIA_STATE/xray-configs/$name.json" ] || fail "нет xray-конфига $name"
-		hold_switch    # выбор сервера побеждает авто-failover (иначе цикл cmd_failover затирал .xray-active)
-		[ "$SWITCH_LOCK_MINE" = 1 ] || fail "идёт смена транспорта или сервера — повторите действие"
-		row_expect xray "$name"
-		lbl_pair_replace "$ENODIA_STATE/xray.json" "$ENODIA_STATE/xray-configs/$name.json" \
-			"$ENODIA_STATE/.xray-active" "$name" || fail "не удалось активировать $name"
-		# `! vpn_is_off` — см. разбор у vpn_is_off: при выключенном тумблере конфиг СТЕЙДЖИМ
-		# (копия уже сделана выше), а несущую не поднимаем. Ветка «транспорт не активен» ниже
-		# уже говорит ровно это, поэтому второго текста не заводим.
-		if [ "$(cat "$ENODIA_STATE/.transport" 2>/dev/null)" = xray ] && ! vpn_is_off; then
-			# Вывод `up` НЕ глотаем. ЗАЧЕМ (жалоба тестера 13.08.2026 «минуту подключается»):
-			# подъём по ИМЕНИ может ждать резолва десятками секунд и печатает про это ровно
-			# здесь — «резолв server-host … попытка N не удалась». С `>/dev/null` этих строк не
-			# видел НИКТО: ни человек в панели, ни диаг-архив, и минута молчания читалась как
-			# «панель зависла». Провал `up` теперь тоже честный отказ, а не «ok» поверх мёртвой
-			# несущей. jesc — единственный конвейер «вывод скрипта → строка в JSON» (json-lib.sh).
-			sh "$ENODIA_DIR/xray-transport.sh" down >/dev/null 2>&1
-			cap_run transport.sh up xray; rc=$?; raw=$CAP_OUT
-			# Берём ТОЛЬКО строки про причину: на успехе cmd_up печатает ещё и cmd_status, а он
-			# в тост не нужен. Причина кладётся в msg, а не в отдельное поле: postAction в панели
-			# показывает msg и в тосте, и в журнале действий, а лишних полей он не читает.
-			why=$(alt_raise_why "$raw")
-			if [ "$rc" = 0 ]; then
-				if [ -n "$why" ]; then
-					printf '{"ok":true,"code":0,"msg":"Xray-конфиг %s активен, несущая перезапущена. %s"}\n' "$name" "$why"
-				else
-					printf '{"ok":true,"code":0,"msg":"Xray-конфиг %s активен, несущая перезапущена"}\n' "$name"
-				fi
-			else
-				printf '{"ok":false,"code":%s,"msg":"Xray-конфиг %s активен, но несущая НЕ поднялась. %s"}\n' "$rc" "$_rawgeo" "$name" "${why:-подробности в логе транспорта}"
-			fi
-		elif vpn_is_off; then
-			# ПОЧЕМУ не применилось — вопрос человека, и ответ у двух веток РАЗНЫЙ: «переключись
-			# на Xray» отправило бы туда, где Xray и так выбран, а нужен тумблер.
-			printf '{"ok":true,"code":0,"msg":"Xray-конфиг %s сохранён активным. VPN сейчас выключен тумблером — включите его в шапке панели, и роутер пойдёт через этот сервер."}\n' "$name"
-		else
-			printf '{"ok":true,"code":0,"msg":"Xray-конфиг %s сохранён активным (применится при переключении на Xray)"}\n' "$name"
-		fi
-		exit 0 ;;
 	test_trusttunnel_server)
 		name=$(field name)
 		hold_switch
@@ -2446,57 +2323,6 @@ EOF
 		row_expect trusttunnel "$name"
 		sh "$ENODIA_DIR/transport-trusttunnel.sh" test "$name" || fail "Недопустимый профиль TrustTunnel"
 		printf '{"ok":true,"msg":"Профиль TrustTunnel проверен"}\n'; exit 0 ;;
-	set_trusttunnel_server)
-		name=$(field name)
-		case "$name" in ""|*[!A-Za-z0-9_.-]*) fail "недопустимое имя" ;; esac
-		hold_switch
-		[ "$SWITCH_LOCK_MINE" = 1 ] || fail "идёт смена транспорта или сервера — повторите сохранение"
-		row_expect trusttunnel "$name"
-		. "$ENODIA_DIR/label-lib.sh"
-		[ -s "$ENODIA_STATE/trusttunnel-configs/$name.toml" ] || fail "Недопустимый профиль TrustTunnel"
-		_tt_sel="$ENODIA_STATE/.trusttunnel-active"
-		_tt_prev=$(head -n1 "$_tt_sel" 2>/dev/null)
-		lbl_commit_out "$_tt_sel" printf '%s\n' "$name" || fail "не удалось сохранить"
-		if [ "$(cat "$ENODIA_STATE/.transport" 2>/dev/null)" = trusttunnel ] && ! vpn_is_off; then
-			if ! tt_restart_live "$name"; then
-				lbl_commit_out "$_tt_sel" printf '%s\n' "$_tt_prev" || fail "Не удалось восстановить профиль TrustTunnel"
-				tt_restart_live "$_tt_prev" || fail "Прежний профиль восстановлен, но соединение не поднялось"
-				fail "TrustTunnel: новый сервер недоступен, прежнее соединение восстановлено"
-			fi
-		fi
-		printf '{"ok":true,"code":0}\n'; exit 0 ;;
-	set_hy2_server)
-		name=$(field name)
-		echo "$name" | grep -qE '^[A-Za-z0-9_.-]+$' || fail "недопустимое имя"
-		[ -f "$ENODIA_STATE/hy2-configs/$name.yaml" ] || fail "нет hy2-конфига $name"
-		hold_switch    # выбор сервера побеждает авто-failover (зеркало set_xray_server)
-		[ "$SWITCH_LOCK_MINE" = 1 ] || fail "идёт смена транспорта или сервера — повторите действие"
-		row_expect hy2 "$name"
-		lbl_pair_replace "$ENODIA_STATE/hysteria.yaml" "$ENODIA_STATE/hy2-configs/$name.yaml" \
-			"$ENODIA_STATE/.hy2-active" "$name" || fail "не удалось активировать $name"
-		if [ "$(cat "$ENODIA_STATE/.transport" 2>/dev/null)" = hy2 ] && ! vpn_is_off; then
-			sh "$ENODIA_DIR/transport-hy2.sh" down >/dev/null 2>&1
-			cap_run transport.sh up hy2; rc=$?; raw=$CAP_OUT   # причину не глотаем — зеркало set_xray_server
-			why=$(alt_raise_why "$raw")
-			if [ "$rc" = 0 ]; then
-				if [ -n "$why" ]; then
-					printf '{"ok":true,"code":0,"msg":"Hysteria2-конфиг %s активен, несущая перезапущена. %s"}\n' "$name" "$why"
-				else
-					printf '{"ok":true,"code":0,"msg":"Hysteria2-конфиг %s активен, несущая перезапущена"}\n' "$name"
-				fi
-			else
-				printf '{"ok":false,"code":%s,"msg":"Hysteria2-конфиг %s активен, но несущая НЕ поднялась. %s"}\n' "$rc" "$name" "${why:-подробности в логе транспорта}"
-			fi
-		elif vpn_is_off; then
-			# ПОЧЕМУ не применилось — вопрос человека, и ответ у двух веток РАЗНЫЙ: «переключись
-			# на Hysteria2» отправило бы туда, где Hysteria2 и так выбран, а нужен тумблер.
-			printf '{"ok":true,"code":0,"msg":"Hysteria2-конфиг %s сохранён активным. VPN сейчас выключен тумблером — включите его в шапке панели, и роутер пойдёт через этот сервер."}\n' "$name"
-		else
-			printf '{"ok":true,"code":0,"msg":"Hysteria2-конфиг %s сохранён активным (применится при переключении на Hysteria2)"}\n' "$name"
-		fi
-		exit 0 ;;
-
-	# Do not remove the carrying config. The AWG owner also removes the staged working copies.
 	set_server_fav)
 		[ -f "$ENODIA_DIR/server-favs.sh" ] || fail "избранное недоступно — обновите роутер"
 		case "$(field on)" in 0) _fav_verb=del ;; 1) _fav_verb=set ;; *) fail "неизвестное действие" ;; esac
@@ -2598,6 +2424,7 @@ EOF
 	# AmneziaWG: the editor has no use for it (there is none) — it is read only by «Экспорт конфига» of the server screen, by the
 	# person's own button; everything else about an AmneziaWG config goes through get_config_info, which gives no keys.
 	get_config_raw)
+		if sh "$ENODIA_DIR/transport.sh" select-pending; then fail 'Выбор сервера ещё выполняется.'; fi
 		kind=$(field kind); name=$(urldecode "$(field name)")
 		echo "$name" | grep -qE '^[A-Za-z0-9_.-]+$' || fail "недопустимое имя"
 		case "$kind" in
@@ -2643,34 +2470,33 @@ EOF
 		cfg="$ENODIA_STATE/configs/$name.conf"
 		[ -f "$cfg" ] || fail "нет конфига $name"
 		ep=$(sed -n 's/^[[:space:]]*Endpoint[[:space:]]*=[[:space:]]*//p' "$cfg" | head -n 1 | tr -d '\r\n' | jtxt 200)
-		# MTU — ДЕЙСТВУЮЩИЙ, как его выставит awg_setup.sh: ручной из «Параметров сети» (net-tune.sh — владелец флага) поверх строки
-		# конфига, иначе строка конфига, иначе дефолт проекта 1376. Панель своей арифметики не держит (ревью пачки 2: панель ставила
-		# конфиг поверх ручного и брала «общий» из MTU ЖИВОГО awg0 — то есть от другого конфига).
-		mtu=$(sed -n 's/^[[:space:]]*MTU[[:space:]]*=[[:space:]]*//p' "$cfg" | head -n 1 | tr -cd '0-9' | cut -c1-5); msrc=config
-		# Вывод чужого скрипта — ФИЛЬТРОМ ПО ФОРМЕ (шапка net-tune.sh): копия старше верба печатает `usage: …` в stdout, и прежний
-		# `tr -cd 0-9` вынимал из «ipv6» шестёрку — «MTU 6, задан в «Параметрах сети»» (ревью пачки 2, круг 2).
-		_tm=""; _tmo=""; [ -f "$ENODIA_DIR/net-tune.sh" ] && _tmo=$(sh "$ENODIA_DIR/net-tune.sh" mtu-flag 2>/dev/null)
-		_tm=$(printf '%s\n' "$_tmo" | grep -E '^[0-9]{3,4}$' | head -n 1)
-		# Копия СТАРШЕ верба (usage вместо ответа) ручной MTU применяет, а сказать о нём не может: источник «не знаю», а не «конфиг» —
-		# иначе одна ложь («MTU 6») сменилась бы другой («задан в конфиге» при действующем ручном; ревью пачки 2, круг 3).
-		_tmu=0; case "$_tmo" in usage:*) _tmu=1 ;; esac
-		# «Параметры сети» действуют ТОЛЬКО на awg0 (net-tune.sh); выход (awgN) берёт строку конфига, иначе 1376 (transport-awg.sh).
-		# Конфиг, на котором стоит выход, получает и ЕГО число: иначе экран обещал бы выходу ручной MTU, которого у него нет.
-		xmtu=${mtu:-1376}; xsrc=config; [ -n "$mtu" ] || xsrc=default
+		# Older net-tune.sh copies can print usage in stdout. Only the owner's tuple describes an effective MTU.
+		_mi=$(sh "$ENODIA_DIR/net-tune.sh" mtu-of "$name" 2>/dev/null |
+			grep -Ex '[1-9][0-9]{0,4} (tun|config|default|road|unknown) (-|[2-7]) (-|[1-9][0-9]{0,4}) [1-9][0-9]{0,4} (config|default|road)' | head -n 1)
+		if [ -n "$_mi" ]; then
+			IFS=' ' read -r mtu msrc road rcap xmtu xsrc <<EOF
+$_mi
+EOF
+			[ "$road" = - ] && road=""
+			[ "$rcap" = - ] && rcap=""
+		else
+			# Fallback for older net-tune.sh without mtu-of: config MTU via the shared parser,
+			# road/cap via road.sh as before; main mtu_src stays unknown unless capped by road.
+			xmtu=$(lbl_conf_mtu "$cfg")
+			xsrc=config; [ -n "$xmtu" ] || { xmtu=1376; xsrc=default; }
+			mtu=$xmtu; msrc=unknown; road=""; rcap=""
+			if [ -f "$ENODIA_DIR/road.sh" ]; then
+				road=$(sh "$ENODIA_DIR/road.sh" get awg "$name" 2>/dev/null | grep -Ex '[2-7]' | head -n 1)
+				if [ -n "$road" ]; then
+					rcap=$(sh "$ENODIA_DIR/road.sh" mtu-cap awg "$name" 2>/dev/null | grep -Ex '[1-9][0-9]{0,4}' | head -n 1)
+				fi
+			fi
+			if [ -n "$rcap" ]; then
+				[ "$mtu" -gt "$rcap" ] 2>/dev/null && { mtu=$rcap; msrc=road; }
+				[ "$xmtu" -gt "$rcap" ] 2>/dev/null && { xmtu=$rcap; xsrc=road; }
+			fi
+		fi
 		xs=$(slot_ids_of awg "$name")
-		if [ -n "$_tm" ]; then mtu=$_tm; msrc=tun; elif [ -z "$mtu" ]; then mtu=1376; msrc=default; fi
-		[ "$_tmu" = 1 ] && msrc=unknown
-		# ДОРОГА К СЕРВЕРУ (road.sh): её номер и потолок MTU — поверх всего прочего (сервер живёт внутри туннеля дороги). Потолка нет,
-		# пока дорога не поднята: считать не от чего — и экран так и скажет, без своей арифметики.
-		road=""; rcap=""
-		if [ -f "$ENODIA_DIR/road.sh" ]; then
-			road=$(sh "$ENODIA_DIR/road.sh" get awg "$name" 2>/dev/null | tr -cd '0-9' | cut -c1)
-			rcap=$(sh "$ENODIA_DIR/road.sh" mtu-cap awg "$name" 2>/dev/null | tr -cd '0-9' | cut -c1-5)
-		fi
-		if [ -n "$rcap" ]; then
-			[ "$mtu" -gt "$rcap" ] 2>/dev/null && { mtu=$rcap; msrc=road; }
-			[ "$xmtu" -gt "$rcap" ] 2>/dev/null && { xmtu=$rcap; xsrc=road; }
-		fi
 		# When the file was written, by the router's clock both ways (the panel says «конфиг взят N назад» of an Amnezia Premium server:
 		# its config is the key the router took, not a subscription's download; mockup cn-server-prem).
 		at=$(stat -c %Y "$cfg" 2>/dev/null | tr -cd '0-9'); now=$(date +%s 2>/dev/null | tr -cd '0-9')
@@ -2693,7 +2519,6 @@ EOF
 		# one hev), and a delete or a check of the same name cannot interleave. Refused ⇒ nothing was written, so say «repeat».
 		hold_switch
 		[ "$SWITCH_LOCK_MINE" = 1 ] || fail "идёт смена транспорта или сервера — повторите сохранение"
-		[ -z "$live" ] || lbl_pair_recover "$live" "$act" || fail "Не удалось восстановить выбранный профиль."
 		[ -f "$cfg" ] || fail "нет конфига $name (сначала загрузите)"
 		if [ "$kind" = trusttunnel ]; then
 			[ -n "$(field rev)" ] || fail "Конфиг изменился. Обновите список серверов."
@@ -2709,7 +2534,8 @@ EOF
 			content=$(urldecode "$(field content)" | base64 -d 2>/dev/null | tr -d '\r')
 			[ -n "$content" ] || fail "пустой или битый конфиг (base64)"
 		fi
-		_draft="${cfg%/*}/.enodia-edit.$$"
+		_RAW_UP_DIR=$(umask 077; mktemp -d "/tmp/enodia-up.$$.XXXXXX" 2>/dev/null) || fail "не удалось создать временный каталог"
+		_draft="$_RAW_UP_DIR/edit"
 		_saved="$_draft"
 		_rawgeo=false
 		umask 077
@@ -2763,26 +2589,7 @@ EOF
 				fi
 			fi
 		fi
-		_prev_cfg=""; _prev_live=""; _keep_cfg_bak=0; _keep_live_bak=0
-		if [ "$_xrd_skip" = 1 ]; then
-			_prev_cfg="${cfg%/*}/.enodia-prev.$$"
-			if ! { cp "$cfg" "$_prev_cfg" 2>/dev/null && cmp -s "$cfg" "$_prev_cfg"; }; then
-				[ -z "$_raw_sl" ] || rm -rf "$_raw_sl" 2>/dev/null
-				rm -f "$_saved" "$_prev_cfg"
-				fail "не удалось сохранить резервную копию"
-			fi
-			if [ "$name" = "$active" ] && [ -n "$live" ] && [ -f "$live" ]; then
-				_prev_live="${live%/*}/.enodia-prev-live.$$"
-				if ! { cp "$live" "$_prev_live" 2>/dev/null && cmp -s "$live" "$_prev_live"; }; then
-					[ -z "$_raw_sl" ] || rm -rf "$_raw_sl" 2>/dev/null
-					rm -f "$_saved" "$_prev_cfg" "$_prev_live"
-					fail "не удалось сохранить резервную копию"
-				fi
-			fi
-		fi
-		chmod 600 "$_saved" && mv "$_saved" "$cfg"; _mvrc=$?
 		[ -z "$_raw_sl" ] || rm -rf "$_raw_sl" 2>/dev/null
-		[ "$_mvrc" = 0 ] || { rm -f "$_saved" "$_prev_cfg" "$_prev_live"; fail "не удалось сохранить"; }
 		_msg="Конфиг $name сохранён"; rc=0; _ok=true
 		_xbin_admit_held=0
 		if [ "$name" = "$active" ]; then
@@ -2810,182 +2617,35 @@ EOF
 					xp_admit_drop; _xbin_admit_held=0
 				fi
 			fi
-			if [ "$_xbin_live_ok" = 0 ]; then
-				_msg="$_msg, но бинарь Xray не найден — работающая несущая не остановлена"
-			elif [ "$_xbin_live_ok" = 2 ]; then
-				_msg="$_msg, но движок Xray сейчас обновляется или занят — работающая несущая не остановлена"
-			else
-				_live_ok=1
-				if [ -n "$live" ]; then
-					if command -v lbl_commit_out >/dev/null 2>&1; then
-						( umask 077; lbl_commit_out "$live" cat "$cfg" ) 2>/dev/null && chmod 600 "$live" && cmp -s "$cfg" "$live" || _live_ok=0
-					else
-						cp "$cfg" "$live" 2>/dev/null && chmod 600 "$live" && cmp -s "$cfg" "$live" || _live_ok=0
-					fi
-				fi
-				if [ "$_live_ok" = 0 ]; then
-					_ok=false; rc=1
-					if [ "$_xrd_skip" = 1 ] && [ -f "$_prev_cfg" ]; then
-						_rb_cfg=0; _rb_live=0
-						if command -v lbl_commit_out >/dev/null 2>&1; then
-							( umask 077; lbl_commit_out "$cfg" cat "$_prev_cfg" ) 2>/dev/null && chmod 600 "$cfg" 2>/dev/null && cmp -s "$_prev_cfg" "$cfg" && _rb_cfg=1
-						else
-							cp "$_prev_cfg" "$cfg" 2>/dev/null && chmod 600 "$cfg" 2>/dev/null && cmp -s "$_prev_cfg" "$cfg" && _rb_cfg=1
-						fi
-						if [ -n "$_prev_live" ] && [ -f "$_prev_live" ]; then
-							if command -v lbl_commit_out >/dev/null 2>&1; then
-								( umask 077; lbl_commit_out "$live" cat "$_prev_live" ) 2>/dev/null && chmod 600 "$live" 2>/dev/null && cmp -s "$_prev_live" "$live" && _rb_live=1
-							else
-								cp "$_prev_live" "$live" 2>/dev/null && chmod 600 "$live" 2>/dev/null && cmp -s "$_prev_live" "$live" && _rb_live=1
-							fi
-						elif [ -z "$_prev_live" ]; then
-							_rb_live=1
-						fi
-						[ "$_rb_cfg" = 1 ] || _keep_cfg_bak=1
-						[ "$_rb_live" = 1 ] || _keep_live_bak=1
-						if [ "$_rb_cfg" = 1 ] && [ "$_rb_live" = 1 ]; then _msg="Не удалось записать рабочий конфиг — прежний оставлен"
-						else _msg="Не удалось записать рабочий конфиг и восстановить прежний (резерв сохранён)"; fi
-					else
-						_msg="$_msg, но не удалось обновить рабочий конфиг"
-					fi
-				# VPN выключен человеком — это СОСТОЯНИЕ (C67): конфиг сохранён и рабочая копия обновлена, а несущую не поднимаем — её
-				# поднимет «Включить VPN» уже с новым конфигом (как set_xray_server/set_hy2_server).
-				elif [ "$(cat "$ENODIA_STATE/.transport" 2>/dev/null | tr -d ' \r\n')" = "$tname" ]; then
-					if vpn_is_off; then
-						_msg="$_msg — применится, когда включите VPN"
-					else
-						# Run down + up (+ rollback on unverified save failure) inside one cap_run child so a
-						# client-disconnect SIGKILL from uhttpd mid-down never leaves the tunnel stopped (R7-H2).
-						# Publish the child PID into sup.pid before down so admission stays held even if the
-						# parent CGI is SIGKILLed (R8-H1), and clean backups inside the child so cap_run /dev/null
-						# fallback never causes the parent to discard an un-restored backup (R8-H3).
-						_raw_restart_active() {
-							_rra_rb() {
-								_rb_cfg=0; _rb_live=0
-								if [ -n "$_prev_cfg" ] && [ -f "$_prev_cfg" ]; then
-									if command -v lbl_commit_out >/dev/null 2>&1; then
-										( umask 077; lbl_commit_out "$cfg" cat "$_prev_cfg" ) 2>/dev/null && chmod 600 "$cfg" 2>/dev/null && cmp -s "$_prev_cfg" "$cfg" && _rb_cfg=1
-									else
-										cp "$_prev_cfg" "$cfg" 2>/dev/null && chmod 600 "$cfg" 2>/dev/null && cmp -s "$_prev_cfg" "$cfg" && _rb_cfg=1
-									fi
-								fi
-								if [ -n "$_prev_live" ] && [ -f "$_prev_live" ]; then
-									if command -v lbl_commit_out >/dev/null 2>&1; then
-										( umask 077; lbl_commit_out "$live" cat "$_prev_live" ) 2>/dev/null && chmod 600 "$live" 2>/dev/null && cmp -s "$_prev_live" "$live" && _rb_live=1
-									else
-										cp "$_prev_live" "$live" 2>/dev/null && chmod 600 "$live" 2>/dev/null && cmp -s "$_prev_live" "$live" && _rb_live=1
-									fi
-								elif [ -z "$_prev_live" ] && [ -n "$live" ] && [ "$_rb_cfg" = 1 ]; then
-									if command -v lbl_commit_out >/dev/null 2>&1; then
-										( umask 077; lbl_commit_out "$live" cat "$cfg" ) 2>/dev/null && chmod 600 "$live" 2>/dev/null && cmp -s "$cfg" "$live" && _rb_live=1
-									else
-										cp "$cfg" "$live" 2>/dev/null && chmod 600 "$live" 2>/dev/null && cmp -s "$cfg" "$live" && _rb_live=1
-									fi
-								elif [ -z "$live" ]; then
-									_rb_live=1
-								fi
-								[ "$_rb_cfg" != 1 ] || [ -z "$_prev_cfg" ] || rm -f "$_prev_cfg" 2>/dev/null
-								[ "$_rb_live" != 1 ] || [ -z "$_prev_live" ] || rm -f "$_prev_live" 2>/dev/null
-							}
-							trap 'if [ "$_xbin_admit_held" = 1 ] && [ -n "${_XP_ADMIT_TOK:-}" ] && command -v _xp_admit_write_if_tok >/dev/null 2>&1; then _xp_admit_write_if_tok "$XP_ADMIT_DIR" "$_XP_ADMIT_TOK" sup.pid "" >/dev/null 2>&1; fi; if [ ! -d "/proc/$$" ]; then [ "$_xbin_admit_held" != 1 ] || xp_admit_drop; if command -v hs_reap >/dev/null 2>&1; then hs_reap "$$"; fi; fi' EXIT
-							trap 'exit 1' INT TERM HUP PIPE
-							if [ "$_xbin_admit_held" = 1 ] && [ -n "${_XP_ADMIT_TOK:-}" ] && command -v _xp_admit_mark_sup >/dev/null 2>&1; then
-								_rra_self=$(exec sh -c 'echo $PPID' 2>/dev/null)
-								case "$_rra_self" in ''|*[!0-9]*) _rra_self='' ;; esac
-								if [ -z "$_rra_self" ] || ! _xp_admit_mark_sup "$XP_ADMIT_DIR" "$_XP_ADMIT_TOK" "$_rra_self"; then
-									if [ "$_xrd_skip" = 1 ]; then
-										_rra_rb
-										printf 'RAW_RES=busy:%s:%s\n' "$_rb_cfg" "$_rb_live"
-									else
-										printf 'RAW_RES=busy\n'
-									fi
-									return 1
-								fi
-							fi
-							sh "$ENODIA_DIR/$tsh" down >/dev/null 2>&1; _rra_drc=$?
-							if [ "$_rra_drc" != 0 ]; then
-								if [ "$_xrd_skip" = 1 ]; then
-									_rra_rb
-									printf 'RAW_RES=downfail:%s:%s\n' "$_rb_cfg" "$_rb_live"
-								else
-									printf 'RAW_RES=downfail\n'
-								fi
-								return "$_rra_drc"
-							fi
-							sh "$ENODIA_DIR/transport.sh" up "$tname"
-							_rra_rc=$?
-							if [ "$_rra_rc" = 0 ]; then
-								rm -f "$_prev_cfg" "$_prev_live" 2>/dev/null
-								printf 'RAW_RES=ok\n'
-								return 0
-							elif [ "$_xrd_skip" = 1 ]; then
-								_rra_rb
-								_rrc=1
-								if [ "$_rb_live" = 1 ]; then
-									sh "$ENODIA_DIR/transport.sh" up "$tname" >/dev/null 2>&1; _rrc=$?
-								fi
-								printf 'RAW_RES=rb:%s:%s:%s\n' "$_rb_cfg" "$_rb_live" "$_rrc"
-								return "$_rra_rc"
-							fi
-							printf 'RAW_RES=fail\n'
-							return "$_rra_rc"
-						}
-						_RAW_MID_RESTART=1; _RAW_RB_TNAME="$tname"; _RAW_RB_CFG="$cfg"; _RAW_RB_LIVE="$live"
-						_RAW_RB_PREV_CFG="$_prev_cfg"; _RAW_RB_PREV_LIVE="$_prev_live"; _RAW_RB_SKIP="$_xrd_skip"
-						cap_run _raw_restart_active; rc=$?
-						_RAW_MID_RESTART=0
-						_raw_res=$(printf '%s\n' "$CAP_OUT" | grep '^RAW_RES=' | tail -n 1)
-						_cap_body=$(printf '%s\n' "$CAP_OUT" | grep -v '^RAW_RES=')
-						why=$(alt_raise_why "$_cap_body")
-						case "$_raw_res" in
-							RAW_RES=ok) _msg="$_msg, несущая перезапущена${why:+. $why}" ;;
-							RAW_RES=downfail*)
-								_ok=false
-								if [ "$_xrd_skip" = 1 ]; then
-									_rb_meta=${_raw_res#RAW_RES=downfail:}
-									_rb_cfg=${_rb_meta%%:*}; _rb_live=${_rb_meta#*:}
-									[ "$_rb_cfg" = 1 ] || _keep_cfg_bak=1
-									[ "$_rb_live" = 1 ] || _keep_live_bak=1
-									if [ "$_rb_cfg" = 1 ] && [ "$_rb_live" = 1 ]; then _msg="Не удалось остановить текущую несущую — возвращён прежний конфиг"
-									else _msg="Не удалось остановить текущую несущую (резерв сохранён)"; fi
-								else
-									_msg="$_msg, но не удалось остановить текущую несущую — новый конфиг не применён"
-								fi ;;
-							RAW_RES=busy*)
-								_ok=false
-								if [ "$_xrd_skip" = 1 ]; then
-									_rb_meta=${_raw_res#RAW_RES=busy:}
-									_rb_cfg=${_rb_meta%%:*}; _rb_live=${_rb_meta#*:}
-									[ "$_rb_cfg" = 1 ] || _keep_cfg_bak=1
-									[ "$_rb_live" = 1 ] || _keep_live_bak=1
-									if [ "$_rb_cfg" = 1 ] && [ "$_rb_live" = 1 ]; then _msg="Движок Xray занят — работающая несущая не остановлена, возвращён прежний конфиг"
-									else _msg="Движок Xray занят — работающая несущая не остановлена (резерв сохранён)"; fi
-								else
-									_msg="$_msg, но движок Xray сейчас обновляется или занят — работающая несущая не остановлена"
-								fi ;;
-							RAW_RES=rb:*)
-								_rb_meta=${_raw_res#RAW_RES=rb:}
-								_rb_cfg=${_rb_meta%%:*}; _rb_rest=${_rb_meta#*:}
-								_rb_live=${_rb_rest%%:*}; _rrc=${_rb_rest#*:}
-								[ "$_rb_cfg" = 1 ] || _keep_cfg_bak=1
-								[ "$_rb_live" = 1 ] || _keep_live_bak=1
-								_ok=false
-								if [ "$_rb_cfg" = 1 ] && [ "$_rb_live" = 1 ] && [ "$_rrc" = 0 ]; then _msg="Конфиг $name не поднялся — возвращён прежний${why:+ ($why)}"
-								else _msg="Конфиг $name не поднялся, прежний тоже не поднялся${why:+ ($why)}"; fi ;;
-							*)
-								# Child owns backup deletion whenever it ran; if output was lost (e.g. cap_run /dev/null
-								# fallback), never let the parent delete backups the child kept on failed rollback (R8-H3).
-								if [ "$_xrd_skip" = 1 ]; then _keep_cfg_bak=1; _keep_live_bak=1; fi
-								if [ "$rc" = 0 ]; then _msg="$_msg, несущая перезапущена${why:+. $why}"
-								else _ok=false; _msg="$_msg, но несущая НЕ поднялась. ${why:-подробности в логе транспорта}"; fi ;;
-						esac
-					fi
-				fi
+		fi
+		_raw_apply=save
+		case "${_xbin_live_ok:-1}" in
+			0) _raw_apply=save-only; _msg="$_msg, но бинарь Xray не найден — работающая несущая не остановлена" ;;
+			2) _raw_apply=save-only; _msg="$_msg, но движок Xray сейчас обновляется или занят — работающая несущая не остановлена" ;;
+		esac
+		_raw_publish_selection() (
+			if [ "$_xbin_admit_held" = 1 ] && [ -n "${_XP_ADMIT_TOK:-}" ]; then
+				read -r _raw_pid _ < /proc/self/stat || return 1
+				_xp_admit_mark_sup "$XP_ADMIT_DIR" "$_XP_ADMIT_TOK" "$_raw_pid" || return 1
+				_raw_release_verifier() {
+					_xp_admit_write_if_tok "$XP_ADMIT_DIR" "$_XP_ADMIT_TOK" sup.pid "" >/dev/null 2>&1
+					if [ ! -d "/proc/$$" ]; then xp_admit_drop; fi
+				}
+				trap '_raw_release_verifier' EXIT
+				trap 'exit 1' INT TERM HUP PIPE
 			fi
+			sh "$ENODIA_DIR/transport.sh" select-config "$kind" "$name" "$_saved" "$_raw_apply"
+		)
+		if cap_run _raw_publish_selection; then
+			if [ "$name" = "$active" ] && [ "$_raw_apply" = save ] && [ "$_raw_tpt" = "$tname" ]; then
+				if vpn_is_off; then _msg="$_msg — применится, когда включите VPN"
+				else _msg="$_msg, несущая перезапущена"; fi
+			fi
+		else
+			rc=1; _ok=false
+			_msg="Не удалось применить конфиг $name."
 		fi
 		[ "$_xbin_admit_held" != 1 ] || xp_admit_drop
-		[ "$_keep_cfg_bak" = 1 ] || rm -f "$_prev_cfg" 2>/dev/null
-		[ "$_keep_live_bak" = 1 ] || rm -f "$_prev_live" 2>/dev/null
 		printf '{"ok":%s,"code":%s,"geo_notice":%s,"test_skipped":%s,"test_skip_reason":"%s","msg":"%s"}\n' "$_ok" "$rc" "$_rawgeo" "$_xrd_skip_j" "$_xrd_skip_r" "$_msg"; exit 0 ;;
 
 	# --- Загрузка конфига с устройства пользователя (как drag-drop на десктопе). ----
@@ -3020,22 +2680,15 @@ EOF
 		umask 077
 		mkdir -p "$dir" 2>/dev/null
 		dst="$dir/$name.$ext"
-		# Stage non-TrustTunnel uploads in a private 0700 RAM directory (mktemp -d) so predictable
-		# /tmp paths can never leak keys or follow symlinks, and identical re-uploads never touch flash (R7-H1 / R6-L1).
-		_RAW_UP_DIR=""
-		if [ "$kind" = trusttunnel ]; then
-			_utmp="$dir/.enodia-up.$$"
-		else
-			# Reap orphaned upload staging dirs left by SIGKILLed CGI processes (R8-M1).
-			for _uf in /tmp/enodia-up.*.*; do
-				[ -e "$_uf" ] || [ -L "$_uf" ] || continue
-				_up=${_uf#/tmp/enodia-up.}; _up=${_up%%.*}
-				case "$_up" in ''|*[!0-9]*) continue ;; esac
-				[ -d "/proc/$_up" ] || rm -rf "$_uf" 2>/dev/null
-			done
-			_RAW_UP_DIR=$(umask 077; mktemp -d "/tmp/enodia-up.$$.XXXXXX" 2>/dev/null) || fail "не удалось создать временный каталог"
-			_utmp="$_RAW_UP_DIR/up"
-		fi
+		# Private RAM staging also keeps drafts out of full export.
+		for _uf in /tmp/enodia-up.*.*; do
+			[ -e "$_uf" ] || [ -L "$_uf" ] || continue
+			_up=${_uf#/tmp/enodia-up.}; _up=${_up%%.*}
+			case "$_up" in ''|*[!0-9]*) continue ;; esac
+			[ -d "/proc/$_up" ] || rm -rf "$_uf" 2>/dev/null
+		done
+		_RAW_UP_DIR=$(umask 077; mktemp -d "/tmp/enodia-up.$$.XXXXXX" 2>/dev/null) || fail "не удалось создать временный каталог"
+		_utmp="$_RAW_UP_DIR/up"
 		_ugeo=false; _uskip=false; _uskip_r=""; _u_unverified=0
 		if [ "$kind" = trusttunnel ]; then
 			tt_form_input "$_utmp" 2>/dev/null
@@ -3083,7 +2736,7 @@ EOF
 			lbl_commit_out "$_utmp" sh "$ENODIA_DIR/trusttunnel-profile.sh" normalize "$_utmp" ||
 				{ rm -f "$_utmp"; fail "Недопустимый профиль TrustTunnel"; }
 		fi
-		_unote=""; _unew=1; _u_placeholder=0; [ -e "$dst" ] && _unew=0; _ub=""; _uq=$(field uniq)
+		_unote=""; _unew=1; [ -e "$dst" ] && _unew=0; _ub=""; _uq=$(field uniq)
 		if [ "$_uq" = 1 ] || [ "$_uq" = 2 ]; then
 			_ub=$(printf '%s' "$name" | cut -c1-76); _un=1; _uc=""; _cc="$name"
 			while [ "$_un" -lt 100 ]; do
@@ -3091,14 +2744,14 @@ EOF
 				_un=$((_un + 1)); _cc="$_ub-$_un"
 			done
 			if [ -z "$_uc" ]; then
-				if ( set -C; : > "$dst" ) 2>/dev/null; then _uc=$name; _unew=1; _u_placeholder=1
+				if [ ! -e "$dst" ]; then _uc=$name; _unew=1
 				elif [ "$_uq" = 1 ]; then
 					rm -f "$_utmp"; [ -z "$_RAW_UP_DIR" ] || rm -rf "$_RAW_UP_DIR" 2>/dev/null
 					printf '{"ok":false,"code":409,"exists":"%s","msg":"конфиг «%s» уже есть"}\n' "$name" "$name"; exit 0
 				else
 					_un=2
 					while [ "$_un" -lt 100 ]; do
-						( set -C; : > "$dir/$_ub-$_un.$ext" ) 2>/dev/null && { _uc="$_ub-$_un"; _unew=1; _u_placeholder=1; break; }
+						[ -e "$dir/$_ub-$_un.$ext" ] || { _uc="$_ub-$_un"; _unew=1; break; }
 						_un=$((_un + 1))
 					done
 					[ -n "$_uc" ] || { rm -f "$_utmp"; [ -z "$_RAW_UP_DIR" ] || rm -rf "$_RAW_UP_DIR" 2>/dev/null; fail "имя «$name» занято, и свободного с суффиксом нет — переименуйте прежние"; }
@@ -3122,7 +2775,6 @@ EOF
 			if [ -f "$ENODIA_DIR/slots.sh" ]; then
 				_usl=$(sh "$ENODIA_DIR/slots.sh" hold-registry "$$" 2>/dev/null); _uslrc=$?
 				if [ "$_uslrc" != 0 ] || [ -z "$_usl" ]; then
-					[ "$_u_placeholder" != 1 ] || rm -f "$dst" 2>/dev/null
 					rm -f "$_utmp" 2>/dev/null; [ -z "$_RAW_UP_DIR" ] || rm -rf "$_RAW_UP_DIR" 2>/dev/null
 					fail "реестр выходов занят — повторите загрузку"
 				fi
@@ -3134,32 +2786,17 @@ EOF
 			fi
 			if [ "$name" = "$_uact" ] || [ -n "$_uheld" ]; then
 				[ -z "$_usl" ] || rm -rf "$_usl" 2>/dev/null
-				[ "$_u_placeholder" != 1 ] || rm -f "$dst" 2>/dev/null
 				rm -f "$_utmp" 2>/dev/null; [ -z "$_RAW_UP_DIR" ] || rm -rf "$_RAW_UP_DIR" 2>/dev/null
 				fail "Конфиг «$name» сейчас используется, а проверка Xray (run -test) недоступна — сохраните под другим именем или повторите позже"
 			fi
-			if command -v lbl_commit_out >/dev/null 2>&1; then
-				( umask 077; lbl_commit_out "$dst" cat "$_utmp" ) 2>/dev/null && chmod 600 "$dst"
-			else
-				( umask 077; cp "$_utmp" "$dst.new.$$" 2>/dev/null && chmod 600 "$dst.new.$$" && cmp -s "$_utmp" "$dst.new.$$" && mv -f "$dst.new.$$" "$dst" ) || { rm -f "$dst.new.$$" 2>/dev/null; false; }
-			fi
-			_umrc=$?
-			rm -f "$_utmp" 2>/dev/null; [ -z "$_RAW_UP_DIR" ] || { rm -rf "$_RAW_UP_DIR" 2>/dev/null; _RAW_UP_DIR=""; }
+			sh "$ENODIA_DIR/transport.sh" select-edit "${dst#"$ENODIA_STATE/"}" "$_utmp"; _umrc=$?
+			rm -f "$_utmp" 2>/dev/null
 			[ -z "$_usl" ] || rm -rf "$_usl" 2>/dev/null
 			[ "$_umrc" = 0 ]
 		else
-			if [ "$kind" != trusttunnel ]; then
-				if command -v lbl_commit_out >/dev/null 2>&1; then
-					( umask 077; lbl_commit_out "$dst" cat "$_utmp" ) 2>/dev/null && chmod 600 "$dst"
-				else
-					( umask 077; cp "$_utmp" "$dst.new.$$" 2>/dev/null && chmod 600 "$dst.new.$$" && cmp -s "$_utmp" "$dst.new.$$" && mv -f "$dst.new.$$" "$dst" ) || { rm -f "$dst.new.$$" 2>/dev/null; false; }
-				fi
-				_umrc=$?
-				rm -f "$_utmp" 2>/dev/null; [ -z "$_RAW_UP_DIR" ] || { rm -rf "$_RAW_UP_DIR" 2>/dev/null; _RAW_UP_DIR=""; }
-				[ "$_umrc" = 0 ]
-			else
-				chmod 600 "$_utmp" && mv "$_utmp" "$dst"
-			fi
+			sh "$ENODIA_DIR/transport.sh" select-edit "${dst#"$ENODIA_STATE/"}" "$_utmp"; _umrc=$?
+			rm -f "$_utmp" 2>/dev/null
+			[ "$_umrc" = 0 ]
 		fi
 		if [ "$?" = 0 ]; then
 			# НАСТОЯЩЕЕ ИМЯ (ремарка ссылки, имя файла, description vpn://) — в .cfg-names (cfg-names.sh): файл латиницей, показ как
@@ -3199,8 +2836,6 @@ EOF
 			fi
 		else
 			rm -f "$_utmp" 2>/dev/null
-			# Имя заняли пустышкой и не записали — пустышку снять, иначе в списке висел бы пустой конфиг.
-			[ "$_unew" = 1 ] && [ -n "$_ub" ] && [ ! -s "$dst" ] && rm -f "$dst" 2>/dev/null
 			fail "не удалось записать файл"
 		fi
 		exit 0 ;;
@@ -3998,7 +3633,11 @@ EOF
 		echo "$mode" > "$ENODIA_STATE/.failover-mode"
 		echo "$esc"  > "$ENODIA_STATE/.failover-escalate"
 		if [ "$mode" = home ] && [ ! -s "$ENODIA_STATE/.failover-home" ]; then
-			a=$(cat "$ENODIA_STATE/.active" 2>/dev/null | tr -d ' \r\n'); [ -n "$a" ] && echo "$a" > "$ENODIA_STATE/.failover-home"
+			a=$(cat "$ENODIA_STATE/.active" 2>/dev/null | tr -d ' \r\n')
+			if [ -n "$a" ]; then
+				sh "$ENODIA_DIR/transport.sh" select-edit .failover-home "$ENODIA_STATE/.active" ||
+					fail "не удалось сохранить основной сервер"
+			fi
 		fi
 		printf '{"ok":true,"code":0,"msg":"Failover: режим %s, при исчерпании протокола — %s"}\n' "$mode" "$esc"; exit 0 ;;
 	# full-tunnel («весь трафик через VPN») — apply-bypass безопасен (safety_off снимает).

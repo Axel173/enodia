@@ -67,6 +67,11 @@ if [ -f "$ENODIA_DIR/store-lib.sh" ]; then . "$ENODIA_DIR/store-lib.sh"; fi
 if [ -f "$ENODIA_DIR/ct-lib.sh" ]; then . "$ENODIA_DIR/ct-lib.sh"; fi
 command -v slot_rules_show >/dev/null 2>&1 || slot_rules_show() { ip rule show 2>/dev/null; }
 if [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi
+if [ -f "$ENODIA_DIR/selection-journal.sh" ]; then . "$ENODIA_DIR/selection-journal.sh"; fi
+if [ -f "$ENODIA_DIR/ip-lib.sh" ]; then . "$ENODIA_DIR/ip-lib.sh"; fi
+command -v sel_pending >/dev/null 2>&1 || sel_pending() { return 1; }
+command -v sel_pair_pending >/dev/null 2>&1 || sel_pair_pending() { return 1; }
+command -v switch_holder_mark >/dev/null 2>&1 || switch_holder_mark() { ENODIA_SWITCH_HOLDER=$$; export ENODIA_SWITCH_HOLDER; }
 command -v bin_path >/dev/null 2>&1 || bin_path() { printf '%s' "$ENODIA_BIN/$1"; }
 command -v bin_check_exec >/dev/null 2>&1 || bin_check_exec() { [ -x "$2" ]; }
 
@@ -435,15 +440,24 @@ cmd_up() {
 # (down старого → up нового) — этот верб, и обязанность вызывающего именно в том, чтобы менять
 # транспорт через него, а не поднимать плагин в обход (см. switch-vpn.sh switch_to, где перед
 # сменой awg-сервера явно опускается чужая несущая).
-# Лок берём ТОЛЬКО если его ещё нет: когда нас зовут ИЗ-ПОД чужого лока (switch-vpn держит его на
-# всю смену страны), снять чужой лок в конце — значит открыть окно ровно там, где вызывающий его
-# закрывал. Свой снимаем trap'ом на EXIT (идиома switch-vpn.sh), сохраняя код возврата: его читают
-# watchdog/proto-install.
 SWITCH_LOCK_MINE=0
 take_switch_lock() {
-    [ -e "$SWITCH_LOCK" ] && return 0
-    : > "$SWITCH_LOCK" 2>/dev/null && SWITCH_LOCK_MINE=1
-    # Сигнал — ВЫХОД (C121): ловушка без `exit` снимала лок, а шелл шёл дальше — смена несущей без лока, окно сторожу открыто.
+    _sw_seen=$(cat "$SWITCH_LOCK" 2>/dev/null)
+    case "$_sw_seen" in
+        ''|*[!0-9]*|0) ;;
+        *) [ "$_sw_seen" != "${ENODIA_SWITCH_HOLDER:-}" ] || return 0
+           if [ ! -d "/proc/$_sw_seen" ] && command -v switch_lock_reap >/dev/null 2>&1 &&
+              ! switch_work_alive "$_sw_seen"; then switch_lock_reap "$_sw_seen" || return 1; fi ;;
+    esac
+    case "$1" in
+        cmd_reserve_awg) return 1 ;; # The watchdog must already hold the switch lock.
+        selection_admit|selection_worker)
+            _sw_wait=0; [ "$1" != selection_worker ] || _sw_wait=5
+            switch_hold "$SWITCH_LOCK" "$_sw_wait" 0 || return 1 ;;
+        *) (set -C; printf '%s\n' "$$" > "$SWITCH_LOCK") 2>/dev/null || return 1
+           switch_holder_mark ;;
+    esac
+    SWITCH_LOCK_MINE=1
     trap 'drop_switch_lock' EXIT
     trap 'exit 1' INT TERM HUP PIPE
     return 0
@@ -474,6 +488,10 @@ vpn_off_won() {
 
 cmd_switch() {
     new="$1"
+    if [ "$SWITCH_RESTART" = 1 ]; then
+        new=$(implied)
+        case "$new" in ""|none) echo "[transport] активного транспорта нет — перезапускать нечего"; return 1 ;; esac
+    fi
     cmd_require_config "$new" || return 1
     # ВТОРОЙ АРГУМЕНТ `--home` = «этот транспорт выбрал ЧЕЛОВЕК». Признак нужен потому, что через
     # switch ходят ДВОЕ: панель (ручной выбор) и сторож (cross-эскалация при аварии). Записывать
@@ -508,8 +526,6 @@ cmd_switch() {
     if [ "$_home_pick" != 1 ] && [ -f "$ENODIA_STATE/.vpn-off" ]; then
         echo "[transport] VPN выключен вручную — автоматическая смена на '$new' не выполняется"; return 1
     fi
-    take_switch_lock         # сторож/heal на время переключения не вмешиваются (см. SWITCH_LOCK)
-    cmd_require_config "$new" || return 1
     set --
     if [ "$new" = trusttunnel ] && [ "$_home_pick" = 1 ]; then
         set -- verify
@@ -687,6 +703,207 @@ cmd_live() {
 cmd_health()   { t="${1:-$(active)}"; p=$(plugin_for "$t"); [ -f "$p" ] && sh "$p" health; }
 cmd_failover() { t="${1:-$(active)}"; p=$(plugin_for "$t"); [ -f "$p" ] && sh "$p" failover; }
 
+# Selection uses the same up/down, routing and upstream owners as a normal raise.
+sel_barred() { carrier_barred; }
+sel_leave_prior() (
+    _slp_kind=$(cat "$SEL_J/A/.transport" 2>/dev/null)
+    case "$_slp_kind" in ''|awg) return 0 ;; esac
+    cmd_down "$_slp_kind"
+)
+sel_tt_slot_current() (
+    _stsc_name=${SEL_FILES##*/}; _stsc_name=${_stsc_name%.toml}
+    [ "$(sh "$SLOTS_SH" show "$1" | cut -f3,4,6)" = "$(printf 'trusttunnel\t%s\ton' "$_stsc_name")" ]
+)
+sel_apply() (
+    ENODIA_SELECTION_CONTEXT=1
+    export ENODIA_SELECTION_CONTEXT
+    _sap_kind=$1
+    ENODIA_SELECTION_TOKEN=$SEL_TOKEN
+    case "$2" in trial) ENODIA_SELECTION_INPUT="$SEL_J/B" ;; restore) ENODIA_SELECTION_INPUT="$SEL_J/A" ;; esac
+    export ENODIA_SELECTION_TOKEN ENODIA_SELECTION_INPUT
+    if [ -n "${SEL_TT_MAIN:-}" ]; then
+        if [ "$SEL_TT_MAIN" = 1 ]; then
+            cmd_down trusttunnel && cmd_up trusttunnel && ENODIA_CLIENT_CHECK=1 cmd_health trusttunnel || return 1
+        fi
+        _sap_ids=$SEL_TT_IDS
+        while [ -n "$_sap_ids" ]; do
+            _sap_id=${_sap_ids%"${_sap_ids#?}"}; _sap_ids=${_sap_ids#?}
+            sel_tt_slot_current "$_sap_id" || continue
+            cmd_slot_up "$_sap_id" carrier && ENODIA_CLIENT_CHECK=1 cmd_slot_health "$_sap_id" || return 1
+        done
+        return 0
+    fi
+    if [ "$2" = trial ] && [ -n "${SEL_TRIAL_END:-}" ]; then
+        IP_PROBE_END=$SEL_TRIAL_END; export IP_PROBE_END
+    fi
+    if [ "$1" = awg ]; then
+        _sap_prior=$(cat "$SEL_J/A/.transport" 2>/dev/null)
+        case "$_sap_prior" in
+            ''|awg) ;;
+            *) plugin_for "$_sap_prior" >/dev/null || return 1
+               if [ "$2" = restore ]; then
+                   _sap_kind=$_sap_prior
+                   unset ENODIA_SELECTION_INPUT ENODIA_SELECTION_TOKEN
+               fi ;;
+        esac
+    fi
+    cmd_down "$1" || return 1
+    if [ "$1" = awg ]; then
+        cmd_cold awg && ! ip link show awg0 >/dev/null 2>&1 || return 1
+    fi
+    cmd_up "$_sap_kind" || return 1
+    if [ "$_sap_kind" = awg ]; then AWG_HEALTH_WAIT_FIRST=cold ENODIA_CLIENT_CHECK=1 cmd_health awg
+    else ENODIA_CLIENT_CHECK=1 cmd_health "$_sap_kind"; fi
+)
+sel_direct() (
+    for _sd_id in $(printf '%s' "$SEL_TT_IDS" | sed 's/./& /g'); do
+        sel_tt_slot_current "$_sd_id" || continue
+        cmd_slot_down "$_sd_id" && direct_verified "$_sd_id" || return 1
+    done
+    [ "${SEL_TT_MAIN:-}" != 0 ] || return 0
+    _sd_kind=${1:-$(implied)}
+    cmd_down "$_sd_kind" || return 1
+    if [ "$_sd_kind" = awg ]; then
+        _sd_prior=$(cat "$SEL_J/A/.transport" 2>/dev/null)
+        case "$_sd_prior" in ''|awg) ;; *) cmd_down "$_sd_prior" || return 1 ;; esac
+    fi
+    direct_verified 0
+)
+sel_trial_release() (
+    for _str_slot in 0 2 3 4 5 6 7; do
+        _str_path="$SEL_J/trial-$_str_slot"
+        sel_absent "$_str_path" && continue
+        sel_file "$_str_path" &&
+            read -r _str_token _str_boot _str_kind _str_pid _str_start _str_iface _str_index _str_extra < "$_str_path" &&
+            [ "$_str_token" = "$SEL_TOKEN" ] && [ -z "$_str_extra" ] || return 1
+        case "$_str_kind:$_str_slot:$_str_iface" in
+            awg:0:awg0|xray:0:xtun|hy2:0:xtun|trusttunnel:[02-7]:"tt$_str_slot") ;;
+            *) return 1 ;;
+        esac
+        _str_plugin=$(plugin_for "$_str_kind")
+        [ -f "$_str_plugin" ] || return 1
+        _str_retry=0
+        if [ -f "$SEL_J/release-$_str_slot" ]; then _str_retry=1
+        else sel_write "$SEL_J/release-$_str_slot" printf '%s\n' "$SEL_TOKEN" && sel_flush || return 1; fi
+        _str_rc=0
+        sh "$_str_plugin" selection-release "$_str_slot" "$_str_boot $_str_pid $_str_start $_str_iface $_str_index" >&2 || _str_rc=$?
+        case "$_str_rc:$_str_retry" in
+            2:*) continue ;; # unrelated, replaced or a different boot
+            3:0) continue ;; # already absent before release
+            0:*|3:1) ;;
+            *) return 1 ;;
+        esac
+        if [ "$_str_slot" != 0 ]; then apply_slot_marking >&2 || return 1; fi
+        direct_verified "$_str_slot" >&2 || return 1
+    done
+)
+selection_gate() (
+    [ "${ENODIA_SELECTION_CONTEXT:-0}" != 1 ] || return 0
+    if ! sel_pending; then
+        if sel_pair_pending; then sel_recover_pairs; fi
+        return
+    fi
+    if sel_load && [ "$SEL_PHASE" = prepared ] && command -v pj_vpn_current >/dev/null 2>&1 &&
+        pj_vpn_current && [ "$PJ_ID" = "$SEL_ID" ]; then return 4; fi
+    case "${1:-}" in
+        files|boot) ;;
+        *) if heal_boot_alive && [ "$(cat "$SEL_BOOT_DEFER" 2>/dev/null)" != done ]; then return 4; fi ;;
+    esac
+    sel_recover "$1"
+)
+selection_locked() {
+    take_switch_lock "$1" || return 4
+    if [ -f "$ENODIA_DIR/label-lib.sh" ]; then . "$ENODIA_DIR/label-lib.sh"; fi
+    case "$1" in
+        selection_worker) ;;
+        sel_rollback)
+            sel_load && [ "$SEL_ID:$SEL_PHASE:$SEL_TOKEN" = "-:intent:${ENODIA_SELECTION_TOKEN:-}" ] || return 1 ;;
+        selection_gate) selection_gate "$2"; return ;;
+        *) selection_gate || return 4 ;;
+    esac
+    "$@"
+}
+selection_admit() (
+    sel_paths "$2" && sel_name "$3" || return 1
+    if [ -f "$ENODIA_DIR/subs-import.sh" ]; then
+        _sa_pid=$5
+        sh "$ENODIA_DIR/subs-import.sh" row-lock "$_sa_pid" >/dev/null 2>&1 || return 1
+        trap 'sh "$ENODIA_DIR/subs-import.sh" row-unlock "$_sa_pid" >/dev/null 2>&1' EXIT
+    fi
+    if [ "$2" = awg ] && [ -f "$ENODIA_DIR/slots.sh" ] &&
+        sh "$ENODIA_DIR/slots.sh" key-holder "$3" main >/dev/null 2>&1; then return 1; fi
+    [ -z "$4" ] || lbl_cfg_matches "$ENODIA_STATE/$SEL_POOL/$3.$SEL_EXT" "$4" || return 1
+    if [ "$2" = xray ]; then
+        [ -f "$ENODIA_DIR/xray-profile-lib.sh" ] || return 1
+        . "$ENODIA_DIR/xray-profile-lib.sh"
+    fi
+    SEL_OFF_AT_ADMIT=$(sel_off_token) || return 1
+    SEL_BINDINGS=.transport
+    [ "$2" != awg ] || SEL_BINDINGS=".transport .slots"
+    _sa_mode=stage
+    if [ "$(implied)" = "$2" ] && ! sel_barred; then _sa_mode=live; fi
+    sel_prepare "$1" "$2" "$_sa_mode" "$3"
+)
+selection_awg() (
+    SEL_OFF_AT_ADMIT=$(sel_off_token) || return 1
+    if [ "$1" = stage ] || sel_barred; then
+        [ "${4:-}" != live-only ] || return 4
+        sel_replace awg "$2" "$3"; return
+    fi
+    sel_prepare - awg live "$2" "$3" "$1" ||
+        { printf 'AmneziaWG: не удалось разложить конфиг %s.\n' "$2" >&2; return 1; }
+    sel_worker -
+)
+selection_config() (
+    # Selected raw edits claim the working copy and saved profile together.
+    # A subscription refresh can pass an already published saved profile.
+    SEL_OFF_AT_ADMIT=$(sel_off_token) || return 1
+    sel_paths "$1" && sel_name "$2" || return 1
+    _sec_kind=$1 _sec_name=$2 _sec_src=$3 _sec_op=$4
+    _sec_pool="$SEL_POOL/$_sec_name.$SEL_EXT"
+    case "$_sec_kind" in xray) _sec_live=xray.json ;; hy2) _sec_live=hysteria.yaml ;; *) return 1 ;; esac
+    _sec_marker=${SEL_FILES#* }
+    set --
+    [ "$_sec_op" = refresh ] || set -- "$_sec_pool" "$_sec_src"
+    if [ "$_sec_name" = "$(cat "$ENODIA_STATE/$_sec_marker" 2>/dev/null)" ] && [ "$_sec_op" != save-only ]; then
+        set -- "$@" "$_sec_live" "$_sec_src"
+        if [ "$(implied)" = "$_sec_kind" ] && ! sel_barred; then
+            SEL_BINDINGS=".transport $_sec_marker"
+            sel_prepare_edit "$_sec_kind" live "$@" && sel_worker -
+            return
+        fi
+    fi
+    [ "$#" -gt 0 ] && sel_edit "$@"
+)
+selection_tt_edit() (
+    sel_name "$1" || return 1
+    SEL_OFF_AT_ADMIT=$(sel_off_token) || return 1
+    _ste_main=0
+    if [ "$(implied)" = trusttunnel ] && ! sel_barred &&
+       [ "$(cat "$ENODIA_STATE/.trusttunnel-active" 2>/dev/null)" = "$1" ]; then _ste_main=1; fi
+    if [ "$_ste_main:$3" = 0: ]; then
+        sel_edit "trusttunnel-configs/$1.toml" "$2" || return 4
+        return 0
+    fi
+    SEL_BINDINGS=".transport .trusttunnel-active .slots"
+    sel_tt_scope "$_ste_main-$3" || return 4
+    sel_prepare_edit trusttunnel live "trusttunnel-configs/$1.toml" "$2" || return 4
+    sel_worker -; _ste_rc=$?
+    if [ "$_ste_rc" != 0 ] && sel_pending; then return 2; fi
+    return "$_ste_rc"
+)
+selection_try() (
+    SEL_BINDINGS=.transport
+    [ "$(implied)" = "$1" ] && ! sel_barred || return 1
+    sel_prepare - "$1" live "$2" "$3" && sel_worker - && return 0
+    sel_pending && return 4
+    return 1
+)
+selection_worker() {
+    if ! sel_load || [ "$SEL_ID:$SEL_PHASE" != "$1:prepared" ]; then selection_gate; return 1; fi
+    sel_worker "$1"
+}
+
 # Переиграть DNS АКТИВНОГО транспорта (не трогая маршрутизацию/несущую). Панель зовёт при
 # live-переключении DoH (on/off) и смене резолвера: каждый DNS-сеттер плагина проходит через
 # doh_apply_dns — DoH-вкл ставит dnsmasq→локальный прокси + марку резолвера, DoH-выкл
@@ -786,7 +1003,8 @@ _slot_dispatch_locked() {
     esac
     case "$sverb" in
         slot-down) ;;
-        *) slot_admitted "$sid" "$st" || return 1 ;;
+        *)
+            slot_admitted "$sid" "$st" || return 4 ;;
     esac
     case "$sverb:$st" in slot-up:xray|slot-up:hy2|slot-up:trusttunnel) road_before_alt "$st" "$scfg" "$sid" ;; esac
     sp=$(plugin_for "$st")
@@ -879,6 +1097,7 @@ cmd_slots_up() {
     if [ "${ENODIA_UPD_PROG:-}" = 1 ]; then for sid in $sids; do _sum=$((_sum + 1)); done; fi
     prog_sub exits now 0 "$_sum"
     for sid in $sids; do
+        case "$1" in *"$sid"*) continue ;; esac
         # The exit's name is base64 in the registry (Cyrillic, spaces, emoji): decoded for the screen only — and only inside an
         # update, the argument is worked out before the writer could say «not now» — a broken one is just not named.
         if [ "${ENODIA_UPD_PROG:-}" = 1 ]; then prog_now exit "$sid" "$(sh "$SLOTS_SH" show "$sid" 2>/dev/null | cut -f2 | base64 -d 2>/dev/null)"; fi
@@ -949,18 +1168,54 @@ case "$1" in
     reserve-awg) cmd_reserve_awg "$2" "$3" ;;
     rewarm)   cmd_rewarm "$2" ;;
     switch)   if [ "$3" = --home ] && command -v pj_vpn_owner >/dev/null 2>&1; then
-                  pj_vpn_owner cmd_switch "$2" "$3"
-              else cmd_switch "$2" "$3"; fi ;;   # $3 = --home («выбрал человек»), см. cmd_switch
+                  pj_vpn_owner selection_locked cmd_switch "$2" "$3"
+              else selection_locked cmd_switch "$2" "$3"; fi ;;   # $3 = --home («выбрал человек»), см. cmd_switch
     # restart — the ACTIVE transport again, its daemon started afresh from the installed file (Components → «Перезапустить»).
     # Same path as a switch (lock, marking, VPN-off guards); the only difference is the forced `down`, see cmd_switch.
-    restart)  _rst=$(implied)
-              case "$_rst" in ""|none) echo "[transport] активного транспорта нет — перезапускать нечего"; exit 1 ;; esac
-              SWITCH_RESTART=1; cmd_switch "$_rst" ;;
+    restart)  SWITCH_RESTART=1; selection_locked cmd_switch ;;
     health)   cmd_health "$2" ;;
     live)     cmd_live ;;           # машинно: живо ли что-то из снимаемого «Отключить VPN» (доводчик выключения)
-    failover) cmd_failover "$2" ;;
+    failover) selection_locked cmd_failover "$2" ;;
+    select-admit) shift; selection_locked selection_admit "$@" ;;
+    select-awg) shift; selection_locked selection_awg "$@" ;;
+    select-edit) shift; selection_locked sel_edit "$@" ;;
+    select-rename-case) shift; SEL_RENAME=1 selection_locked sel_edit "$@" ;;
+    select-config) shift; selection_locked selection_config "$@" ;;
+    select-try) shift; selection_locked selection_try "$@" ;;
+    select-tt-edit) shift; selection_locked selection_tt_edit "$@" ;;
+    select-import) selection_locked sel_import "$2" ;;
+    select-worker) selection_locked selection_worker "$2" ;;
+    select-pending) sel_pending && { [ -z "$2" ] || { sel_load && [ "$SEL_ID" = "$2" ]; }; } ;;
+    select-status) . "$ENODIA_DIR/label-lib.sh"; sel_status "$2" ;;
+    select-job) . "$ENODIA_DIR/label-lib.sh"; sel_job "$2" ;;
+    select-snapshot) sel_snapshot ;;
+    select-off-token) . "$ENODIA_DIR/label-lib.sh"; sel_off_token ;;
+    select-member) sel_edit_path "$2" ;;
+    select-import-members) sel_import "$2" members ;;
+    select-stage) shift; selection_locked sel_replace "$@" ;;
+    select-boot) case "$2" in start) : > "$SEL_BOOT_DEFER" ;; done) printf 'done\n' > "$SEL_BOOT_DEFER" ;; esac ;;
+    select-trial) shift; selection_locked sel_prepare_trial "$@" ;;
+    select-trial-accept)
+        . "$ENODIA_DIR/label-lib.sh"
+        sel_switch_owned && sel_load && [ "$SEL_TOKEN:$SEL_PHASE" = "${ENODIA_SELECTION_TOKEN}:intent" ] &&
+            sel_accept && sel_recover accept ;;
+    select-abort)
+        if sel_pending; then selection_locked sel_rollback; ! sel_pending; fi ;;
+    select-cache) . "$ENODIA_DIR/label-lib.sh"; sel_cache "$2" ;;
+    select-track) shift; . "$ENODIA_DIR/label-lib.sh"; sel_track "$@" ;;
+    select-recover)
+        if sel_pending || sel_pair_pending; then
+            if [ "$2" = tick ]; then
+                if [ -f "$ENODIA_DIR/clock-lib.sh" ]; then . "$ENODIA_DIR/clock-lib.sh"; fi
+                command -v uptime_s >/dev/null 2>&1 || uptime_s() { _cl_u=$(awk '{print int($1)}' /proc/uptime 2>/dev/null); case "$_cl_u" in ''|*[!0-9]*) _cl_u=999999999 ;; esac; echo "$_cl_u"; }
+                if [ "$(uptime_s)" -lt "${3:-0}" ] && [ "$(cat "$SEL_BOOT_DEFER" 2>/dev/null)" != done ]; then exit 4; fi
+            fi
+            selection_locked selection_gate "$2"
+        fi ;;
+    select-awg-prepare) selection_locked sel_awg_prepare ;;
+    select-awg-seed) selection_locked sel_awg_seed ;;
     dns)      cmd_dns "$2" ;;
-    slots-up) cmd_slots_up ;;
+    slots-up) cmd_slots_up "$2" ;;
     slots-down) cmd_slots_down "$2" ;;
     slot-up)   cmd_slot_up "$2" "$3" ;;
     slot-down) cmd_slot_down "$2" "$3" ;;

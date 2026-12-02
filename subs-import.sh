@@ -1293,7 +1293,12 @@ cfg_put() {
 		rm -f "$1" 2>/dev/null
 		return 1
 	fi
-	( umask 077; lbl_commit_out "$2" cat "$1" ) 2>/dev/null; _cpr=$?
+	sh "$ENODIA_DIR/transport.sh" select-edit "${2#"$ENODIA_STATE/"}" "$1" 2>/dev/null; _cpr=$?
+	case "$_cpr" in
+		0) ;;
+		4) N_SAVE_STOP="идёт смена транспорта или сервера — повторите обновление" ;;
+		*) N_SAVE_STOP="не удалось записать профиль" ;;
+	esac
 	if [ "$_cpr" = 0 ] && [ "$FAM_EXT" = json ] && command -v xp_meta_stage >/dev/null 2>&1; then
 		cfg_meta_stage "$1" >> "$TMPD/xray-meta" 2>/dev/null || N_META_BAD=1
 	fi
@@ -1650,103 +1655,25 @@ refresh_active() {   # $1 = the subscription's tag
 				_ra_admit=1
 			fi
 		fi
+		# The owner applies the same live probe and recovery as a panel edit.
+		# The saved profile came from this subscription's earlier publication.
 		_ra_tpt=$(cat "$ENODIA_STATE/.transport" 2>/dev/null | tr -d ' \r\n')
-		if [ "$_ra_tpt" = "$FAM_TNAME" ]; then
-			if [ -f "$ENODIA_STATE/.vpn-off" ]; then
-				if ( umask 077; lbl_commit_out "$FAM_LIVE" cat "$FAM_DIR/$_act.$FAM_EXT" ) 2>/dev/null && cmp -s "$FAM_DIR/$_act.$FAM_EXT" "$FAM_LIVE"; then
-					[ "$_ra_admit" != 1 ] || xp_admit_drop
-					rm -f "$SWITCH_LOCK" 2>/dev/null
-					say "  активный сервер «$_act» $CHG — VPN выключен вручную, применится при включении"
-				else
-					[ "$_ra_admit" != 1 ] || xp_admit_drop
-					rm -f "$SWITCH_LOCK" 2>/dev/null
-					say "  активный сервер «$_act» $CHG, но не удалось записать рабочий конфиг — применю при следующем обновлении"
-				fi
-				continue
-			fi
-			if [ ! -f "$ENODIA_DIR/$FAM_TSH" ]; then
-				[ "$_ra_admit" != 1 ] || xp_admit_drop
-				rm -f "$SWITCH_LOCK" 2>/dev/null
-				say "  активный сервер «$_act» изменился, но $FAM_TSH не найден"
-				continue
-			fi
-			_ra_prev=""
-			if [ -s "$FAM_LIVE" ]; then
-				_ra_prev="$TMPD/live.$FAM_TNAME.prev"
-				if ! { ( umask 077; cp "$FAM_LIVE" "$_ra_prev" ) 2>/dev/null && cmp -s "$FAM_LIVE" "$_ra_prev"; }; then
-					rm -f "$_ra_prev" 2>/dev/null
-					[ "$_ra_admit" != 1 ] || xp_admit_drop
-					rm -f "$SWITCH_LOCK" 2>/dev/null
-					RA_FAIL=1; RA_MSG="не удалось сохранить резерв рабочего конфига «$_act»"
-					say "  активный сервер «$_act» $CHG, но $RA_MSG — несущую не трогаю"
-					continue
-				fi
-			fi
-			if ! { ( umask 077; lbl_commit_out "$FAM_LIVE" cat "$FAM_DIR/$_act.$FAM_EXT" ) 2>/dev/null && cmp -s "$FAM_DIR/$_act.$FAM_EXT" "$FAM_LIVE"; }; then
-				rm -f "$_ra_prev" 2>/dev/null
-				[ "$_ra_admit" != 1 ] || xp_admit_drop
-				rm -f "$SWITCH_LOCK" 2>/dev/null
-				RA_FAIL=1; RA_MSG="не удалось записать рабочий конфиг «$_act»"
-				say "  активный сервер «$_act» $CHG, но $RA_MSG — несущую не трогаю"
-				continue
-			fi
-			say "  активный сервер «$_act» $CHG — перезапускаю несущую"
-			sh "$ENODIA_DIR/$FAM_TSH" down >/dev/null 2>&1; _rad=$?
-			if [ "$_rad" != 0 ]; then
-				if [ -n "$_ra_prev" ] && [ -f "$_ra_prev" ]; then
-					( umask 077; lbl_commit_out "$FAM_LIVE" cat "$_ra_prev" ) 2>/dev/null || :
-				else
-					rm -f "$FAM_LIVE" 2>/dev/null
-				fi
-				rm -f "$_ra_prev" 2>/dev/null
-				[ "$_ra_admit" != 1 ] || xp_admit_drop
-				rm -f "$SWITCH_LOCK" 2>/dev/null
-				RA_FAIL=1; RA_MSG="не удалось остановить несущую для обновления «$_act»"
-				say "  $RA_MSG"
-				ev "subs-active-refused" 21600 "Новый конфиг активного сервера не применён" \
-					"Сервер «$_act» $CHG, но не удалось остановить текущую несущую — прежний конфиг оставлен."
-				continue
-			fi
-			sh "$ENODIA_DIR/$FAM_TSH" up   >/dev/null 2>&1; _rar=$?
-			if [ "$_rar" = 0 ]; then
-				rm -f "$_ra_prev" 2>/dev/null
-				[ "$_ra_admit" != 1 ] || xp_admit_drop
-				rm -f "$SWITCH_LOCK" 2>/dev/null
+		if sh "$ENODIA_DIR/transport.sh" select-config "$FAM_TNAME" "$_act" "$FAM_DIR/$_act.$FAM_EXT" refresh >/dev/null 2>&1; then
+			if [ "$_ra_tpt" != "$FAM_TNAME" ]; then
+				say "  активный конфиг «$_act» обновлён (применится при переключении на $FAM_TNAME)"
+			elif [ -f "$ENODIA_STATE/.vpn-off" ]; then
+				say "  активный сервер «$_act» $CHG — VPN выключен вручную, применится при включении"
+			else
 				ev "subs-active-changed" 3600 "Подписка обновила активный сервер" \
 					"Сервер «$_act» $CHG$CHG_D. Конфиг обновлён, несущая перезапущена."
-			else
-				_ra_rb=0; _rar_rb=1
-				if [ -n "$_ra_prev" ] && [ -f "$_ra_prev" ]; then
-					if ( umask 077; lbl_commit_out "$FAM_LIVE" cat "$_ra_prev" ) 2>/dev/null && cmp -s "$_ra_prev" "$FAM_LIVE"; then
-						_ra_rb=1
-						sh "$ENODIA_DIR/$FAM_TSH" up >/dev/null 2>&1; _rar_rb=$?
-					fi
-				else
-					rm -f "$FAM_LIVE" 2>/dev/null
-				fi
-				rm -f "$_ra_prev" 2>/dev/null
-				[ "$_ra_admit" != 1 ] || xp_admit_drop
-				rm -f "$SWITCH_LOCK" 2>/dev/null
-				RA_FAIL=1
-				if [ "$_ra_rb" = 1 ] && [ "$_rar_rb" = 0 ]; then
-					RA_MSG="новый конфиг активного сервера «$_act» не поднялся — возвращён прежний"
-				else
-					RA_MSG="активный сервер «$_act» $CHG, но несущая не поднялась"
-				fi
-				say "  $RA_MSG"
-				ev "subs-active-refused" 21600 "Новый конфиг активного сервера не применён" "$RA_MSG."
 			fi
 		else
-			if ( umask 077; lbl_commit_out "$FAM_LIVE" cat "$FAM_DIR/$_act.$FAM_EXT" ) 2>/dev/null && cmp -s "$FAM_DIR/$_act.$FAM_EXT" "$FAM_LIVE"; then
-				[ "$_ra_admit" != 1 ] || xp_admit_drop
-				rm -f "$SWITCH_LOCK" 2>/dev/null
-				say "  активный конфиг «$_act» обновлён (применится при переключении на $FAM_TNAME)"
-			else
-				[ "$_ra_admit" != 1 ] || xp_admit_drop
-				rm -f "$SWITCH_LOCK" 2>/dev/null
-				say "  активный конфиг «$_act» $CHG, но не удалось записать рабочий конфиг — применю при следующем обновлении"
-			fi
+			RA_FAIL=1; RA_MSG="не удалось применить новый конфиг «$_act»"
+			say "  $RA_MSG"
+			ev "subs-active-refused" 21600 "Новый конфиг активного сервера не применён" "$RA_MSG."
 		fi
+		[ "$_ra_admit" != 1 ] || xp_admit_drop
+		rm -f "$SWITCH_LOCK" 2>/dev/null
 	done
 }
 
@@ -2423,8 +2350,9 @@ cmd_put() {
 	if name_elsewhere "$_pun"; then echo "имя «$_pun» занято конфигом другого протокола"; return 1; fi
 	( umask 077; mkdir -p "$FAM_DIR" ) 2>/dev/null
 	_puf="$FAM_DIR/$_pun.$FAM_EXT"
-	( umask 077; lbl_commit_out "$_puf" cat "$_pus" ) 2>/dev/null || { echo "не удалось записать конфиг — нет места?"; return 1; }
-	chmod 600 "$_puf" 2>/dev/null
+	sh "$ENODIA_DIR/transport.sh" select-edit "${_puf#"$ENODIA_STATE/"}" "$_pus" || {
+		echo "не удалось записать конфиг — повторите обновление"; return 1;
+	}
 	lbl_commit_out "$NAMES" lbl_without "$NAMES" "^$_pun$TAB" "$_pun$TAB$_pud" 2>/dev/null && chmod 600 "$NAMES" 2>/dev/null
 	printf '%s\t%s\n' "$FAM_TNAME" "$_pun" > "$TMPD/changed"
 	AWG_DEFER=0
@@ -2562,17 +2490,19 @@ delete_saved_cfg() (   # kind, file, expected digest, wire lock pid, manual|prun
 	lbl_cfg_matches "$_da_cfg" "$_da_expected" ||
 		{ echo 'Конфиг изменился или его версия неизвестна. Обновите список серверов.'; exit 1; }
 
-	{ rm -f "$_da_cfg" 2>/dev/null && [ ! -e "$_da_cfg" ]; } || { echo "не удалось удалить $_da_name"; exit 1; }
+	_da_rel=${_da_cfg#"$ENODIA_STATE/"}
+	if [ "$_da_name" = "$_da_active" ]; then
+		if [ "$_da_kind" = awg ]; then
+			sh "$ENODIA_DIR/switch-vpn.sh" clear-selection "$_da_name" "$_da_rel" >/dev/null
+		else
+			sh "$ENODIA_DIR/transport.sh" select-edit "$_da_rel" - "${FAM_ACT##*/}" -
+		fi
+	else
+		sh "$ENODIA_DIR/transport.sh" select-edit "$_da_rel" -
+	fi || { echo "не удалось удалить $_da_name"; exit 1; }
 	_da_warn=0
 	if [ -f "$ENODIA_DIR/server-checks-lib.sh" ]; then
 		( . "$ENODIA_DIR/server-checks-lib.sh"; sc_drop "$_da_kind" "$_da_cfg" ) >/dev/null 2>&1
-	fi
-	if [ "$_da_name" = "$_da_active" ]; then
-		if [ "$_da_kind" = awg ]; then
-			sh "$ENODIA_DIR/switch-vpn.sh" clear-selection "$_da_name" >/dev/null 2>&1 || _da_warn=1
-		else
-			rm -f "$FAM_ACT" || _da_warn=1
-		fi
 	fi
 	lbl_publish_drop "$NAMES" "$_da_sub_stage" || _da_warn=1
 	lbl_publish_drop "$_da_names" "$_da_names_stage" || _da_warn=1

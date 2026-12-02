@@ -327,8 +327,8 @@ give_bg() {   # $1 = the dropped lines of the record
     _wgf=$(umask 077; mktemp /tmp/enodia-warp-give.XXXXXX 2>/dev/null) || return 0
     printf '%s\n' "$_wgl" > "$_wgf" || { rm -f "$_wgf"; return 0; }
     if [ -x /sbin/start-stop-daemon ]; then
-        start-stop-daemon -S -b -m -p "$_wgf.pid" -x /bin/sh -- "$ENODIA_DIR/warp.sh" run-give "$_wgf" >/dev/null 2>&1
-    else ( sh "$ENODIA_DIR/warp.sh" run-give "$_wgf" </dev/null >/dev/null 2>&1 & ); fi
+        daemon_exec_nofile start-stop-daemon -S -b -m -p "$_wgf.pid" -x /bin/sh -- "$ENODIA_DIR/warp.sh" run-give "$_wgf" >/dev/null 2>&1
+    else daemon_fork_sh "" "$ENODIA_DIR/warp.sh" run-give "$_wgf"; fi
     return 0
 }
 cmd_run_give() {   # $1 = the file of `id⇥token` pairs — ours by its name, and nothing else
@@ -816,6 +816,7 @@ warp_cfg_mutate() (
         { echo 'идёт смена транспорта или сервера — повторите'; exit 1; }
     trap 'rm -f "$WARP_SWITCH_LOCK"' EXIT
     trap 'exit 1' HUP INT TERM PIPE
+    sh "$ENODIA_DIR/transport.sh" select-recover || return 1
     "$@"
 )
 conf_apply() {
@@ -825,7 +826,7 @@ conf_apply() {
         [ "$(cat "$ENODIA_STATE/.active" 2>/dev/null | tr -d ' \r\n')" != "$_wnm" ] ||
         { echo "конфиг «$_wnm» изменён или выбран, пока шла работа — ничего не записано"; exit 1; }
     if [ -n "$_wc_stage" ]; then
-        mv -f "$_wc_stage" "$_wsrc" || { echo 'не удалось записать конфиг (место на разделе?)'; exit 1; }
+        sh "$ENODIA_DIR/transport.sh" select-edit "configs/$_wnm.conf" "$_wc_stage" || { echo 'не удалось записать конфиг (место на разделе?)'; exit 1; }
     fi
     [ "$#" = 0 ] || reg_put "$@" || :
 }
@@ -894,8 +895,8 @@ BUSY_MSG="[warp] другая работа с WARP уже идёт — дожд�
 start() {
     say "начинаю"
     if [ -x /sbin/start-stop-daemon ]; then
-        start-stop-daemon -S -b -m -p "$PIDF" -x /bin/sh -- "$ENODIA_DIR/warp.sh" "$@" >/dev/null 2>&1
-    else ( sh "$ENODIA_DIR/warp.sh" "$@" >/dev/null 2>&1 & echo $! > "$PIDF" ); fi
+        daemon_exec_nofile start-stop-daemon -S -b -m -p "$PIDF" -x /bin/sh -- "$ENODIA_DIR/warp.sh" "$@" >/dev/null 2>&1
+    else daemon_fork_sh "$PIDF" "$ENODIA_DIR/warp.sh" "$@"; fi
     # fixed-wait: not a daemon's start — the pidfile written by start-stop-daemon's child; a job that has already ended is not waited for longer.
     _wsw=0
     while ! job_alive "$PIDF" && [ "$_wsw" -lt 20 ]; do
@@ -944,25 +945,12 @@ conf_create() (   # rider, observed digest; called under switch admission
         _wlease=1
         warp_rider_expect "$1" "$2" || return 1
     fi
-    mkdir -p "$ENODIA_STATE/configs" || { echo 'нет каталога конфигов'; return 1; }
-    _wtmp="$ENODIA_STATE/configs/$_wnm.conf.$$"
-    ( umask 077; cp "$W/conf" "$_wtmp" ) || { echo 'не удалось записать конфиг (место на разделе?)'; return 1; }
-    # Reserve the name without clobbering concurrent uploads. The switch lock
-    # keeps deletion out of the interval between reservation and publication.
-    _wtk=0; _wtn=0
-    while [ "$_wtn" -lt 10 ]; do
-        _wtn=$((_wtn+1))
-        ( set -C; umask 077; : > "$ENODIA_STATE/configs/$_wnm.conf" ) 2>/dev/null && { _wtk=1; break; }
-        [ -e "$ENODIA_STATE/configs/$_wnm.conf" ] || break
-        _wnm=$(next_name) || { _wtk=2; break; }
-    done
-    case "$_wtk" in
-        1) ;;
-        2) echo 'имена WARP … WARP-9 заняты — удалите ненужный конфиг'; return 1 ;;
-        *) echo 'не удалось записать конфиг (место на разделе?)'; return 1 ;;
-    esac
-    mv "$_wtmp" "$ENODIA_STATE/configs/$_wnm.conf" || { echo 'не удалось записать конфиг (место на разделе?)'; return 1; }
-    _wtmp=''
+    if [ -e "$ENODIA_STATE/configs/$_wnm.conf" ]; then
+        _wnm=$(next_name) || { echo 'имена WARP … WARP-9 заняты — удалите ненужный конфиг'; return 1; }
+    fi
+    [ -d "$ENODIA_STATE/configs" ] || mkdir -p "$ENODIA_STATE/configs" || { echo 'нет каталога конфигов'; return 1; }
+    sh "$ENODIA_DIR/transport.sh" select-edit "configs/$_wnm.conf" "$W/conf" ||
+        { echo 'не удалось записать конфиг (место на разделе?)'; return 1; }
     reg_put "$_wpub" 1 "$_wrid" "$_wtok" "$(now_s)" "$_wport" "$_wcut" "$_wcolo" gen "$(now_s)" || :
     printf '%s\n' "$_wnm"
 )

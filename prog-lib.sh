@@ -115,6 +115,10 @@ prog_dl() {
     prog_on || return 0
     _prog_put -v t="${1:-0}" -v p="$2" -v u="$(uptime_s)" '$1 == "dl" { next } { print } END { print "dl " (t + 0) " " u " " p }'
 }
+prog_bound() {
+    prog_on || return 0
+    _prog_put -v b="$1" '$1 == "bound" { next } { print } END { print "bound " b }'
+}
 # prog_sub <key> <now|ok|bad> [n m [reason…]] — a step of the re-apply; it keeps the place where it first appeared.
 prog_sub() {
     prog_on || return 0
@@ -158,11 +162,14 @@ prog_json() {
     # The same directory check as the writers: before the first run since boot anyone could have made /tmp/enodia-upd with a «run» of
     # their own in it (review s.175 r3) — the screen draws only ours.
     if [ ! -f "$PROG_FILE" ] || ! _prog_safe || ! _prog_deps; then printf 'null'; return 0; fi
-    _prgp=$(awk '$1 == "dl" { print $4; exit }' "$PROG_FILE" 2>/dev/null)
+    _prgp=$(awk '$1 == "dl" { sub(/^dl [^ ]+ [^ ]+ /, ""); print; exit }' "$PROG_FILE" 2>/dev/null)
     # Measured only where the updater downloads (its mktemp -d, gh-update.sh::pkg_mkdir): root sizes no other file named in the line.
-    case "$_prgp" in /tmp/enodia-pkg.*/pkg.tar.gz) ;; *) _prgp="" ;; esac
+    case "$_prgp" in */enodia-pkg.*/pkg.tar.gz) ;; *) _prgp="" ;; esac
     _prgg=-1
-    if [ -n "$_prgp" ] && [ -f "$_prgp" ]; then _prgg=$(wc -c < "$_prgp" 2>/dev/null | tr -cd '0-9'); [ -n "$_prgg" ] || _prgg=-1; fi
+    if [ -n "$_prgp" ] && [ -f "$_prgp" ] && [ ! -L "$_prgp" ] &&
+        [ "$(stat -c '%u:%a' "${_prgp%/*}" 2>/dev/null)" = "$(id -u):700" ]; then
+        _prgg=$(stat -c %s "$_prgp" 2>/dev/null) || _prgg=-1
+    fi
     # Whole or nothing here too: a JSON cut by a failing awk would break the panel's whole status answer.
     # A line with a quote or a backslash is not one of ours (the writers strip both) — skipped, never printed into the JSON.
     _prgj=$(awk -v o="$1" -v up="$(uptime_s)" -v got="$_prgg" -v pa="$(prog_plan apply)" -v pr="$(prog_plan rollback)" '
@@ -173,6 +180,7 @@ prog_json() {
         $1 == "t1" { t1 = $2 + 0; closed = 1 }
         $1 == "st" { S[$2] = 1; SS[$2] = $3; TS[$2] = $4 + 0; TE[$2] = $5; N[$2] = $6 + 0; M[$2] = $7 + 0; X[$2] = $8 + 0; F[$2] = ($9 == "-" ? "" : $9) }
         $1 == "dl" { dt = $2 + 0; dts = $3 + 0; hasdl = 1 }
+        $1 == "bound" && $2 ~ /^[a-z_]+$/ { bound = $2 }
         $1 == "sub" { if (!(($2) in SB)) SO[++ns] = $2; SB[$2] = $3; SN[$2] = $4 + 0; SM[$2] = $5 + 0
                       r = ""; for (i = 6; i <= NF; i++) { if (i > 6) r = r " "; r = r $i }; SR[$2] = r; if ($3 == "bad") subbad = 1 }
         $1 == "now" { nk = $2; na = ""; for (i = 3; i <= NF; i++) { if (i > 3) na = na " "; na = na $i }; hasnow = 1 }
@@ -201,7 +209,7 @@ prog_json() {
             }
             printf "],\"dl\":"
             if (hasdl) printf "{\"total\":%d,\"ts\":%d,\"got\":%d}", dt, dts, got + 0; else printf "null"
-            printf ",\"subs\":["
+            printf ",\"bound\":\"%s\",\"subs\":[", bound
             # A step left running when the run ended takes the outcome of the run, as a stage does.
             for (i = 1; i <= ns; i++) {
                 k = SO[i]; st = SB[k]

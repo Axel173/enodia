@@ -21,6 +21,7 @@ without OpenWrt. Blocked sites go through your VPN server (AmneziaWG, Xray, Hyst
 
 - Installation from a computer: the wizard opens SSH on the router and installs the panel, the rest
   is done in the browser.
+- Router → Firmware services shows current RAM use by Xiaomi services and lets you stop or restore selected services.
 - Split routing by domains, subnets, geo categories and rule groups, separately for devices and
   Wi-Fi networks.
 - Several VPN protocols and up to six additional exits through other servers. A fallen exit can fall back to another

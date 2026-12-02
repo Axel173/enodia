@@ -55,9 +55,18 @@ pj_sweep() (
 pj_vpn_kind() {
 	case "$1" in
 		vpn_on|vpn_off|repair|zapret_off|switch_awg|switch_xray|switch_hy2|switch_trusttunnel|switch_byedpi|switch_zapret) return 0 ;;
+		*) pj_selection_kind "$1" >/dev/null ;;
+	esac
+}
+pj_selection_kind() {
+	case "$1" in
+		set_server) echo awg ;;
+		set_xray_server|set_hy2_server|set_trusttunnel_server) _pj_kind=${1#set_}; echo "${_pj_kind%_server}" ;;
 		*) return 1 ;;
 	esac
 }
+pj_selection_status() { sh "$ENODIA_DIR/transport.sh" select-job "$1"; }
+
 pj_vpn_load() {
 	pj_path vpn "$1" && pj_regular "$PJ_JOB/ticket" || return 1
 	read -r PJ_ID PJ_KIND PJ_PHASE PJ_PID PJ_START < "$PJ_JOB/ticket" &&
@@ -69,6 +78,7 @@ pj_vpn_ticket() {
 pj_vpn_live() {
 	case "$PJ_PHASE" in
 		starting)
+			proc_ref_alive "$PJ_PID" "$PJ_START" && return 0
 			_pj_mtime=$(stat -c %Y "$PJ_JOB/ticket" 2>/dev/null) || return 1
 			[ "$(age_since "$_pj_mtime")" -le "$DAEMON_PID_GRACE" ] ;;
 		running) proc_ref_alive "$PJ_PID" "$PJ_START" ;;
@@ -120,6 +130,11 @@ pj_vpn_drain() {
 }
 pj_vpn_teardown() (
 	if pj_vpn_holds "${ENODIA_PANEL_VPN_FENCE:-}"; then "$@"; return; fi
+	# Off records intent before it performs teardown. A live selection needs
+	# to observe that intent while it can still restore the prior selection.
+	if [ "$1" = cmd_off ] && pj_vpn_current && pj_selection_kind "$PJ_KIND" >/dev/null; then
+		"$@"; return
+	fi
 	if pj_vpn_fence 75; then
 		pj_vpn_drain
 		pj_vpn_invoke "$@"
@@ -133,7 +148,8 @@ pj_vpn_clear() {
 }
 
 pj_vpn_status() (
-	pj_vpn_latest || return 1
+	pj_vpn_latest || { pj_selection_status ''; return; }
+	if ! pj_regular "$PJ_JOB/result" && pj_selection_kind "$PJ_KIND" >/dev/null && pj_selection_status "$PJ_ID"; then return; fi
 	if ! pj_regular "$PJ_JOB/result" && ! pj_vpn_live; then
 		pj_fresh "$PJ_JOB/ticket" || return 1
 		# A late worker must see the same atomic cancellation that the
@@ -173,21 +189,43 @@ pj_vpn_admit() (
 	fi
 	pj_sweep "$PJ_ROOT/vpn" pj_vpn_sweep_live
 	PJ_KIND=$1
-	if ! { PJ_JOB=$(pj_new vpn) && PJ_ID=${PJ_JOB##*.} && pj_vpn_ticket starting - - &&
+	if ! { PJ_JOB=$(pj_new vpn) && PJ_ID=${PJ_JOB##*.}; }; then
+		[ "$1" != vpn_off ] || return 2
+		pj_vpn_error "Не удалось подготовить операцию VPN."; return
+	fi
+	if ! { pj_vpn_ticket starting "$_pj_self" "$_pj_ref" &&
 		pj_write "$PJ_ROOT/vpn.latest" printf '%s\n' "$PJ_ID"; }; then
 		[ "$1" != vpn_off ] || return 2
 		pj_vpn_error "Не удалось подготовить операцию VPN."; return
+	fi
+	if _pj_select=$(pj_selection_kind "$PJ_KIND"); then
+		_pj_prc=0
+		pj_vpn_invoke vpn_action_prepare "$_pj_select" >/dev/null 2>&1 || _pj_prc=$?
+		if [ "$_pj_prc" != 0 ] || ! pj_vpn_ticket starting "$_pj_self" "$_pj_ref"; then
+			# rc 4 = transport.sh::selection_locked: another switch holds the carrier — the list is fine, only the moment is not.
+			if [ "$_pj_prc" = 4 ]; then _pj_message='Роутер занят другой операцией — попробуйте через минуту'
+			else _pj_message='Не удалось подготовить выбор сервера. Обновите список и повторите.'; fi
+			pj_selection_cancel "$_pj_message"
+			pj_vpn_error "$_pj_message"; return
+		fi
 	fi
 	# The pidfile is also SSD's match selector. Only the fenced transition
 	# of the worker itself can authorize execution.
 	if ! ENODIA_VPN_ACTION_WORKER=1 REQUEST_METHOD= start-stop-daemon -S -b -m -p "$PJ_JOB/pid" \
 		-x /bin/sh -- "$0" "$PJ_ID" </dev/null >/dev/null 2>&1; then
-		if [ "$1" = vpn_off ]; then pj_vpn_record; else
-			pj_vpn_cancel "Не удалось запустить операцию VPN."
-		fi
+		case "$1:$_pj_select" in
+			vpn_off:*) pj_vpn_record ;;
+			*:) pj_vpn_cancel "Не удалось запустить операцию VPN." ;;
+			*) pj_selection_cancel "Не удалось запустить операцию VPN." ;;
+		esac
 	fi
 	printf '{"ok":true,"pending":true,"job":"%s","phase":"starting"}\n' "$PJ_ID"
 )
+pj_selection_cancel() {
+	pj_vpn_cancel "$1" || return 1
+	# The cancelled ticket lets the same locked recovery gate retire preparation.
+	sh "$ENODIA_DIR/transport.sh" select-recover >/dev/null 2>&1
+}
 pj_vpn_start() {
 	pj_vpn_admit "$1"
 	[ "$?" != 2 ] || pj_vpn_run "$1"

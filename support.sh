@@ -55,6 +55,7 @@
 #   support.sh set-relay IP PORT [USER]  — записать координаты релея в $RELAY_CONF (деплой/тест)
 
 ENODIA_DIR=${ENODIA_DIR:-/data/usr/app/enodia}
+if [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi
 ENODIA_STATE=${ENODIA_STATE:-/data/usr/app/enodia-state}
 # Сброс УЖЕ УСТАНОВЛЕННЫХ соединений — только через ct-lib.sh: на ядре 4.4 (AX3600/BE3600)
 # утилиты conntrack в прошивке НЕТ ВООБЩЕ, и прежний `conntrack -F || true` был тихим no-op —
@@ -181,7 +182,7 @@ tunnel_spawn() {
         # сторож — дочерним процессом; замер BE7000 23.09.2026), поэтому пидфайл остаётся пидом dbclient. Нет `timeout -t` — как раньше.
         _tsl=$(( _tse - $(date +%s) )); _tst=""
         [ "$_tsl" -gt 0 ] && timeout -t 1 true >/dev/null 2>&1 && _tst="timeout -t $_tsl "
-        start-stop-daemon -S -b -m -p "$PIDFILE" -x /bin/sh -- -c \
+        daemon_exec_nofile start-stop-daemon -S -b -m -p "$PIDFILE" -x /bin/sh -- -c \
             "exec ${_tst}dbclient -N -y -y -K 30 $_eo $AUTH -R 127.0.0.1:$pt:127.0.0.1:22 -p $RELAY_PORT $RELAY_USER@$RELAY_IP >>'$LOG' 2>&1"
         sleep 3
         if proc_alive "$PIDFILE"; then

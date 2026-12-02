@@ -134,6 +134,7 @@ dev-names.sh
 lan-dns.sh
 label-lib.sh
 panel-job-lib.sh
+selection-journal.sh
 # The update's progress by stages for the «Обновление» screen (/tmp/enodia-upd.prog): written by gh-update, pkg-install, install,
 # heal replay and slots-up, read by gh-update.sh status-json — one owner of the file and its format.
 prog-lib.sh
@@ -170,6 +171,8 @@ stock-backup.sh
 # «Кто ест ОЗУ» — тот же по форме ответ, но про живые процессы; зовёт карточка «О роутере»
 # (data?section=ram) ЛЕНИВО, по клику. Ничего не меняет и ничего не запускает.
 ram-usage.sh
+stock-svc-lib.sh
+stock-svc.sh
 notify.sh
 notify-event.sh
 events.sh

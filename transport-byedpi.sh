@@ -498,6 +498,7 @@ cmd_health() {
         log "health: несущая byedpi просела (ciadpi/hev/tun) — переподнимаю на месте"
         reup_carrier || { log "health: переподнять byedpi не удалось — отдаю эскалацию оркестратору"; return 1; }
     fi
+    if [ "${ENODIA_CLIENT_CHECK:-0}" = 1 ]; then hev_accept; return; fi
     # Проба egress ПО IP (без резолва!): даём ciadpi готовый IP, не имя → не зависит от DNS.
     # Раньше била --socks5-hostname api.ipify.org → ciadpi не мог зарезолвить (DNS прямой, его
     # сервер не в туннеле) → ложный fail → watchdog уводил byedpi обратно на awg, byedpi «не
@@ -526,11 +527,12 @@ cmd_health() {
 cmd_failover() {
     t=awg; [ -f "$TRANSPORT_FLAG" ] && t=$(cat "$TRANSPORT_FLAG")
     [ "$t" = byedpi ] || { log "byedpi-failover: byedpi не активен → эскалация на оркестраторе"; return 1; }
-    # Ручная смена транспорта в процессе (lock) — не переподнимаем то, что сейчас штатно снимают
-    # (иначе осиротевшие ciadpi/hev + чужой default в table 1000; см. тот же гард в cmd_health).
-    # Отвечаем 0 = «не вмешиваюсь», а не 1: «эскалируй cross» посреди ручного switch — худшее.
-    [ -e "$SWITCH_LOCK" ] && { log "byedpi-failover: идёт смена транспорта (lock) — не вмешиваюсь"; return 0; }
-    if sweep_fresh; then log "byedpi-failover: идёт браузер-свип — остаёмся на byedpi"; return 0; fi
+    # The dispatcher holds this lock across reup and the marked verdict.
+    if [ -e "$SWITCH_LOCK" ] && { [ -z "${ENODIA_SWITCH_HOLDER:-}" ] ||
+       [ "$(cat "$SWITCH_LOCK" 2>/dev/null)" != "$ENODIA_SWITCH_HOLDER" ]; }; then
+        log "byedpi-failover: идёт смена транспорта (lock) — не вмешиваюсь"; return 4
+    fi
+    if sweep_fresh; then log "byedpi-failover: идёт браузер-свип — остаёмся на byedpi"; return 4; fi
     # Путь клиентов через hev мёртв, и перезапуск hev не помог: переподъём ниже (тот же перезапуск ciadpi+hev со сбросом соединений)
     # каждые 4 минуты ничего не меняет — отдаём эскалацию сторожу (разбор — xray-transport.sh cmd_failover; ревью с.93, круг 2).
     if command -v hev_path_dead >/dev/null 2>&1 && hev_path_dead main; then
@@ -542,7 +544,7 @@ cmd_failover() {
         # again — a re-assert with a flush of the carrier's flows every 4 min, and the ladder never reached cross or direct mode
         # (AX3600, 30.10.2026). The self-shutdown this verb is for passes: a revived ciadpi forwards at once. A refusal leaves the
         # carrier up — the watchdog's escalation takes it down (`down` / ensure_direct_mode, or `switch` on cross).
-        if bd_egress_ok "--socks5 $SOCKS_ADDR:$SOCKS_PORT"; then
+        if hev_accept; then
             log "byedpi-failover: ciadpi/hev снова подняты и форвардят наружу — остаёмся на byedpi"
             return 0
         fi

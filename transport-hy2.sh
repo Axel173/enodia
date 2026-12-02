@@ -78,7 +78,7 @@ SOCKS_ADDR=127.0.0.1
 SOCKS_PORT=10808                             # ТОТ ЖЕ порт, что у xray → общий hev.yaml несёт оба
 HY2=$(bin_path hysteria)
 HEV=$(bin_path hev)
-HY2_YAML="$ENODIA_STATE/hysteria.yaml"       # активный конфиг (генерит меню; socks5.listen ОБЯЗАН быть 127.0.0.1:10808)
+HY2_YAML="${ENODIA_SELECTION_INPUT:-$ENODIA_STATE}/hysteria.yaml"       # активный конфиг (генерит меню; socks5.listen ОБЯЗАН быть 127.0.0.1:10808)
 SEED_CONF="/etc/dnsmasq.d/02-altserver.conf" # локальный dnsmasq-ответ server-host->IP (демон резолвит имя сам)
 HEV_YAML="$ENODIA_DIR/hev.yaml"
 HY2_PID=/tmp/enodia-hysteria.pid
@@ -290,7 +290,8 @@ free_foreign_socks() {
     i=0; while [ $i -lt 5 ]; do netstat -ltn 2>/dev/null | grep -q "$SOCKS_ADDR:$SOCKS_PORT" || break; sleep 1; i=$((i+1)); done
 }
 start_daemons() {
-    local _hy_warm=0
+    local _hy_warm=0 HY2_YAML=$HY2_YAML
+    if [ -n "${ENODIA_SELECTION_INPUT:-}" ]; then HY2_YAML="$ENODIA_SELECTION_INPUT/hysteria.yaml"; fi
     [ -x "$HY2" ] || { log "НЕТ бинаря $HY2 — поставьте его в панели: «Компоненты»"; return 1; }
     [ -x "$HEV" ] || { log "НЕТ бинаря $HEV"; return 1; }
     [ -s "$HY2_YAML" ] || { log "НЕТ конфига $HY2_YAML — добавьте hy2-конфиг (меню)"; return 1; }
@@ -356,7 +357,7 @@ restart_hy2() {   # [config, name (empty if restored), seed retire mode]
     # Резолв кандидата ДО остановки живой hysteria — зеркало restart_xray: seed_host_dns ретраит
     # до 6 раз, и всё это время демон был бы уже убит ради кандидата, который может не встать
     # вовсе (минуты «интернет есть/нет» на каждом проходе пула).
-    local _hfr_host _hfr_ip=""
+    local _hfr_host _hfr_ip="" HY2_YAML=$HY2_YAML
     if [ "$#" -gt 0 ]; then
         _hfr_host=$(hy2_server_host "$1")
         [ -n "$_hfr_host" ] || return 2
@@ -371,14 +372,20 @@ restart_hy2() {   # [config, name (empty if restored), seed retire mode]
     # xray-transport.sh::restart_xray). Ждём РЕАЛЬНОЙ смерти демона, убираем пидфайл (иначе
     # start-stop-daemon -S по нему найдёт живого и не стартует вовсе), добиваем держателя порта,
     # и лишь потом спавним; успех = «порт слушает И держит НАШ pid», а не просто «кто-то слушает».
+    if [ -n "${2:-}" ]; then
+        sel_trial hy2 "$2" "$1" || return 1
+        HY2_YAML="$ENODIA_SELECTION_INPUT/hysteria.yaml"
+    fi
     start-stop-daemon -K -p "$HY2_PID" 2>/dev/null
     i=0; while [ $i -lt 6 ] && proc_alive "$HY2_PID"; do sleep 1; i=$((i+1)); done
     rm -f "$HY2_PID" 2>/dev/null
     free_foreign_socks
     if { [ "$#" = 0 ] || {
-        { [ -z "$2" ] || lbl_pair_replace "$HY2_YAML" "$1" "$ENODIA_STATE/.hy2-active" "$2"; } &&
         seed_host_dns "$_hfr_host" "$SEED_CONF" "$_hfr_ip"
-    }; } && spawn_hysteria seeded && daemon_wait_port "$HY2_PID" hysteria 25 "$SOCKS_ADDR" "$SOCKS_PORT" && socks_ours; then return 0; fi
+    }; } && spawn_hysteria seeded && {
+        [ -z "${ENODIA_SELECTION_TOKEN:-}" ] || ! ip link show "$TUN" >/dev/null 2>&1 ||
+            carrier_trial_track hy2 0 "$TUN" "$(cat "$HY2_PID" 2>/dev/null)" hysteria
+    } && daemon_wait_port "$HY2_PID" hysteria 25 "$SOCKS_ADDR" "$SOCKS_PORT" && socks_ours; then return 0; fi
     log "restart_hy2: $DAEMON_WAIT_WHY"
     start-stop-daemon -K -p "$HY2_PID" 2>/dev/null
     rm -f "$HY2_PID" 2>/dev/null
@@ -393,9 +400,8 @@ restart_hy2() {   # [config, name (empty if restored), seed retire mode]
 # Возврат: 0 — встали на рабочий hy2-резерв (.hy2-active обновлён); 1 — ни один не поднялся
 # (вызывающий watchdog эскалирует: cross→awg или прямой режим).
 cmd_failover() {
-    lbl_pair_recover "$HY2_YAML" "$ENODIA_STATE/.hy2-active" || return 1
     local HEALTH_ALT=1
-    _hfr_original=
+    local ENODIA_CLIENT_CHECK=1 IP_PROBE_END=$(probe_attempt_end)
     # Путь клиентов через hev мёртв, и перезапуск hev не помог — сменой сервера не вылечить (разбор — xray-transport.sh cmd_failover).
     if command -v hev_path_dead >/dev/null 2>&1 && hev_path_dead main; then
         log "hy2-failover: путь клиентов через hev мёртв и перезапуск hev не помог — серверы не перебираю, эскалация у сторожа"; return 1; fi
@@ -412,7 +418,7 @@ cmd_failover() {
     cur=$(cat "$ENODIA_STATE/.hy2-active" 2>/dev/null | tr -d ' \r\n')
 
     # Уже здоров? Ни чинить, ни перебирать нечего (разовая осечка сама прошла).
-    if cmd_health; then log "hy2-failover: транспорт уже здоров — нечего делать"; return 0; fi
+    if IP_PROBE_END=$(( $(_ip_probe_now) + 4 )) cmd_health; then log "hy2-failover: транспорт уже здоров — нечего делать"; return 0; fi
 
     # ФАЗА 0 — ПОЧИНКА ОБЩЕЙ НЕСУЩЕЙ (hev/xtun/socks), а НЕ перебор серверов. Зеркало
     # xray-transport.sh (hev общий на xray/hy2): смерть hev маскировалась под «сервер мёртв»,
@@ -428,7 +434,7 @@ cmd_failover() {
         if start_daemons; then
             apply_hy2_routing || return 1
             ct_flush_route "$FWMARK" "$TABLE"   # the server changed, the transport did not: only the flows riding table $TABLE (ct-lib.sh)
-            if cmd_health; then
+            if cmd_health && set_hy2_dns; then
                 log "hy2-failover: несущая восстановлена на текущем сервере ${cur:-?} — перебор не понадобился"
                 return 0
             fi
@@ -446,7 +452,10 @@ cmd_failover() {
     else
         _hf_files=$(printf '%s\n' "$ENODIA_STATE"/hy2-configs/*.yaml)
     fi
+    _hfr_cursor="$HY2_PID.reserve-cursor"
+    _hf_files=$(probe_reserve_order "$_hfr_cursor" "$_hf_files")
     while IFS= read -r f <&8; do
+        _ip_probe_timeout 16 >/dev/null || break
         [ -f "$f" ] || continue
         # VPN выключили вручную посреди перебора — дальше не пробуем (зеркало xray-transport.sh).
         carrier_barred && { log "hy2-failover: VPN выключили вручную — прерываю перебор"; break; }
@@ -458,16 +467,14 @@ cmd_failover() {
             log "hy2-failover: пропускаю $name — сервер задан именем, а DNS сейчас мёртв"
             continue
         fi
-        if [ -z "$_hfr_original" ]; then
-            _hfr_original=$(mktemp -d "$ENODIA_STATE/.select.XXXXXX") || return 1
-            lbl_pair_save "$HY2_YAML" "$ENODIA_STATE/.hy2-active" "$_hfr_original" || { rmdir "$_hfr_original"; return 1; }
-        fi
         log "hy2-failover: пробую $name…"
-        restart_hy2 "$f" "$name" defer; rc=$?
+        ( umask 077; printf '%s\n' "$f" > "$_hfr_cursor" )
+        DAEMON_WAIT_END=$IP_PROBE_END restart_hy2 "$f" "$name" defer; rc=$?
         [ "$rc" = 2 ] || _hfr_touched=1
         [ "$rc" = 2 ] && { dns_dead=1; log "hy2-failover: $name не резолвится — DNS мёртв (upstream заперт в несущей)"; }
-        if [ "$rc" = 0 ] && HEALTH_ALT=0 cmd_health; then
-            lbl_pair_discard "$_hfr_original"
+        if [ "$rc" = 0 ] && { ip link show "$TUN" >/dev/null 2>&1 || { start_daemons && apply_hy2_routing; }; } &&
+            cmd_health && set_hy2_dns && sel_trial_accept; then
+            rm -f "$_hfr_cursor"
             seed_dns_reload_pending   # A literal winner can have no new seed to publish.
             ct_flush_route "$FWMARK" "$TABLE"
             ip=$(probe_ext_ip "--socks5-hostname $SOCKS_ADDR:$SOCKS_PORT" 8)
@@ -487,6 +494,7 @@ hy2-конфиг: $name — VPN снова работает. Внешний IP: 
             fi
             return 0
         fi
+        sel_trial_recover || return 4
         tried="$tried $name"
         if [ "$_hfw" = 1 ] && ! wan_probe_ok && ! wan_recheck; then
             _hfwl=1; log "hy2-failover: интернет через WAN пропал посреди перебора — прерываю (недостижим любой сервер)"; break
@@ -494,13 +502,6 @@ hy2-конфиг: $name — VPN снова работает. Внешний IP: 
     done 8<<EOF
 $_hf_files
 EOF
-    # Ни один резерв не встал → вернём исходный активный, чтобы down/мониторинг шли по нему.
-    if [ -n "$_hfr_original" ] && [ "$_hfr_touched" = 1 ]; then
-        lbl_pair_restore "$HY2_YAML" "$ENODIA_STATE/.hy2-active" "$_hfr_original" ||
-            { log "hy2-failover: не удалось вернуть исходный конфиг и выбор ($_hfr_original)"; return 1; }
-        carrier_barred || [ ! -s "$HY2_YAML" ] || restart_hy2 "$HY2_YAML" ''
-    fi
-    lbl_pair_discard "$_hfr_original"
     [ "$_hfr_touched" = 0 ] || seed_dns_reload_pending
     carrier_barred && { log "hy2-failover: перебор прерван — VPN выключен вручную, несущую не поднимаю"; return 1; }
     if [ "$_hfwl" = 1 ]; then
@@ -516,12 +517,14 @@ apply_hy2_routing() {
     ip link set "$TUN" up 2>/dev/null || return 1
     ipt_top FORWARD -o "$TUN" -j ACCEPT || return 1
     ipt_top FORWARD -i "$TUN" -j ACCEPT || return 1
+    if [ -n "${ENODIA_SELECTION_TOKEN:-}" ]; then
+        carrier_trial_track hy2 0 "$TUN" "$(cat "$HY2_PID" 2>/dev/null)" hysteria || return 1
+    fi
     ip route replace default dev "$TUN" table "$TABLE"
 }
 
 # ============================================================
 cmd_up() {
-    lbl_pair_recover "$HY2_YAML" "$ENODIA_STATE/.hy2-active" || return 1
     if ! start_daemons; then
         log "запуск не удался — несущая не поднята (оркестратор решит, что дальше)"
         stop_daemons
@@ -595,6 +598,7 @@ cmd_health() {
     proc_alive "$HY2_PID" || { log "health: hysteria не жив"; return 1; }
     proc_alive "$HEV_PID" || { log "health: hev не жив"; return 1; }
     ip link show "$TUN" >/dev/null 2>&1 || { log "health: нет $TUN"; return 1; }
+    if [ "${ENODIA_CLIENT_CHECK:-0}" = 1 ]; then hev_accept; return; fi
     probe_egress_ok "--socks5-hostname $SOCKS_ADDR:$SOCKS_PORT" 8 "${HEALTH_ALT:-1}" || { log "health: проба egress пуста"; return 1; }
     # Сервер жив — а путь КЛИЕНТОВ (TUN → hev → socks)? Мимо hev проба выше не видит залипшего hev (разбор и лечение —
     # slot-tun-lib.sh::hev_path_check). Нет функции (старый слой) — как раньше.
@@ -714,6 +718,7 @@ case "$1" in
     # Берущие несущую — через carrier_run (daemon-lib.sh), см. xray-transport.sh.
     up)       carrier_run cmd_down cmd_up ;;
     down)     cmd_down ;;
+    selection-release) carrier_trial_down "$(cat "$HY2_PID" 2>/dev/null)" hysteria "$TABLE" cmd_down "$3" ;;
     cold)     : ;;                        # тёплого резерва нет: демонов гасит сам `down` (stop_daemons)
     status)   cmd_status ;;
     health)   carrier_run cmd_down cmd_health ;;   # залипший hev перезапускает на месте (hev_path_check) — берёт несущую

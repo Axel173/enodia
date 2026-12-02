@@ -92,6 +92,7 @@ STORE_MNT_OLD=/mnt/be7000-usb
 # panel.js in 1252 KiB. Keep 1 MiB free for writes and filesystem overhead.
 DATA_RESERVE_B=1048576                  # 1 MiB
 DATA_TIGHT_B=41943040                   # 40 MiB snapshot policy ceiling for resident flash
+STORE_RESERVE_B=16777216                # 16 MiB
 
 # --- ПРАВА НА НАШИ КАТАЛОГИ: ВОССТАНАВЛИВАЕМ, А НЕ НАСЛЕДУЕМ ------------------------------
 # ЕДИНСТВЕННЫЙ владелец ответа «какие права у наших каталогов»: зовут его установщик (на каждом
@@ -244,6 +245,520 @@ data_flash_tight() {
     [ "$_dft" -le "$DATA_TIGHT_B" ] || [ "$(fs_free_b "$ENODIA_BOOT")" -lt "$DATA_RESERVE_B" ]
 }
 
+# Update workspaces: physical directory, mount generation and inode must all
+# match. A path can resolve onto resident flash after the drive disappears.
+UPDATE_WS_RAM_B=8388608
+UPDATE_WS_OVERHEAD_B=65536
+UPDATE_WS_MAX_B=67108864
+UPDATE_WS_RAM=${UPDATE_WS_RAM_DIR:-/tmp}
+UPDATE_RECOVERY_FILE="$ENODIA_STATE/.gh-update.recovery"
+UPDATE_SWAP_MINFREE_KB=${PKG_MINFREE_KB:-1024}
+
+# The swap writes adjacent copies before unlinking any obsolete paths.
+update_ws_swap_need_kb() { printf '%s\n' "$((($1 + 1023) / 1024 + UPDATE_SWAP_MINFREE_KB))"; }
+update_ws_swap_preflight_kb() {
+    # A placement estimate until the incoming archive member sizes are known.
+    _uwpf_max=$1
+    if [ -f "$ENODIA_DIR/update-manifest.txt" ]; then
+        _uwpf_max=$(sed 's/^[[:space:]]*//; s/[[:space:]]*$//' "$ENODIA_DIR/update-manifest.txt" |
+            while IFS= read -r _uwpf_file || [ -n "$_uwpf_file" ]; do
+                update_ws_safe_rel "$_uwpf_file" && [ -f "$ENODIA_DIR/$_uwpf_file" ] || continue
+                stat -c %s "$ENODIA_DIR/$_uwpf_file" 2>/dev/null
+            done | awk -v largest="$1" '$1+0>largest {largest=$1+0} END {printf "%.0f", largest}')
+    fi
+    update_ws_swap_need_kb "$_uwpf_max"
+}
+update_ws_swap_measure() {   # unpacked root + paths, or archive member sizes and paths
+    UPDATE_WS_SWAP_GROWTH=0 UPDATE_WS_SWAP_PROBE_GROWTH=0
+    UPDATE_WS_SWAP_FILE= UPDATE_WS_SWAP_OTHER=0
+    _uwsm_probe=0 _uwsm_overlap=0
+    while IFS=' ' read -r _uwsm_size _uwsm_path || [ -n "$_uwsm_size" ]; do
+        if [ -n "$1" ]; then
+            _uwsm_path=$_uwsm_size
+            update_ws_safe_rel "$_uwsm_path" && [ -f "$1/$_uwsm_path" ] || continue
+            cmp -s "$1/$_uwsm_path" "$ENODIA_DIR/$_uwsm_path" && continue
+            _uwsm_size=$(stat -c %s "$1/$_uwsm_path" 2>/dev/null)
+        else
+            update_ws_safe_rel "$_uwsm_path" || continue
+        fi
+        case "$_uwsm_size" in ''|*[!0-9]*) continue ;; esac
+        _uwsm_old=0
+        if [ -f "$ENODIA_DIR/$_uwsm_path" ]; then
+            _uwsm_old=$(stat -c %s "$ENODIA_DIR/$_uwsm_path" 2>/dev/null) || _uwsm_old=0
+        fi
+        _uwsm_growth=$((_uwsm_size > _uwsm_old ? _uwsm_size - _uwsm_old : 0))
+        UPDATE_WS_SWAP_GROWTH=$((UPDATE_WS_SWAP_GROWTH + _uwsm_growth))
+        # Growth already includes the part of this copy that outlives its old file.
+        _uwsm_extra=$((_uwsm_size - _uwsm_growth))
+        if [ "$_uwsm_old" -gt 0 ] && [ "$_uwsm_size" -gt "$_uwsm_probe" ]; then
+            UPDATE_WS_SWAP_FILE=$_uwsm_path UPDATE_WS_SWAP_PROBE_GROWTH=$_uwsm_growth
+            _uwsm_probe=$_uwsm_size
+            _uwsm_previous=$_uwsm_overlap
+            _uwsm_overlap=$_uwsm_extra
+            _uwsm_extra=$_uwsm_previous
+        fi
+        [ "$_uwsm_extra" -le "$UPDATE_WS_SWAP_OTHER" ] || UPDATE_WS_SWAP_OTHER=$_uwsm_extra
+    done
+    UPDATE_WS_SWAP_BYTES=$((UPDATE_WS_SWAP_GROWTH + (_uwsm_overlap > UPDATE_WS_SWAP_OTHER ? _uwsm_overlap : UPDATE_WS_SWAP_OTHER)))
+}
+update_ws_ram_rescue() {
+    [ "$PKG_SNAP_ACK" = 1 ] && data_flash_tight "$ENODIA_STATE/.gh-backup"
+}
+update_ws_mount() {
+    awk -v p="$1" '{
+        m=$5; gsub(/\\040/, " ", m)
+        if ((m=="/" || p==m || index(p,m "/")==1) && length(m)>=n) {
+            n=length(m); found=$1 ":" $3
+        }
+    } END {if (found!="") print found; else exit 1}' "${ENODIA_MOUNTINFO:-/proc/self/mountinfo}"
+}
+update_ws_id() (
+    case "$1" in /*) ;; *) return 1 ;; esac
+    case "$1" in *\\*|*[[:cntrl:]]*) return 1 ;; esac
+    cd -P -- "$1" 2>/dev/null && [ "$(pwd -P)" = "$1" ] || return 1
+    _uwi_mnt=$(update_ws_mount "$1") && _uwi_gen=$(stat -c '%d:%i:%u:%a' .) || return 1
+    printf '%s:%s\n' "$_uwi_mnt" "$_uwi_gen"
+)
+update_ws_no_submounts() {
+    awk -v p="$1" '{m=$5; gsub(/\\040/, " ", m); if (index(m,p "/")==1) bad=1}
+        END {exit bad}' "${ENODIA_MOUNTINFO:-/proc/self/mountinfo}"
+}
+# Payload whitelist: relative code/panel paths only, no '..', no secrets/configs.
+# Single owner for pkg-install.sh and update_ws_recover (checked by C6 and C138).
+update_ws_safe_rel() {
+    case "$1" in
+        ''|/*|*..*|*[!A-Za-z0-9._/-]*) return 1 ;;
+        awg.conf|notify.conf|xray.json|hysteria.yaml) return 1 ;;
+        configs/*|xray-configs/*|hy2-configs/*) return 1 ;;
+        *.sh|*.conf.example|VERSION|update-manifest.txt|hev.yaml|web/*) return 0 ;;
+        geo-*-catalog.txt|bin-manifest.txt) return 0 ;;
+        nfq-kmods.txt|nfq-kmods/*.tar.gz) return 0 ;; # signed, exact-firmware support data
+        nfq-kmods/README.txt|nfq-kmods/enodia_noflow.c) return 0 ;;
+        amnezia-gw.pem) return 0 ;;   # Amnezia's PUBLIC key for Premium (premium.sh) — by its one name, not «any .pem»
+        *) return 1 ;;
+    esac
+}
+# Executable on the router — same rule as dev/build-release.py::is_exec.
+update_ws_exec_rel() { case "$1" in *.sh|web/cgi-bin/*|web/htmlwrap) return 0 ;; *) return 1 ;; esac; }
+update_ws_boot_id() {
+    _uwbi=
+    read -r _uwbi < "${ENODIA_BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}" 2>/dev/null || :
+    printf '%s' "$_uwbi"
+}
+update_ws_lease_ok() {
+    [ -n "${UPDATE_WS_TOKEN:-}" ] && [ ! -L "$UPDATE_WORK_LOCK" ] &&
+        [ "$(cat "$UPDATE_WORK_LOCK/tok" 2>/dev/null)" = "$UPDATE_WS_TOKEN" ] &&
+        update_work_ref_alive "$UPDATE_WORK_LOCK/tok"
+}
+update_ws_reap_dir() {   # $1 = dir path, $2 = expected update_ws_id (optional for sweep)
+    _uwrd_d=$1; _uwrd_id=${2:-}
+    [ -n "$_uwrd_d" ] && [ -d "$_uwrd_d" ] && [ ! -L "$_uwrd_d" ] || return 0
+    case "${_uwrd_d##*/}" in enodia-pkg.??????|enodia-pkg-inst.??????) ;; *) return 0 ;; esac
+    [ ! -e "$_uwrd_d/.keep" ] && [ ! -e "$_uwrd_d/.pending" ] || return 0
+    if [ -n "$_uwrd_id" ]; then
+        [ "$(update_ws_id "$_uwrd_d")" = "$_uwrd_id" ] || return 0
+    else
+        [ "$(stat -c '%u:%a' "$_uwrd_d" 2>/dev/null)" = "$(id -u):700" ] || return 0
+    fi
+    update_ws_no_submounts "$_uwrd_d" || return 0
+    rm -rf "$_uwrd_d" 2>/dev/null || :
+}
+update_ws_journal_path() {
+    [ -f "$UPDATE_RECOVERY_FILE" ] && [ ! -L "$UPDATE_RECOVERY_FILE" ] || return 0
+    sed -n "s/^$1=//p" "$UPDATE_RECOVERY_FILE" | tail -n 1
+}
+update_ws_sweep_stale() {
+    # A previous installer can leave an external rescue without a marker.
+    _uwss_rec_ws=$(update_ws_journal_path ws)
+    _uwss_rec_work=$(update_ws_journal_path work)
+    for _uwss_ref in "$UPDATE_WORK_LOCK/reclaim_ws" "$UPDATE_WORK_LOCK/reclaim_work"; do
+        [ -f "$_uwss_ref" ] && [ ! -L "$_uwss_ref" ] || continue
+        _uwss_path=; _uwss_id=
+        read -r _uwss_path < "$_uwss_ref" 2>/dev/null || :
+        read -r _uwss_id < "${_uwss_ref}_id" 2>/dev/null || :
+        rm -f "$_uwss_ref" "${_uwss_ref}_id" 2>/dev/null || :
+        [ "$_uwss_path" != "$_uwss_rec_ws" ] && [ "$_uwss_path" != "$_uwss_rec_work" ] || continue
+        update_ws_reap_dir "$_uwss_path" "$_uwss_id"
+    done
+    # Across reboots /tmp loses the lease lock; sweep orphaned persistent staging under our exclusive lease.
+    for _uwss_p in "${ENODIA_BOOT%/*}" "${STORE_DIR:-}"; do
+        [ -n "$_uwss_p" ] && [ -d "$_uwss_p" ] && [ ! -L "$_uwss_p" ] || continue
+        for _uwss_d in "$_uwss_p"/enodia-pkg.??????; do
+            [ -d "$_uwss_d" ] || continue
+            [ "$_uwss_d" != "$_uwss_rec_ws" ] || continue
+            update_ws_reap_dir "$_uwss_d"
+        done
+    done
+    return 0
+}
+update_ws_take() {
+    UPDATE_WS_TOKEN=$$.$(proc_start_id "$$")
+    daemon_admit_try "$UPDATE_WORK_LOCK" '' "$UPDATE_WS_TOKEN" nosleep update || {
+        UPDATE_WS_TOKEN=; UPDATE_WS_BOUND=busy; return 1;
+    }
+    UPDATE_WS_OWNER=1
+    export UPDATE_WS_TOKEN
+    daemon_admit_write "$UPDATE_WORK_LOCK" "$UPDATE_WS_TOKEN" kind "${1:-code}" 5 || {
+        update_ws_clean; UPDATE_WS_BOUND=lease; return 1;
+    }
+    update_ws_sweep_stale
+    return 0
+}
+update_ws_join() {
+    update_ws_lease_ok &&
+        daemon_admit_write "$UPDATE_WORK_LOCK" "$UPDATE_WS_TOKEN" worker "$$.$(proc_start_id "$$")" 5
+}
+update_ws_valid() {
+    update_ws_lease_ok || { UPDATE_WS_BOUND=lease; return 1; }
+    [ -n "${UPDATE_WS_DIR:-}" ] && [ "$(update_ws_id "$UPDATE_WS_DIR")" = "$UPDATE_WS_ID" ] ||
+        { UPDATE_WS_BOUND=mount; return 1; }
+}
+update_ws_used() {
+    du -sk "$1" 2>/dev/null | awk '$1 ~ /^[0-9]+$/ {printf "%.0f", $1*1024; found=1} END {exit !found}'
+}
+update_ws_round() { printf '%s\n' "$(( ($1 + 4095) / 4096 * 4096 ))"; }
+update_ws_room() {    # directory, RAM|data|store, remaining bytes, current RAM workspace bytes
+    _uwr_need=$3; _uwr_used=${4:-0}; _uwr_res=; _uwr_free=; _uwr_admit=; _uwr_run=
+    UPDATE_WS_BOUND=counter
+    DAEMON_RAM_WHY=
+    case "$_uwr_need:$_uwr_used" in *[!0-9:]*|:*|*:) return 1 ;; esac
+    _uwr_free=$(fs_free_b "$1")
+    case "$2" in
+        RAM)
+            UPDATE_WS_BOUND=ram_ceiling
+            [ "$((_uwr_need + _uwr_used + UPDATE_WS_OVERHEAD_B))" -le "$UPDATE_WS_RAM_B" ] || return 1
+            UPDATE_WS_BOUND=tmpfs_free
+            [ "$_uwr_free" -ge "$((_uwr_need + UPDATE_WS_OVERHEAD_B))" ] || return 1
+            # AX list + watchdog measured up to ~8 MiB transient pressure.
+            # A published test/import admission can still launch a Go child.
+            _uwr_admit=24576
+            _uwr_run=/tmp/enodia-xray-test.admit
+            if pid_runs "$(cat "$_uwr_run/pid" 2>/dev/null)" 'xray-test|xray-profile|packages' ||
+                pid_runs "$(cat "$_uwr_run/sup.pid" 2>/dev/null)" 'sh|ash|bash'; then
+                _uwr_admit=$((_uwr_admit + DAEMON_GO_NEED_KB))
+            fi
+            UPDATE_WS_BOUND=mem_available
+            daemon_ram_room "$(( (_uwr_need + UPDATE_WS_OVERHEAD_B + 1023) / 1024 ))" strict "$_uwr_admit" || return 1
+            ;;
+        data|store)
+            _uwr_res=$DATA_RESERVE_B
+            [ "$2" != store ] || _uwr_res=$STORE_RESERVE_B
+            UPDATE_WS_BOUND="${2}_free"
+            if [ -n "${UPDATE_WS_CODE_KB:-}" ] && fs_same_volume "$1" "$ENODIA_DIR"; then
+                [ "${UPDATE_WS_RAM_RESCUE:-0}" != 1 ] || return 1
+                # The free bytes left after staging satisfy both reserves.
+                _uwr_code=$((UPDATE_WS_CODE_KB * 1024))
+                [ "$_uwr_res" -ge "$_uwr_code" ] || _uwr_res=$_uwr_code
+            fi
+            [ "$_uwr_free" -ge "$((_uwr_need + _uwr_res))" ] || return 1
+            ;;
+        *) return 1 ;;
+    esac
+    UPDATE_WS_BOUND=
+}
+# Private 0700 staging requires a POSIX-permission store filesystem (not exFAT/vfat/NTFS mounted with dmask=0000).
+update_ws_store_private() {
+    _uwsp_fs=
+    if command -v fs_of_mount >/dev/null 2>&1 && command -v fs_keeps_perms >/dev/null 2>&1; then
+        _uwsp_mp=$(fs_mount "$1")
+        [ -n "$_uwsp_mp" ] && _uwsp_fs=$(fs_of_mount "$_uwsp_mp")
+        if [ -n "$_uwsp_fs" ] && ! fs_keeps_perms "$_uwsp_fs"; then return 1; fi
+    fi
+    if [ -z "$_uwsp_fs" ]; then
+        _uwsp_fs=$(awk -v p="$1" '{
+            m=$5; gsub(/\\040/, " ", m)
+            if ((m=="/" || p==m || index(p,m "/")==1) && length(m)>=n) {
+                n=length(m)
+                for (i=7; i<=NF; i++) if ($i=="-") { found=$(i+1); break }
+            }
+        } END {if (found!="") print found}' "${ENODIA_MOUNTINFO:-/proc/self/mountinfo}" 2>/dev/null)
+        case "$_uwsp_fs" in exfat|vfat|msdos|ntfs|ntfs3|fuseblk) return 1 ;; esac
+    fi
+    return 0
+}
+update_ws_parent_select() {
+    _uwp_plan=$1; _uwp_data=${2:-0}; _uwp_store=${3:-0}; _uwp_res="${ENODIA_BOOT%/*}"
+    _uwp_pers=${4:-$1}
+    if [ "${UPDATE_WS_SKIP_STORE:-0}" != 1 ] && store_ready && path_on_store "$STORE_DIR" &&
+        update_ws_store_private "$STORE_DIR" && update_ws_id "$STORE_DIR" >/dev/null &&
+        update_ws_room "$STORE_DIR" store "$((_uwp_pers + _uwp_store))"; then
+        UPDATE_WS_PARENT=$STORE_DIR UPDATE_WS_KIND=store
+    elif [ "${UPDATE_WS_SKIP_DATA:-0}" != 1 ] && [ -d "$_uwp_res" ] && ! fs_same_volume "$_uwp_res" "$UPDATE_WS_RAM" &&
+        update_ws_id "$_uwp_res" >/dev/null && update_ws_room "$_uwp_res" data "$((_uwp_pers + _uwp_data))"; then
+        UPDATE_WS_PARENT=$_uwp_res UPDATE_WS_KIND=data
+    elif update_ws_room "$UPDATE_WS_RAM" RAM "$_uwp_plan" "${UPDATE_WS_RAM_BASE:-0}"; then
+        UPDATE_WS_PARENT=$UPDATE_WS_RAM UPDATE_WS_KIND=RAM
+    else
+        return 1
+    fi
+}
+update_ws_parent() {    # planned bytes, component publish bytes on each resident/store volume, optional persistent bytes
+    UPDATE_WS_SKIP_STORE=0; UPDATE_WS_SKIP_DATA=0
+    UPDATE_WS_PLAN_P=$1; UPDATE_WS_PLAN_D=${2:-0}; UPDATE_WS_PLAN_S=${3:-0}; UPDATE_WS_PLAN_R=${4:-$1}
+    update_ws_parent_select "$UPDATE_WS_PLAN_P" "$UPDATE_WS_PLAN_D" "$UPDATE_WS_PLAN_S" "$UPDATE_WS_PLAN_R"
+}
+update_ws_open() {      # candidate already selected by update_ws_parent; falls back if volume cannot give 0700
+    while :; do
+        update_ws_lease_ok && _uwo_pid=$(update_ws_id "$UPDATE_WS_PARENT") || return 1
+        UPDATE_WS_DIR=$(umask 077; mktemp -d "$UPDATE_WS_PARENT/enodia-pkg.XXXXXX" 2>/dev/null) || UPDATE_WS_DIR=
+        if [ -n "$UPDATE_WS_DIR" ] &&
+            UPDATE_WS_ID=$(update_ws_id "$UPDATE_WS_DIR") &&
+            [ "$(update_ws_id "$UPDATE_WS_PARENT")" = "$_uwo_pid" ] &&
+            [ "$(stat -c '%u:%a' "$UPDATE_WS_DIR" 2>/dev/null)" = "$(id -u):700" ]; then
+            if daemon_admit_write "$UPDATE_WORK_LOCK" "$UPDATE_WS_TOKEN" ws "$UPDATE_WS_DIR" 5 &&
+                daemon_admit_write "$UPDATE_WORK_LOCK" "$UPDATE_WS_TOKEN" ws_id "$UPDATE_WS_ID" 5; then
+                export UPDATE_WS_DIR UPDATE_WS_ID UPDATE_WS_KIND
+                UPDATE_WS_CREATED=1
+                return 0
+            fi
+            rmdir "$UPDATE_WS_DIR" 2>/dev/null || :
+            UPDATE_WS_DIR=; UPDATE_WS_ID=; UPDATE_WS_BOUND=lease; return 1
+        fi
+        [ -z "$UPDATE_WS_DIR" ] || rmdir "$UPDATE_WS_DIR" 2>/dev/null || :
+        UPDATE_WS_DIR=; UPDATE_WS_ID=
+        if [ -n "${UPDATE_WS_PLAN_P:-}" ] && [ "$UPDATE_WS_KIND" = store ]; then
+            UPDATE_WS_SKIP_STORE=1
+            update_ws_parent_select "$UPDATE_WS_PLAN_P" "$UPDATE_WS_PLAN_D" "$UPDATE_WS_PLAN_S" "$UPDATE_WS_PLAN_R" || return 1
+            continue
+        elif [ -n "${UPDATE_WS_PLAN_P:-}" ] && [ "$UPDATE_WS_KIND" = data ]; then
+            UPDATE_WS_SKIP_DATA=1
+            update_ws_parent_select "$UPDATE_WS_PLAN_P" "$UPDATE_WS_PLAN_D" "$UPDATE_WS_PLAN_S" "$UPDATE_WS_PLAN_R" || return 1
+            continue
+        fi
+        UPDATE_WS_BOUND=mount; return 1
+    done
+}
+update_ws_grow() {
+    _uwg_used=0
+    update_ws_valid || return 1
+    if [ "$UPDATE_WS_KIND" = RAM ]; then
+        _uwg_used=$(update_ws_used "$UPDATE_WS_DIR") || { UPDATE_WS_BOUND=counter; return 1; }
+        _uwg_used=$((_uwg_used + ${UPDATE_WS_RAM_BASE:-0}))
+    fi
+    update_ws_room "$UPDATE_WS_DIR" "$UPDATE_WS_KIND" "$1" "$_uwg_used"
+}
+# Pending code-update recovery journal (single owner for updater EXIT trap, next updater run and heal).
+update_ws_rescue_markers() {   # marker (or clear), then path/id pairs for work and staging
+    _uwrm_mark=$1; shift
+    while [ "$#" -ge 2 ]; do
+        if [ -n "$1" ] && [ -n "$2" ] && [ "$(update_ws_id "$1")" = "$2" ]; then
+            case "$_uwrm_mark" in
+                clear) rm -f "$1/.pending" "$1/.keep" 2>/dev/null || : ;;
+                *) : > "$1/$_uwrm_mark" 2>/dev/null || return 1 ;;
+            esac
+        fi
+        shift 2
+    done
+}
+update_ws_mark_pending() {   # complete key=val body, work path/id
+    update_ws_rescue_markers .pending "$2" "$3" "${UPDATE_WS_DIR:-}" "${UPDATE_WS_ID:-}" || return 1
+    # store-lib.sh cannot source label-lib.sh (pulls label-lib globals into hot-path callers); printf+compare matches lbl_commit.
+    _uwmp_tmp="$UPDATE_RECOVERY_FILE.$$.new"
+    if printf '%s\n' "$1" > "$_uwmp_tmp" 2>/dev/null && [ "$(cat "$_uwmp_tmp" 2>/dev/null)" = "$1" ] &&
+        mv -f "$_uwmp_tmp" "$UPDATE_RECOVERY_FILE" 2>/dev/null; then
+        # Durable BEFORE the first rename: /data is not mounted sync, and a power cut (AX, `reboot -n -f` mid-swap, 01.12.2026)
+        # kept renamed code files but lost the unsynced journal — a mixed set with no recovery and no event.
+        sync 2>/dev/null
+        return 0
+    fi
+    rm -f "$_uwmp_tmp" 2>/dev/null
+    return 1
+}
+update_ws_clear_pending() {   # work path/id, staging path/id
+    _uwcp_work=$(update_ws_journal_path work)
+    if [ "$_uwcp_work" = "$1" ]; then
+        rm -f "$UPDATE_RECOVERY_FILE" 2>/dev/null || :
+    fi
+    update_ws_rescue_markers clear "$@"
+}
+# Single swap-restore core (pkg-install.sh::pi_restore and update_ws_recover).
+update_ws_restore_swap() {   # $1 = code_dir, $2 = snap (empty when fresh=1), $3 = work_dir, $4 = fresh (0|1)
+    _uwrs_dir=$1; _uwrs_snap=$2; _uwrs_work=$3; _uwrs_fresh=${4:-0}
+    if [ -s "$_uwrs_work/absent" ]; then
+        while IFS= read -r _uwrs_f || [ -n "$_uwrs_f" ]; do
+            update_ws_safe_rel "$_uwrs_f" && rm -f "$_uwrs_dir/$_uwrs_f" 2>/dev/null
+        done < "$_uwrs_work/absent"
+    fi
+    [ "$_uwrs_fresh" != 1 ] || return 0
+    [ -n "$_uwrs_snap" ] && [ -f "$_uwrs_snap" ] && [ ! -L "$_uwrs_snap" ] || return 1
+    # UBIFS makes the just-unlinked blocks reusable after a commit.
+    sync 2>/dev/null
+    tar -xzf "$_uwrs_snap" -C "$_uwrs_dir" 2>/dev/null || return 1
+    if [ -s "$_uwrs_work/have" ]; then
+        while IFS= read -r _uwrs_f || [ -n "$_uwrs_f" ]; do
+            update_ws_safe_rel "$_uwrs_f" && update_ws_exec_rel "$_uwrs_f" &&
+                chmod 755 "$_uwrs_dir/$_uwrs_f" 2>/dev/null
+        done < "$_uwrs_work/have"
+    fi
+    return 0
+}
+# Single snapshot copy-back core (pkg-install.sh::pi_abort_snapshots and update_ws_recover).
+update_ws_restore_snaps() {   # $1 = snap_dir, $2 = work_dir
+    _uwrc_sdir=$1; _uwrc_work=$2; _uwrc_rc=0
+    [ -n "$_uwrc_work" ] && [ -f "$_uwrc_work/save-list" ] || return 1
+    sync 2>/dev/null
+    mkdir -p "$_uwrc_sdir" 2>/dev/null && chmod 700 "$_uwrc_sdir" 2>/dev/null || _uwrc_rc=1
+    while IFS= read -r _uwrc_sn || [ -n "$_uwrc_sn" ]; do
+        case "$_uwrc_sn" in [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9].tar.gz) ;; *) continue ;; esac
+        [ -e "$_uwrc_sdir/$_uwrc_sn" ] && continue
+        if ! cp -p "$_uwrc_work/saved-snaps/$_uwrc_sn" "$_uwrc_sdir/$_uwrc_sn.part" 2>/dev/null ||
+            ! mv -f "$_uwrc_sdir/$_uwrc_sn.part" "$_uwrc_sdir/$_uwrc_sn" 2>/dev/null; then
+            rm -f "$_uwrc_sdir/$_uwrc_sn.part" 2>/dev/null
+            _uwrc_rc=1
+        fi
+    done < "$_uwrc_work/save-list"
+    sync 2>/dev/null
+    return "$_uwrc_rc"
+}
+update_ws_recover() {
+    [ -f "$UPDATE_RECOVERY_FILE" ] && [ ! -L "$UPDATE_RECOVERY_FILE" ] || return 0
+    _uwrv_stage=; _uwrv_boot=; _uwrv_work=; _uwrv_wid=; _uwrv_ws=; _uwrv_wsid=
+    _uwrv_dir=; _uwrv_did=; _uwrv_state=; _uwrv_sid=; _uwrv_snap=
+    _uwrv_mode=; _uwrv_fresh=0; _uwrv_ram=0; _uwrv_rot=0
+    _uwrv_psnap=; _uwrv_tight=0; _uwrv_saved=0; _uwrv_psn=
+    _uwrv_pid=; _uwrv_pstart=; _uwrv_lockd=; _uwrv_swlock=
+    while IFS='=' read -r _uwrv_k _uwrv_v || [ -n "$_uwrv_k" ]; do
+        case "$_uwrv_k" in
+            stage)         _uwrv_stage=$_uwrv_v ;;
+            boot_id)       _uwrv_boot=$_uwrv_v ;;
+            work)          _uwrv_work=$_uwrv_v ;;
+            work_id)       _uwrv_wid=$_uwrv_v ;;
+            ws)            _uwrv_ws=$_uwrv_v ;;
+            ws_id)         _uwrv_wsid=$_uwrv_v ;;
+            dir)           _uwrv_dir=$_uwrv_v ;;
+            dir_id)        _uwrv_did=$_uwrv_v ;;
+            state)         _uwrv_state=$_uwrv_v ;;
+            state_id)      _uwrv_sid=$_uwrv_v ;;
+            snap)          _uwrv_snap=$_uwrv_v ;;
+            mode)          _uwrv_mode=$_uwrv_v ;;
+            fresh)         _uwrv_fresh=$_uwrv_v ;;
+            ram_only)      _uwrv_ram=$_uwrv_v ;;
+            rotated)       _uwrv_rot=$_uwrv_v ;;
+            pending_snap)  _uwrv_psnap=$_uwrv_v ;;
+            tight_created) _uwrv_tight=$_uwrv_v ;;
+            saved_snaps)   _uwrv_saved=$_uwrv_v ;;
+            psn)           _uwrv_psn=$_uwrv_v ;;
+            pid)           _uwrv_pid=$_uwrv_v ;;
+            pid_start)     _uwrv_pstart=$_uwrv_v ;;
+            lockd)         _uwrv_lockd=$_uwrv_v ;;
+            swlock)        _uwrv_swlock=$_uwrv_v ;;
+        esac
+    done < "$UPDATE_RECOVERY_FILE"
+    _uwrv_cboot=$(update_ws_boot_id)
+    if [ -n "$_uwrv_boot" ] && [ -n "$_uwrv_cboot" ] && [ "$_uwrv_boot" != "$_uwrv_cboot" ]; then
+        _uwrv_lost=0
+        case "$_uwrv_work" in "$UPDATE_WS_RAM"/*)
+            if [ ! -e "$_uwrv_work" ]; then
+                case "$_uwrv_stage:$_uwrv_saved" in swap:*|rotate:1) _uwrv_lost=1 ;; esac
+            fi ;;
+        esac
+        if [ "$_uwrv_lost" = 0 ] && [ "$_uwrv_stage" = swap ] && [ "$_uwrv_fresh" != 1 ]; then
+            case "$_uwrv_snap" in "$UPDATE_WS_RAM"/*) [ -e "$_uwrv_snap" ] || _uwrv_lost=1 ;; esac
+        fi
+        if [ "$_uwrv_lost" = 1 ]; then
+            case "$_uwrv_work" in "$UPDATE_WS_RAM"/*) [ ! -e "$_uwrv_work" ] || _uwrv_lost=0 ;; esac
+            case "$_uwrv_ws" in "$UPDATE_WS_RAM"/*) [ ! -e "$_uwrv_ws" ] || _uwrv_lost=0 ;; esac
+            case "$_uwrv_snap" in "$UPDATE_WS_RAM"/*) [ ! -e "$_uwrv_snap" ] || _uwrv_lost=0 ;; esac
+        fi
+        if [ "$_uwrv_lost" = 1 ]; then
+            if [ "$_uwrv_stage" = rotate ]; then
+                [ -z "$_uwrv_psnap" ] || rm -f "$_uwrv_psnap.part" 2>/dev/null || :
+                _uwrv_msg="Прежние точки отката были в ОЗУ и пропали при перезагрузке; набор файлов не менялся — обновление можно продолжить."
+            else
+                _uwrv_msg="Точка отката была в ОЗУ и пропала при перезагрузке; набор файлов может быть смешанным и список новых файлов утерян — обновление его заменит."
+            fi
+            if [ -f "$ENODIA_DIR/events.sh" ]; then
+                ENODIA_DIR="$ENODIA_DIR" ENODIA_STATE="$ENODIA_STATE" sh "$ENODIA_DIR/events.sh" add update-recovery-lost 0 \
+                    "Прерванное обновление: точка отката в ОЗУ потеряна при перезагрузке" \
+                    "$_uwrv_msg" >/dev/null 2>&1 || :
+            fi
+            update_ws_clear_pending "$_uwrv_work" "$_uwrv_wid" "$_uwrv_ws" "$_uwrv_wsid"
+            return 0
+        fi
+    fi
+    _uwrv_keep() {
+        update_ws_rescue_markers .keep "$_uwrv_work" "$_uwrv_wid" "$_uwrv_ws" "$_uwrv_wsid" || :
+        [ "$_uwrv_ws" != "${UPDATE_WS_DIR:-}" ] || UPDATE_WS_KEEP=1
+    }
+    _uwrv_rc=0
+    case "$_uwrv_stage" in
+        swap)
+            if [ -z "$_uwrv_work" ] || [ "$(update_ws_id "$_uwrv_work")" != "$_uwrv_wid" ] ||
+                [ -z "$_uwrv_dir" ] || [ "$(update_ws_id "$(fs_anchor "$_uwrv_dir")")" != "$_uwrv_did" ]; then
+                _uwrv_keep; return 1
+            fi
+            if update_ws_restore_swap "$_uwrv_dir" "$_uwrv_snap" "$_uwrv_work" "$_uwrv_fresh"; then
+                if [ "$_uwrv_fresh" != 1 ] && [ "$_uwrv_mode" = install ] && [ "$_uwrv_ram" = 0 ] && [ "$_uwrv_rot" = 0 ] && [ -n "$_uwrv_psn" ]; then
+                    rm -f "$_uwrv_psn" 2>/dev/null
+                fi
+            else
+                _uwrv_rc=1
+            fi
+            ;;
+        rotate)
+            _uwrv_sdir="$_uwrv_state/.gh-backup"
+            if [ -z "$_uwrv_state" ] || [ "$(update_ws_id "$(fs_anchor "$_uwrv_state")")" != "$_uwrv_sid" ] ||
+                [ -L "$_uwrv_sdir" ]; then
+                _uwrv_keep; return 1
+            fi
+            if [ -n "$_uwrv_psnap" ]; then
+                rm -f "$_uwrv_psnap.part" "$_uwrv_psnap" 2>/dev/null || _uwrv_rc=1
+            fi
+            if [ "$_uwrv_tight" = 1 ]; then
+                rm -f "$_uwrv_sdir/.tight-flash" 2>/dev/null || _uwrv_rc=1
+            fi
+            if [ "$_uwrv_saved" = 1 ]; then
+                if [ -z "$_uwrv_work" ] || [ "$(update_ws_id "$_uwrv_work")" != "$_uwrv_wid" ] ||
+                    ! update_ws_restore_snaps "$_uwrv_sdir" "$_uwrv_work"; then
+                    _uwrv_rc=1
+                fi
+            fi
+            ;;
+        *) _uwrv_rc=1 ;;
+    esac
+    if [ "$_uwrv_rc" != 0 ]; then
+        _uwrv_keep
+        return 1
+    fi
+    if [ -n "$_uwrv_pid" ] && command -v proc_ref_alive >/dev/null 2>&1 &&
+        ! proc_ref_alive "$_uwrv_pid" "$_uwrv_pstart"; then
+        if [ -n "$_uwrv_lockd" ] && [ -d "$_uwrv_lockd" ] &&
+            [ "$(cat "$_uwrv_lockd/pid" 2>/dev/null | tr -cd '0-9')" = "$_uwrv_pid" ]; then
+            rm -rf "$_uwrv_lockd" 2>/dev/null || :
+        fi
+        if [ -n "$_uwrv_swlock" ] && [ -f "$_uwrv_swlock" ] &&
+            [ "$(cat "$_uwrv_swlock" 2>/dev/null | tr -cd '0-9')" = "$_uwrv_pid" ]; then
+            rm -f "$_uwrv_swlock" 2>/dev/null || :
+        fi
+    fi
+    update_ws_clear_pending "$_uwrv_work" "$_uwrv_wid" "$_uwrv_ws" "$_uwrv_wsid"
+    if [ "$_uwrv_ws" != "${UPDATE_WS_DIR:-}" ] && [ -n "$_uwrv_wsid" ]; then
+        update_ws_reap_dir "$_uwrv_ws" "$_uwrv_wsid"
+    fi
+    if [ -n "$_uwrv_work" ] && [ "$_uwrv_work" != "$_uwrv_ws/work" ] && [ -n "$_uwrv_wid" ]; then
+        update_ws_reap_dir "$_uwrv_work" "$_uwrv_wid"
+    fi
+    return 0
+}
+update_ws_clean() {
+    if [ "${UPDATE_WS_CREATED:-0}" = 1 ] && [ "${UPDATE_WS_KEEP:-0}" != 1 ] &&
+        [ "$(update_ws_id "$UPDATE_WS_DIR")" = "$UPDATE_WS_ID" ] &&
+        [ ! -e "$UPDATE_WS_DIR/.keep" ] && [ ! -e "$UPDATE_WS_DIR/.pending" ] &&
+        update_ws_no_submounts "$UPDATE_WS_DIR"; then
+        rm -rf "$UPDATE_WS_DIR"
+    fi
+    if [ "${UPDATE_WS_OWNER:-0}" = 1 ]; then
+        daemon_admit_drop "$UPDATE_WORK_LOCK" "$UPDATE_WS_TOKEN"
+        UPDATE_WS_OWNER=
+    fi
+}
+
+# Keep at most the admitted bytes even if HTTP has no Content-Length. Drain
+# one byte to detect overflow without ever writing it to the destination.
+update_ws_capture() {
+    head -c "$1" > "$2" && [ "$(dd bs=1 count=1 2>/dev/null | wc -c)" -eq 0 ]
+}
+
 # Раскладка хранилища: <store>/.enodia-bin-store (сентинел) + <store>/bin/<имя>.
 #
 # store_is_ours <каталог> — НАШ ли это каталог-хранилище. ЕДИНСТВЕННЫЙ ответ на вопрос, и
@@ -267,25 +782,25 @@ store_is_ours() {
 STORE_DIR=
 BIN_DIR="$ENODIA_BIN"
 if [ -f "$STORE_MARK" ]; then
-    _sr=
-    read -r _sr < "$STORE_MARK" 2>/dev/null || :
+    _store_root=
+    read -r _store_root < "$STORE_MARK" 2>/dev/null || :
     # A full installation can return at a new automount point. Its code, state
     # and binaries travel together. The resident launcher verifies its receipt.
     _sr_here=${ENODIA_DIR%/*}
     if [ "$ENODIA_DIR" = "$_sr_here/enodia" ] &&
         [ "$ENODIA_STATE" = "$_sr_here/enodia-state" ] && [ "$ENODIA_BIN" = "$_sr_here/bin" ]; then
-        _sr=$_sr_here
+        _store_root=$_sr_here
     fi
     if [ -f "$ENODIA_DIR/mount-lib.sh" ]; then . "$ENODIA_DIR/mount-lib.sh"; fi
-    if store_is_ours "$_sr"; then
+    if store_is_ours "$_store_root"; then
         if command -v store_device >/dev/null 2>&1; then
-            if store_device "$_sr" >/dev/null; then STORE_DIR="$_sr"; fi
-        elif [ "$_sr" != /data/other/enodia-store ]; then
-            STORE_DIR="$_sr"
+            if store_device "$_store_root" >/dev/null; then STORE_DIR="$_store_root"; fi
+        elif [ "$_store_root" != /data/other/enodia-store ]; then
+            STORE_DIR="$_store_root"
         fi
     fi
     [ -z "$STORE_DIR" ] || BIN_DIR="$STORE_DIR/bin"
-    unset _sr _sr_here
+    unset _store_root _sr_here
 fi
 
 # store_ready — доступно ли внешнее хранилище ПРЯМО СЕЙЧАС (смонтировано и наше).

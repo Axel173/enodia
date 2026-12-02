@@ -128,6 +128,8 @@ level_of() {
 		# stockbak-reoff — a firmware update turned the stock settings backup on again; the person had it off, heal turned it off
 		# again (stock-backup.sh): done, but the stock changed a choice behind the person's back.
 		stockbak-reoff)           echo warn ;;
+		# update-recovery-lost — an interrupted update's RAM rollback workspace died with a reboot (store-lib.sh): journal only.
+		update-recovery-lost)     echo warn ;;
 		transport-missing|geo-snap-skip|geo-want-snap-skip|doh-auto-off|doh-dot-fallback|doh-quic-fallback|odoh-fallback|subs-active-gone|cross-switch|rule-heal|hev-restart-*|sched-clock|sched-filter) echo warn ;;
 		*)                        echo info ;;
 	esac
@@ -154,7 +156,7 @@ class_of() {
 		task-*)                   echo tasks ;;   # the user's own tasks (tasks.sh): failure / done — the mail choice is also per task
 		# sched-<id> / sched-clock — access schedules (access-sched.sh): the journal only, it sends no mail
 		# vpn-off-fail — «Отключить VPN» gave up after its bounded retries (vpn-toggle.sh cmd_off_settle): the journal only, no mail.
-		rule-heal|clock-step|store-mode-fail|doh-auto-off|doh-enable-failed|doh-dot-fallback|doh-dot-back|doh-quic-*|odoh-*|hev-restart-*|sched-*|stockbak-reoff|vpn-off-fail) echo system ;;
+		rule-heal|clock-step|store-mode-fail|doh-auto-off|doh-enable-failed|doh-dot-fallback|doh-dot-back|doh-quic-*|odoh-*|hev-restart-*|sched-*|stockbak-reoff|vpn-off-fail|update-recovery-lost) echo system ;;
 		*)                        echo system ;;
 	esac
 }

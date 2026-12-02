@@ -30,12 +30,16 @@ FWMARK=0x1
 APPLY_BYPASS="$ENODIA_DIR/apply-bypass.sh"
 TRANSPORT_FLAG="$ENODIA_STATE/.transport"
 selection="$ENODIA_STATE/.trusttunnel-active"
-profiles="$ENODIA_STATE/trusttunnel-configs"
+profiles="${ENODIA_SELECTION_INPUT:-$ENODIA_STATE}/trusttunnel-configs"
 parser="$ENODIA_DIR/trusttunnel-profile.sh"
 slot_tt_pid() { echo "/tmp/enodia-trusttunnel-s$1.pid"; }
 log() { printf '[TrustTunnel] %s\n' "$*"; }
 valid_name() { case "$1" in ''|.|..|*[!A-Za-z0-9_.-]*) return 1 ;; esac; [ "${#1}" -le 80 ]; }
-selected() { head -n1 "$selection" 2>/dev/null; }
+selected() {
+    if [ -n "${ENODIA_SELECTION_INPUT:-}" ]; then
+        head -n1 "$ENODIA_SELECTION_INPUT/.trusttunnel-active" 2>/dev/null
+    else head -n1 "$selection" 2>/dev/null; fi
+}
 proc_alive() { _tt_pid=$(cat "$1" 2>/dev/null); case "$_tt_pid" in ''|*[!0-9]*) return 1 ;; esac; kill -0 "$_tt_pid" 2>/dev/null; }
 owns() {   # pidfile, exact configuration argument, executable basename
     proc_alive "$1" || return 1
@@ -69,7 +73,7 @@ lock_instance() {
         # A concurrent down may have removed the empty parent just before mkdir.
         [ ! -d "$ram" ] && ram_dir && lbl_lock_take "$tt_guard" 'transport-trusttunnel[.]sh' || return 1
     fi
-    trap 'lbl_lock_drop "$tt_guard"; rmdir "${tt_guard%/*}" 2>/dev/null || :' EXIT
+    trap 'if [ "$(cat "$tt_guard/pid" 2>/dev/null)" = "$$" ]; then lbl_lock_drop "$tt_guard"; fi; rmdir "${tt_guard%/*}" 2>/dev/null || :' EXIT
     trap 'exit 1' HUP INT TERM PIPE
 }
 tt_start_allowed() {
@@ -92,6 +96,7 @@ write_config() {   # normalized endpoint, device, optional resolved address arra
 }
 tt_budget() {
     tt_end=$(( $(uptime_s) + 60 ))
+    if [ -n "${IP_PROBE_END:-}" ] && [ "$IP_PROBE_END" -lt "$tt_end" ]; then tt_end=$IP_PROBE_END; fi
     DAEMON_WAIT_END=$tt_end
     IP_PROBE_END=$tt_end
 }
@@ -300,7 +305,7 @@ tt_switch_proto() {
     stop_client && (umask 077; lbl_commit_out "$ram/client.toml" sed \
         -e '/^upstream_fallback_protocol = /d' -e "s/^upstream_protocol = .*/upstream_protocol = \"$1\"/" \
         "$ram/client.toml") || return 1
-    tt_launch
+    tt_launch && tt_trial_track
 }
 tt_try_fallback() {
     local fallback prior
@@ -324,8 +329,12 @@ tt_firewall() {
         iptables -t nat -A POSTROUTING -o "$tt_tun" -j MASQUERADE || return 1
     mss_clamp "$tt_tun"
 }
+tt_trial_track() {
+    [ -z "${ENODIA_SELECTION_TOKEN:-}" ] ||
+        carrier_trial_track trusttunnel "${tt_slot:-0}" "$tt_tun" "$(cat "$pidfile" 2>/dev/null)" trusttunnel-client
+}
 apply_route() {
-    tt_firewall && ip route replace default dev "$tt_tun" table "$tt_table"
+    tt_trial_track && tt_firewall && ip route replace default dev "$tt_tun" table "$tt_table"
 }
 tt_remove_rules() (
     if [ -e "/sys/class/net/$tt_tun" ] && ! tt_owns_tun; then
@@ -486,6 +495,10 @@ tt_health_local() (
 tt_probe() {
     probe_wait=$((tt_end - $(uptime_s))); [ "$probe_wait" -gt 0 ] || return 1
     [ "$probe_wait" -le 8 ] || probe_wait=8
+    if [ "${ENODIA_CLIENT_CHECK:-0}" = 1 ]; then
+        probe_client_path "$tt_tun" "$tt_table" "0x${tt_slot:-1}"
+        return
+    fi
     # Interface-only binding also fails closed if a concurrent down removes the TUN.
     probe_egress_ok "--interface if!$tt_tun" "$probe_wait" "${HEALTH_ALT:-1}"
 }
@@ -495,6 +508,7 @@ tt_lock_probed_instance() {
 }
 cmd_health() (
     [ -n "${tt_end:-}" ] || tt_budget
+    if [ "${ENODIA_CLIENT_CHECK:-0}" = 1 ]; then IP_PROBE_END=$(probe_attempt_end); fi
     instance "${1:-}" && tt_before=$(tt_health_local "$@") || return 1
     if ! tt_probe; then
         log "$tt_tun egress failed"
@@ -541,17 +555,17 @@ tt_health_down() (
 )
 cmd_failover() (
     HEALTH_ALT=1
+    ENODIA_CLIENT_CHECK=1
     tt_start_allowed || return 4
-    # Nonblocking acquisition avoids waiting for a panel caller holding the switch lock
-    # while it waits for our instance lock. The panel can select again when we release.
-    (set -C; echo $$ > "$SWITCH_LOCK") 2>/dev/null || return 4
-    trap 'rm -f "$SWITCH_LOCK"' EXIT
-    trap 'exit 1' HUP INT TERM PIPE
-    instance '' || return 1
+    # The dispatcher holds the shared switch lock across the candidate sweep.
+    [ -n "${ENODIA_SWITCH_HOLDER:-}" ] &&
+        [ "$(cat "$SWITCH_LOCK" 2>/dev/null)" = "$ENODIA_SWITCH_HOLDER" ] || return 4
+    lock_instance '' || return 4
     tt_budget
     operation_end=$tt_end
     # Leave time to restore the original profile within the same operation.
     tt_end=$((operation_end - 15)); DAEMON_WAIT_END=$tt_end; IP_PROBE_END=$tt_end
+    IP_PROBE_END=$(probe_attempt_end)
     [ "$(cat "$TRANSPORT_FLAG")" = trusttunnel ] || return 4
     old_name=$(selected); valid_name "$old_name" || return 1
     # Health reconciles a metadata-only rename before any restart or candidate.
@@ -560,29 +574,37 @@ cmd_failover() (
     if ! tt_routed; then
         tt_name=$old_name
         if start_client && apply_route && cmd_health '' "$tt_name"; then tt_dns tunnel; return $?; fi
+        cmd_down || return 1
     fi
+    # The journal's worker invokes up/down, which own this instance lock.
+    # Release the local lease while the outer dispatcher still owns switching.
+    lbl_lock_drop "$tt_guard"
     candidates=$(server_candidates trusttunnel "$profiles"/*.toml)
+    tt_cursor="$TT_PID.reserve-cursor"
+    candidates=$(probe_reserve_order "$tt_cursor" "$candidates")
     for cand in $candidates; do
         carrier_barred && return 1
         [ "$(selected)" = "$old_name" ] || return 1
-        [ "$(uptime_s)" -lt "$tt_end" ] || break
+        _ip_probe_timeout 16 >/dev/null || break
         [ -f "$cand" ] || continue
         tt_name=${cand##*/}; tt_name=${tt_name%.toml}
-        valid_name "$tt_name" && stop_client && start_client && apply_route && HEALTH_ALT=0 cmd_health '' "$tt_name" || continue
-        [ "$(selected)" = "$old_name" ] && ! carrier_barred || return 1
-        if tt_dns tunnel && lbl_commit_out "$selection" printf '%s\n' "$tt_name"; then
-            ct_flush_route "$FWMARK" "$tt_table"
+        [ "$tt_name" != "$old_name" ] && valid_name "$tt_name" || continue
+        (umask 077; printf '%s\n' "$cand" > "$tt_cursor")
+        tt_rc=0
+        SEL_TRIAL_END=$IP_PROBE_END IP_PROBE_END=$operation_end \
+            sh "$ENODIA_DIR/transport.sh" select-try trusttunnel "$tt_name" "$cand" || tt_rc=$?
+        if [ "$tt_rc" = 0 ]; then
+            rm -f "$tt_cursor"
             return 0
         fi
-        break
+        [ "$tt_rc" != 4 ] || return 4
     done
-    tt_end=$operation_end; DAEMON_WAIT_END=$tt_end; IP_PROBE_END=$tt_end
-    if [ "$(selected)" = "$old_name" ] && ! carrier_barred; then
-        tt_name=$old_name
-        stop_client && start_client && apply_route || cmd_down
-    fi
     return 1
 )
+tt_failover_down() {
+    if [ "$(cat "$tt_guard/pid" 2>/dev/null)" = "$$" ]; then cmd_down
+    else sh "$ENODIA_DIR/transport-trusttunnel.sh" down; fi
+}
 test_config() (
     valid_name "$1" && [ -x "$TT" ] || exit 1
     umask 077
@@ -595,17 +617,23 @@ test_config() (
     "$TT" -c "$ram/client.toml" --export-deeplink >/dev/null 2>&1
 )
 case "$1" in
-    failover) lock_instance '' || { [ ! -e "$SWITCH_LOCK" ] || exit 4; exit 1; } ;;
     up|down|cold) lock_instance '' || exit 1 ;;
     slot-up|slot-down|slot-firewall) case "$2" in [2-7]) lock_instance "$2" || exit 1 ;; *) exit 2 ;; esac ;;
     slot-health) case "$2" in [2-7]) ;; *) exit 2 ;; esac ;;
+    selection-release) case "$2" in 0) lock_instance '' || exit 1 ;; [2-7]) lock_instance "$2" || exit 1 ;; *) exit 2 ;; esac ;;
 esac
 case "$1" in
     up) carrier_run cmd_down cmd_up "$2" ;;
     down) cmd_down ;;
+    selection-release)
+        if [ "$2" = 0 ]; then
+            carrier_trial_down "$(cat "$pidfile" 2>/dev/null)" trusttunnel-client "$tt_table" cmd_down "$3"
+        else
+            carrier_trial_down "$(cat "$pidfile" 2>/dev/null)" trusttunnel-client "$tt_table" cmd_slot_down "$3" "$2"
+        fi ;;
     cold) cmd_down ;;
     health) carrier_run tt_health_down cmd_health '' "$2" standalone ;;
-    failover) carrier_run cmd_down cmd_failover ;;
+    failover) carrier_run -l "$SWITCH_LOCK" tt_failover_down cmd_failover ;;
     dns) if carrier_barred; then tt_dns direct; else tt_dns tunnel; fi ;;
     status) instance ''; if tt_ready; then log "native TUN $tt_tun"; else log "offline ($tt_tun)"; fi ;;
     running) instance '' && tt_routed ;;

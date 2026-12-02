@@ -474,8 +474,25 @@
     switch_zapret:'включаю Zapret…', zapret_off:'выключаю Zapret…',
     switch_awg:'переключаю транспорт…', switch_xray:'переключаю транспорт…',
     switch_hy2:'переключаю транспорт…', switch_trusttunnel:'переключаю транспорт…',
-    switch_byedpi:'переключаю транспорт…'
+    switch_byedpi:'переключаю транспорт…',
+    set_server:'Проверяю сервер…', set_xray_server:'Проверяю сервер…',
+    set_hy2_server:'Проверяю сервер…', set_trusttunnel_server:'Проверяю сервер…'
   };
+  function selectionMessage(outcome, detail){
+    switch(outcome){
+      case 'active': return tkL('Сервер подключён.', 'Server connected.');
+      case 'staged': return tkL('Сервер выбран для следующего подключения.', 'Server selected for the next connection.');
+      case 'restored': return tkL('Прежний сервер восстановлен.', 'Previous server restored.');
+      case 'restored_off': return tkL('Прежний сервер сохранён. VPN выключен.', 'Previous server selected. VPN is off.');
+      case 'restored_direct': return tkL('Прежний сервер сохранён. Роутер работает напрямую.', 'Previous server selected. The router is using a direct connection.');
+      case 'recovery_required': return tkL('Восстановление соединения ещё не завершено.', 'Connection recovery is still incomplete.');
+      case 'interrupted': return tkL('Выбор сервера прерван.', 'Server selection was interrupted.');
+      case 'foreign_change': return detail
+        ? tkL('Файлы серверов изменились вне выбора сервера: '+detail+'.', 'Server files changed outside the selection operation: '+detail+'.')
+        : tkL('Файлы серверов изменились вне выбора сервера.', 'Server files changed outside the selection operation.');
+      default: return '';
+    }
+  }
   var vpnSeen=[], vpnActive='', vpnTimer=null, vpnCompletion=null;
   function vpnActionLabel(action){
     return Object.prototype.hasOwnProperty.call(vpnActionLabels, action) ? vpnActionLabels[action] : '';
@@ -515,7 +532,7 @@
     if(_2faOpen || _loginOpen || (busy && !vpnActive)) return;
     var label=info && vpnActionLabel(info.kind);
     if(label && /^[A-Za-z0-9]{6}$/.test(info.id) && (info.phase==='starting' || info.phase==='running')){
-      if(vpnActive!==info.id){ vpnActive=info.id; setBusy(true, label); }
+      if(vpnActive!==info.id){ vpnActive=info.id; setBusy(true, label==='Проверяю сервер…' ? tkL(label,'Checking server…') : label); }
       clearTimeout(vpnTimer);
       vpnTimer=setTimeout(function(){ load(); }, 1500);   // plain-poll: faster status tick during a VPN job
       return;
@@ -526,6 +543,7 @@
     if(completion && (asked>=completion.at || (info && info.id===completion.id))) vpnCompletion=null;
     if(!label || !/^[A-Za-z0-9]{6}$/.test(info.id) || info.phase!=='done' || !info.verdict) return;
     var announce=vpnMarkSeen(info), d=info.verdict;
+    if(d.outcome) d.msg=selectionMessage(d.outcome, d.detail) || d.msg;
     if(completion && completion.id===info.id) completion.finish(d, announce);
     else if(announce) showToast(d.msg || (d.ok?'готово':'ошибка'), !!d.ok, geoNotice(d));
   }
@@ -573,6 +591,7 @@
           // Keep the initiating screen's callback in memory. Every tab
           // gets the progress and verdict from the same status response.
           vpnCompletion={id:d.job, at:Date.now(), finish:complete};
+          vpnActive=d.job;
           return;
         }
       }
@@ -584,7 +603,7 @@
         logLine(m, false); showToast(m, false);
       }
       if(typeof onNet==='function') setTimeout(function(){ navLate(np, onNet); }, 1200);
-    }).then(function(){ setBusy(false); if(vpnAsync) load(true); });
+    }).then(function(){ if(!vpnAsync || !vpnActive) setBusy(false); if(vpnAsync) load(true); });
     return true;
   }
   // Тумблер-чекбокс: вернуть переключатель как был, если действие не началось. Один хелпер на все
@@ -779,6 +798,7 @@
       _navModel=d.model; docTitle();   // пишет вкладку один владелец: там же имя экрана
     }
     t('fw', 'прошивка ' + (d.fw||'?'));
+    _svcFw=(d.fw && d.fw!=='?') ? String(d.fw) : ''; _svcModel=String(d.model||'');   // «Службы прошивки» называют прошивку в заметке, как макет
     // Карточка раздела «Роутер» (шаг 6a) — те же поля того же ответа: модель заголовком, прошивка рядом.
     if(d.model) t('rr-model', d.model);
     t('rr-fw', (d.fw && d.fw!=='?') ? 'прошивка '+d.fw : '');   // «?» — так статус говорит «не знаю»
@@ -2476,6 +2496,7 @@
       case 'tasknew': openTaskNew(); break;
       case 'sched':   openSched();   break;   // «Расписания доступа» (the routing page's «Ещё здесь», the home card)
       case 'rr-pkg':  openPackages(); break;  // «Компоненты» — the schedules' «нужен компонент» notes (filter missing or dead)
+      case 'rr-svc':  openStockServices(); break;
       case 'schednew': schNew();     break;
       case 'ram':     openRam();  break;
       case 'disk':    openDisk(); break;
@@ -4510,6 +4531,7 @@
     var body=document.getElementById('modal-body');
     body.innerHTML='<div class="vwrap"><div class="card w2" id="rm-card"><div class="wt">Оперативная память</div><div id="rm-body">'+ramBodyHtml()+'</div></div>'
       + '<div class="card w2" id="rm-acts"><div class="wt">Что можно сделать</div>'
+      + lrowGo('rr-svc')+'<div class="grow"><div class="nm">Освободить память: службы прошивки</div><div class="ds">остановить службы Xiaomi, которыми вы не пользуетесь</div></div>'+CHEV+'</div>'
       + lrowGo('disk:clean')+'<div class="grow"><div class="nm">Наши логи в памяти</div><div class="ds">лежат в /tmp, а /tmp живёт в оперативной памяти: очистить — на экране «Место и накопитель», при перезагрузке они уходят сами</div></div>'+CHEV+'</div>'
       + lrowGo('geo')+'<div class="grow"><div class="nm">Гео-списки</div><div class="ds">домены включённых категорий dnsmasq держит в памяти — крупная категория стоит мегабайты</div></div>'+CHEV+'</div>'
       + lrowGo('block:ad')+'<div class="grow"><div class="nm">Блокировка рекламы</div><div class="ds">её списки доменов лежат там же, у dnsmasq</div></div>'+CHEV+'</div>'
@@ -4523,6 +4545,184 @@
       // Отказ повторяем не чаще срока свежести: тик в 5 с молотил бы молчащий роутер обходом /proc (ревью шага 6b, круг 1).
       if(!document.hidden && !(ramErr && Date.now()-ramFailAt<RAM_TTL)) ramLoad(false);
     }, RM_TICK);
+  }
+  var SVC_NAMES={
+    cloud:['Облако Xiaomi','Xiaomi cloud','Перестанут работать Mi Home и управление через облако.','Mi Home and cloud management stop working.'],
+    telemetry:['Отчёты в облако','Cloud reports','Роутер перестанет отправлять статистику Xiaomi.','The router stops sending statistics to Xiaomi.'],
+    broker:['MQTT-брокер','MQTT broker','Перестанут работать сценарии Mi Home, использующие локальный MQTT.','Mi Home automations that use local MQTT stop working.'],
+    mesh:['Mesh Xiaomi','Xiaomi Mesh','Перестанет работать управление Mesh-узлами Xiaomi.','Xiaomi Mesh node management stops working.'],
+    roam:['Роуминг Wi-Fi','Wi-Fi roaming','Прошивка перестанет переводить устройства на более подходящую точку.','The firmware stops steering devices to a better access point.'],
+    discovery:['Поиск Mesh-узлов','Mesh discovery','Роутер перестанет искать Mesh-узлы.','The router stops discovering Mesh nodes.'],
+    controller:['Умный дом','Smart home','Перестанут работать сценарии умного дома Xiaomi.','Xiaomi smart-home automations stop working.'],
+    miio:['MiIO','MiIO','Перестанет работать взаимодействие с умным домом Xiaomi.','Xiaomi smart-home integration stops working.'],
+    web:['Веб-панель Xiaomi','Xiaomi web panel','Панель прошивки и приложение Xiaomi WiFi станут недоступны. Enodia на :8088 останется.','The firmware panel and Xiaomi WiFi app become unavailable. Enodia stays on :8088.'],
+    wifi:['Wi-Fi-клиент','Wi-Fi client','Роутер потеряет возможность подключиться к другой сети Wi-Fi.','The router loses the ability to join another Wi-Fi network.']
+  };
+  var SVC_REASONS={
+    'wifi-uplink':['Настроено подключение к Wi-Fi в режиме клиента.','A Wi-Fi client connection is configured.'],
+    'mesh-uplink':['Роутер работает в режиме Mesh или репитера.','The router is in Mesh or repeater mode.'],
+    'mesh-active':['Роутер сейчас обслуживает Mesh-узлы.','The router is serving Mesh nodes.'],
+    'mesh-unknown':['Не удалось проверить подключённые Mesh-узлы.','Could not check for connected Mesh nodes.'],
+    'wifi-unknown':['Не удалось проверить режим Wi-Fi.','Could not check Wi-Fi mode.'],
+    'return-unconfirmed':['Запуск пока не подтверждён.','The service has not been confirmed running.'],
+    'init-timeout':['Служба не ответила вовремя.','The service did not respond in time.'],
+    busy:['Другая операция со службами выполняется.','Another service operation is in progress.'],
+    inactive:['Расписание Enodia отключено.','The Enodia schedule is disabled.']
+  };
+  var svcBusy=false, svcOpenSeq=0, _svcFw='', _svcModel='';
+  function svcMb(kib){
+    return (Number(kib)/1024).toLocaleString(tkL('ru-RU','en-US'), {maximumFractionDigits:1})+tkL(' МБ',' MB');
+  }
+  function svcAge(sec){
+    var m=Math.floor(Math.max(0, sec)/60), h=Math.floor(m/60), d=Math.floor(h/24);
+    if(d) return d+tkL(' д назад',' d ago');
+    if(h) return h+tkL(' ч назад',' h ago');
+    return m ? m+tkL(' мин назад',' min ago') : tkL('только что','just now');
+  }
+  function svcReason(code){
+    var r=SVC_REASONS[code];
+    return r ? tkL(r[0],r[1]) : '';
+  }
+  function svcRowHtml(s, d){
+    var labels=SVC_NAMES[s.id];
+    if(!labels) return '';
+    var nm=tkL(labels[0],labels[1]), live=s.count>0, dormant=!live && !!s.registered, status='', tone='wr';
+    var returning=s.phase==='returning', intended=!!s.method;
+    var disabled=!s.present || (live && !!s.blocked) || (!live && !intended);
+    var ds=s.present ? tkL(labels[2],labels[3]) : tkL('нет на этой прошивке','unavailable on this firmware');
+    if(returning) status=tkL('Запуск пока не подтверждён. Можно повторить запуск или перезагрузить роутер.',
+                             'Start is unconfirmed. Retry the start or reboot the router.');
+    else if(s.blocked) status=svcReason(s.blocked);
+    else if(s.phase==='stopping') status=tkL('Остановка пока не подтверждена','Stop is unconfirmed');
+    else if(dormant) status=tkL('Зарегистрирована в прошивке, процессов сейчас нет','Registered by firmware, no running processes');
+    else if(s.phase==='waiting') status=tkL('Остановим при появлении службы, если задача в расписании','Stops when the service appears if the task is scheduled');
+    else if(s.phase==='stopped'){
+      if(live){
+        status=tkL('прошивка подняла снова ','firmware restarted it ')+svcAge(s.age);
+        var next=d.task && d.task.scheduled && d.task.next && d.task.next[0];
+        if(next) status+=tkL(' — остановим в ',' — stops at ')+String(next).slice(-5);
+      } else {
+        tone='acc';
+        status=tkL('остановлена','stopped')+' · '+svcAge(d.now-s.stopped_at);
+        if(s.method==='native' && s.native) status+=' · '+tkL('не запустится и после перезагрузки','stays off after reboot');
+      }
+    } else if(s.id==='web' && s.present) status=tkL('перед остановкой спросим подтверждение','confirmation is required before stopping');
+    else if(s.id==='wifi' && s.present) status=tkL('не трогайте, если интернет приходит по Wi-Fi, роутер работает репитером или в Mesh',
+                                                   'leave it running if internet comes over Wi-Fi, or the router is a repeater or in Mesh');
+    if(s.error==='init-timeout') status=svcReason(s.error)+(status?' · '+status:'');
+    var saved=!!s.present && !live && !dormant && s.phase==='stopped' && s.last_kib>=0;
+    var size=live ? svcMb(s.rss_kib) : saved ? '~'+svcMb(s.last_kib) : '—';
+    var sizeNote=tkL('освобождено по последнему замеру','freed, from last measurement');
+    var action=returning ? '<button type="button" class="btn sm" id="svc-retry-'+esc(s.id)+'" data-svc-verb="return" data-svc-id="'+esc(s.id)+'">'
+      +tkL('Повторить запуск','Retry start')+'</button><button type="button" class="btn sm" data-svc-reboot>'+tkL('Перезагрузить','Reboot')+'</button>' :
+      dormant && s.present && !s.blocked ? '<button type="button" class="btn sm" id="svc-dormant-'+esc(s.id)+'" data-svc-verb="stop" data-svc-id="'+esc(s.id)+'">'
+      +tkL('Остановить','Stop')+'</button>' : '';
+    return '<div class="lrow pk-row svc-row'+(s.present?'':' svc-absent')+'" data-svc-row="'+esc(s.id)+'"><div class="grow">'
+      + '<div class="nm">'+esc(nm)+' <span class="pk-ver">'+esc(s.process)+'</span></div><div class="ds">'+esc(ds)+'</div>'
+      + (status ? '<div class="ds"><span class="'+tone+'">'+esc(status)+'</span></div>' : '')
+      + (action ? '<div class="acts svc-actions">'+action+'</div>' : '')
+      + '</div><div class="pk-sz svc-size"'+(saved?' title="'+esc(sizeNote)+'"':'')+'>'
+      + (saved ? tkL('освобождено ','freed ') : '')+'<span>'+esc(size)+'</span></div>'
+      + pnSw('svc-'+esc(s.id), esc(nm+' · '+tkL('работает','running')), live, disabled || returning)+'</div>';
+  }
+  function svcLastText(task){
+    if(!task || !task.runs || !task.runs.length) return tkL('запусков пока не было','no runs yet');
+    var r=task.runs[0], line=/^stock-svc (\d+) (\d+) (\d+)$/m.exec(b64toUtf8(r.out||''));
+    var result=line ? tkL('остановлено '+line[1]+', пропущено '+line[2], 'stopped '+line[1]+', skipped '+line[2]) : tkEnd(r)[1];
+    if(line && +line[3]) result+=tkL(', ошибок '+line[3],', failed '+line[3]);
+    return tkL('последний запуск ','last run ')+tkWhen(r.ts, task.now)+' — '+result;
+  }
+  function svcHtml(d){
+    var task=d.task && d.task.ok ? d.task : null;
+    var info=d.native ? tkL('Где прошивка поддерживает запрет запуска, он действует после перезагрузки. Остальные выбранные службы останавливает задача, пока она в расписании.',
+                             'Firmware startup blocks stay in effect after reboot. The task stops the other selected services while scheduled.')
+                      : (function(){
+        // Текст макета (rr-svc): прошивка названа, если статус её знает; расписание — из строки задачи ниже.
+        var fw=[_svcModel.replace(/^Xiaomi\s+/,''), _svcFw].filter(Boolean).join(' ');
+        return tkL('На этой прошивке'+(fw?' ('+fw+')':'')+' нет штатного запрета запуска. Роутер останавливает выбранные службы через 2 минуты после загрузки и раз в 3 часа. Между запусками прошивка может поднять службу снова. «Вернуть все» отменяет расписание и запускает службы.',
+                   'This firmware'+(fw?' ('+fw+')':'')+' has no built-in startup block. The router stops the selected services 2 minutes after boot and every 3 hours. The firmware may restart a service between runs. «Restore all» cancels the schedule and starts the services.');
+      })();
+    var actions='<button type="button" class="btn pri" id="svc-stop-safe" data-svc-verb="stop-safe"'+(!d.services.some(function(s){return s.class==='safe' && s.present && !s.blocked && s.phase!=='returning' && (s.count || s.registered);})?' disabled':'')+'>'
+      +tkL('Остановить безопасные','Stop safe services')+'</button><button type="button" class="btn" id="svc-return-all" data-svc-verb="return-all"'
+      +(!d.services.some(function(s){return !!s.method;})?' disabled':'')+'>'+tkL('Вернуть все','Restore all')+'</button>';
+    var rows=function(kind){ return d.services.filter(function(s){return s.class===kind;}).map(function(s){return svcRowHtml(s,d);}).join(''); };
+    var taskRow=task ? lrowGo('task:stock-svc') : '<div class="lrow">';
+    var other=(d.other||[]).map(function(r){ return '<div class="lrow"><div class="grow nm">'+esc(r.name)+'</div><span class="pk-sz">'+esc(svcMb(r.rss_kib))+'</span></div>'; }).join('');
+    return '<div class="vwrap svc-view" translate="no"><div class="card wfull"><div class="wt">'+tkL('Память и службы Xiaomi','Memory and Xiaomi services')+'</div>'
+      + '<div class="lrow"><div class="grow"><div class="nm">'+tkL('Можно освободить около ','About ')+esc(svcMb(d.saving_kib))+tkL('',' can be freed')+'</div>'
+      + '<div class="ds">'+tkL('свободно сейчас ','available now ')+esc(svcMb(d.available_kib))+tkL(' из ',' of ')+esc(svcMb(d.total_kib))+' · '
+      + tkL('остановлено '+d.stopped+' из '+d.safe+' безопасных','stopped '+d.stopped+' of '+d.safe+' safe services')+' · '
+      + tkL('освобождено ~','freed ~')+esc(svcMb(d.freed_kib))+'</div></div></div>'
+      + '<div class="acts svc-actions">'+actions+'</div>'+noteBox(esc(info),'info')+'</div>'
+      + '<div class="card w2"><div class="wt"><span>'+tkL('Безопасно остановить','Safe to stop')+'</span><span class="sp"></span><span class="wt-r">~'+esc(svcMb(d.saving_kib))+'</span></div>'+rows('safe')+'</div>'
+      + '<div class="svc-stack"><div class="card"><div class="wt">'+tkL('С оговорками','Use with care')+'</div>'+rows('caveat')+'</div>'
+      + '<div class="card"><div class="wt">'+tkL('Как это держится','How this is maintained')+'</div>'+taskRow
+      + '<div class="grow"><div class="nm">'+tkL('Задача «Службы Xiaomi»','Xiaomi services task')+'</div><div class="ds">'
+      + (task ? (task.scheduled ? tkL('после загрузки через 2 мин · каждые 3 ч','2 minutes after boot · every 3 hours') :
+        tkL('Задача вне расписания','Task is outside the schedule'))+'</div><div class="ds">'+esc(svcLastText(task)) :
+        tkL('появится, когда вы остановите службу','appears when you stop a service'))+'</div></div>'+(task?CHEV:'')+'</div>'
+      + lrowGo('ram')+'<div class="grow"><div class="nm">'+tkL('Память и процессы','Memory and processes')+'</div><div class="ds">'
+      +tkL('кто сколько занимает сейчас','current memory use by process')+'</div></div>'+CHEV+'</div></div></div>'
+      + (other ? '<details class="card wfull" data-more="svc-other"><summary class="wt" id="svc-other-toggle">'+tkL('Другие службы прошивки','Other firmware services')+'</summary>'+other+'</details>' : '')+'</div>';
+  }
+  function openStockServices(){
+    openModal(null, {route:'rr-svc', deck:true});
+    var body=document.getElementById('modal-body'), seq=++svcOpenSeq;
+    var rep=navIfShown('rr-svc', openStockServices);
+    loading(body);
+    function current(){ return seq===svcOpenSeq && screenAlive(body) && navShows('rr-svc'); }
+    function loadServices(initial){
+      function failed(){
+        if(!current()) return;
+        var msg=tkL('Не удалось прочитать службы прошивки.','Could not read firmware services.');
+        if(initial) body.innerHTML=pnErrHtml('svc-error', trNow('Службы прошивки'), msg);
+        else showToast(msg, false);
+      }
+      fetchJson('/cgi-bin/data?section=stock_svc').then(function(d){
+        if(!current()) return;
+        if(!d || !d.ok){ failed(); return; }
+        var sig=focusOwn() && body.contains(document.activeElement) ? focusMark() : null, opened=riOpened(body);
+        body.innerHTML=svcHtml(d);
+        riReopen(body, opened);
+        wireCacts(body);
+        Array.prototype.forEach.call(body.querySelectorAll('[data-svc-verb]'), function(b){
+          b.onclick=function(){ svcChange(b.getAttribute('data-svc-verb'), b.getAttribute('data-svc-id')||''); };
+        });
+        Array.prototype.forEach.call(body.querySelectorAll('[data-svc-row] input'), function(el){
+          el.onchange=function(){
+            var id=el.id.slice(4), verb=el.checked?'return':'stop';
+            el.checked=!el.checked;
+            svcChange(verb,id);
+          };
+        });
+        Array.prototype.forEach.call(body.querySelectorAll('[data-svc-reboot]'), function(b){ b.onclick=rebootAsk; });
+        if(initial) setFocusApply(body);
+        else focusBack(body, sig);
+      }, failed);
+    }
+      function svcChange(verb,id){
+        if(svcBusy) return;
+        if(verb==='stop' && id==='web' && !askConfirm('Остановить веб-панель Xiaomi? Enodia на :8088 останется доступна.')) return;
+        var view=body.querySelector('.svc-view');
+        svcBusy=true; view.setAttribute('aria-busy','true');
+        var deadline=Date.now()+300000;
+        function done(r){
+          svcBusy=false;
+          view.removeAttribute('aria-busy');
+          var reason=(r && String(r.detail||'').split(' ')[0])||'';
+          showToast(r && r.ok ? tkL('Состояние служб обновлено','Service status updated') :
+            (svcReason(reason)||tkL('Операция со службами не завершилась.','The service operation did not complete.')), !!(r&&r.ok));
+          if(current()) loadServices(false); else rep();
+        }
+        function poll(id){
+          tkPost('stock_svc',{verb:'status',id:id}).then(function(r){
+            if(!r || r.done || Date.now()>deadline) done(r && r.done ? r : null);
+            else setTimeout(function(){ poll(id); },1000);
+          },function(){ if(Date.now()>deadline) done(); else setTimeout(function(){ poll(id); },1500); });
+        }
+        tkPost('stock_svc',{verb:verb,id:id,confirmed:id==='web'?1:0}).then(function(r){ if(r && r.ok && r.job) poll(r.job); else done(r); },function(){ done(); });
+      }
+    loadServices(true);
   }
   var siTimer=null;
   // ── «О роутере» × ВНЕШНИЙ НАКОПИТЕЛЬ ──────────────────────────────────────────────────────
@@ -5216,9 +5416,10 @@
                                  : tkL('не запускается, пока Enodia снята с расписания','not run while Enodia is off the schedule'));
     else if(t.next && t.next[0]) ds.push(tkL('следующий ','next ')+tkWhen(t.next[0], now));
     if(t.lang==='lua') ds.push('Lua');
+    var stock=t.id==='stock-svc';
     return lrowGo('task:'+t.id, '')+'<span class="dot'+(dot==='ok'?'':' '+dot)+'"></span>'
-      + '<div class="grow"><div class="nm"><span translate="no">'+esc(t.name)+'</span>'+badge+'</div><div class="ds" translate="no">'+esc(ds.join(' · '))+'</div></div>'
-      + '<label class="sw tk-sw"><input type="checkbox" data-tkid="'+esc(t.id)+'" aria-label="'+esc(tkL('задача включена','task enabled'))+'"'+(on?' checked':'')+'><i></i></label>'+CHEV+'</div>';
+      + '<div class="grow"><div class="nm"><span translate="no">'+esc(stock ? tkL('Службы Xiaomi','Xiaomi services') : t.name)+'</span>'+badge+'</div><div class="ds" translate="no">'+esc(ds.join(' · '))+'</div></div>'
+      + (stock ? '' : '<label class="sw tk-sw"><input type="checkbox" data-tkid="'+esc(t.id)+'" aria-label="'+esc(tkL('задача включена','task enabled'))+'"'+(on?' checked':'')+'><i></i></label>')+CHEV+'</div>';
   }
   function tkListHtml(d){
     var h='<div class="vwrap c3">'
@@ -5331,7 +5532,7 @@
     var rep=(id==null);
     if(rep) id=navSplit(_navKey).a;
     id=String(id==null?'':id);
-    if(!/^t[0-9]{1,6}$/.test(id)){ if(!rep) openTasks(); return; }
+    if(id!=='stock-svc' && !/^t[0-9]{1,6}$/.test(id)){ if(!rep) openTasks(); return; }
     var g=++_navGen;
     _navPend=true;
     function back(msg){
@@ -5356,9 +5557,32 @@
     }, function(){ if(screenAlive(body)) tkFormShow(body, {langs:['sh'], now:'', task:null}); });
   }
   function openTask(d){
-    var t=d.task;
-    openModal(String(t.name||t.id), {route:'rr-task', arg:String(t.id), deck:true, sens:true});
-    tkFormShow(document.getElementById('modal-body'), d);
+    var t=d.task, stock=t.id==='stock-svc';
+    openModal(stock ? tkL('Службы Xiaomi','Xiaomi services') : String(t.name||t.id), {route:'rr-task', arg:String(t.id), deck:true, sens:true});
+    if(stock) openStockTask(d);
+    else tkFormShow(document.getElementById('modal-body'), d);
+  }
+  function openStockTask(d){
+    var body=document.getElementById('modal-body'), rep=navIfShown('rr-task', taskScrOpen);
+    body.innerHTML='<div class="vwrap"><div class="card wfull"><div class="wt">'+tkL('Расписание','Schedule')+'</div>'
+      + '<div class="lrow" translate="no"><div class="grow"><div class="nm">'+esc(tkWhenText(d.task))+'</div><div class="ds">'+esc(svcLastText(d))+'</div></div>'
+      + '<button id="svc-task-run" class="btn" type="button" translate="no">'+(d.running?tkL('Остановить','Stop'):tkL('Запустить','Run'))+'</button></div>'
+      +lrowGo('rr-svc')+'<div class="grow nm">Службы прошивки</div>'+CHEV+'</div></div>'
+      + '<div class="card wfull"><div class="wt">'+tkL('Запуски','Runs')+'</div><div id="svc-task-runs">'+tkRunsHtml(d)+'</div></div></div>';
+    function bindRuns(){
+      Array.prototype.forEach.call(body.querySelectorAll('[data-tkr]'), function(r){
+        function pick(){ _tkSel=Number(r.getAttribute('data-tkr')); document.getElementById('svc-task-runs').innerHTML=tkRunsHtml(d); bindRuns(); }
+        r.onclick=pick; r.onkeydown=function(e){ if(e.key==='Enter'||e.key===' '){ e.preventDefault(); pick(); } };
+      });
+      var cp=document.getElementById('tk-cp');
+      if(cp) cp.onclick=function(){ copyToClip(document.getElementById('tk-term').textContent, 'вывод скопирован'); };
+    }
+    document.getElementById('svc-task-run').onclick=function(){
+      this.disabled=true; _tkSel=0;
+      tkPost(d.running?'task_stop':'task_run',{id:'stock-svc'}).then(rep, rep);
+    };
+    wireCacts(body); bindRuns();
+    if(d.running) setTimeout(rep, 2000);
   }
   var TK_EX=[
     {ru:'Пустой скрипт', lang:'sh', code:{ru:'#!/bin/sh\n# Что делает задача — одной строкой.\necho "задача запущена: $(date +%H:%M)"\n', en:'#!/bin/sh\n# What the task does — in one line.\necho "task started: $(date +%H:%M)"\n'}},
@@ -9373,6 +9597,8 @@
     "не удалось получить параметры сети":"failed to get the network settings",
     "Сплит-туннель работает по IPv4: IPv6-трафик клиентов шёл бы мимо него напрямую. Локальный IPv6 внутри домашней сети не трогается.":"The split tunnel works over IPv4: clients' IPv6 traffic would go around it directly. Local IPv6 inside the home network is not touched.",
     "Несущая туннеля":"Tunnel carrier","Значение для AmneziaWG":"Value for AmneziaWG","· по умолчанию 1376":"· default 1376",
+    "вручную":"set manually","задан в конфиге":"set in the config",
+    "При MTU ниже 1280 ядро отключает IPv6 на awg0.":"With an MTU below 1280, the kernel disables IPv6 on awg0.",
     "MTU туннеля AmneziaWG":"AmneziaWG tunnel MTU",
     "MTU — не косметика: замер показал разницу в двести раз между 1420 и 1376 при живом соединении. Это и есть «в приложении быстро, а на роутере ползёт».":"MTU is not cosmetic: a measurement showed a two-hundred-fold difference between 1420 and 1376 on a live connection. That is exactly «fast in the app, crawling on the router».",
     "значение задаётся в «Параметрах сети» и применяется к AmneziaWG":"the value is set in «Network settings» and applies to AmneziaWG",
@@ -10282,6 +10508,10 @@
     "Роутер не умеет считать разбивку памяти — обновите скрипты роутера.":"This router can't break memory down yet — update the router scripts.",
     "Проект":"This project","всё, что проект держит в памяти":"everything the project keeps in memory",
     "Остальное на роутере":"Everything else on the router","прошивка, не трогаем":"the firmware, we don't touch it",
+    "Службы прошивки":"Firmware services","освободить оперативную память":"free up RAM",
+    "Остановить веб-панель Xiaomi? Enodia на :8088 останется доступна.":"Stop the Xiaomi web panel? Enodia will remain available on :8088.",
+    "Освободить память: службы прошивки":"Free up memory: firmware services",
+    "остановить службы Xiaomi, которыми вы не пользуетесь":"stop Xiaomi services you do not use",
     "Сумма по строкам выше":"Sum of the rows above",
     "с «Занято по системе» наверху не сходится в обе стороны: общие страницы засчитаны каждому процессу, а память ядра — драйверов Wi-Fi и сетевого ускорителя, буферов, таблиц соединений — не принадлежит ни одному процессу, и строк у неё нет":"does not match «Used, as the system counts it» above, and not in one direction: shared pages are counted for every process, while kernel memory — Wi-Fi and network accelerator drivers, buffers, connection tables — belongs to no process and has no row",
     "Занято по системе":"Used, as the system counts it",
@@ -10761,7 +10991,6 @@
     "Сначала переключите транспорт с TrustTunnel.":"Switch away from TrustTunnel first.",
     "Файл TOML содержит пароль сервера.":"The TOML file contains the server password.",
     "Профиль TrustTunnel проверен":"TrustTunnel profile validated",
-    "TrustTunnel: новый сервер недоступен, прежнее соединение восстановлено":"The new TrustTunnel server is unreachable. The previous connection was restored.",
     "не похоже на hy2 YAML (нет server:)":"does not look like hy2 YAML (no server:)",
     "не похоже на xray JSON (нет outbounds)":"does not look like xray JSON (no outbounds)",
     "пустой или битый конфиг (base64)":"empty or corrupt config (base64)",
@@ -10792,7 +11021,7 @@
     "не удалось записать notify.conf":"failed to write notify.conf","журнал событий недоступен — обновите скрипты роутера":"event log unavailable — update the router scripts",
     "обновление уже идёт":"an update is already running",
     // MTU / сеть
-    "нет значения MTU":"no MTU value","MTU вне диапазона 1280..1500":"MTU out of range 1280..1500",
+    "нет значения MTU":"no MTU value","MTU вне диапазона 1000..1500":"MTU out of range 1000..1500","MTU вне диапазона 1280..1500":"MTU out of range 1280..1500",
     "нет валидных Wi-Fi интерфейсов":"no valid Wi-Fi interfaces",
     // ByeDPI / Zapret десинк
     "недопустимые символы стратегии":"invalid strategy characters",
@@ -12540,7 +12769,7 @@
     "нет ключа Amnezia":"no Amnezia key",
     "занята другой работой с Amnezia — в следующий раз":"busy with another Amnezia job — next time",
     "плохое семейство конфига":"bad config family","нет конфига":"no config",
-    "не удалось записать конфиг — нет места?":"could not write the config — no room?",
+    "не удалось записать конфиг — повторите обновление":"Could not save the config. Try updating again.",
     "это не ключ vpn://":"this is not a vpn:// key","слишком длинный ключ":"the key is too long","нет места для ключа":"no room for the key",
     "premium.sh не установлен (обновите скрипты роутера)":"premium.sh is not installed (update the router's scripts)",
     "ключ не принят":"the key was not accepted",
@@ -13138,6 +13367,7 @@
     [/^файл на роутере — «([^»]*)»$/,"file on the router: «$1»"],
     [/^файл «([^»]*)» уже у другого конфига — этот останется «([^»]*)», сменится только имя$/,"file «$1» already belongs to another config — this one stays «$2», only the name changes"],
     [/^(\d+) — задан в конфиге$/,"$1 — set in the config"],
+    [/^(\d+) — потолок дороги$/,"$1 — road ceiling"],
     [/^(\d+) — по конфигу; ручной MTU «Параметров сети» эта версия роутера не сообщает — обновите Enodia$/,"$1 — from the config; this router version doesn't report a manual MTU from «Network settings» — update Enodia"],
     [/^неизвестный транспорт '([^'\s]*)'$/,"unknown transport '$1'"],
     [/^(\d+) — общий \(«Параметры сети»\)$/,"$1 — the common one («Network settings»)"],
@@ -18496,7 +18726,7 @@
         // иначе экран обещал бы выходу ручной MTU, которого у него нет (ревью пачки 2, круг 2). Номера выходов говорит роутер.
         // Строка на выход; номер и число — своими узлами: число с источником переводят те же правила, что у строки основного.
         var xs=(r.exits && r.exits.length) ? r.exits : [], xm=r.exit_mtu ? String(r.exit_mtu) : '', xh='';
-        if(xm) xs.forEach(function(x){ xh+='<div class="v"><span>на выходе №'+esc(String(x))+':</span> <span>'+esc(xm+(r.exit_mtu_src==='default' ? ' — по умолчанию' : ' — задан в конфиге'))+'</span></div>'; });
+        if(xm) xs.forEach(function(x){ xh+='<div class="v"><span>на выходе №'+esc(String(x))+':</span> <span>'+esc(xm+(r.exit_mtu_src==='road' ? ' — потолок дороги' : r.exit_mtu_src==='default' ? ' — по умолчанию' : ' — задан в конфиге'))+'</span></div>'; });
         if(box) box.innerHTML='<div class="kv"><div class="grow"><div class="k">Endpoint</div><div class="v">'+(r.endpoint ? '<span class="mono sens">'+esc(r.endpoint)+'</span>' : 'в конфиге нет')+'</div></div></div>'
           + '<div class="kv"><div class="grow"><div class="k">MTU</div><div class="v">'+esc(mtuTxt)+'</div>'+xh+'</div></div>';
         if(prem && (r.at|0)>0 && (r.now|0)>0){
@@ -27819,6 +28049,7 @@
       PREFS.ipv6_block=prBool(d.ipv6_block);
       PREFS.ipv6_uplink=prBool(d.ipv6_uplink);   // детект реального провайдерского v6 (для контекстной подсказки)
       if(d.tun_mtu!=null && (d.tun_mtu+0)>0) PREFS.tun_mtu=parseInt(d.tun_mtu,10);
+      PREFS.tun_mtu_set=typeof d.tun_mtu_set==='boolean' ? d.tun_mtu_set : undefined;
       if(d.go_memlimit) PREFS.go_memlimit=d.go_memlimit;   // режим/действующее значение/ОЗУ — считает роутер
       if(xgen===(loadPrefs._xg|0)) PREFS.xray_tcp=(d.xray_tcp && typeof d.xray_tcp==='object')?{requested:prBool(d.xray_tcp.requested),state:String(d.xray_tcp.state||'off'),active:parseInt(d.xray_tcp.active,10)||0,running:parseInt(d.xray_tcp.running,10)||0}:{requested:false,state:'off',active:0,running:0};
       if(d.autoping_min!=null) PREFS.autoping_min=parseInt(d.autoping_min,10)||0;
@@ -29509,16 +29740,38 @@
       body.innerHTML=ntScrHtml();
       setFocusApply(body);
       focusBack(body, fsig);
-      nwDraftWire(body, function(){ nwDirtyShow('nt-mtu-dirty', nwVal('nt-mtu-v')!==ntMtuCur()); nwDirtyShow('nt-gm-dirty', nwVal('nt-gm')!==ntGmCur()); });
+      nwDraftWire(body, function(){
+        var mtu=nwVal('nt-mtu-v');
+        nwDirtyShow('nt-mtu-dirty', mtu!==ntMtuCur());
+        nwDirtyShow('nt-mtu-v6', ntMtuBelowV6(mtu));
+        nwDirtyShow('nt-gm-dirty', nwVal('nt-gm')!==ntGmCur());
+      });
       ntWire(body, rep);
     });
   }
   // Строка «несущая туннеля» — её перерисовывает опрос ленты (`techPaintAll`), своего запроса у экрана нет. Узел опроса — САМА
   // строка `.kv` (здесь только её содержимое): обёртка вокруг неё отрезала бы разделитель со следующей строкой (`.kv+.kv`).
-  function ntMtuNowHtml(){ return '<div class="grow"><div class="k">Несущая туннеля</div><div class="v">'+mtuFactHtml()+'</div></div>'; }
+  function ntMtuNowHtml(){
+    var reason='';
+    if(TECH && TECH.mtu_if==='awg0' && (TECH.mtu|0)>0){
+      switch(TECH.mtu_src){
+        case 'tun': reason='вручную'; break;
+        case 'config': reason='задан в конфиге'; break;
+        case 'default': reason='по умолчанию'; break;
+        case 'road':
+          if(/^[2-7]$/.test(TECH.mtu_road)){
+            reason=tkL('потолок дороги (сервер через выход №','road ceiling (server via exit #')+TECH.mtu_road+')';
+          }
+          break;
+      }
+    }
+    var fact=reason ? '<span>в ядре сейчас</span> <b>'+(TECH.mtu|0)+'</b> — <span>'+reason+'</span>' : mtuFactHtml();
+    return '<div class="grow"><div class="k">Несущая туннеля</div><div class="v">'+fact+'</div></div>';
+  }
   // Что стоит на роутере — с ним сверяют черновик и отрисовка, и ввод (разбор у _nwDraft). Поле потолка без значения
   // показывает 64: «Вручную» без числа на роутере не бывает (разбор у ntScrHtml).
   function ntMtuCur(){ return String(PREFS.tun_mtu||1376); }
+  function ntMtuBelowV6(mtu){ var s=String(mtu||'').trim(); return /^\d+$/.test(s) && Number(s)>=1000 && Number(s)<1280; }
   function ntGmCur(){ return String(((PREFS.go_memlimit||{}).value|0)||64); }
   var _ntXrdBusy=false;
   function ntXrdView(){
@@ -29569,9 +29822,12 @@
     // действует ТОЛЬКО на awg0 (net-tune.sh apply_mtu): у доп-выходов awgN и «доступа домой» awgs0 своё значение.
     h+='<div class="card" id="nt-mtu"><div class="wt">MTU туннеля</div>'
       + '<div class="kv" id="nt-mtu-now">'+ntMtuNowHtml()+'</div>'
-      + '<div class="kv"><div class="grow"><div class="k">Значение для AmneziaWG</div><div class="v"><b>'+esc(tm)+'</b> <span>· по умолчанию 1376</span></div></div></div>'
-      + '<div class="lnkrow num" style="margin:11px 0 0"><input id="nt-mtu-v" class="inp" type="number" min="1280" max="1500" value="'+esc(dMTU)+'" aria-label="MTU туннеля AmneziaWG" data-nwd="nt-mtu" data-nwgo="nta=mtu"><button type="button" class="btn" data-nta="mtu">Применить</button></div>'
+      + '<div class="kv"><div class="grow"><div class="k">Значение для AmneziaWG</div><div class="v">'
+        + (PREFS.tun_mtu_set===false ? '<span>не задано</span>' : '<b>'+esc(tm)+'</b>')
+        + (PREFS.tun_mtu_set===true ? '' : ' <span>· по умолчанию 1376</span>')+'</div></div></div>'
+      + '<div class="lnkrow num" style="margin:11px 0 0"><input id="nt-mtu-v" class="inp" type="number" min="1000" max="1500" value="'+esc(dMTU)+'" aria-label="MTU туннеля AmneziaWG" data-nwd="nt-mtu" data-nwgo="nta=mtu"><button type="button" class="btn" data-nta="mtu">Применить</button></div>'
       + '<div class="cline wr" id="nt-mtu-dirty"'+(dMTU!==tm?'':' style="display:none"')+'>Значение ещё не применено — нажмите «Применить».</div>'
+      + '<div class="cline wr" id="nt-mtu-v6"'+(ntMtuBelowV6(dMTU)?'':' style="display:none"')+'>При MTU ниже 1280 ядро отключает IPv6 на awg0.</div>'
       + '<div style="margin-top:11px">'+noteBox('MTU — не косметика: замер показал разницу в двести раз между 1420 и 1376 при живом соединении. Это и есть «в приложении быстро, а на роутере ползёт».','warn')+'</div>'
       + '<div class="cline">Действует только на основной туннель AmneziaWG (awg0): у его дополнительных выходов и «доступа домой» своё значение, а у Xray, Hysteria и ByeDPI несущая другая (xtun), и её 8500 — тоже норма. Понижать до 1340 или 1300 имеет смысл, если большие страницы и загрузки «висят»; выше 1376 поднимать не стоит.</div></div>';
     // ПОТОЛОК ПАМЯТИ — число считает роутер (net-tune.sh memlimit-info): это то, что демон получит при следующем старте, а не
@@ -29627,7 +29883,7 @@
         if(!x.getAttribute) continue;
         var m=x.getAttribute('data-ntm'); if(m){ pick(m); return; }
         var a=x.getAttribute('data-nta'); if(!a) continue;
-        if(a==='mtu'){ var mv=val('nt-mtu-v'); if(!mv){ showToast('введите MTU', false); return; } postAction('set_tun_mtu', null, 'применяю MTU…', {mtu:mv}, function(r){ if(r && r.ok){ nwDraftDrop(['nt-mtu']); rep(); } }, rep); }
+        if(a==='mtu'){ var mv=val('nt-mtu-v'); if(!mv){ showToast('введите MTU', false); return; } postAction('set_tun_mtu', null, 'применяю MTU…', {mtu:mv}, function(r){ if(r && r.ok){ nwDraftDrop(['nt-mtu']); loadTech(true); rep(); } }, rep); }
         else if(a==='gm'){ var g=val('nt-gm'); if(!g){ showToast('введите значение', false); return; } postAction('set_go_memlimit', null, 'сохраняю потолок памяти…', {value:g}, function(r){ if(r && r.ok){ nwDraftDrop(['nt-gm']); rep(); } }, rep); }
         return;
       }
@@ -31957,6 +32213,7 @@
       if(bkPolling || !s || typeof s!=='object' || typeof s.state!=='string') return;
       if(s.state==='RUNNING' && s.running===true){ bkRun=s; bkPollStart(); bkRepaint(); return; }
       if(adopt && bkRun && bkRun.state!=='DONE' && bkRun.state!=='IDLE'){ bkRun=s; bkRepaint(); if(s.state==='DONE' || s.state==='IDLE') bkReload(); }
+      else if(adopt && s.stock){ bkRun=s; bkRepaint(); }
     }, function(){});
   }
   // Карточки — поштучно (`deckPaint`): тумблер меняет только «Выгрузить», ход применения — только «Последний импорт». Зона
@@ -32023,10 +32280,18 @@
     // Ход ЭТА вкладка видела, а роутер его больше не помнит — отметка хода жила в ОЗУ, и её стёр ребут. Настройки при этом не
     // потеряны: файлы легли ДО ответа импорта, а загрузка переиграла их тем же порядком.
     else if(st==='IDLE'){ dot=''; nm='Роутер перезагрузился посреди применения'; ds='восстановленные файлы на месте, и при загрузке роутер применил их сам'; }
-    else if(st==='DONE'){ dot=''; nm='Правила применены'; ds=(Number(s.at)>0 && Number(s.now)>0) ? esc(fmtAge(Math.max(0, Number(s.now)-Number(s.at)))) : ''; }
+    else if(st==='DONE'){
+      dot=''; nm='Правила применены'; ds=(Number(s.at)>0 && Number(s.now)>0) ? esc(fmtAge(Math.max(0, Number(s.now)-Number(s.at)))) : '';
+      if(s.stock && (s.stock.skipped || s.stock.failed)){
+        dot=' warn'; nm=tkL('Импорт выполнен частично','Import completed with exceptions');
+      }
+    }
     else if(st==='net'){ dot=' warn'; nm='Роутер не ответил, закончено ли применение'; ds='обычно оно занимает до минуты — загляните сюда позже'; }
     else { dot=' off'; nm='Роутер не сообщает ход применения'; ds='его версия старше хода применения: обычно это до минуты — потом обновите страницу'; }
-    return '<div class="lrow"><span class="dot'+dot+'"></span><div class="grow"><div class="nm" id="bk-run-now" role="status" tabindex="-1">'+nm+'</div><div class="ds">'+ds+'</div></div></div>';
+    var stock=s.stock, stockLine=stock ? tkL('Службы прошивки · применено '+Number(stock.changed)+', пропущено '+Number(stock.skipped)+', ошибок '+Number(stock.failed),
+      'Firmware services · applied '+Number(stock.changed)+', skipped '+Number(stock.skipped)+', failed '+Number(stock.failed)) : '';
+    return '<div class="lrow"><span class="dot'+dot+'"></span><div class="grow"><div class="nm" id="bk-run-now" role="status" tabindex="-1">'+nm+'</div><div class="ds">'+ds+'</div>'
+      +(stockLine?'<div class="ds">'+esc(stockLine)+'</div>':'')+'</div></div>';
   }
   // Панель после применения — перечитать ВСЁ, что импорт мог поменять: статус, IP, карточки и СВОИ настройки (язык, тема —
   // `.prefs`) и раскладку колоды (`.panel-layout`): оба в whitelist бэкапа, а без перечитки первая же перестановка карточки
@@ -32061,7 +32326,12 @@
     var s=bkRun||{};
     // Импорт, отвергнутый словами «ещё идёт», следил за ЧУЖИМ применением: его конец — не «ваши настройки применены» (ревью шага 6d, круг 3).
     var refused=!!(bkRes && bkRes.ok===false && !bkRes.net && !bkRes.lost);
-    if(s.state==='DONE' || s.state==='IDLE'){ showToast(refused ? 'Прошлый импорт применён — теперь можно восстановить свой файл' : s.state==='DONE' ? 'Настройки применены' : 'Роутер перезагрузился — настройки он применил при загрузке', true); bkReload(); }
+    var partial=!!(s.stock && (s.stock.skipped || s.stock.failed));
+    if(s.state==='DONE' || s.state==='IDLE'){ showToast(refused ? 'Прошлый импорт применён — теперь можно восстановить свой файл' :
+        partial ? tkL('Импорт выполнен частично. Итог на экране «Бэкап настроек».','Import completed with exceptions. See the backup screen for details.') :
+        s.state==='DONE' ? 'Настройки применены' : 'Роутер перезагрузился — настройки он применил при загрузке', !partial);
+      bkReload();
+    }
     else if(s.state==='RUNNING' && s.running===false) showToast('Применение настроек оборвалось — подробности на экране «Бэкап настроек»', false);
   }
   function importBackup(f){
@@ -33625,6 +33895,7 @@
   wireCard('card-packages',openPackages);
   wireCard('card-disk',    function(){ openDisk(); });
   wireCard('card-ram',     function(){ openRam(); });
+  wireCard('card-stock-svc', function(){ openStockServices(); });
   wireCard('card-update',  openUpdate);
   wireCard('card-byedpi',  openByedpi);
   wireCard('card-zapret',  openZapret);
@@ -33690,7 +33961,7 @@
     rt:[],
     nw:['card-wifi','card-dns','card-hosts','card-blocking','card-tune'],
     // «Роутер» (шаг 6a) — двери порядком макета; бэкап переехал сюда из «Панели», удаление — из «Настроек».
-    rr:['card-packages','card-update','card-disk','card-ram','card-backup','card-diag','card-support','card-console','card-tasks','card-info','card-uninstall'],
+    rr:['card-packages','card-update','card-disk','card-ram','card-stock-svc','card-backup','card-diag','card-support','card-console','card-tasks','card-info','card-uninstall'],
     // «Панель» (шаг 7a) — двери; экрана «Настройки» больше нет: его куски разошлись по разделам. «Журнал действий» — шаг 7b.
     pn:['card-access','card-view','card-notify','card-events','card-actlog']
   };
@@ -34080,6 +34351,7 @@
     'rr-pkg':      {back:'rr', t:'Компоненты',                    open:function(){ openPackages(); }},
     'rr-disk':     {back:'rr', t:'Место и накопитель',            open:function(){ openDisk(); }},
     'rr-ram':      {back:'rr', t:'Память и процессы',             open:function(){ openRam(); }},
+    'rr-svc':      {back:'rr', t:'Службы прошивки',              open:function(){ openStockServices(); }},
     'rr-update':   {back:'rr', t:'Обновление',                    open:function(){ openUpdate(); }},
     'rr-info':     {back:'rr', t:'О роутере',                     open:function(){ openSysinfo(); }},
     'rr-support':  {back:'rr', t:'Режим поддержки',               open:function(){ openSupport(); }},
@@ -34088,7 +34360,7 @@
     'rr-tasks':    {back:'rr', t:'Задачи',                        open:function(){ openTasks(); }},
     // Задача — по номеру `tN`; имя и настройки знает роутер, разрешитель сперва спрашивает его (как у группы). Открытие
     // ничего на роутере не меняет — адрес законен. Чужая строка crontab адреса не получает: её узнают по содержимому.
-    'rr-task':     {back:'rr-tasks', t:'Задача', need:1, via:'openTask', arg:function(a){ return /^t[0-9]{1,6}$/.test(a); }, open:function(a){ taskScrOpen(a); }},
+    'rr-task':     {back:'rr-tasks', t:'Задача', need:1, via:'openTask', arg:function(a){ return a==='stock-svc'||/^t[0-9]{1,6}$/.test(a); }, open:function(a){ taskScrOpen(a); }},
     'rr-task-new': {back:'rr-tasks', t:'Новая задача',            open:function(){ openTaskNew(); }},
     // Access schedules live in «Маршрутизация» (mockup): «may THIS device go out now» — and devices live there. A schedule — by
     // its number `sN`, an empty argument — a new one (a template or a preset device are the panel's draft, not the address).

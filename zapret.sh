@@ -303,7 +303,7 @@ migrate_cats() {
         log "категории перенесены в гео (действие «в десинк»):$_mv"
         # Сборку пула гоним ФОНОМ (может уйти в сеть за списками): десинк не должен ждать её,
         # правила на пустой сет уже стоят и подхватят адреса, как только гео их положит.
-        start-stop-daemon -S -b -m -p /tmp/enodia-zapret-migrate.pid -x /bin/sh -- "$GEO_SH" apply >/dev/null 2>&1 || true
+        daemon_exec_nofile start-stop-daemon -S -b -m -p /tmp/enodia-zapret-migrate.pid -x /bin/sh -- "$GEO_SH" apply >/dev/null 2>&1 || true
     else
         log "перенос категорий: совпадений в каталоге гео не нашлось (выбор сохранён в $CATS_MIG)"
     fi

@@ -62,7 +62,21 @@ daemon_raise_nofile() {
     done
     return 0
 }
-daemon_exec_nofile() ( daemon_raise_nofile; "$@" )
+# Detached daemons have their own lifetime. Inherited marks would keep an
+# abandoned switch lock live or let a daemon report into its caller's update.
+daemon_exec_nofile() ( unset ENODIA_SWITCH_HOLDER ENODIA_UPD_PROG; daemon_raise_nofile; "$@" )
+
+# Without start-stop-daemon, fork the script inside the detached environment
+# so the optional pidfile still names the script itself.
+daemon_fork_sh() {   # <pidfile or empty> <arguments to sh>
+    daemon_exec_nofile _daemon_fork_sh "$@"
+}
+_daemon_fork_sh() {
+    _dfs_pidfile=$1
+    shift
+    sh "$@" </dev/null >/dev/null 2>&1 &
+    [ -z "$_dfs_pidfile" ] || printf '%s\n' "$!" > "$_dfs_pidfile"
+}
 
 # Сколько ждать ЭТОГО демона: на флеше — срок вызывающего, на накопителе — не меньше потолка.
 daemon_wait_secs() {   # $1 = имя бинаря ; $2 = срок для флеша ; -> секунды
@@ -216,10 +230,13 @@ wd_tick_alive() {
 # не пишет (лок = «в эту загрузку отработал»), и доводчик «Отключить VPN» его не видел (ревью ветки, круг 2). Свой пид он кладёт
 # в DL_REPLAY_PID.
 DL_REPLAY_PID=${ENODIA_REPLAY_PID:-/tmp/enodia-heal-replay.pid}
-heal_alive() {
+heal_boot_alive() {
     _hla=$(cat "$DL_HEAL_LOCK" 2>/dev/null | tr -d '\r'); _hla=${_hla%% *}
-    case "$_hla" in ''|*[!0-9]*) _hla= ;; esac
-    [ -n "$_hla" ] && pid_runs "$_hla" 'heal\.sh' && return 0
+    case "$_hla" in ''|*[!0-9]*) return 1 ;; esac
+    pid_runs "$_hla" 'heal\.sh'
+}
+heal_alive() {
+    heal_boot_alive && return 0
     _hlr=$(cat "$DL_REPLAY_PID" 2>/dev/null | tr -cd '0-9')
     pid_runs "$_hlr" 'heal\.sh'
 }
@@ -556,13 +573,39 @@ DAEMON_GO_NEED_KB=${DAEMON_GO_NEED_KB:-40960}         # a Go tunnel daemon at it
 DAEMON_RAM_RESERVE_KB=${DAEMON_RAM_RESERVE_KB:-49152}  # what the system keeps after it
 DAEMON_TT_NEED_KB=16384    # native TrustTunnel client and TUN buffers
 DAEMON_RAM_WHY=''
-daemon_ram_room() {   # $1 = KB the new daemon takes → 0 room; 1 none (DAEMON_RAM_WHY — the numbers, in words)
+daemon_ram_room() {   # growth KiB [strict [reserve KiB]]
     DAEMON_RAM_WHY=''
-    _drm=$(awk '/^MemAvailable:/{a=$2}/^MemFree:/{f=$2}END{printf "%.0f", (a==""?f:a)}' "${MEMINFO:-/proc/meminfo}" 2>/dev/null)
-    case "$_drm" in ''|*[!0-9]*) return 0 ;; esac
-    [ "$_drm" -ge $(( $1 + DAEMON_RAM_RESERVE_KB )) ] && return 0
-    DAEMON_RAM_WHY="доступно $(( _drm / 1024 )) МБ, нужно $(( ($1 + DAEMON_RAM_RESERVE_KB) / 1024 ))"
+    _drm=
+    _dr_reserve=$DAEMON_RAM_RESERVE_KB
+    _drm=$(awk -v strict="${2:-}" '
+        /^MemAvailable:/ && $2 ~ /^[0-9]+$/ {a=$2}
+        /^MemFree:/ && $2 ~ /^[0-9]+$/ {f=$2}
+        END {if (a!="") print a; else if (strict!="strict" && f!="") print f}
+    ' "${MEMINFO:-/proc/meminfo}" 2>/dev/null)
+    if [ "${2:-}" = strict ]; then
+        _dr_reserve=${3:-16384}
+        case "$1:$_dr_reserve" in *[!0-9:]*|:*|*:) return 1 ;; esac
+        [ "$_dr_reserve" -ge 16384 ] || _dr_reserve=16384
+        if [ -z "$_drm" ]; then DAEMON_RAM_WHY="неизвестно, сколько ОЗУ доступно"; return 1; fi
+    else
+        case "$_drm" in ''|*[!0-9]*) return 0 ;; esac
+    fi
+    [ "$_drm" -ge $(( $1 + _dr_reserve )) ] && return 0
+    DAEMON_RAM_WHY="доступно $(( _drm / 1024 )) МБ, нужно $(( ($1 + _dr_reserve + 1023) / 1024 ))"
     return 1
+}
+
+# The download, installer and component engine share one admission token.
+UPDATE_WORK_LOCK=${ENODIA_UPDATE_WORK_LOCK:-/tmp/enodia-update-work.lock}
+update_work_ref_alive() {
+    _uw_ref=
+    [ -f "$1" ] && [ ! -L "$1" ] && read -r _uw_ref < "$1" &&
+        proc_ref_alive "${_uw_ref%%.*}" "${_uw_ref#*.}"
+}
+update_work_alive() {
+    [ ! -L "$UPDATE_WORK_LOCK" ] &&
+        { [ -z "${1:-}" ] || [ "$(cat "$UPDATE_WORK_LOCK/kind" 2>/dev/null)" = "$1" ]; } &&
+        { update_work_ref_alive "$UPDATE_WORK_LOCK/tok" || update_work_ref_alive "$UPDATE_WORK_LOCK/worker"; }
 }
 
 # Shared kernel-serialized admission lock for /tmp/enodia-xray-test.admit
@@ -633,7 +676,8 @@ daemon_admit_try() {   # $1 = lock dir, $2 = holder regex, $3 = token, [$4 = nos
             trap 'exit 1' INT TERM HUP PIPE
         fi
         _dat_owner=$$
-        if [ "${5:-}" = proc-ref ]; then
+        _dat_rws=''; _dat_rwid=''; _dat_rwork=''; _dat_rworkid=''
+        if [ "${5:-}" = proc-ref ] || [ "${5:-}" = update ]; then
             _dat_owner=${3%%.*}
             proc_ref_alive "$_dat_owner" "${3#*.}" || exit 1
             # Ref-mode claims live in a private parent. Check the process
@@ -645,6 +689,13 @@ daemon_admit_try() {   # $1 = lock dir, $2 = holder regex, $3 = token, [$4 = nos
                     read -r _dat_claim < "$1/tok"
                 fi
                 proc_ref_alive "${_dat_claim%%.*}" "${_dat_claim#*.}" && exit 1
+                if [ "${5:-}" = update ]; then
+                    update_work_ref_alive "$1/worker" && exit 1
+                    if [ -f "$1/ws" ] && [ ! -L "$1/ws" ]; then read -r _dat_rws < "$1/ws" || :; fi
+                    if [ -f "$1/ws_id" ] && [ ! -L "$1/ws_id" ]; then read -r _dat_rwid < "$1/ws_id" || :; fi
+                    if [ -f "$1/work" ] && [ ! -L "$1/work" ]; then read -r _dat_rwork < "$1/work" || :; fi
+                    if [ -f "$1/work_id" ] && [ ! -L "$1/work_id" ]; then read -r _dat_rworkid < "$1/work_id" || :; fi
+                fi
                 mv "$1" "$1.stale.$_dat_tok" 2>/dev/null && rm -rf "$1.stale.$_dat_tok" 2>/dev/null || exit 1
             fi
         elif [ -d "$1" ]; then
@@ -681,6 +732,14 @@ daemon_admit_try() {   # $1 = lock dir, $2 = holder regex, $3 = token, [$4 = nos
         if mkdir "$1" 2>/dev/null; then
             _dat_created=1
             if printf '%s\n' "$_dat_owner" > "$1/pid" 2>/dev/null && printf '%s\n' "$3" > "$1/tok" 2>/dev/null; then
+                if [ -n "$_dat_rws" ] && [ -n "$_dat_rwid" ]; then
+                    printf '%s\n' "$_dat_rws" > "$1/reclaim_ws" 2>/dev/null || :
+                    printf '%s\n' "$_dat_rwid" > "$1/reclaim_ws_id" 2>/dev/null || :
+                fi
+                if [ -n "$_dat_rwork" ] && [ -n "$_dat_rworkid" ]; then
+                    printf '%s\n' "$_dat_rwork" > "$1/reclaim_work" 2>/dev/null || :
+                    printf '%s\n' "$_dat_rworkid" > "$1/reclaim_work_id" 2>/dev/null || :
+                fi
                 exit 0
             fi
         fi
@@ -804,6 +863,57 @@ proc_start_id() {
 }
 
 proc_ref_alive() { [ -n "$2" ] && [ "$(proc_start_id "$1")" = "$2" ]; }
+
+sel_trial() {
+    unset ENODIA_SELECTION_TOKEN ENODIA_SELECTION_INPUT
+    ENODIA_SELECTION_TOKEN=$(sh "$ENODIA_DIR/transport.sh" select-trial "$@") || return "$?"
+    ENODIA_SELECTION_INPUT="$ENODIA_STATE/.selection/B"
+    export ENODIA_SELECTION_TOKEN ENODIA_SELECTION_INPUT
+}
+sel_trial_accept() {
+    sh "$ENODIA_DIR/transport.sh" select-trial-accept || return 1
+    unset ENODIA_SELECTION_TOKEN ENODIA_SELECTION_INPUT
+}
+sel_trial_recover() {
+    sh "$ENODIA_DIR/transport.sh" select-abort || return 1
+    unset ENODIA_SELECTION_TOKEN ENODIA_SELECTION_INPUT
+}
+
+# The selection owner records the carrier the plugin is about to route.
+carrier_trial_track() (
+    [ -n "${ENODIA_SELECTION_TOKEN:-}" ] || return 0
+    pid_runs "$4" "$5" || return 1
+    _ctt_start=$(proc_start_id "$4") && [ -n "$_ctt_start" ] &&
+        _ctt_boot=$(cat /proc/sys/kernel/random/boot_id) &&
+        _ctt_index=$(cat "/sys/class/net/$3/ifindex") || return 1
+    sh "$ENODIA_DIR/transport.sh" select-track "$ENODIA_SELECTION_TOKEN" "$2" "$_ctt_boot" "$1" "$4" "$_ctt_start" "$3" "$_ctt_index"
+)
+
+# A reused PID, device name or same-kind replacement cannot authorize down.
+# The carrier's route may survive the recorded process.
+carrier_trial_down() (
+    _ctd_now=$1 _ctd_match=$2 _ctd_table=$3 _ctd_down=$4
+    shift 4
+    read -r _ctd_boot _ctd_pid _ctd_start _ctd_iface _ctd_index <<EOF
+$1
+EOF
+    [ "$_ctd_boot" = "$(cat /proc/sys/kernel/random/boot_id)" ] || return 2
+    [ -z "$_ctd_now" ] || [ "$_ctd_now" = "$_ctd_pid" ] || return 2
+    if [ -d "/proc/$_ctd_pid" ]; then
+        proc_ref_alive "$_ctd_pid" "$_ctd_start" && pid_runs "$_ctd_pid" "$_ctd_match" || return 2
+    fi
+    _ctd_route=$(ip route show table "$_ctd_table" 2>/dev/null) || { ip_routes_absent "$_ctd_table" || return 1; _ctd_route=; } # not-wan: compare this plugin's route before release
+    if [ -n "$_ctd_route" ]; then
+        printf '%s\n' "$_ctd_route" | awk -v dev="$_ctd_iface" '$1=="default" {
+            n++; for(i=2;i<NF;i++) if($i=="dev" && $(i+1)==dev) owned++
+        } END { exit !(n==1 && owned==1) }' || return 2
+    elif [ -z "$_ctd_now" ]; then return 3
+    fi
+    [ "$(cat "/sys/class/net/$_ctd_iface/ifindex" 2>/dev/null)" = "$_ctd_index" ] || return 2
+    shift
+    "$_ctd_down" "$@"
+)
+
 proc_ref_tree_kill() (
 	proc_ref_alive "$1" "$2" || exit 0
 	_prtk_root=$1; _prtk_ref=$2; _prtk_seen=''; _prtk_round=0

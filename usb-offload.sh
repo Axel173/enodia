@@ -690,7 +690,8 @@ move_hold() {
     # переезд сносит каталог, в который они пишут, — на флеше вырастала вторая, пустая система. Ответы — у владельцев
     # (daemon-lib.sh::pkg_install_alive, gh-update.sh upd-busy); спрашиваем ПОСЛЕ своего лока и пидфайла — хотя бы один из двух
     # увидит другого (обратную сторону держит pkg-install.sh::pi_gate и gh-update.sh::upd_store_busy).
-    if pkg_install_alive || { [ -f "$ENODIA_DIR/gh-update.sh" ] && sh "$ENODIA_DIR/gh-update.sh" upd-busy >/dev/null 2>&1; }; then
+    if { command -v update_work_alive >/dev/null 2>&1 && update_work_alive; } ||
+        pkg_install_alive || { [ -f "$ENODIA_DIR/gh-update.sh" ] && sh "$ENODIA_DIR/gh-update.sh" upd-busy >/dev/null 2>&1; }; then
         move_release
         echo "идёт обновление кода — дождитесь его окончания и повторите" >&2
         return 1

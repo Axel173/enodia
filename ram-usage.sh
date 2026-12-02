@@ -73,6 +73,26 @@ scan_procs() {
             case " $OUR_BINS " in *" $_nm "*) _kind=our ;; esac
         fi
 
+        if [ "${1:-}" = stock ]; then
+            [ "$_kind" = other ] || continue
+            case "$_nm" in ''|*[!a-zA-Z0-9_.-]*) continue ;; esac
+            _exe=$(readlink "$_d/exe" 2>/dev/null) || continue
+            case "$_exe" in *[!a-zA-Z0-9_./+-]*) continue ;; esac
+            _stat=$(awk '{sub(/^.*\) /,""); if ($1!="Z" && NF>=20) print $2 "|" $20}' "$_d/stat" 2>/dev/null)
+            [ -n "$_stat" ] || continue
+            # The system-wide supplicant is the instance the stock boot hook can restore.
+            if [ "$_exe" = /usr/sbin/wpa_supplicant ]; then
+                case "$_cl" in *' -g /var/run/wpa_supplicantglobal '*) ;; *) _exe= ;; esac
+            fi
+            _arg0=${_cl%% *}; _arg1=
+            case "$_exe" in */busybox|*/sh|*/ash)
+                _arg1=${_cl#* }; _arg1=${_arg1%% *} ;;
+            esac
+            case "$_arg0$_arg1" in *[!a-zA-Z0-9_./+-]*) _arg0=; _arg1= ;; esac
+            printf 'P|%s|%s|%s|%s|%s|%s|%s\n' "${_d##*/}" "${_stat%|*}" "$_rss" "$_exe" "${_stat#*|}" "$_arg0" "$_arg1"
+            continue
+        fi
+
         _lbl="$_nm"
         if [ "$_kind" = our ]; then
             # amneziawg-go РАЗЛИЧАЕМ ПО ИНТЕРФЕЙСУ, и это не косметика: инстансов трое разных по
@@ -107,6 +127,86 @@ scan_procs() {
         printf '%s\t%s\t%s\n' "$_rss" "$_kind" "$_lbl"
     done
     return 0
+}
+
+# The catalog matches exact executables and argv[0]. procd also ties a live
+# child to its launcher even where the daemon forks or runs under a shell.
+stock_scan() {
+    [ -f "$ENODIA_DIR/stock-svc-lib.sh" ] || return 1
+    if [ -f "$ENODIA_DIR/stock-svc-lib.sh" ]; then . "$ENODIA_DIR/stock-svc-lib.sh"; fi
+    _stock_instances=$(stock_instances) || return 1
+    _stock_avail=$(meminfo_kb MemAvailable)
+    if [ "$_stock_avail" = 0 ]; then
+        _stock_avail=$(($(meminfo_kb MemFree) + $(meminfo_kb Buffers) + $(meminfo_kb Cached)))
+    fi
+    printf 'M|%s|%s\n' "$(meminfo_kb MemTotal)" "$_stock_avail"
+    {
+        stock_catalog | while IFS='|' read -r _sc_id _sc_class _sc_init _sc_exe _sc_stop _sc_gate _sc_impact _sc_required; do
+            _sc_present=0
+            [ ! -x "/etc/init.d/$_sc_init" ] || _sc_present=1
+            printf 'C|%s|%s|%s|%s|%s|%s|%s\n' "$_sc_id" "$_sc_class" "$_sc_init" "$_sc_exe" "$_sc_impact" "$_sc_present" "$_sc_required"
+        done
+        printf '%s\n' "$_stock_instances" | while IFS='|' read -r _sc_init _sc_pid; do
+            [ -x "/etc/init.d/$_sc_init" ] || continue
+            printf 'I|%s|%s\n' "$_sc_init" "$_sc_pid"
+        done
+        if [ -z "${1:-}" ]; then stock_legacy; fi
+        scan_procs stock
+    } | awk -F'|' -v selected="${1:-}" '
+        $1=="C" {
+            id=$2; known[++n]=id; classes[id]=$3; init[id]=$4; mapped[$4]=id
+            impact[id]=$6; present[id]=$7
+            split($5, paths, " "); for (i in paths) exact[paths[i]]=id
+            required[id]=split($8 ? $8 : $5, groups, /[+]/)
+            for (g=1; g<=required[id]; g++) {
+                split(groups[g], paths, /[, ]/)
+                for (i in paths) component[id,paths[i]]=g
+            }
+        }
+        $1=="I" { registered[$2]=1; if ($3) supervised[$3]=$2 }
+        $1=="L" && $2~/^[a-zA-Z0-9_.-]+$/ {
+            # Aliases shared by multiple launchers do not establish ownership.
+            if ($3 in owner && owner[$3]!=$2) owner[$3]=""; else owner[$3]=$2
+        }
+        $1=="P" {
+            rss[$2]=$4; parent[$2]=$3; exe[$2]=$5; started[$2]=$6; direct[$2]=exact[$5]
+            alias[$2]=$7; script[$2]=$8
+        }
+        END {
+            for (p in rss) {
+                svc=supervised[p]
+                id=svc ? mapped[svc] : direct[p]
+                for (q=parent[p]; !id && q>1 && q in parent && !svc; q=parent[q]) {
+                    if (q==parent[q]) break
+                    if (supervised[q]) svc=supervised[q]
+                    else if (direct[q]) id=direct[q]
+                }
+                if (!id && svc) id=mapped[svc]
+                if (id) {
+                    sum[id]+=rss[p]; count[id]++
+                    g=component[id,exe[p]]; if (g) alive[id,g]=1
+                    if (!first[id] || started[p]<first[id]) first[id]=started[p]
+                    if (selected==id && direct[p]==id) print "P|" p "|" started[p] "|" exe[p]
+                } else {
+                    for (q=p; !svc && q>1 && q in parent; q=parent[q]) {
+                        svc=owner[exe[q]]; if (!svc) svc=owner[alias[q]]; if (!svc) svc=owner[script[q]]
+                        if (q==parent[q]) break
+                    }
+                    if (svc) other[svc]+=rss[p]
+                }
+            }
+            for (i=1; i<=n; i++) {
+                id=known[i]
+                if (selected!="" && selected!=id) continue
+                if (classes[id]=="never") {
+                    if (count[id]) print "O|" id "|" sum[id]
+                    continue
+                }
+                ready=1; for (g=1; g<=required[id]; g++) if (!alive[id,g]) ready=0
+                printf "S|%s|%s|%s|%s|%d|%d|%d|%d|%s|%d\n",id,classes[id],init[id],impact[id],present[id],registered[init[id]],sum[id],count[id],first[id]+0,ready
+            }
+            if (selected=="") for (svc in other) print "O|" svc "|" other[svc]
+        }'
 }
 
 # Сворачивает одинаковые подписи в одну строку: <сумма КБ>⇥<число процессов>⇥<подпись>.
@@ -198,6 +298,10 @@ ipset_mem_b() {
 }
 IPSET_B=$(ipset_mem_b)
 
+if [ "${1:-}" = stock ]; then
+    stock_scan "${2:-}"
+    exit $?
+fi
 SCAN=$(scan_procs)
 OURS=$(printf '%s\n' "$SCAN" | awk -F'\t' '$2=="our"')
 OTHERS=$(printf '%s\n' "$SCAN" | awk -F'\t' '$2=="other"')

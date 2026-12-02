@@ -154,7 +154,7 @@ cmd_off() {
     # Доводчик (off-settle) момент выключения не переписывает: он доводит ТО ЖЕ нажатие.
     if [ "$OFF_SETTLE" != 1 ]; then
         settle_lock_take 5 || return 1
-        date +%s > "$VPN_OFF_FLAG" 2>/dev/null
+        date +%s > "$VPN_OFF_FLAG" 2>/dev/null && sync
         _intent_rc=$?
         settle_lock_drop
         [ "$_intent_rc" = 0 ] || return 1
@@ -277,9 +277,9 @@ cmd_off() {
     if [ "$_offfail" = 1 ]; then : > "$SETTLE_PENDING"; else rm -f "$SETTLE_PENDING"; fi
     if [ "$OFF_SETTLE" != 1 ] && { [ "$_offfail" = 1 ] || [ "$_busy0" = 1 ] || [ "$_offlk" = 0 ] || wd_tick_alive || heal_alive; }; then
         if command -v start-stop-daemon >/dev/null 2>&1; then
-            start-stop-daemon -S -b -m -p "$SETTLE_PID" -x /bin/sh -- "$ENODIA_DIR/vpn-toggle.sh" off-settle "$_offfail" >/dev/null 2>&1
+            daemon_exec_nofile start-stop-daemon -S -b -m -p "$SETTLE_PID" -x /bin/sh -- "$ENODIA_DIR/vpn-toggle.sh" off-settle "$_offfail" >/dev/null 2>&1
         else
-            ( sh "$ENODIA_DIR/vpn-toggle.sh" off-settle "$_offfail" >/dev/null 2>&1 & )
+            daemon_fork_sh "" "$ENODIA_DIR/vpn-toggle.sh" off-settle "$_offfail"
         fi
     fi
     if [ "$_offfail" = 1 ]; then
@@ -345,6 +345,23 @@ cmd_off_settle() {
         _osretry=1
     done
     rm -f "$SETTLE_PID" 2>/dev/null
+}
+
+# The switch owner has already verified B. Serialize only its commit with OFF.
+cmd_select_accept() {
+    [ -n "$ENODIA_SWITCH_HOLDER" ] && [ "$(cat "$SWITCH_LOCK" 2>/dev/null)" = "$ENODIA_SWITCH_HOLDER" ] || return 1
+    [ -f "$ENODIA_DIR/label-lib.sh" ] && [ -f "$ENODIA_DIR/selection-journal.sh" ] || return 1
+    . "$ENODIA_DIR/label-lib.sh" && . "$ENODIA_DIR/selection-journal.sh" || return 1
+    sel_load && [ "$SEL_ID:$SEL_PHASE" = "$1:intent" ] && settle_lock_take 5 || return 1
+    sel_barred() { carrier_barred; }
+    _sel_rc=1
+    if { [ "$SEL_MODE" = live ] && ! sel_live_barred; } ||
+       { [ "$SEL_MODE" = stage ] && [ "$(sel_off_token)" = "$SEL_OFF" ]; }; then
+        sel_verify_candidate && sel_phase accepted
+        _sel_rc=$?
+    fi
+    settle_lock_drop
+    return "$_sel_rc"
 }
 
 # СНЯТИЕ ФЛАГА «VPN выключен вручную» — ЕДИНСТВЕННОЕ место (следит C117). Снимающих двое: «Включить VPN» (`on`) и выбор транспорта
@@ -629,6 +646,9 @@ on_admit() (
         ( set -C; echo $$ > "$SWITCH_LOCK" ) 2>/dev/null
     fi || { echo "Идёт смена транспорта или сервера — повторите включение VPN."; return 1; }
     if [ -f "$ENODIA_DIR/transport.sh" ]; then
+        if [ -f "$ENODIA_DIR/selection-journal.sh" ]; then
+            sh "$ENODIA_DIR/transport.sh" select-recover || return 1
+        fi
         _on_config=$(sh "$ENODIA_DIR/transport.sh" require-config)
         case "$?" in 0|2) ;; *) printf '%s\n' "$_on_config"; return 1 ;; esac  # 2 = an older transport owner
     fi
@@ -751,6 +771,7 @@ case "$1" in
     off)          vpn_off_intent cmd_off ;;
     off-settle)   cmd_off_settle "$2" ;;     # внутренний: фон доводчика выключения (cmd_off)
     flag-clear)   vpn_intent cmd_flag_clear ;;     # внутренний: снять флаг выключения под локом доводчика (transport.sh switch --home)
+    select-accept) cmd_select_accept "$2" ;;
     on)           vpn_intent cmd_on ;;
     repair)       cmd_repair ;;
     rules)        cmd_rules ;;

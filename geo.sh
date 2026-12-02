@@ -49,6 +49,7 @@
 # стоковый init аддитивно копирует /etc→/tmp без чистки — выключенная категория воскресала бы).
 
 ENODIA_DIR=${ENODIA_DIR:-/data/usr/app/enodia}
+if [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi
 ENODIA_BIN=${ENODIA_BIN:-/data/usr/app/enodia-bin}
 ENODIA_STATE=${ENODIA_STATE:-/data/usr/app/enodia-state}
 # Сброс УЖЕ УСТАНОВЛЕННЫХ соединений — только через ct-lib.sh: на ядре 4.4 (AX3600/BE3600)
@@ -1070,7 +1071,7 @@ default_deferred() {
     return 0
 }
 boot_update() {
-	ENODIA_UPD_PROG= ENODIA_SWITCH_HOLDER= start-stop-daemon -S -b -m -p /tmp/enodia-geo-update.pid \
+	daemon_exec_nofile start-stop-daemon -S -b -m -p /tmp/enodia-geo-update.pid \
 		-x /bin/sh -- "$ENODIA_DIR/geo.sh" update selected >/dev/null 2>&1 3>&-
 }
 

@@ -17,14 +17,13 @@ prepare_awg_source() (
     _pas_main="$ENODIA_STATE/awg.conf"
     _pas_empty='^I[1-5][[:space:]]*=[[:space:]]*$'
     [ -s "$_pas_main" ] || return 1
-    if [ ! -s "$config_file" ]; then
-        lbl_commit_out "$config_file" sed "/$_pas_empty/d" "$_pas_main" || return 1
+    if [ ! -s "$config_file" ] || grep -qE "$_pas_empty" "$_pas_main" 2>/dev/null; then
+        ENODIA_DIR="$ENODIA_DIR" ENODIA_STATE="$ENODIA_STATE" \
+            sh "$ENODIA_DIR/transport.sh" select-awg-prepare || return 1
     fi
-    for _pas_f in "$_pas_main" "$interface_config"; do
-        if grep -qE "$_pas_empty" "$_pas_f" 2>/dev/null; then
-            lbl_commit_out "$_pas_f" sed "/$_pas_empty/d" "$_pas_f" || return 1
-        fi
-    done
+    if grep -qE "$_pas_empty" "$interface_config" 2>/dev/null; then
+        lbl_commit_out "$interface_config" sed "/$_pas_empty/d" "$interface_config" || return 1
+    fi
 )
 
 # guest_dns on|migrate — THE GUESTS' DNS GOES TO THE ROUTER'S dnsmasq (192.168.33.1), whatever server a guest asked — not to the
@@ -80,12 +79,19 @@ command -v go_quiet >/dev/null 2>&1 || go_quiet() { "$@"; }   # the shim of a mi
 command -v carrier_barred >/dev/null 2>&1 || carrier_barred() { return 1; }
 if [ -f "$ENODIA_DIR/label-lib.sh" ]; then . "$ENODIA_DIR/label-lib.sh"; fi   # lbl_commit_out: a file replaced whole or not at all
 command -v lbl_commit_out_as >/dev/null 2>&1 || { lbl_commit_out_as() { _lct=$1; _lcf=$2; shift 2; "$@" > "$_lct" && mv -f "$_lct" "$_lcf" && return 0; rm -f "$_lct"; return 1; }; lbl_commit_out() { _lcf=$1; shift; lbl_commit_out_as "$_lcf.$$.new" "$_lcf" "$@"; }; lbl_grep() { grep "$@" || [ "$?" -le 1 ]; }; lbl_without() { if [ -f "$1" ]; then lbl_grep -v -- "$2" "$1" || return 1; fi; [ -z "${3:-}" ] || printf '%s\n' "$3"; }; }   # write-blind: the shim of a missing library is the old line
+command -v lbl_conf_mtu >/dev/null 2>&1 || lbl_conf_mtu() { [ -f "$1" ] || return 0; _lcm=$(grep -E '^[[:space:]]*MTU[[:space:]]*=' "$1" 2>/dev/null | head -n 1 | tr -d '\r' | sed 's/^[^=]*=[[:space:]]*//; s/#.*//; s/[[:space:]]*$//'); case "$_lcm" in ''|0*|*[!0-9]*) return 0 ;; esac; printf '%s\n' "$_lcm" | cut -c1-5; }
 # Отметка «несущую только что подняли» (clock-lib.sh, разбор у вызова ниже). Нет библиотеки — отметки нет, как раньше.
 if [ -f "$ENODIA_DIR/clock-lib.sh" ]; then . "$ENODIA_DIR/clock-lib.sh"; fi
 command -v carrier_up_mark >/dev/null 2>&1 || carrier_up_mark() { return 0; }
 if carrier_barred; then
     echo "VPN выключен вручную — awg0 не поднимаю (включить: тумблер в панели)"
     exit 1
+fi
+if [ -n "${ENODIA_SELECTION_INPUT:-}" ]; then
+    config_file="$ENODIA_SELECTION_INPUT/amnezia_for_awg.conf"
+    [ -s "$config_file" ] || config_file="$ENODIA_SELECTION_INPUT/awg.conf"
+    interface_config="${ENODIA_SELECTION_INPUT%/*}/cache"
+    if [ "${ENODIA_SELECTION_INPUT##*/}" = A ]; then interface_config="$interface_config-rollback"; fi
 fi
 if [ ! -f "$config_file" ]; then
     echo "File $config_file not found"
@@ -101,7 +107,8 @@ address=$(grep -E '^[[:space:]]*Address[[:space:]]*=' "$config_file" | head -1 |
 # MTU — wg-quick-директива (в awg0.conf НЕ идёт, см. awk ниже), но применяем её к awg0
 # отдельно через `ip link set mtu`. Конфиги Cloudflare WARP несут MTU=1280 — без него
 # awg0 остался бы на дефолтных 1420 (крупные пакеты через WARP фрагментируются/теряются).
-mtu=$(grep -E '^[[:space:]]*MTU[[:space:]]*=' "$config_file" | head -1 | sed 's/^[^=]*=[[:space:]]*//' | tr -d ' \t\r')
+# One parser (label-lib.sh::lbl_conf_mtu) shared with net-tune.sh and transport-awg.sh.
+mtu=$(lbl_conf_mtu "$config_file")
 
 # ДЕФОЛТ, когда строки MTU= в конфиге НЕТ. Нативный `.conf` от Amnezia её не несёт НИКОГДА
 # (MTU живёт в поле `mtu` контейнера vpn://, до нативного файла не доезжает) ⇒ раньше awg0
@@ -269,6 +276,9 @@ rm -f /var/run/amneziawg/awg0.sock /var/run/wireguard/awg0.sock 2>/dev/null
 # верб уходит в ветку `*)`, а та печатает `usage: …` в STDOUT — и без фильтра это слово встало бы
 # первым аргументом env, то есть awg0 не поднялся бы ВООБЩЕ. Свой фильтр держим тут же, рядом с
 # env: вынесенный в библиотеку он сам может оказаться устаревшей копией.
+if [ "${ENODIA_SELECTION_INPUT##*/}" = B ]; then
+    sh "$ENODIA_DIR/transport.sh" select-cache "$ENODIA_SELECTION_TOKEN" || exit 1
+fi
 go_quiet daemon_exec_nofile env $(sh "$ENODIA_DIR/net-tune.sh" memlimit-env 2>/dev/null | grep -E '^GOMEMLIMIT=[0-9]+MiB$') "$ENODIA_BIN/amneziawg-go" awg0
 "$ENODIA_BIN/awg" setconf awg0 "$interface_config"
 if [ -n "$address" ]; then

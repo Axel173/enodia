@@ -79,6 +79,8 @@ command -v ip_is_local   >/dev/null 2>&1 || ip_is_local()   { return 0; }
 # сообщение посреди буквы (с 24.09.2026 сводку режет по записи сам писатель — subs-lib.sh::sub_sum_cut).
 # Шим = ПРЕЖНЕЕ поведение файла, если либа не доехала.
 if [ -f "$D/json-lib.sh" ]; then . "$D/json-lib.sh"; fi
+if [ -f "$D/label-lib.sh" ]; then . "$D/label-lib.sh"; fi
+command -v lbl_active_cfg >/dev/null 2>&1 || lbl_active_cfg() { head -n1 "${1:-$ENODIA_STATE}/.active" 2>/dev/null | tr -d '\r\n'; }
 # notify.conf — read by the ONE parser of settings files (conf-lib.sh), the same answer notify.sh gets.
 if [ -f "$D/conf-lib.sh" ]; then . "$D/conf-lib.sh"; fi
 command -v conf_load >/dev/null 2>&1 || conf_load() {   # no library: the PREVIOUS read-only sed (the panel never sourced the file)
@@ -1080,15 +1082,29 @@ emit_prefs() {
 	case "$dd" in 1|true) dd=true ;; *) dd=false ;; esac
 	# Раздельный резолв рунета — отдельный флаг-файл .split-runet (его читает dns-split.sh/heal).
 	sr=false; [ -f "$DS/.split-runet" ] && sr=true
-	# MTU туннеля (awg0): персист-оверрайд .tun-mtu, иначе текущий MTU awg0, иначе ДЕФОЛТ ПРОЕКТА.
-	# Дефолт — 1376 (AWG_MTU_DEFAULT в awg_setup.sh и transport-awg.sh), а не 1420: у нативного
-	# .conf строки MTU= нет никогда, а ядерные 1420 + S4-padding дают наружу до 1495 — на пути с
-	# PMTU 1450 крупные пакеты дохнут (замерено 1420 → 36 КБ/с против 1376 → 8.5 МБ/с при живом
-	# хендшейке). Прежний фолбэк 1420 срабатывал у ВСЕХ, у кого awg0 не поднят (xray/hy2/byedpi/
-	# zapret), и «Применить» в панели записывало в .tun-mtu ровно то значение, от которого лечили.
-	tm=$(cat "$DS/.tun-mtu" 2>/dev/null | tr -cd '0-9')
-	[ -n "$tm" ] || tm=$(ip link show awg0 2>/dev/null | grep -o 'mtu [0-9]*' | awk '{print $2}')   # not-wan: MTU СВОЕЙ несущей, вопрос не про аплинк
-	[ -n "$tm" ] || tm=1376
+	# The draft starts from the saved manual setting or the project default. The carrier's MTU belongs to emit_tech.
+	# On a partial update (net-tune.sh missing or older without mtu-flag printing usage:), keep a saved valid .tun-mtu
+	# visible and emit tun_mtu_set=null (unknown) rather than claiming it is unset.
+	tm=""; tm_set=null
+	if [ -f "$D/net-tune.sh" ]; then
+		_tm_raw=$(sh "$D/net-tune.sh" mtu-flag 2>/dev/null)
+		case "$_tm_raw" in
+			usage:*) ;;
+			'') tm=1376; tm_set=false ;;
+			*)
+				tm=$(printf '%s\n' "$_tm_raw" | grep -Ex '[1-9][0-9]{3}' | head -n 1)
+				if [ -n "$tm" ] && { [ "$tm" -ge 1000 ] && [ "$tm" -le 1500 ]; } 2>/dev/null; then
+					tm_set=true
+				else
+					tm=""
+				fi ;;
+		esac
+	fi
+	if [ "$tm_set" = null ]; then
+		tm=$(sed 's/^0*//' "$DS/.tun-mtu" 2>/dev/null | tr -d '\r')
+		case "$tm" in ''|*[!0-9]*) tm="" ;; esac
+		{ [ -n "$tm" ] && [ "$tm" -ge 1000 ] && [ "$tm" -le 1500 ]; } 2>/dev/null || tm=1376
+	fi
 	i6=false; [ -f "$DS/.ipv6-block" ] && i6=true
 	# Детект РЕАЛЬНОГО провайдерского IPv6-аплинка (не стоковый ULA) — чтобы панель контекстно
 	# подсказала, актуален ли тумблер «IPv6 клиентам» (dual-stack) или это no-op (сток без v6).
@@ -1166,7 +1182,7 @@ emit_prefs() {
 	# Есть ли вообще подписки — панель прячет блок, пока их нет (прогрессивное раскрытие).
 	sn=0; [ -s "$DS/.subs" ] && sn=$(grep -c . "$DS/.subs" 2>/dev/null); [ -n "$sn" ] || sn=0
 	eg=$(printf '%s' "$eg" | sed 's/\\/\\\\/g; s/"/\\"/g')
-	printf '{"egress_url":"%s","sort_after_test":%s,"del_dead_after_test":%s,"split_runet":%s,"tun_mtu":%s,"ipv6_block":%s,"ipv6_uplink":%s,"go_memlimit":{"mode":"%s","value":%s,"total":%s},"xray_tcp":{"requested":%s,"state":"%s","active":%s,"running":%s},"autoping_min":%s,"theme":"%s","lang":"%s","snow":"%s","live_src":"%s","balancer":%s,"update_interval":"%s","subs_interval":"%s","subs_count":%s,"subs_last":{"ts":%s,"age":%s,"ok":%s,"msg":"%s","geo_notice":%s,"test_skipped":%s,"test_skip_reason":"%s"}}\n' "$eg" "$so" "$dd" "$sr" "$tm" "$i6" "$u6" "$gm_mode" "$gm_val" "$gm_tot" "$xr_req" "$xr_st" "$xr_act" "$xr_run" "$ap" "$th" "$lg" "$snow" "$lv" "$bl" "$ui" "$si" "$sn" "${sl_ts:-0}" "${sl_age:--1}" "$sl_ok" "$sl_msg" "$sl_geo" "$sl_skip_j" "$sl_skip"
+	printf '{"egress_url":"%s","sort_after_test":%s,"del_dead_after_test":%s,"split_runet":%s,"tun_mtu":%s,"tun_mtu_set":%s,"ipv6_block":%s,"ipv6_uplink":%s,"go_memlimit":{"mode":"%s","value":%s,"total":%s},"xray_tcp":{"requested":%s,"state":"%s","active":%s,"running":%s},"autoping_min":%s,"theme":"%s","lang":"%s","snow":"%s","live_src":"%s","balancer":"%s","update_interval":"%s","subs_interval":"%s","subs_count":%s,"subs_last":{"ts":%s,"age":%s,"ok":%s,"msg":"%s","geo_notice":%s,"test_skipped":%s,"test_skip_reason":"%s"}}\n' "$eg" "$so" "$dd" "$sr" "$tm" "$tm_set" "$i6" "$u6" "$gm_mode" "$gm_val" "$gm_tot" "$xr_req" "$xr_st" "$xr_act" "$xr_run" "$ap" "$th" "$lg" "$snow" "$lv" "$bl" "$ui" "$si" "$sn" "${sl_ts:-0}" "${sl_age:--1}" "$sl_ok" "$sl_msg" "$sl_geo" "$sl_skip_j" "$sl_skip"
 }
 
 # Разбор вывода `dns_now` (doh-lib.sh): строка `ключ=значение` → значение, готовое для JSON.
@@ -1402,8 +1418,24 @@ emit_tech() {
 	fi
 	case "$mtu" in ''|*[!0-9]*) mtu=0 ;; esac
 	mif=$(printf '%s' "$mif" | tr -cd 'a-zA-Z0-9_.-')
-	printf '{"dns_src":"%s","dns_addr":"%s","dns_via":"%s","dns_proto":"%s","dns_resolver":"%s","dns_relay":"%s","dns_proxy":%s,"dns_bin":"%s","dns_split":%s,"mtu":%s,"mtu_if":"%s","dns_odoh_sig":"%s"}\n' \
-		"$dsrc" "$dadr" "$dvia" "$dpro" "$dres" "$drel" "$dprx" "$dbin" "$dspl" "$mtu" "$mif" "$dsig"
+	msrc=""; mroad=""
+	if [ "$mif" = awg0 ] && [ "$mtu" -gt 0 ] && [ -s "$DS/.active" ]; then
+		active=$(lbl_active_cfg "$DS")
+		# A live carrier can still have an earlier MTU during a switch or after a road goes down.
+		# Explain it only when the owner's answer matches the kernel. Older scripts print usage.
+		if [ -n "$active" ]; then
+			_mi=$(sh "$D/net-tune.sh" mtu-of "$active" 2>/dev/null |
+				grep -Ex "$mtu (tun|config|default|road) (-|[2-7]) (-|[1-9][0-9]{0,4}) [1-9][0-9]{0,4} (config|default|road)" | head -n 1)
+			if [ -n "$_mi" ]; then
+				IFS=' ' read -r _effective msrc mroad _rest <<EOF
+$_mi
+EOF
+				[ "$mroad" = - ] && mroad=""
+			fi
+		fi
+	fi
+	printf '{"dns_src":"%s","dns_addr":"%s","dns_via":"%s","dns_proto":"%s","dns_resolver":"%s","dns_relay":"%s","dns_proxy":%s,"dns_bin":"%s","dns_split":%s,"mtu":%s,"mtu_if":"%s","dns_odoh_sig":"%s","mtu_src":"%s","mtu_road":"%s"}\n' \
+		"$dsrc" "$dadr" "$dvia" "$dpro" "$dres" "$drel" "$dprx" "$dbin" "$dspl" "$mtu" "$mif" "$dsig" "$msrc" "$mroad"
 }
 
 # A verdict exists only after the router measured these config bytes.
@@ -1594,6 +1626,8 @@ case "$sec" in
 	# полсотни forks, которые незачем платить в таком ритме. Панель тянет это ЛЕНИВО, по клику.
 	ram) if [ -f "$D/ram-usage.sh" ]; then sh "$D/ram-usage.sh" json
 	     else printf '{"engine":false,"total_b":0,"free_b":0,"avail_b":0,"buffers_b":0,"cached_b":0,"ours_b":0,"ours_n":0,"others_b":0,"others_n":0,"procs":[],"others":[],"rest_b":0,"rest_n":0}\n'; fi ;;
+	stock_svc) if [ -f "$D/stock-svc.sh" ]; then sh "$D/stock-svc.sh" list || printf '{"ok":false}\n'
+	           else printf '{"ok":false,"engine":false}\n'; fi ;;
 	# store — ВНЕШНИЙ НАКОПИТЕЛЬ: включён ли, что на нём лежит, что роутер видит воткнутым.
 	# Отвечает движок (usb-offload.sh json) — тот же файл, который потом монтирует и переселяет.
 	# Нет файла (роутер не обновлял скрипты) ⇒ «выключено» с пустыми списками: экран места и

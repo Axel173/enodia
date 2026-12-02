@@ -54,7 +54,7 @@ slot_hev_yaml()   { echo "$ENODIA_STATE/hev-s$1.yaml"; }
 
 # per-slot hev.yaml: свой tun/порт/ipv4. 198.18.<id>.1 — бенчмарк-диапазон (RFC 2544), не
 # пересекается ни с LAN, ни с реальными сетями ⇒ адрес TUN слота ничего не затеняет.
-# `offload: jumbo: false` — as in the main hev.yaml (why — there): an exit's TUN carries FORWARDED traffic too.
+# As in the main hev.yaml, disable jumbo and TSO: the slot forwards to LAN too, where TCP super-segments stall on wired BE6500.
 slot_write_hev_yaml() {   # $1 = id
     _id="$1"
     cat > "$(slot_hev_yaml "$_id")" <<YAML
@@ -64,6 +64,7 @@ tunnel:
   ipv4: 198.18.$_id.1
   offload:
     jumbo: false
+    tso: false
 socks5:
   port: $(slot_socks_port "$_id")
   address: 127.0.0.1
@@ -272,6 +273,7 @@ command -v up_age >/dev/null 2>&1 || up_age() { echo 999999; }
 # probe_ext_ip (её же берёт socks-проба xray/hy2).
 command -v probe_egress_ok >/dev/null 2>&1 || probe_egress_ok() { [ -n "$(probe_ext_ip "$1" "$2")" ]; }
 hev_tun_ok() { probe_egress_ok "--interface $1" 8 "${HEALTH_ALT:-1}" "${PROBE_EGRESS_HINT:-}"; }
+hev_accept() { probe_client_path "$TUN" "$TABLE" "$FWMARK" "$SOCKS_ADDR:$SOCKS_PORT"; }
 
 # hev_write_flood <лог hev> <метка: main | s<N>> — 0 и описание в stdout, если hev сыплет ошибками записи HEV_WERR_WINDOWS окон
 # подряд; 1 — нет (или судить пока нечем). Состояние «<байт прочитано> <отметка аптайма> <окон подряд>» — в /tmp/enodia-hev-werr.<метка>:

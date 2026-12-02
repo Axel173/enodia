@@ -57,6 +57,7 @@ if [ -f "$ENODIA_DIR/router-lib.sh" ]; then . "$ENODIA_DIR/router-lib.sh"; fi
 command -v lan_if >/dev/null 2>&1 || lan_if() { echo br-lan; }   # lan-lit: шим без router-lib.sh
 command -v probe_ext_ip >/dev/null 2>&1 || probe_ext_ip() { curl -s $1 --max-time "${2:-7}" https://api.ipify.org 2>/dev/null; }
 
+if [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi
 # The update's progress for the «Обновление» screen: a replay inside an update says which step runs now (prog-lib.sh owns the
 # file; outside a run the panel started — boot, «Включить VPN», a backup import — every writer is a no-op).
 if [ -f "$ENODIA_DIR/prog-lib.sh" ]; then . "$ENODIA_DIR/prog-lib.sh"; fi
@@ -105,6 +106,20 @@ if [ "${1:-}" = replay ]; then REPLAY=1; fi
 # вызыватель: CGI `hold_switch`, `proto-install.sh`, `packages.sh`), и ждать его — ждать самого себя: 15 с и код 3 при каждом
 # выборе протокола после деактивации (ревью шага 6d, круг 3). Признак ставит только transport.sh, когда лок не его.
 REPLAY_HELD=0; [ "$REPLAY" = 1 ] && [ "${2:-}" = held ] && REPLAY_HELD=1
+
+# Recovery is independent of the once-per-boot replay, and the dead installer
+# may still own the switching lock. Take both leases before touching the code.
+if [ -f "$ENODIA_STATE/.gh-update.recovery" ] && command -v update_ws_recover >/dev/null 2>&1; then
+    (
+        [ -f "$ENODIA_DIR/daemon-lib.sh" ] && . "$ENODIA_DIR/daemon-lib.sh"
+        update_ws_take code || exit 0
+        trap '[ "${DL_HOLD_MINE:-0}" != 1 ] || switch_lock_reap "$$"; update_ws_clean' EXIT
+        trap 'exit 1' HUP INT TERM
+        pkg_install_alive && exit 0
+        switch_hold "$SWITCH_LOCK" 0 || exit 0
+        update_ws_recover || echo "    [!] не удалось завершить восстановление прежнего обновления" >> "$LOG"
+    )
+fi
 
 # ЛОК ЗДЕСЬ ЗНАЧИТ «heal в ЭТУ загрузку уже отработал», а не «идёт прямо сейчас» — потому он и
 # остаётся после успеха. Беда была в том, что УБИТЫЙ прогон оставлял РОВНО ТАКОЙ ЖЕ след: heal,
@@ -207,6 +222,11 @@ if [ "$REPLAY" = 0 ]; then
     # не поймать вовсе. Поэтому «прогон умер» распознаём НЕ ловушкой, а содержимым лока — см.
     # разбор у проверки выше; последняя строка файла пишет сюда «done».
 
+    # The switch owner defers orphan recovery while prerequisites start.
+    if [ -f "$ENODIA_DIR/selection-journal.sh" ]; then
+        sh "$ENODIA_DIR/transport.sh" select-boot start
+    fi
+
     # Ждём поднятия сети (до 30 сек)
     i=0
     while [ $i -lt 6 ]; do
@@ -232,30 +252,6 @@ cd "$ENODIA_DIR" || exit 1
 
 if [ -f ./gh-update.sh ]; then
     sh ./gh-update.sh fetch-reap 3>&- || echo "    [!] не удалось снять правило прямой загрузки с GitHub"
-fi
-
-# АКТИВНЫЙ ТРАНСПОРТ читаем В САМОМ НАЧАЛЕ (флаг переживает ребут; нет файла => awg). Раньше он
-# читался только перед секцией 5.6, а секция 2 БЕЗУСЛОВНО прописывала dnsmasq ТУННЕЛЬНЫЙ DNS из
-# awg.conf — даже когда несёт xray/hy2/byedpi/zapret. Цена: на буте альт-установки резолвер весь
-# отрезок 2→5.6 смотрел в мёртвый туннель (а на установке БЕЗ awg.conf — в фолбэк 172.29.172.254,
-# которого не существует нигде), и если несущая не поднималась, DNS так и оставался мёртвым —
-# полный SPOF вместо честного «идём напрямую». Теперь туннельный DNS ставит ВЛАДЕЛЕЦ: awg-ветка
-# здесь, у прочих — DNS-сеттер их плагина в секции 5.6.
-active_t=$(cat "$ENODIA_STATE/.transport" 2>/dev/null | tr -d ' \r\n')
-# Пусто = ЛИБО роутер, установленный до появления флага (несущая там awg — историческое
-# поведение, ломать нельзя), ЛИБО установка «только панель», где транспорта нет вовсе. Отличает
-# их наличие awg.conf, и владелец этого ответа один — оркестратор (transport.sh configured);
-# код 2 = старая копия скрипта, тогда как раньше. active_t=none гасит РОВНО ЧЕТЫРЕ шага ниже —
-# те, что кладут наши правила в ядро или поднимают несущую: разводку доменных сетов (2b, и то
-# лишь когда правил нет вовсе), ядро маркировки (5), вырезы «мимо VPN» (5.5) и подъём несущей
-# (5.6), плюс бутовый вердикт/письмо. Всё прочее (панель, накопитель, закреплённые адреса,
-# группы, гео, «доступ домой», DoH, прогрев доменов) на буте нужно ровно так же.
-if [ -z "$active_t" ]; then
-    active_t=awg                                   # исторический фолбэк: роутер старше флага
-    if [ -f "$ENODIA_DIR/transport.sh" ]; then
-        sh "$ENODIA_DIR/transport.sh" configured >/dev/null 2>&1
-        [ "$?" = 1 ] && active_t=none
-    fi
 fi
 
 # --- ГЛОБАЛЬНОЕ ВЫКЛЮЧЕНИЕ VPN — это СОСТОЯНИЕ, а не разовое действие -------------------------
@@ -290,6 +286,39 @@ if [ "$REPLAY" = 0 ] && [ -f "$ENODIA_DIR/gh-update.sh" ]; then
     sh "$ENODIA_DIR/gh-update.sh" bin-purge || :
 fi
 [ -f "$ENODIA_DIR/usb-offload.sh" ] && sh "$ENODIA_DIR/usb-offload.sh" mount-ensure boot
+
+# Inspect interrupted selection before even a warm AWG carrier can start.
+_selection_phase=
+if [ "$REPLAY" = 0 ]; then _selection_phase=files; fi
+if [ -f "$ENODIA_DIR/selection-journal.sh" ]; then
+    _selection_scope=$(ENODIA_GEO_REPLAY=1 sh "$ENODIA_DIR/transport.sh" select-recover "$_selection_phase") ||
+        echo 'Server selection recovery incomplete' >&2
+fi
+
+# АКТИВНЫЙ ТРАНСПОРТ читаем В САМОМ НАЧАЛЕ (флаг переживает ребут; нет файла => awg). Раньше он
+# читался только перед секцией 5.6, а секция 2 БЕЗУСЛОВНО прописывала dnsmasq ТУННЕЛЬНЫЙ DNS из
+# awg.conf — даже когда несёт xray/hy2/byedpi/zapret. Цена: на буте альт-установки резолвер весь
+# отрезок 2→5.6 смотрел в мёртвый туннель (а на установке БЕЗ awg.conf — в фолбэк 172.29.172.254,
+# которого не существует нигде), и если несущая не поднималась, DNS так и оставался мёртвым —
+# полный SPOF вместо честного «идём напрямую». Теперь туннельный DNS ставит ВЛАДЕЛЕЦ: awg-ветка
+# здесь, у прочих — DNS-сеттер их плагина в секции 5.6.
+active_t=none
+active_t=$(cat "$ENODIA_STATE/.transport" 2>/dev/null | tr -d ' \r\n')
+# Пусто = ЛИБО роутер, установленный до появления флага (несущая там awg — историческое
+# поведение, ломать нельзя), ЛИБО установка «только панель», где транспорта нет вовсе. Отличает
+# их наличие awg.conf, и владелец этого ответа один — оркестратор (transport.sh configured);
+# код 2 = старая копия скрипта, тогда как раньше. active_t=none гасит РОВНО ЧЕТЫРЕ шага ниже —
+# те, что кладут наши правила в ядро или поднимают несущую: разводку доменных сетов (2b, и то
+# лишь когда правил нет вовсе), ядро маркировки (5), вырезы «мимо VPN» (5.5) и подъём несущей
+# (5.6), плюс бутовый вердикт/письмо. Всё прочее (панель, накопитель, закреплённые адреса,
+# группы, гео, «доступ домой», DoH, прогрев доменов) на буте нужно ровно так же.
+if [ -z "$active_t" ]; then
+    active_t=awg                                   # исторический фолбэк: роутер старше флага
+    if [ -f "$ENODIA_DIR/transport.sh" ]; then
+        sh "$ENODIA_DIR/transport.sh" configured >/dev/null 2>&1
+        [ "$?" = 1 ] && active_t=none
+    fi
+fi
 
 # Resolve encrypted DNS paths only after the purge and mount. A removed USB
 # copy may have hidden a compatible flash binary when heal first started.
@@ -374,7 +403,8 @@ fi
 # в ядре, а в цене: `amneziawg-go` — демон, у которого пул буферов растёт по объёму прошедшего
 # трафика и ядру не возвращается (лечим GOMEMLIMIT), плюс `awg_setup.sh` кончается
 # `firewall reload`. Держать всё это ради несущей, которой запрещено везти, незачем.
-if [ "$REPLAY" = 0 ] && vpn_off_now && [ -f "$ENODIA_STATE/awg.conf" ]; then
+if [ -n "$_selection_scope" ]; then :
+elif [ "$REPLAY" = 0 ] && vpn_off_now && [ -f "$ENODIA_STATE/awg.conf" ]; then
     echo "VPN выключен человеком — awg0 не поднимаю даже тёплым резервом (везти ему нечего)"
 elif [ "$REPLAY" = 0 ] && [ -f "$ENODIA_STATE/awg.conf" ] && [ "$awg_ready" = 0 ]; then
     echo "awg.conf есть, а компонента AmneziaWG нет (бинари не установлены) — awg0 не трогаю"
@@ -656,7 +686,12 @@ fi
 # ПРЯМОЙ РЕЖИМ СТОРОЖА ПРИ ОБНОВЛЕНИИ (install.sh 5c зовёт нас с ENODIA_NO_CARRIER=1, когда сторож в FAILOPEN): несущую не
 # поднимаем — она вернула бы маршрут в table 1000 и DNS в мёртвый туннель, а сторож, который это снимает, ждёт лок установщика
 # весь переигрыш (ревью с.175, круг 3). Её вернёт сам сторож, когда сервер оживёт. Только в replay: бутовый прогон признака не знает.
-if [ "$REPLAY" = 1 ] && [ "${ENODIA_NO_CARRIER:-}" = 1 ]; then
+if [ -n "$_selection_scope" ]; then
+    _selection_scope=$(ENODIA_GEO_REPLAY=1 sh ./transport.sh select-recover boot) ||
+        echo 'Server selection recovery incomplete' >&2
+fi
+if [ "${_selection_scope%%:*}" = 1 ]; then :
+elif [ "$REPLAY" = 1 ] && [ "${ENODIA_NO_CARRIER:-}" = 1 ]; then
     echo "сторож в прямом режиме (сервер не отвечал) — несущую не поднимаю: её вернёт сторож, когда сервер оживёт"
 elif skip_vpn; then
     if [ "$vpn_off" = 1 ]; then
@@ -683,6 +718,10 @@ else
         xray) [ -f ./xray-transport.sh ] && sh ./xray-transport.sh up ;;
         *)    [ -f ./transport-awg.sh ] && sh ./transport-awg.sh up ;;
     esac
+fi
+
+if [ "$REPLAY" = 0 ] && [ -f "$ENODIA_DIR/selection-journal.sh" ]; then
+    sh "$ENODIA_DIR/transport.sh" select-boot done
 fi
 
 # 5.7. Zapret теперь 5-й ТРАНСПОРТ (десинк направо БЕЗ VPS), а не параллельный слой: его
@@ -730,11 +769,7 @@ if [ -f ./lists-update.sh ]; then
         # `3>&-` ОБЯЗАТЕЛЕН: в режиме `replay` fd 3 — это stdout ВЫЗЫВАТЕЛЯ (см. `exec 3>&1`), а
         # `-b` подменяет демону только 0/1/2. Унеси демон нашу трубу — и вызыватель, читающий нас
         # подстановкой, ждал бы EOF до конца перекачки (замерено на железе 09.09.2026).
-        # ENODIA_UPD_PROG= — the download outlives the update that started it: its writers must not speak into the finished run
-        # (prog-lib.sh::prog_on; review s.175). ENODIA_SWITCH_HOLDER= — nor is it the work of a switching-lock holder: under the update's
-        # step 5b (its lock) the watchdog would count the download as the holder alive and not reap a killed installer's lock for
-        # the whole download (daemon-lib.sh::switch_work_alive; review s.175 r2). The same for the geo fetch below — it ends in slots-up.
-        ENODIA_UPD_PROG= ENODIA_SWITCH_HOLDER= start-stop-daemon -S -b -m -p "/tmp/enodia-lists-$bc.pid" \
+        daemon_exec_nofile start-stop-daemon -S -b -m -p "/tmp/enodia-lists-$bc.pid" \
             -x /bin/sh -- "$ENODIA_DIR/lists-update.sh" update "$bc" 3>&-
     done
     # «Списки ✓» = put back from their snapshot and their download started (it runs on in the background, its own screen tells).
@@ -824,7 +859,7 @@ if [ -f ./slots.sh ] && [ -n "$(sh ./slots.sh list-admitted 2>/dev/null)" ]; the
     # `3>&-` — как у фоновых перекачек выше: слоты поднимают ПОСТОЯННЫХ демонов (hev/xray/
     # hysteria/ciadpi), и унесённый ими fd 3 (в режиме replay это stdout вызывателя) держал бы
     # трубу вызывателя открытой НАВСЕГДА (ревью 11).
-    [ -f ./transport.sh ] && sh ./transport.sh slots-up 3>&-
+    [ -f ./transport.sh ] && sh ./transport.sh slots-up "${_selection_scope#*:}" 3>&-
 elif skip_vpn; then
     echo "$(why_skip) — доп-выходы (слоты) не поднимаю"
 fi
@@ -936,7 +971,7 @@ _mw_pid=$(cat /tmp/enodia-xray-meta-warm.pid 2>/dev/null | tr -d ' \r\n')
 if [ -n "$_mw_pid" ] && { tr '\000' ' ' < "/proc/$_mw_pid/cmdline"; } 2>/dev/null | grep -q 'xray-transport\.sh meta-warm'; then
     echo "--- xray: список серверов уже прогревается — второй раз не запускаю ---"
 elif [ -f "$ENODIA_DIR/xray-transport.sh" ] && [ -x /bin/nice ] && ls "$ENODIA_STATE"/xray-configs/*.json >/dev/null 2>&1; then
-    ENODIA_UPD_PROG= ENODIA_SWITCH_HOLDER= start-stop-daemon -S -b -m -p /tmp/enodia-xray-meta-warm.pid \
+    daemon_exec_nofile start-stop-daemon -S -b -m -p /tmp/enodia-xray-meta-warm.pid \
         -x /bin/nice -- -n 19 /bin/sh "$ENODIA_DIR/xray-transport.sh" meta-warm >/dev/null 2>&1 3>&- || true
 fi
 
@@ -946,10 +981,16 @@ fi
 # it must not hold heal (each one in its own background with its own delay; a hanging script is the runner's timeout's business).
 # Not in replay: the router did not reboot. Not under «VPN off»: tasks are not VPN, the human's schedule keeps running.
 prog_now tasks
-if [ -f "$ENODIA_DIR/tasks.sh" ] && [ -d "$ENODIA_STATE/tasks" ]; then
+if [ -s "$ENODIA_STATE/.stock-svc" ] && [ -f "$ENODIA_DIR/stock-svc.sh" ]; then
+    _heal_stock=resume; [ "$REPLAY" != 1 ] || _heal_stock=replay
+    sh "$ENODIA_DIR/stock-svc.sh" "$_heal_stock" 2>&1 3>&- || echo "Stock services: restore incomplete"
+fi
+if [ -f "$ENODIA_DIR/tasks.sh" ] && { [ -d "$ENODIA_STATE/tasks" ] || [ -s "$ENODIA_STATE/.stock-svc" ]; }; then
     echo "--- задачи: расписание из настроек ---"
     sh "$ENODIA_DIR/tasks.sh" apply 2>&1 3>&- || true
     [ "$REPLAY" = 0 ] && sh "$ENODIA_DIR/tasks.sh" boot 2>&1 3>&- || true
+elif [ -f "$ENODIA_DIR/tasks.sh" ]; then
+    sh "$ENODIA_DIR/tasks.sh" reconcile-stock 2>&1 3>&- || true
 fi
 
 # The saved rotation policy also applies when restoring settings while VPN is off.

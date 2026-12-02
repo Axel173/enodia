@@ -157,7 +157,7 @@ cmd_serves() {   # $1 = file
     return 0
 }
 active_transport() { [ -f "$ENODIA_DIR/transport.sh" ] && sh "$ENODIA_DIR/transport.sh" active 2>/dev/null | head -n1 | tr -d ' \t\r'; }
-active_cfg() { head -n1 "$ENODIA_STATE/.active" 2>/dev/null | tr -d '\r\n'; }
+active_cfg() { lbl_active_cfg; }
 store_ip() { _rsi=$(head -n1 "$1" 2>/dev/null | tr -d ' \r\n'); is_ip4 "$_rsi" && printf '%s\n' "$_rsi"; }
 endpoint_ip_of() {   # $1 = a WireGuard config: its Endpoint when it is an IPv4 literal
     _rei=$(grep -E '^[[:space:]]*Endpoint[[:space:]]*=' "$1" 2>/dev/null | head -n1 | sed 's/^[^=]*=//; s/:[0-9]*[[:space:]]*$//' | tr -d ' \t\r')
