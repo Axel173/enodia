@@ -48,6 +48,7 @@ command -v probe_ext_ip >/dev/null 2>&1 || probe_ext_ip() { curl -s $1 --max-tim
 # (ГРАБЛЯ №2 в шапке dns-lib.sh). Шим-фолбэк = прежнее поведение, DoH без bind'а.
 if [ -f "$ENODIA_DIR/dns-lib.sh" ]; then . "$ENODIA_DIR/dns-lib.sh"; fi
 command -v doh_ips >/dev/null 2>&1 || doh_ips() { _r=$(curl -s --connect-timeout 3 --max-time 15 $2 "https://1.1.1.1/dns-query?name=$1&type=A" -H 'accept: application/dns-json' 2>/dev/null); [ -n "$_r" ] || _r=$(curl -sk --connect-timeout 3 --max-time 15 $2 "https://1.1.1.1/dns-query?name=$1&type=A" -H 'accept: application/dns-json' 2>/dev/null); printf '%s' "$_r" | grep -o '"data":"[0-9.]*"' | cut -d'"' -f4; }
+command -v curl_ca_opt >/dev/null 2>&1 || curl_ca_opt() { :; }
 
 # Язык уведомлений (письмо-сводка + запись в «центр уведомлений» панели) — панельный pref lang.
 # Русская ветка каждого сообщения — байт-в-байт прежняя; en — параллельный перевод.
@@ -182,11 +183,18 @@ fetch_url() {
     # the legacy iplist.conf), and a value that starts with `-` is an OPTION to curl — `-K<file>` reads a config that writes
     # anywhere (boot.sh, the target of every cron line). file:// and the rest are refused too.
     case "$_u" in http://*|https://*) ;; *) return 1 ;; esac
+    _fca=""
+    command -v curl_ca_opt >/dev/null 2>&1 && _fca=$(curl_ca_opt)
     # 1) штатный путь (туннель уже несёт — обычный суточный апдейт)
     # -f/-L как в lists-lib.sh: без `--fail` страница 404/«переехали» — это код 0 и непустой файл,
     # то есть «скачалось» (дальше её спасает лишь порог IPLIST_MIN_LINES); без `--location` тело
     # 301-редиректа приехало бы вместо списка.
-    if curl -sfL --max-time 120 "$_u" -o "$_o" && [ -s "$_o" ]; then return 0; fi
+    curl $_fca -sfL --max-time 120 "$_u" -o "$_o"; _frc=$?
+    if [ "$_frc" = 0 ] && [ -s "$_o" ]; then return 0; fi
+    if [ -z "$_fca" ] && { [ "$_frc" = 60 ] || [ "$_frc" = 77 ]; } && command -v curl_ca_opt >/dev/null 2>&1; then
+        _fca=$(curl_ca_opt "$_u")
+        if [ -n "$_fca" ] && curl $_fca -sfL --max-time 120 "$_u" -o "$_o" && [ -s "$_o" ]; then return 0; fi
+    fi
     # 2) фолбэк: резолв мимо dnsmasq через DoH по IP-литералу, забор по --resolve
     # делитель sed — '|' (его нет в URL), т.к. в классах есть '#'/'/'/'?'
     _host=$(printf '%s' "$_u" | sed -e 's|^[a-zA-Z][a-zA-Z0-9+.-]*://||' -e 's|[/?#].*$||' -e 's|^[^@]*@||' -e 's|:.*$||')
@@ -196,11 +204,19 @@ fetch_url() {
     # роутер). Таймаут DoH-пробы держим прежним (15 с) — здесь холодный путь: cron/установка.
     _ips=$(doh_ips "$_host" "--max-time 15")
     [ -n "$_ips" ] || return 1
+    [ -n "$_fca" ] || { command -v curl_ca_opt >/dev/null 2>&1 && _fca=$(curl_ca_opt); }
     for _ip in $_ips; do
         case "$_ip" in *.*.*.*) ;; *) continue ;; esac   # только IPv4-вид
         echo "fallback resolve via DoH: $_host -> $_ip"
-        if curl -sfL --max-time 120 --resolve "$_host:$_port:$_ip" "$_u" -o "$_o" && [ -s "$_o" ]; then
+        curl $_fca -sfL --max-time 120 --resolve "$_host:$_port:$_ip" "$_u" -o "$_o"; _frc=$?
+        if [ "$_frc" = 0 ] && [ -s "$_o" ]; then
             return 0
+        fi
+        if [ -z "$_fca" ] && { [ "$_frc" = 60 ] || [ "$_frc" = 77 ]; } && command -v curl_ca_opt >/dev/null 2>&1; then
+            _fca=$(curl_ca_opt "$_u" --resolve "$_host:$_port:$_ip")
+            if [ -n "$_fca" ] && curl $_fca -sfL --max-time 120 --resolve "$_host:$_port:$_ip" "$_u" -o "$_o" && [ -s "$_o" ]; then
+                return 0
+            fi
         fi
     done
     return 1

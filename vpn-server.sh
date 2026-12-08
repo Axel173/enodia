@@ -131,7 +131,7 @@ command -v is_private_ip >/dev/null 2>&1 || is_private_ip() {
 # clock-lib: возраст отметки времени. Голая разность `now - отметка` врёт ровно на величину скачка
 # часов (RTC нет, стоковый ntp доезжает через ~13 мин после загрузки) — тут это выглядело бы как
 # «телефон на связи был 21 час назад» у пира, подключившегося минуту назад.
-# go_quiet (daemon-lib.sh) — the daemon's start without its banner in the log; nothing else of the library is used here.
+# go_quiet (daemon-lib.sh) — the daemon's start without its banner in the log; go_admit/go_release — its share of the Go pool (MOD-1b).
 if [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi
 command -v daemon_exec_nofile >/dev/null 2>&1 || daemon_exec_nofile() { "$@"; }
 command -v go_quiet >/dev/null 2>&1 || go_quiet() { "$@"; }   # the shim of a missing library: the launch as it was, with the banner
@@ -421,11 +421,11 @@ srv_peer_begin() {
 }
 
 srv_peer_finish() {
-    if [ "$_pe_live" = 1 ]; then
-        srv_rules || return 1
-    fi
-    peer_conntrack "$1" || return 1
+    # When the server carrier is down, no awgs0 peer flows exist; skip rules and flush so editing
+    # offline peers does not trigger global ECM defuncts on kernel 4.4 routers without conntrack.
     [ "$_pe_live" = 1 ] || return 0
+    srv_rules || return 1
+    peer_conntrack "$1" || return 1
     if [ "$_pe_pending" = 1 ]; then
         [ "$(cat "$RECONCILE_FLAG")" = sync ] || return 0
         srv_link_up || { srv_carrier_down; return 1; }
@@ -594,10 +594,10 @@ cmd_peer_conf() {
 
 # ================= НЕСУЩАЯ (AmneziaWG) =================
 srv_daemon_pids() {   # матчим по /proc/*/cmdline — killall убил бы awg0 и слот-выходы
-    for _p in /proc/[0-9]*; do
-        [ -r "$_p/cmdline" ] || continue
-        case "$(tr '\0' ' ' 2>/dev/null < "$_p/cmdline") " in
-            *"amneziawg-go $IFACE "*) echo "${_p#/proc/}" ;;
+    # Prefilter /proc/[0-9]*/cmdline with one grep (C115) instead of forking `tr` per process; exact iface match follows after tr.
+    for _adp_f in $(grep -l '[a]mneziawg-go' /proc/[0-9]*/cmdline 2>/dev/null); do   # argv0: prefilter by binary name, exact iface match follows after tr (C115)
+        case "$(tr '\0' ' ' 2>/dev/null < "$_adp_f") " in
+            *"amneziawg-go $IFACE "*) _adp_p=${_adp_f#/proc/}; echo "${_adp_p%/cmdline}" ;;
         esac
     done
 }
@@ -689,7 +689,15 @@ srv_carrier_up() {
     # «доступа домой» — такой же демон Go с тем же безлимитным пулом буферов.
     # grep по ФОРМЕ — гард на рассинхрон версий: старый net-tune.sh печатает на этот верб `usage: …`
     # в stdout, и оно стало бы первым аргументом env (демон не стартует). См. шапку net-tune.sh.
-    go_quiet daemon_exec_nofile env $(sh "$ENODIA_DIR/net-tune.sh" memlimit-env 2>/dev/null | grep -E '^GOMEMLIMIT=[0-9]+MiB$') "$ENODIA_BIN/amneziawg-go" "$IFACE" || { log "amneziawg-go $IFACE не стартовал"; return 1; }
+    # THE SHARED GO POOL (daemon-lib.sh::go_admit, MOD-1b): home access ranks with the exits — after the main carrier and its road.
+    # Deferred — no daemon, the words in the log; `.on` stays and the watchdog tick re-ups it with the cap recalculated.
+    if command -v go_admit >/dev/null 2>&1; then
+        go_admit awg home
+        if [ "$?" = 1 ]; then log "$IFACE не поднимаю — $GO_WHY"; return 7; fi
+    fi
+    go_quiet daemon_exec_nofile env $(sh "$ENODIA_DIR/net-tune.sh" memlimit-env awg home 2>/dev/null | grep -E '^GOMEMLIMIT=[0-9]+MiB$') "$ENODIA_BIN/amneziawg-go" "$IFACE"; _scu_rc=$?
+    command -v go_release >/dev/null 2>&1 && go_release   # in /proc now (or never started) — counted by its own GOMEMLIMIT
+    [ "$_scu_rc" = 0 ] || { log "amneziawg-go $IFACE не стартовал"; return 1; }
     _i=0; while ! srv_running && [ "$_i" -lt 10 ]; do sleep 1; _i=$((_i + 1)); done
     srv_running || { log "$IFACE не появился"; srv_kill_daemon; return 1; }
     srv_setconf && srv_link_up && return 0
@@ -730,37 +738,40 @@ srv_rules() {
     # 2) INPUT с туннеля. DNS — ВСЕГДА (без нашего резолвера у пира нет доменного сплита), ICMP —
     #    ради диагностики «дошёл ли я до роутера». Управление роутером ($LAN_PORTS: штатная
     #    вебморда + наша панель) — только пирам с доступом в дом.
-    iptables -N "$IN_CHAIN" 2>/dev/null; iptables -F "$IN_CHAIN" 2>/dev/null
-    iptables -A "$IN_CHAIN" -i "$IFACE" -p udp --dport 53 -j ACCEPT
-    iptables -A "$IN_CHAIN" -i "$IFACE" -p tcp --dport 53 -j ACCEPT
-    iptables -A "$IN_CHAIN" -i "$IFACE" -p icmp -j ACCEPT
+    # A failed flush can leave an earlier peer exception in place. Retry the
+    # saved policy instead of reporting that access to the router was revoked.
+    iptables -N "$IN_CHAIN" 2>/dev/null; iptables -F "$IN_CHAIN" 2>/dev/null || return 1
+    iptables -A "$IN_CHAIN" -i "$IFACE" -j DROP || return 1
+    iptables -I "$IN_CHAIN" 1 -i "$IFACE" -p udp --dport 53 -j ACCEPT || return 1
+    iptables -I "$IN_CHAIN" 1 -i "$IFACE" -p tcp --dport 53 -j ACCEPT || return 1
+    iptables -I "$IN_CHAIN" 1 -i "$IFACE" -p icmp -j ACCEPT || return 1
     while IFS="$(printf '\t')" read -r _rid _rnb _rpv _rpb _rpk _rmd _rln _ron; do
         [ -n "$_rid" ] || continue
         [ "$_ron" = on ] && [ "$_rln" = on ] || continue
         for _port in $LAN_PORTS; do
-            iptables -A "$IN_CHAIN" -i "$IFACE" -s "$(peer_ip "$_rid")" -p tcp --dport "$_port" -j ACCEPT
+            iptables -I "$IN_CHAIN" 1 -i "$IFACE" -s "$(peer_ip "$_rid")" -p tcp --dport "$_port" -j ACCEPT || return 1
         done
     done < "$PEERS"
     # DEFAULT-DENY на САМ РОУТЕР. Обязателен: стоковая политика INPUT здесь ACCEPT, а DROP'ы
     # доступа в дом стоят в FORWARD и трафик к адресам роутера не ловят вовсе. Без этой строки
     # «доступ в домашнюю сеть выключен» — ложь: пир открывает панель, SSH и всё остальное, что
     # слушает роутер (поймано на железе первым же подключением телефона).
-    iptables -A "$IN_CHAIN" -i "$IFACE" -j DROP
     ipt_top INPUT -j "$IN_CHAIN" || return 1
 
     # 3) FORWARD. У fw3 policy DROP, а awgs0 не в зоне ⇒ без своих правил трафик пира не поедет
     #    никуда. Пир без доступа в дом не должен видеть домашние подсети — режем ПРИВАТКУ явным
     #    DROP выше общего ACCEPT (гостевая/miot тоже приватные, отдельного перечисления не нужно).
-    iptables -N "$FWD_CHAIN" 2>/dev/null; iptables -F "$FWD_CHAIN" 2>/dev/null
-    iptables -A "$FWD_CHAIN" -o "$IFACE" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+    iptables -N "$FWD_CHAIN" 2>/dev/null; iptables -F "$FWD_CHAIN" 2>/dev/null || return 1
+    iptables -A "$FWD_CHAIN" -o "$IFACE" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT || return 1
     while IFS="$(printf '\t')" read -r _rid _rnb _rpv _rpb _rpk _rmd _rln _ron; do
         [ -n "$_rid" ] || continue
         [ "$_rln" = on ] && continue
         for _net in 192.168.0.0/16 172.16.0.0/12 10.0.0.0/8; do
-            iptables -A "$FWD_CHAIN" -i "$IFACE" -s "$(peer_ip "$_rid")" -d "$_net" -j DROP
+            # The broad ACCEPT is safe only once every required exception is in place.
+            iptables -A "$FWD_CHAIN" -i "$IFACE" -s "$(peer_ip "$_rid")" -d "$_net" -j DROP || return 1
         done
     done < "$PEERS"
-    iptables -A "$FWD_CHAIN" -i "$IFACE" -j ACCEPT
+    iptables -A "$FWD_CHAIN" -i "$IFACE" -j ACCEPT || return 1
     ipt_top FORWARD -j "$FWD_CHAIN" || return 1
 
     # 4) Прямой путь пира наружу: подсеть туннеля не в зоне fw3 ⇒ стоковый маскарад её не берёт.
@@ -780,16 +791,50 @@ srv_rules() {
     return 0
 }
 
+# srv_unrules: 0 = every server rule is gone, 1 = a rule could not be removed or a table could not be read. A held xtables lock
+# (rc 4 after IPT_WAIT_SEC) is "couldn't check", never "absent": reading it as absent let `down` report success with the WAN port
+# still open. `_su_had` = something was actually removed (cmd_down flushes the peer subnet only then).
+# Chains are judged from one `iptables -S` snapshot, not from `-C`: on part of the builds `-C <hook> -j <missing chain>` returns 2,
+# the same code as a failed check (see ipt_jump_state). An existing chain is emptied and deleted, and a successful `-X` proves no
+# jump to it is left anywhere. Every removal is still attempted after a failure: the more is gone, the less a retry has to do.
 srv_unrules() {
-    while iptables -C "$WAN_HOOK" -j "$WAN_CHAIN" 2>/dev/null; do iptables -D "$WAN_HOOK" -j "$WAN_CHAIN" 2>/dev/null || break; done
-    iptables -F "$WAN_CHAIN" 2>/dev/null; iptables -X "$WAN_CHAIN" 2>/dev/null
-    while iptables -C INPUT -j "$IN_CHAIN" 2>/dev/null; do iptables -D INPUT -j "$IN_CHAIN" 2>/dev/null || break; done
-    iptables -F "$IN_CHAIN" 2>/dev/null; iptables -X "$IN_CHAIN" 2>/dev/null
-    while iptables -C FORWARD -j "$FWD_CHAIN" 2>/dev/null; do iptables -D FORWARD -j "$FWD_CHAIN" 2>/dev/null || break; done
-    iptables -F "$FWD_CHAIN" 2>/dev/null; iptables -X "$FWD_CHAIN" 2>/dev/null
+    _su_had=0; _su_rc=0
+    if _su_rules=$(iptables -S 2>/dev/null); then
+        srv_chain_drop "$WAN_HOOK" "$WAN_CHAIN" || _su_rc=1
+        srv_chain_drop INPUT "$IN_CHAIN" || _su_rc=1
+        srv_chain_drop FORWARD "$FWD_CHAIN" || _su_rc=1
+    else
+        _su_rc=1
+    fi
     _wan=$(wan_iface); _sub="$(subnet).0/24"
-    [ -n "$_wan" ] && iptables -t nat -D POSTROUTING -s "$_sub" -o "$_wan" -j MASQUERADE 2>/dev/null
-    return 0
+    if [ -n "$_wan" ]; then
+        srv_rule_drop nat POSTROUTING -s "$_sub" -o "$_wan" -j MASQUERADE || _su_rc=1
+    fi
+    [ "$_su_rc" = 0 ] || log "не удалось снять правила доступа домой — порт наружу может оставаться открытым"
+    return "$_su_rc"
+}
+
+# srv_rule_drop <table> <chain> <rule…> — delete every copy; only rc 1 of `-C` ends it as "absent".
+srv_rule_drop() {
+    _srd_t=$1; shift
+    while :; do
+        iptables -t "$_srd_t" -C "$@" 2>/dev/null
+        case "$?" in 0) ;; 1) return 0 ;; *) return 1 ;; esac
+        iptables -t "$_srd_t" -D "$@" 2>/dev/null || return 1
+        _su_had=1
+    done
+}
+
+# srv_chain_drop <hook> <chain> — against the snapshot in $_su_rules: no chain means no jump to it either, and a jump seen in the
+# snapshot means both the hook and the target exist, so `-C` below answers 0/1 honestly (a hook fw3 has not created yet is skipped).
+srv_chain_drop() {
+    printf '%s\n' "$_su_rules" | grep -qxF -- "-N $2" || return 0
+    if printf '%s\n' "$_su_rules" | grep -qxF -- "-A $1 -j $2"; then
+        srv_rule_drop filter "$1" -j "$2" || return 1
+    fi
+    iptables -F "$2" 2>/dev/null || return 1
+    _su_had=1
+    iptables -X "$2" 2>/dev/null || return 1
 }
 
 cmd_up() {
@@ -797,16 +842,17 @@ cmd_up() {
     if [ -f "$RECONCILE_FLAG" ] && srv_running; then
         case "$(cat "$RECONCILE_FLAG")" in
             sync) srv_setconf && srv_link_up || { srv_carrier_down; return 1; } ;;
-            replace) srv_replace_carrier || return 1 ;;
+            replace) srv_replace_carrier || return $? ;;
             *) log "неизвестный режим восстановления AmneziaWG"; return 1 ;;
         esac
     else
-        srv_carrier_up || return 1
+        srv_carrier_up || return $?
     fi
     # Правила не встали — снимаем ВСЁ, а не только демона: srv_rules падает пошагово, и на середине
     # (например, INPUT-цепочка не создалась) порт наружу УЖЕ открыт. Погасив одну несущую, мы бы
     # оставили в интернет открытый UDP-порт, за которым никто не слушает, — ровно «полуоткрытый
     # сервер», от которого эта ветка и защищает. Порядок: сначала правила, потом демон.
+    # A failed srv_unrules logs its own warning; `up` fails either way and leaves `.on` and the reconcile marker as they were.
     srv_rules || { log "правила не встали — снимаю правила и гашу несущую, полуоткрытым сервер не оставляем"; srv_unrules; srv_kill_daemon; return 1; }
     : > "$ON_FLAG" || return 1
     if [ -f "$RECONCILE_FLAG" ]; then
@@ -830,9 +876,18 @@ cmd_up() {
 }
 
 cmd_down() {
+    _cd_had=0
+    srv_running && _cd_had=1
+    [ -n "$(srv_daemon_pids)" ] && _cd_had=1
     # …и отложенное деактивацией намерение (`.on-deact`, разбор у uninstall.sh): выключил человек — «включить обратно» его не вернёт.
     rm -f "$ON_FLAG" "$SRV/.on-deact" || { log "не удалось сохранить выключение сервера"; return 1; }
-    srv_unrules
+    # A rule that could not be removed or checked fails the command, but the shutdown goes on: the intent above is already "off"
+    # (keeping `.on` would let the watchdog bring the server back), and the carrier still goes so no peer session outlives it.
+    # The retry is `down` itself: it needs only the persistent config (subnet, peers), and a failed run keeps the reconcile
+    # marker. Whatever was removed is flushed below on both paths.
+    _cd_rc=0
+    srv_unrules || _cd_rc=1
+    [ "$_su_had" = 1 ] && _cd_had=1
     # Режимы пиров — это адреса в персисте apply-bypass; сервер выключен, значит их там быть не
     # должно, иначе вырез/форс переживёт выключение и всплывёт на чужом устройстве с тем же IP.
     if [ -f "$PEERS" ]; then
@@ -842,10 +897,15 @@ cmd_down() {
         done < "$PEERS"
     fi
     srv_carrier_down || return 1
-    rm -f "$RECONCILE_FLAG" "$IFCONF" || return 1
-    # Точечно: гасим трансляции ТОЛЬКО подсети пиров (иначе «выключил сервер» рвёт соединения
-    # всему дому). Ключ -s с маской понимает conntrack-tools; нет его — молча пропускаем.
-    ct_flush_src "$(subnet).0/24"
+    rm -f "$IFCONF" || return 1
+    # Flush only the peer subnet, and only when the server or its firewall rules actually existed:
+    # without the conntrack tool (kernel 4.4), ct_flush_src degrades to a global ECM defunct.
+    [ "$_cd_had" = 1 ] && ct_flush_src "$(subnet).0/24"
+    if [ "$_cd_rc" != 0 ]; then
+        log "сервер остановлен, но правила фаервола сняты не полностью — повторите выключение"
+        return 1
+    fi
+    rm -f "$RECONCILE_FLAG" || return 1
     log "сервер снят"
     return 0
 }
@@ -1022,7 +1082,7 @@ peer_edit_claim() {
 # Serialize selection of a free address with every registry edit, including
 # deletion, so two panel tabs cannot assign the same IP and different keys.
 case "$1" in
-    init|proto-set|up|down|restart|peer-add|peer-del|peer-mode|peer-lan|peer-toggle|recover|peer-rename|peer-conf)
+    rules|unrules|init|proto-set|up|down|restart|peer-add|peer-del|peer-mode|peer-lan|peer-toggle|recover|peer-rename|peer-conf)
         if command -v flock >/dev/null 2>&1; then
             mkdir -p "$SRV" || exit 1
             exec 9<"$SRV" || exit 1
@@ -1044,9 +1104,9 @@ case "$1" in
     # `a && b || c` печатал бы ОДНУ причину на два разных отказа: при живой несущей и провале
     # srv_rules в лог уезжало «несущая не поднята» — ложь ровно там, где отчёт читают (переигрыш
     # правил из heal/repair). Разводим ветки явно.
-    rules)       if srv_running; then srv_rules || exit 1
+    rules)       if srv_running; then srv_rules 9<&- || exit 1
                  else log "несущая не поднята — правила не ставлю"; exit 1; fi ;;
-    unrules)     srv_unrules ;;
+    unrules)     srv_unrules 9<&- ;;
     # Снесены ли правила, которые обязаны стоять: 0 — стоят (или «доступ домой» выключен), 3 — снесены, иное — не знаю. Все три
     # прыжка: порт наружу (хук fw3 reload пересоздаёт ПУСТЫМ), INPUT из туннеля, FORWARD. Спрашивает сторож при выключенном VPN
     # (хвост 10 ревью dev233); чинит `up`. Несущей awgs0 нет — «не знаю»: reload снимает правила, а не интерфейс, а без несущей

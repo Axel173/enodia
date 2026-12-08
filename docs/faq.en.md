@@ -83,9 +83,14 @@ direct.
 
 ### What is the difference between storage modes?
 
-In «Router» → «Storage & drive» you can offload data only, protocol binaries only (frees most of the flash), or the
+In «Router» → «Space and drive» you can offload data only, protocol binaries only (frees most of the flash), or the
 entire system including code and update rollback snapshots (leaving only the bootstrap launcher on flash). If the drive
 is unplugged, the router keeps working direct without VPN.
+
+- If the drive switches to **«read-only»** (for example after a filesystem error), the panel flags it in the header and
+  on «Space and drive» and refuses settings writes and updates instead of silently falling back to the flash copy.
+- If the whole system lived on a drive that was lost or formatted, the setup wizard offers a separate confirmed step to
+  clean up the leftovers on the router (the drive itself is untouched).
 
 ### Will Enodia wear out the router's flash memory?
 
@@ -94,9 +99,12 @@ firmware writes on its own.
 
 ### High RAM usage or reboots on low-RAM models
 
-In «Network» → «Network parameters», the tunnel memory limit defaults to «Auto» — it prevents tunnel processes from
-growing enough to reboot the router. You can see what uses RAM in «Router» → «Memory & processes», and disable unused
-stock services (for example if you do not use Xiaomi smart home) in «Router» → «Firmware services».
+In «Network» → «Network settings», the tunnel memory limit defaults to «Auto» — AmneziaWG, Xray and Hysteria2 processes
+share a common memory pool by priority: the main tunnel comes first, while additional exits, «Home access» and server
+checks wait when memory is tight so the router does not reboot. You can inspect CPU load (by type and per core), RAM
+breakdown and the process table in «Router» → «Memory and processes» (or by clicking the CPU / RAM indicator right in
+the panel header), and turn off unused stock services (for example if you do not use Xiaomi smart home) in «Router» →
+«Firmware services».
 
 ## Routing and common setups { #routing }
 
@@ -138,7 +146,10 @@ Keep in mind that in this mode all foreign traffic is capped by your VPN server'
 
 ### Does Mi Home and Xiaomi smart home work?
 
-Yes. Xiaomi's servers in China are best sent past the VPN — in «Routing» → «Geo lists», set `cn` to «Bypass».
+Yes. Xiaomi's servers in China are best sent past the VPN — in «Routing» → «Geo lists», set `cn` to «Bypass». If you
+turned on extra categories or imported a rule list, **«Turn all off»** in the «Catalogs» card clears every active
+category of that catalog in one pass, and imports from «Routing» → «Import rules» can be rolled back with **«Undo
+import»** while keeping rules you edited manually afterward.
 
 ![Routing → Geo lists screen: picking countries and services to bypass](media/faq/geo-en.webp){ .clip loading=lazy }
 
@@ -215,8 +226,12 @@ results will be false positives), or move YouTube to an exit backed by WARP or y
 Direct traffic runs at your ISP's full speed. Tunnel speed depends on the server, route and settings:
 
 - AmneziaWG defaults to MTU `1376` (`1420` often collapses throughput); you can check it in «Network» → «Network
-  parameters»;
-- for Xray/VLESS, check «TCP acceleration for Xray (REDIRECT)» in «Network» → «Network parameters».
+  settings»;
+- for Xray/VLESS, check «TCP acceleration for Xray (REDIRECT)» in «Network» → «Network settings»;
+- if downloads through the VPN are very slow over a wired cable while Wi-Fi is fine (this can happen on models such as
+  the BE6500), try turning off «Hardware packet segmentation (TSO)» in the «Wired ports» card under «Network» →
+  «Network settings» (the card appears only on models with configurable TSO on wired ports; turning it back on restores
+  each port's previous value).
 
 ![Network → Network parameters screen: IPv6, tunnel MTU, memory limit and Xray acceleration](media/faq/tune-en.webp){ .clip loading=lazy }
 
@@ -268,15 +283,19 @@ Also check whether your mobile carrier blocks UDP/WireGuard on the chosen port.
 
 ### How do I update Enodia and back up settings?
 
-New releases install with one click in «Router» → «Update» — the router verifies the signed package and keeps all
-settings. You can export a backup or migrate settings to another router in «Router» → «Settings backup».
+New releases install with one click in «Router» → «Update» — the router verifies the signed package, keeps all settings
+and does not drop active home-network connections when restarting the panel (when external access is off). If a reboot
+interrupts an update mid-swap, the router automatically restores the previous version on startup and reports it on
+«Update». You can export a backup or migrate settings to another router in «Router» → «Settings backup».
 
 ![Router → Settings backup screen: exporting and restoring configuration](media/faq/backup-en.webp){ .clip loading=lazy }
 
 ### How do I remove it?
 
-Use «Panel» → «Remove» or run the setup wizard and choose «Remove from the router» — you can either turn VPN off while
-keeping settings or remove the whole system back to stock. Details — [Removing](install.md#removing).
+Use «Router» → «Removal» or run the setup wizard and choose «Remove from the router» — you can either turn VPN off while
+keeping settings or remove the whole system back to stock. Full removal runs in two stages: VPN rules and services come
+down first, and files are deleted only after confirming the panel stopped — if something fails earlier, the panel stays
+working so you can retry. Details — [Removing](install.md#removing).
 
 ### Where do I ask?
 

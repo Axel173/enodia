@@ -60,6 +60,8 @@ command -v bin_path >/dev/null 2>&1 || bin_path() { printf '%s' "$ENODIA_BIN/$1"
 # различения «умер»/«жив, но не готов».
 if [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi
 command -v daemon_exec_nofile >/dev/null 2>&1 || daemon_exec_nofile() { "$@"; }
+command -v go_release_pidfile >/dev/null 2>&1 || { go_release() { :; }; go_release_pidfile() { :; }; }   # no Go pool: the old start
+command -v go_launch >/dev/null 2>&1 || { go_launch() { daemon_exec_nofile "$@"; }; go_handoff_code() { :; }; }
 # «VPN выключен вручную — несущую не берёт никто» (carrier_barred/carrier_run, разбор в daemon-lib.sh). Нет — прежний путь.
 command -v carrier_barred >/dev/null 2>&1 || carrier_barred() { return 1; }
 command -v carrier_run >/dev/null 2>&1 || carrier_run() { case "$1" in -l) return 4 ;; -s) shift 2 ;; esac; shift; "$@"; }
@@ -260,17 +262,28 @@ set_direct_dns() {
 # ceiling at all — that file's header); hysteria had none until 26.10.2026. The FORM is filtered here, next to the launch
 # (net-tune.sh's reader contract): a word other than the variable would become the command and the daemon would not start.
 # Prints `env GOMEMLIMIT=<N>MiB ` or nothing — then the launch line is the old one byte for byte.
+# The role (MOD-1b): $1 = an exit's id, none — the main carrier; the cap is the one hy2_go_admit reserved for this start.
 hy2_go_cap() {
-    _hgc=$(sh "$ENODIA_DIR/net-tune.sh" memlimit-env 2>/dev/null | grep -E '^GOMEMLIMIT=[0-9]+MiB$')
+    _hgr=main; _hgi=-; case "${1:-}" in [2-7]) _hgr=exit; _hgi=$1 ;; esac
+    _hgc=$(sh "$ENODIA_DIR/net-tune.sh" memlimit-env hy2 "$_hgr" "$_hgi" 2>/dev/null | grep -E '^GOMEMLIMIT=[0-9]+MiB$')
     [ -n "$_hgc" ] && printf 'env %s ' "$_hgc"
     return 0
+}
+# The start's share of the shared Go pool (daemon-lib.sh::go_admit), asked right before start-stop-daemon, once the previous daemon
+# is gone (a replaced PID is charged until then). The main carrier and its road are never deferred; another exit is — with words.
+hy2_go_admit() {   # exit id (empty for the main carrier), [replaced live role]
+    command -v go_admit_log >/dev/null 2>&1 || return 0
+    _hga_r=main; [ -z "$1" ] || _hga_r=exit
+    go_admit_log hy2 "$_hga_r" "$1" "hysteria${1:+ выхода №$1} не запускаю" "${2:-}"
 }
 spawn_hysteria() {
     daemon_log_fresh "$HY2_LOG"
     HY2_PUBLISHING=1
     [ "${1:-}" = seeded ] || seed_server_dns || return 1
     hy2_endpoints set '' || return 1
-    daemon_exec_nofile start-stop-daemon -S -b -m -p "$HY2_PID" -x /bin/sh -- -c "exec $(hy2_go_cap)'$HY2' -c '$HY2_YAML' >>'$HY2_LOG' 2>&1"
+    hy2_go_admit '' || return 1
+    go_launch start-stop-daemon -S -b -m -p "$HY2_PID" -x /bin/sh -- -c "$(go_handoff_code)exec $(hy2_go_cap)'$HY2' -c '$HY2_YAML' >>'$HY2_LOG' 2>&1" enodia-go "$ENODIA_DIR/daemon-lib.sh" "${GO_RANK:-}" || { go_release; return 1; }
+    go_release_pidfile "$HY2_PID" hysteria
 }
 
 # Освободить socks-порт, если его держит ЧУЖОЙ процесс. ЗАЧЕМ: hysteria и xray
@@ -315,12 +328,14 @@ start_daemons() {
     # (bin_on_store), а не по каталогу: в раскладке «всё на накопителе» каталог бинарей и есть
     # накопитель, и вопрос «в хранилище ли он» отвечает «нет» про файл на флешке.
     if ! daemon_wait_port "$HY2_PID" hysteria 25 "$SOCKS_ADDR" "$SOCKS_PORT"; then
+        go_release
         if [ "$_hy_warm" = 1 ] || ! hy2_warp_timeout "$HY2_LOG" "$(hy2_endpoint_ip)"; then
             log "hysteria не слушает $SOCKS_PORT: $DAEMON_WAIT_WHY (socks5.listen в конфиге обязан быть $SOCKS_ADDR:$SOCKS_PORT). Лог:"
         fi
         tail -n 15 "$HY2_LOG" 2>/dev/null
         return 1
     fi
+    go_release
     socks_ours || { log "socks $SOCKS_PORT держит ЧУЖОЙ демон — наша hysteria не забиндила (несущую поверх чужого socks не поднимаю)"; return 1; }
     if [ "$_hy_warm" = 1 ]; then
         HY2_PUBLISHING=1
@@ -385,7 +400,8 @@ restart_hy2() {   # [config, name (empty if restored), seed retire mode]
     }; } && spawn_hysteria seeded && {
         [ -z "${ENODIA_SELECTION_TOKEN:-}" ] || ! ip link show "$TUN" >/dev/null 2>&1 ||
             carrier_trial_track hy2 0 "$TUN" "$(cat "$HY2_PID" 2>/dev/null)" hysteria
-    } && daemon_wait_port "$HY2_PID" hysteria 25 "$SOCKS_ADDR" "$SOCKS_PORT" && socks_ours; then return 0; fi
+    } && daemon_wait_port "$HY2_PID" hysteria 25 "$SOCKS_ADDR" "$SOCKS_PORT" && { go_release; socks_ours; }; then return 0; fi
+    go_release
     log "restart_hy2: $DAEMON_WAIT_WHY"
     start-stop-daemon -K -p "$HY2_PID" 2>/dev/null
     rm -f "$HY2_PID" 2>/dev/null
@@ -645,24 +661,31 @@ slot_start_daemons() {   # $1 = id ; $2 = имя конфига
     [ -x "$HY2" ] || { log "слот №$1: НЕТ бинаря $HY2"; return 1; }
     [ -x "$HEV" ] || { log "слот №$1: НЕТ бинаря hev"; return 1; }
     _id="$1"; _port=$(slot_socks_port "$_id")
-    if ! proc_alive "$(slot_hy2_pid "$_id")"; then slot_gen_conf "$_id" "$2" || return 1; fi
+    hy2_go_admit "$_id" "hy2 exit $_id" || return $?
+    if command -v go_slot_road_before >/dev/null 2>&1; then go_slot_road_before hy2 "$2" "$_id" || { go_release; return 7; }; fi
+    if ! proc_alive "$(slot_hy2_pid "$_id")"; then
+        slot_gen_conf "$_id" "$2" || { go_release; return 1; }
+    fi
     _h=$(hy2_server_host "$(slot_conf "$_id")")
-    [ -n "$_h" ] || { log "слот №$_id: не нашёл server в конфиге"; return 1; }
-    seed_host_dns "$_h" "$(slot_seed "$_id")" || return 1   # без резолва hysteria упала бы FATAL
-    hy2_endpoints set "$_id" "$2" || return 1
+    [ -n "$_h" ] || { go_release; log "слот №$_id: не нашёл server в конфиге"; return 1; }
+    seed_host_dns "$_h" "$(slot_seed "$_id")" || { go_release; return 1; }   # без резолва hysteria упала бы FATAL
+    hy2_endpoints set "$_id" "$2" || { go_release; return 1; }
     slot_free_socks "$_id" "$(slot_hy2_pid "$_id")"
     if ! proc_alive "$(slot_hy2_pid "$_id")"; then
         log "слот №$_id: запускаю hysteria на socks :$_port (конфиг $2)…"
         daemon_log_fresh "$(slot_hy2_log "$_id")"
-        daemon_exec_nofile start-stop-daemon -S -b -m -p "$(slot_hy2_pid "$_id")" -x /bin/sh -- -c "exec $(hy2_go_cap)'$HY2' -c '$(slot_conf "$_id")' >>'$(slot_hy2_log "$_id")' 2>&1" || return 1
+        go_launch start-stop-daemon -S -b -m -p "$(slot_hy2_pid "$_id")" -x /bin/sh -- -c "$(go_handoff_code)exec $(hy2_go_cap "$_id")'$HY2' -c '$(slot_conf "$_id")' >>'$(slot_hy2_log "$_id")' 2>&1" enodia-go "$ENODIA_DIR/daemon-lib.sh" "${GO_RANK:-}" || { go_release; return 1; }
+        go_release_pidfile "$(slot_hy2_pid "$_id")" hysteria
     fi
     if ! slot_wait_socks "$_port" "$(slot_hy2_pid "$_id")" hysteria 25; then
+        go_release
         if ! hy2_warp_timeout "$(slot_hy2_log "$_id")" "$(hy2_endpoint_ip "$(slot_seed "$_id")" "$(slot_conf "$_id")")"; then
             log "слот №$_id: hysteria не слушает :$_port ($DAEMON_WAIT_WHY). Лог:"
         fi
         tail -n 15 "$(slot_hy2_log "$_id")" 2>/dev/null
         return 1
     fi
+    go_release
     slot_hev_up "$_id"          # hev + ожидание xtunN (общий слой)
 }
 slot_stop_daemons() {   # $1 = id
@@ -679,7 +702,9 @@ cmd_slot_up() {   # $1 = id ; $2 = имя конфига
     _id="$1"; _cfg="$2"
     case "$_id" in [2-7]) ;; *) log "слот: id = 2..7"; return 1 ;; esac
     [ -n "$_cfg" ] && [ "$_cfg" != "-" ] || { log "слот №$_id: не задан конфиг сервера"; return 1; }
-    if ! slot_start_daemons "$_id" "$_cfg"; then
+    slot_start_daemons "$_id" "$_cfg"; _ssd_rc=$?
+    [ "$_ssd_rc" != 7 ] || return 7
+    if [ "$_ssd_rc" != 0 ]; then
         log "слот №$_id: hy2-несущая не поднялась -> выход живёт по fallback-политике (mark-core)"
         slot_stop_daemons "$_id"
         return 1

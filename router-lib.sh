@@ -18,7 +18,7 @@
 # xiaoqiang_version с маппингом известных (R3600=AX3600, RC06=BE7000); неизвестное
 # показываем как есть («Xiaomi <код>»).
 #
-# Только POSIX/busybox: sed/grep/head, без awk-функций. Сорсится (`. router-lib.sh`),
+# Только POSIX/busybox (sed/grep/head/awk). Сорсится (`. router-lib.sh`),
 # сам ничего не печатает.
 
 _RL_VER=/usr/share/xiaoqiang/xiaoqiang_version
@@ -94,21 +94,88 @@ router_relabel() {
 # (реальные 1%) и AX3600 (0%). Ошибка не «в разы», а в двадцать пять раз, и врала она ровно
 # там, где по ней принимают решение: в дампе, который присылают при разборе тормозов.
 #
-# busybox awk без split()/user-функций ⇒ два числа снимаем через `set --` (шелл-разбиение);
+# Два числа для `cpu_busy_pct` снимаем через `set --` (шелл-разбиение);
 # внутри функции это безопасно — позиционные параметры вызвавшего POSIX-шелл восстановит сам.
 # Печатает целое 0..100; не смог прочитать /proc/stat — не печатает НИЧЕГО (подставить «?» —
 # дело вызвавшего, выдумывать за него ноль нельзя: ноль тут неотличим от правды).
-cpu_busy_pct() {
-	set -- $(awk '/^cpu /{s=0;for(i=2;i<=NF;i++)s+=$i; print s, $5+$6; exit}' /proc/stat 2>/dev/null)
-	_cb_t0="$1"; _cb_i0="$2"
-	sleep 1
-	set -- $(awk '/^cpu /{s=0;for(i=2;i<=NF;i++)s+=$i; print s, $5+$6; exit}' /proc/stat 2>/dev/null)
-	_cb_t1="$1"; _cb_i1="$2"
-	if [ -z "$_cb_t0" ] || [ -z "$_cb_t1" ]; then return 0; fi
-	awk -v t0="$_cb_t0" -v i0="$_cb_i0" -v t1="$_cb_t1" -v i1="$_cb_i1" 'BEGIN{
+# Single /proc/stat parser:
+#   cpu_stat_sample     -> "<total_ticks> <idle_plus_iowait_ticks>"
+#   cpu_stat_sample all -> "<tag> <total> <user+nice> <sys> <irq+softirq> <iowait> <idle+iowait>"
+#                          for aggregate "cpu" and every per-core "cpu<N>" line.
+# Shared by cpu_busy_pct() and ram-usage.sh (procs-json / cpu) so system busy%,
+# load-kind breakdown, per-core %, and per-process shares use the exact same /proc/stat parser.
+cpu_stat_sample() {
+	if [ "${1:-}" = all ]; then
+		awk '$1=="cpu" || $1~/^cpu[0-9]+$/ {
+			s=0; for(i=2;i<=NF;i++) s+=$i
+			printf "%s %.0f %.0f %.0f %.0f %.0f %.0f\n", $1, s, $2+$3, $4+0, $7+$8, $6+0, $5+$6
+		}' /proc/stat 2>/dev/null
+		return 0
+	fi
+	awk '/^cpu /{s=0;for(i=2;i<=NF;i++)s+=$i; printf "%.0f %.0f\n", s, $5+$6; exit}' /proc/stat 2>/dev/null
+}
+
+# Single /proc/stat delta calculator:
+#   cpu_busy_delta <t0> <i0> <t1> <i1> -> integer 0..100 busy%
+#   cpu_busy_delta all                 -> reads "0 <sample>" / "1 <sample>" lines from stdin, prints:
+#                                         "sum <dt> <busy> <user> <sys> <irq> <iowait>"
+#                                         "cores <c0>,<c1>,..."
+cpu_busy_delta() {
+	if [ "${1:-}" = all ]; then
+		awk '
+			function pct(x, d,   v) { if (d <= 0) return 0; v = x * 100 / d; if (v < 0) v = 0; if (v > 100) v = 100; return int(v + 0.5) }
+			NF >= 8 {
+				p = $1; k = $2
+				if (p == 0) { t0[k]=$3+0; u0[k]=$4+0; s0[k]=$5+0; q0[k]=$6+0; w0[k]=$7+0; i0[k]=$8+0 }
+				else if (p == 1) { t1[k]=$3+0; u1[k]=$4+0; s1[k]=$5+0; q1[k]=$6+0; w1[k]=$7+0; i1[k]=$8+0; seen[k]=1 }
+			}
+			END {
+				if (!("cpu" in t0) || !("cpu" in t1)) { print "sum 0"; print "cores "; exit }
+				dt = t1["cpu"] - t0["cpu"]
+				if (dt <= 0) { print "sum 0"; print "cores "; exit }
+				di = i1["cpu"] - i0["cpu"]
+				busy = (1 - di / dt) * 100; if (busy < 0) busy = 0; if (busy > 100) busy = 100
+				printf "sum %.0f %d %d %d %d %d\n", dt, int(busy + 0.5), \
+					pct(u1["cpu"]-u0["cpu"], dt), pct(s1["cpu"]-s0["cpu"], dt), \
+					pct(q1["cpu"]-q0["cpu"], dt), pct(w1["cpu"]-w0["cpu"], dt)
+				nc = 0
+				for (k in seen) {
+					if (k ~ /^cpu[0-9]+$/ && (k in t0)) {
+						idx = substr(k, 4) + 0
+						cid[++nc] = idx; ck[idx] = k
+					}
+				}
+				for (a = 1; a <= nc; a++) {
+					best = a
+					for (b = a + 1; b <= nc; b++) if (cid[b] < cid[best]) best = b
+					if (best != a) { tmp = cid[a]; cid[a] = cid[best]; cid[best] = tmp }
+				}
+				out = ""
+				for (a = 1; a <= nc; a++) {
+					k = ck[cid[a]]; cdt = t1[k] - t0[k]; cdi = i1[k] - i0[k]
+					cv = (cdt > 0) ? (1 - cdi / cdt) * 100 : 0
+					if (cv < 0) cv = 0; if (cv > 100) cv = 100
+					sep = (a > 1 ? "," : "")
+					out = out sep int(cv + 0.5)
+				}
+				printf "cores %s\n", out
+			}'
+		return 0
+	fi
+	awk -v t0="$1" -v i0="$2" -v t1="$3" -v i1="$4" 'BEGIN{
 		dt=t1-t0; di=i1-i0;
 		if(dt<=0){print 0; exit}
 		v=(1-di/dt)*100; if(v<0)v=0; if(v>100)v=100; printf "%d", v+0.5 }'
+}
+
+cpu_busy_pct() {
+	set -- $(cpu_stat_sample)
+	_cb_t0="$1"; _cb_i0="$2"
+	sleep 1
+	set -- $(cpu_stat_sample)
+	_cb_t1="$1"; _cb_i1="$2"
+	if [ -z "$_cb_t0" ] || [ -z "$_cb_t1" ]; then return 0; fi
+	cpu_busy_delta "$_cb_t0" "$_cb_i0" "$_cb_t1" "$_cb_i1"
 }
 
 # SoC thermal snapshot: max, min, sensor count, lowest throttle and critical limits.

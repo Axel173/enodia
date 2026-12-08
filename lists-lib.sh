@@ -60,6 +60,7 @@ if [ -f "$ENODIA_DIR/ip-lib.sh" ]; then . "$ENODIA_DIR/ip-lib.sh"; fi
 command -v wan_iface >/dev/null 2>&1 || wan_iface() { ip route show default 2>/dev/null | awk '/^default/{d=""; for(i=1;i<=NF;i++) if($i=="dev") d=$(i+1); if(d!="" && d !~ /^(awg|xtun|tt[0-9])/){print d; exit}}'; }
 command -v wan_gateway >/dev/null 2>&1 || wan_gateway() { ip route show default 2>/dev/null | awk '/^default/{for(i=1;i<=NF;i++) if($i=="via"){print $(i+1); exit}}'; }
 command -v doh_ips >/dev/null 2>&1 || doh_ips() { _r=$(curl -s --connect-timeout 3 --max-time 15 $2 "https://1.1.1.1/dns-query?name=$1&type=A" -H 'accept: application/dns-json' 2>/dev/null); [ -n "$_r" ] || _r=$(curl -sk --connect-timeout 3 --max-time 15 $2 "https://1.1.1.1/dns-query?name=$1&type=A" -H 'accept: application/dns-json' 2>/dev/null); printf '%s' "$_r" | grep -o '"data":"[0-9.]*"' | cut -d'"' -f4; }
+command -v curl_ca_opt >/dev/null 2>&1 || curl_ca_opt() { :; }
 
 # --- Реестр источников (TSV на /data) ----------------------------------------
 # Одна строка = один источник, поля через TAB в фиксированном порядке:
@@ -177,17 +178,23 @@ _lock_stale() {
 	case "$_la" in ''|*[!0-9]*) return 1 ;; esac   # busybox без `date -r` → не гадаем, считаем живым
 	[ "$(age_since "$_la")" -gt "${2:-120}" ]
 }
+# Never downgrade an existing dirty=1 (refetch requested) to 0 (cache-only apply).
+_ls_mark_dirty() {
+	_md_f="$1"; _md_p="$2"
+	[ "$_md_p" = 1 ] || { [ "$(cat "$_md_f" 2>/dev/null | tr -d ' \r\n')" != 1 ] || _md_p=1; }
+	printf '%s' "$_md_p" > "$_md_f" 2>/dev/null
+}
 ls_lock_take() {
 	_ld="$1"; _df="$2"; _dp="$3"
 	if ! mkdir "$_ld" 2>/dev/null; then
 		if ! _lock_stale "$_ld"; then
-			printf '%s' "$_dp" > "$_df" 2>/dev/null || return 2
+			_ls_mark_dirty "$_df" "$_dp" || return 2
 			# The holder may have released between mkdir and the notification.
 			[ -d "$_ld" ] && return 1
 			mkdir "$_ld" 2>/dev/null || return 1
 		else
 			rm -rf "$_ld" 2>/dev/null
-			mkdir "$_ld" 2>/dev/null || { printf '%s' "$_dp" > "$_df" 2>/dev/null && return 1; return 2; }
+			mkdir "$_ld" 2>/dev/null || { _ls_mark_dirty "$_df" "$_dp" && return 1; return 2; }
 		fi
 	fi
 	echo $$ > "$_ld/pid" && return 0
@@ -309,43 +316,53 @@ reg_set_meta() {  # reg_set_meta <cat> <id> <count> <ts>
 # поэтому при сбое штатного пути резолвим хост через DoH ПО IP-ЛИТЕРАЛУ (самим 1.1.1.1/8.8.8.8
 # DNS не нужен) и тянем по --resolve. nslookup НЕ годится (busybox игнорит SERVER-аргумент).
 fetch_url() {  # fetch_url <url> <outfile> → 0 + непустой outfile при успехе
-	# Два прохода: сперва СО сверкой TLS (штатно), затем — при полном провале — с -k.
-	# Часть роутеров несёт устаревший CA-бандл (нет ISRG Root X1): curl рвёт валидные
-	# Let's Encrypt-серты «unable to get local issuer certificate», а DoH-фолбэк ниже
-	# (тоже HTTPS) глохнет по той же причине → у fetch не оставалось ни одного живого
-	# пути. Списки — публичные фильтр-данные (задают лишь МАРШРУТ IP, не секреты), поэтому
-	# -k как последний шанс допустим. На BE7000/BE10000 Pro сверка проходит → -k не нужен.
+	# Keep verified TLS on both routes. A failed fetch lets callers use their last good cache.
 	_u="$1"; _o="$2"
 	# ONLY a web address goes to curl (review s.153 r1): a source's url travels in the settings backup (the `lists/` registry,
 	# the legacy iplist.conf), and a value that starts with `-` is an OPTION to curl — `-K<file>` reads a config that writes
 	# anywhere (boot.sh, the target of every cron line). file:// and the rest are refused too.
 	case "$_u" in http://*|https://*) ;; *) return 1 ;; esac
-	_fetch_try '' && return 0
-	_fetch_try '-k' && return 0
+	_lca=""
+	command -v curl_ca_opt >/dev/null 2>&1 && _lca=$(curl_ca_opt)
+	_fetch_try "$_lca"; _frc=$?
+	[ "$_frc" = 0 ] && return 0
+	if [ -z "$_lca" ] && { [ "$_frc" = 60 ] || [ "$_frc" = 77 ]; } && command -v curl_ca_opt >/dev/null 2>&1; then
+		_lca=$(curl_ca_opt "$_u")
+		[ -n "$_lca" ] && _fetch_try "$_lca" && return 0
+	fi
 	return 1
 }
 
-_fetch_try() {  # $1 = '' | '-k' (сверка/без); берёт _u/_o из fetch_url; 0 + непустой _o при успехе
+_fetch_try() {  # $1 = '' | '--cacert <path>'; берёт _u/_o из fetch_url; 0 + непустой _o при успехе
 	# ПОЧЕМУ -f и -L (добавлены 04.08.2026 ревью). Без `--fail` curl отдаёт код 0 на ЛЮБОЙ HTTP-ответ:
 	# страница 404/403/«репозиторий переехал» — это «удачная закачка» непустого файла. Дальше она
 	# (а) кладётся в кэш ПОВЕРХ последней ХОРОШЕЙ копии, то есть ломает сам фолбэк «источник умер →
 	# берём кэш», и (б) нормализуется в 0 записей ⇒ пул поднимается из снимка, а в логе «src ok».
 	# Без `--location` 301/302 (типовой ответ jsdelivr/зеркал при переезде) читался бы как ТЕЛО
 	# ответа-редиректа. Оба флага применяем и к DoH-ветке ниже — путь один, разница только в резолве.
-	_k="$1"
-	if curl $_k -sfL --max-time 120 "$_u" -o "$_o" && [ -s "$_o" ]; then return 0; fi
+	_lca="$1"
+	curl $_lca -sfL --max-time 120 "$_u" -o "$_o"; _lrc=$?
+	if [ "$_lrc" = 0 ] && [ -s "$_o" ]; then return 0; fi
+	if [ -z "$_lca" ] && { [ "$_lrc" = 60 ] || [ "$_lrc" = 77 ]; }; then return "$_lrc"; fi
 	_host=$(printf '%s' "$_u" | sed -e 's|^[a-zA-Z][a-zA-Z0-9+.-]*://||' -e 's|[/?#].*$||' -e 's|^[^@]*@||' -e 's|:.*$||')
 	[ -n "$_host" ] || return 1
 	case "$_u" in http://*) _port=80 ;; *) _port=443 ;; esac
-	# doh_ips сам ходит СНАЧАЛА через WAN, потом как есть; `-k` передаём и в DoH-пробу — устаревший
-	# CA-бандл ломает её ровно так же, как основную закачку. `--max-time` держим прежним (15 с):
-	# закачка списков — холодный путь по cron, а не подъём несущей, где секунды на счету.
-	_ips=$(doh_ips "$_host" "$_k --max-time 15")
+	# doh_ips сам ходит СНАЧАЛА через WAN, потом как есть; опцию доверия передаём и в DoH-пробу.
+	# `--max-time` держим прежним (15 с): закачка списков — холодный путь по cron, а не подъём несущей.
+	_ips=$(doh_ips "$_host" "$_lca --max-time 15")
 	[ -n "$_ips" ] || return 1
+	[ -n "$_lca" ] || { command -v curl_ca_opt >/dev/null 2>&1 && _lca=$(curl_ca_opt); }
 	for _ip in $_ips; do
 		case "$_ip" in *.*.*.*) ;; *) continue ;; esac
-		if curl $_k -sfL --max-time 120 --resolve "$_host:$_port:$_ip" "$_u" -o "$_o" && [ -s "$_o" ]; then
+		curl $_lca -sfL --max-time 120 --resolve "$_host:$_port:$_ip" "$_u" -o "$_o"; _lrc=$?
+		if [ "$_lrc" = 0 ] && [ -s "$_o" ]; then
 			return 0
+		fi
+		if [ -z "$_lca" ] && { [ "$_lrc" = 60 ] || [ "$_lrc" = 77 ]; } && command -v curl_ca_opt >/dev/null 2>&1; then
+			_lca=$(curl_ca_opt "$_u" --resolve "$_host:$_port:$_ip")
+			if [ -n "$_lca" ] && curl $_lca -sfL --max-time 120 --resolve "$_host:$_port:$_ip" "$_u" -o "$_o" && [ -s "$_o" ]; then
+				return 0
+			fi
 		fi
 	done
 	return 1

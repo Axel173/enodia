@@ -71,8 +71,10 @@ ENODIA_STATE=${ENODIA_STATE:-/data/usr/app/enodia-state}
 # утилиты conntrack в прошивке НЕТ ВООБЩЕ, и прежний `conntrack -F || true` был тихим no-op —
 # правило стояло, а поток шёл по-старому через NSS/ECM. Шим = прежнее поведение (частичный
 # apply-scripts не должен падать), полноценный сброс живёт в самой библиотеке.
+if [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi
+command -v pid_runs >/dev/null 2>&1 || pid_runs() { [ -n "$1" ] && kill -0 "$1" 2>/dev/null; }
 if [ -f "$ENODIA_DIR/label-lib.sh" ]; then . "$ENODIA_DIR/label-lib.sh"; fi   # lbl_commit_out: a file replaced whole or not at all
-command -v lbl_commit_out_as >/dev/null 2>&1 || { lbl_commit_out_as() { _lct=$1; _lcf=$2; shift 2; "$@" > "$_lct" && mv -f "$_lct" "$_lcf" && return 0; rm -f "$_lct"; return 1; }; lbl_commit_out() { _lcf=$1; shift; lbl_commit_out_as "$_lcf.$$.new" "$_lcf" "$@"; }; lbl_grep() { grep "$@" || [ "$?" -le 1 ]; }; lbl_without() { if [ -f "$1" ]; then lbl_grep -v -- "$2" "$1" || return 1; fi; [ -z "${3:-}" ] || printf '%s\n' "$3"; }; }   # write-blind: the shim of a missing library is the old line
+command -v lbl_commit_out_as >/dev/null 2>&1 || { lbl_commit_out_as() { _lct=$1; _lcf=$2; shift 2; "$@" > "$_lct" && mv -f "$_lct" "$_lcf" && return 0; rm -f "$_lct"; return 1; }; lbl_commit_out() { _lcf=$1; shift; lbl_commit_out_as "$_lcf.$$.new" "$_lcf" "$@"; }; lbl_grep() { grep "$@" || [ "$?" -le 1 ]; }; lbl_without() { if [ -f "$1" ]; then lbl_grep -v -- "$2" "$1" || return 1; fi; [ -z "${3:-}" ] || printf '%s\n' "$3"; }; lbl_lock_take() { mkdir "$1" 2>/dev/null && echo "$$" > "$1/pid"; }; lbl_lock_drop() { rm -rf "$1" 2>/dev/null; }; }   # write-blind: the shim of a missing library is the old line
 if [ -f "$ENODIA_DIR/ct-lib.sh" ]; then . "$ENODIA_DIR/ct-lib.sh"; fi
 command -v ct_flush >/dev/null 2>&1 || ct_flush()      { conntrack -F >/dev/null 2>&1 || true; }
 G="$ENODIA_STATE/groups"
@@ -148,10 +150,21 @@ valid_id() { echo "$1" | grep -qE '^g[0-9]+$'; }
 # старого формата — новые установки не задевает.
 # Появление src миграции НЕ потребовало: поле дописано В КОНЕЦ (см. шапку реестра), и строка без
 # него означает ровно «группа для всей сети» — то же, что пустое значение.
+GRP_LOCK=/tmp/.enodia-grp-apply.lock
+GRP_DIRTY=/tmp/.enodia-grp-apply.dirty
+GRP_PENDING=/tmp/.enodia-grp-apply.pending
+GRP_REG_LOCK=/tmp/.enodia-grp-reg.lock
+grp_reg_locked() (
+	lbl_lock_take "$GRP_REG_LOCK" 'groups\.sh' || { echo "группы: роутер занят — повторите через несколько секунд" >&2; exit 1; }
+	trap 'lbl_lock_drop "$GRP_REG_LOCK"' EXIT
+	trap 'exit 1' INT TERM HUP PIPE
+	"$@"
+)
+
 migrate_reg() {
 	[ -s "$REG" ] || return 0
 	awk -F"$TAB" 'NF>0 && NF!=5 && NF!=6{c=1} END{exit c?0:1}' "$REG" || return 0
-	lbl_commit_out "$REG" awk -F"$TAB" -v OFS="$TAB" 'NF==4{print $1,$2,$3,"0",$4; next} NF>0{print}' "$REG"
+	grp_reg_locked lbl_commit_out "$REG" awk -F"$TAB" -v OFS="$TAB" 'NF==4{print $1,$2,$3,"0",$4; next} NF>0{print}' "$REG"
 }
 migrate_reg
 mfile() { printf '%s/%s.list' "$G" "$1"; }
@@ -166,10 +179,126 @@ next_id() {
 	case "$_m" in ''|*[!0-9]*) _m=0 ;; esac
 	printf 'g%s' $((_m + 1))
 }
-reg_write() {  # stdin → реестр (атомарно: tmp+mv, чтобы обрыв записи не побил файл)
-	cat > "$REG.new" && mv "$REG.new" "$REG"
+grp_dev_add_commit() {   # under grp_reg_locked: <ip> <dir> <slot> <val>
+	_dip="$1"; _ddir="$2"; _dsl="$3"; _val="$4"
+	_gid=$(awk -F"$TAB" -v ip="$_dip" -v d="$_ddir" -v s="$_dsl" '$6==ip && $3==d && $4==s{print $1; exit}' "$REG" 2>/dev/null)
+	if [ -z "$_gid" ]; then
+		case "$_ddir" in
+			vpn)    _dnm="в VPN" ;;
+			bypass) _dnm="напрямую" ;;
+			*)      _dnm="блок" ;;
+		esac
+		[ "$_dsl" = 0 ] || _dnm="выход №$_dsl"
+		_gid=$(next_id)
+		printf '%s\t1\t%s\t%s\t%s\t%s\n' "$_gid" "$_ddir" "$_dsl" "$(san "$_dip · $_dnm")" "$_dip" >> "$REG"
+		: > "$(mfile "$_gid")"
+	fi
+	for _og in $(awk -F"$TAB" -v ip="$_dip" -v keep="$_gid" '$6==ip && $1!=keep{print $1}' "$REG" 2>/dev/null); do
+		_omf=$(mfile "$_og"); [ -f "$_omf" ] || continue
+		grep -qxF "$_val" "$_omf" 2>/dev/null || continue
+		lbl_commit_out "$_omf" lbl_grep -vxF "$_val" "$_omf" 2>/dev/null
+		[ -s "$_omf" ] || { grp_del_commit "$_og"; }
+	done
+	grep -qxF "$_val" "$(mfile "$_gid")" 2>/dev/null || echo "$_val" >> "$(mfile "$_gid")"
 }
-reg_del_line() { grep -v "^$1$TAB" "$REG" 2>/dev/null | reg_write; }
+grp_dev_del_commit() {   # under grp_reg_locked: <ip> <val>
+	_hit=0
+	for _gid in $(awk -F"$TAB" -v ip="$1" '$6==ip{print $1}' "$REG" 2>/dev/null); do
+		_mf=$(mfile "$_gid"); [ -f "$_mf" ] || continue
+		grep -qxF "$2" "$_mf" 2>/dev/null || continue
+		lbl_commit_out "$_mf" lbl_grep -vxF "$2" "$_mf" 2>/dev/null
+		_hit=1
+		[ -s "$_mf" ] || { grp_del_commit "$_gid"; }
+	done
+	[ "$_hit" = 1 ] || { echo "такого правила у устройства нет"; return 1; }
+}
+grp_dev_purge_commit() {   # under grp_reg_locked: <ip>
+	for _gid in $(awk -F"$TAB" -v ip="$1" '$6==ip{print $1}' "$REG" 2>/dev/null); do
+		grp_del_commit "$_gid"
+	done
+}
+# Content signature of a group (registry row + sorted members) so rule-import undo detects any later manual edit.
+grp_sig() {
+	_gsl=$(reg_get "$1"); [ -n "$_gsl" ] || return 1
+	_gsf=$(mfile "$1")
+	{
+		printf '%s\n' "$_gsl"
+		if [ -f "$_gsf" ]; then sort "$_gsf" 2>/dev/null; fi
+	} | md5sum | awk '{print $1}'
+}
+grp_reg_without_ids() {   # $1=space-separated group ids to drop
+	awk -F"$TAB" -v ids="$1" 'BEGIN{n=split(ids,a," "); for(i=1;i<=n;i++) if(a[i]!="") d[a[i]]=1} !($1 in d)' "$REG"
+}
+grp_add_commit() {   # under grp_reg_locked: <dir> <slot> <name> [src_file] -> stdout: new id
+	_ga_id=$(next_id)
+	if [ -n "${4:-}" ]; then mv "$4" "$(mfile "$_ga_id")" || return 1; else : > "$(mfile "$_ga_id")"; fi
+	printf '%s\t1\t%s\t%s\t%s\n' "$_ga_id" "$1" "$2" "$3" >> "$REG" || return 1
+	printf '%s\n' "$_ga_id"
+}
+grp_del_commit() {   # under grp_reg_locked: <id>
+	lbl_commit_out "$REG" lbl_without "$REG" "^$1$TAB" || return 1
+	rm -f "$(mfile "$1")" 2>/dev/null
+}
+grp_rename_commit() {   # under grp_reg_locked: <id> <name>
+	reg_get "$1" >/dev/null || { echo "нет такой группы"; return 1; }
+	lbl_commit_out "$REG" awk -F"$TAB" -v OFS="$TAB" -v id="$1" -v nm="$2" '$1==id{$5=nm} {print}' "$REG"
+}
+grp_dir_commit() {   # under grp_reg_locked: <id> <dir>
+	_gd_l=$(reg_get "$1"); [ -n "$_gd_l" ] || { echo "нет такой группы"; return 1; }
+	[ -z "$(printf '%s' "$_gd_l" | cut -f6)" ] || { echo "это правило устройства — меняется на экране устройства (dev-add/dev-del)"; return 1; }
+	lbl_commit_out "$REG" awk -F"$TAB" -v OFS="$TAB" -v id="$1" -v d="$2" '$1==id{$3=d; if(d=="bypass")$4=0} {print}' "$REG"
+}
+grp_slot_commit() {   # under grp_reg_locked: <id> <slot>
+	_gs_l=$(reg_get "$1"); [ -n "$_gs_l" ] || { echo "нет такой группы"; return 1; }
+	if [ "$2" != 0 ] && [ "$(printf '%s' "$_gs_l" | cut -f3)" != vpn ]; then
+		echo "доп-выход только для групп «в VPN»"; return 1
+	fi
+	[ -z "$(printf '%s' "$_gs_l" | cut -f6)" ] || { echo "это правило устройства — меняется на экране устройства (dev-add/dev-del)"; return 1; }
+	lbl_commit_out "$REG" awk -F"$TAB" -v OFS="$TAB" -v id="$1" -v s="$2" '$1==id{$4=s} {print}' "$REG"
+}
+grp_toggle_commit() {   # under grp_reg_locked: <id> <0|1>
+	_gt_l=$(reg_get "$1"); [ -n "$_gt_l" ] || { echo "нет такой группы"; return 1; }
+	[ -z "$(printf '%s' "$_gt_l" | cut -f6)" ] || { echo "это правило устройства — снимается на экране устройства (dev-del)"; return 1; }
+	lbl_commit_out "$REG" awk -F"$TAB" -v OFS="$TAB" -v id="$1" -v e="$2" '$1==id{$2=e} {print}' "$REG"
+}
+grp_set_members_commit() {   # under grp_reg_locked: <id> <tmp_file>
+	_gm_l=$(reg_get "$1"); [ -n "$_gm_l" ] || { rm -f "$2" 2>/dev/null; echo "нет такой группы"; return 1; }
+	[ -z "$(printf '%s' "$_gm_l" | cut -f6)" ] || { rm -f "$2" 2>/dev/null; echo "это правило устройства — состав меняется на экране устройства (dev-add/dev-del)"; return 1; }
+	mv "$2" "$(mfile "$1")"
+}
+grp_batch_undo_commit() {   # under grp_reg_locked: <plan_file> — sig check + atomic reg commit + unlink in ONE lock
+	_bu_del=""; _bu_rem=0; _bu_alr=0; _bu_kept=0; _bu_klist=""
+	_bu_nl='
+'
+	while IFS="$TAB" read -r _bu_id _bu_sig _bu_onm || [ -n "$_bu_id" ]; do
+		valid_id "$_bu_id" || continue
+		_bu_row=$(reg_get "$_bu_id")
+		if [ -z "$_bu_row" ]; then
+			_bu_alr=$((_bu_alr + 1))
+			continue
+		fi
+		_bu_cs=$(grp_sig "$_bu_id")
+		if [ "$_bu_cs" = "$_bu_sig" ]; then
+			_bu_del="$_bu_del $_bu_id"
+			_bu_rem=$((_bu_rem + 1))
+		else
+			_bu_cnm=$(printf '%s' "$_bu_row" | cut -f5)
+			_bu_kept=$((_bu_kept + 1))
+			_bu_klist="${_bu_klist:+$_bu_klist$_bu_nl}kept_grp$TAB$_bu_id$TAB$_bu_cnm"
+		fi
+	done < "$1"
+	if [ -n "$_bu_del" ]; then
+		_bu_hp=0; [ -f "$GRP_PENDING" ] && _bu_hp=1
+		: > "$GRP_PENDING" 2>/dev/null
+		if ! lbl_commit_out "$REG" grp_reg_without_ids "$_bu_del"; then
+			[ "$_bu_hp" = 1 ] || rm -f "$GRP_PENDING" 2>/dev/null
+			echo "группы: не удалось обновить реестр"; return 1
+		fi
+		for _bu_did in $_bu_del; do rm -f "$(mfile "$_bu_did")" 2>/dev/null; done
+	fi
+	printf 'grp_removed=%s\ngrp_already=%s\ngrp_kept=%s\n' "$_bu_rem" "$_bu_alr" "$_bu_kept"
+	[ -z "$_bu_klist" ] || printf '%s\n' "$_bu_klist"
+}
 
 # norm_member <запись> — нормализовать ОДНУ запись: режем схему/путь/www/порт, домены в нижний
 # регистр. Печатает результат; пусто + код 1, если это ни домен, ни IP/CIDR. Вынесено из
@@ -240,8 +369,6 @@ if ! command -v ls_lock_take >/dev/null 2>&1; then
 	ls_lock_drop() { return 0; }
 	ls_replay_again() { return 1; }
 fi
-GRP_LOCK=/tmp/.enodia-grp-apply.lock
-GRP_DIRTY=/tmp/.enodia-grp-apply.dirty
 
 # grp_sync <сет> <файл CIDR> <файл пар «домен⇥сет»> — обёртка над общим set_sync: вытащить домены
 # ИМЕННО ЭТОГО набора из общего файла пар (домен может числиться сразу за несколькими наборами —
@@ -476,6 +603,9 @@ do_apply() {
 		[ ! -f "$GRP_DIRTY" ] || _rebind=''
 		rm -f "$GRP_DIRTY" "$GRP_DIRTY.rebind" 2>/dev/null
 		_sum=$(_apply_pass "$_rebind"); _rc=$?
+		if [ "$_rc" = 0 ] && [ ! -f "$GRP_DIRTY" ] && [ ! -f "$GRP_DIRTY.rebind" ]; then
+			rm -f "$GRP_PENDING" 2>/dev/null
+		fi
 		ls_replay_again "$GRP_LOCK" "$GRP_DIRTY" || break
 		_rebind=1
 	done
@@ -544,9 +674,7 @@ case "$1" in
 		_dir="$2"; shift 2; _name=$(san "$*")
 		case "$_dir" in vpn|bypass) ;; *) echo "направление: vpn|bypass"; exit 1 ;; esac
 		[ -n "$_name" ] || { echo "нужно имя группы"; exit 1; }
-		_id=$(next_id)
-		printf '%s\t1\t%s\t0\t%s\n' "$_id" "$_dir" "$_name" >> "$REG"
-		: > "$(mfile "$_id")"
+		_id=$(grp_reg_locked grp_add_commit "$_dir" 0 "$_name") || exit 1
 		echo "группа «$_name» создана ($_id)"
 		;;
 
@@ -557,9 +685,7 @@ case "$1" in
 		_slot="$2"; shift 2; _name=$(san "$*")
 		is_slot "$_slot" || { echo "слот: 0|2..7"; exit 1; }
 		[ -n "$_name" ] || { echo "нужно имя группы"; exit 1; }
-		_id=$(next_id)
-		printf '%s\t1\tvpn\t%s\t%s\n' "$_id" "$_slot" "$_name" >> "$REG"
-		: > "$(mfile "$_id")"
+		_id=$(grp_reg_locked grp_add_commit vpn "$_slot" "$_name") || exit 1
 		# Сообщение собираем ДО do_apply: у busybox sh нет `local`, а do_apply гоняет
 		# `while read … _id _slot _name` до EOF (обнуляет их) и `for _n in 2 3 4 5 6 7` — после него
 		# _name/_id/_slot пусты, потому add (echo без промежуточного do_apply) не задет, а мы да.
@@ -570,8 +696,7 @@ case "$1" in
 
 	del)
 		valid_id "$2" || { echo "битый id"; exit 1; }
-		reg_del_line "$2"
-		rm -f "$(mfile "$2")" 2>/dev/null
+		grp_reg_locked grp_del_commit "$2" || exit 1
 		do_apply >/dev/null
 		echo "группа удалена"
 		;;
@@ -580,20 +705,14 @@ case "$1" in
 		valid_id "$2" || { echo "битый id"; exit 1; }
 		_id="$2"; shift 2; _name=$(san "$*")
 		[ -n "$_name" ] || { echo "нужно имя группы"; exit 1; }
-		reg_get "$_id" >/dev/null || { echo "нет такой группы"; exit 1; }
-		awk -F"$TAB" -v OFS="$TAB" -v id="$_id" -v nm="$_name" '$1==id{$5=nm} {print}' "$REG" | reg_write
+		grp_reg_locked grp_rename_commit "$_id" "$_name" || exit 1
 		echo "переименована в «$_name»"
 		;;
 
 	dir)  # dir <id> <vpn|bypass> — сменить направление группы (bypass сбрасывает доп-выход в 0)
 		valid_id "$2" || { echo "битый id"; exit 1; }
 		case "$3" in vpn|bypass) ;; *) echo "направление: vpn|bypass"; exit 1 ;; esac
-		reg_get "$2" >/dev/null || { echo "нет такой группы"; exit 1; }
-		# Группа устройства собирается из ПОШТУЧНЫХ правил (dev-add/dev-del), и её направление —
-		# часть ключа, по которому правило в неё попало. Смена направления «снизу» рассинхронила
-		# бы группу с тем, что человек видит на экране устройства.
-		[ -n "$(reg_get "$2" | cut -f6)" ] && { echo "это правило устройства — меняется на экране устройства (dev-add/dev-del)"; exit 1; }
-		awk -F"$TAB" -v OFS="$TAB" -v id="$2" -v d="$3" '$1==id{$3=d; if(d=="bypass")$4=0} {print}' "$REG" | reg_write
+		grp_reg_locked grp_dir_commit "$2" "$3" || exit 1
 		do_apply >/dev/null
 		echo "направление: $([ "$3" = vpn ] && echo 'в VPN' || echo 'мимо VPN')"
 		;;
@@ -601,12 +720,7 @@ case "$1" in
 	slot)  # slot <id> <0|2..7> — привязать группу к доп-выходу (0 = основной; только для «в VPN»)
 		valid_id "$2" || { echo "битый id"; exit 1; }
 		is_slot "$3" || { echo "слот: 0|2..7"; exit 1; }
-		_line=$(reg_get "$2"); [ -n "$_line" ] || { echo "нет такой группы"; exit 1; }
-		if [ "$3" != 0 ] && [ "$(printf '%s' "$_line" | cut -f3)" != vpn ]; then
-			echo "доп-выход только для групп «в VPN»"; exit 1
-		fi
-		[ -n "$(printf '%s' "$_line" | cut -f6)" ] && { echo "это правило устройства — меняется на экране устройства (dev-add/dev-del)"; exit 1; }
-		awk -F"$TAB" -v OFS="$TAB" -v id="$2" -v s="$3" '$1==id{$4=s} {print}' "$REG" | reg_write
+		grp_reg_locked grp_slot_commit "$2" "$3" || exit 1
 		do_apply >/dev/null
 		echo "выход: $([ "$3" = 0 ] && echo 'Основной' || echo "слот №$3")"
 		;;
@@ -614,13 +728,7 @@ case "$1" in
 	toggle)  # toggle <id> <0|1>
 		valid_id "$2" || { echo "битый id"; exit 1; }
 		case "$3" in 0|1) ;; *) echo "нужно 0|1"; exit 1 ;; esac
-		reg_get "$2" >/dev/null || { echo "нет такой группы"; exit 1; }
-		# Зеркало гарда в `dir`/`slot`. Выключенная группа устройства — худший из исходов: движок
-		# её не видит (`dev-rules` берёт только включённые), а карточка устройства показывает
-		# правило как есть, и человек получает «правило вижу, эффекта нет». Снимается такое
-		# правило вербом dev-del, а не тумблером.
-		[ -n "$(reg_get "$2" | cut -f6)" ] && { echo "это правило устройства — снимается на экране устройства (dev-del)"; exit 1; }
-		awk -F"$TAB" -v OFS="$TAB" -v id="$2" -v e="$3" '$1==id{$2=e} {print}' "$REG" | reg_write
+		grp_reg_locked grp_toggle_commit "$2" "$3" || exit 1
 		do_apply >/dev/null
 		echo "группа $([ "$3" = 1 ] && echo включена || echo выключена)"
 		;;
@@ -628,13 +736,10 @@ case "$1" in
 	set-members)  # set-members <id> < stdin (по записи на строку; домены и IP/CIDR вперемешку)
 		valid_id "$2" || { echo "битый id"; exit 1; }
 		reg_get "$2" >/dev/null || { echo "нет такой группы"; exit 1; }
-		# Тот же гард: состав группы устройства ведут ПОШТУЧНЫЕ dev-add/dev-del — они же следят,
-		# чтобы у значения было РОВНО одно направление. Оптовая замена состава мимо них завела бы
-		# один и тот же домен в две группы устройства сразу.
 		[ -n "$(reg_get "$2" | cut -f6)" ] && { echo "это правило устройства — состав меняется на экране устройства (dev-add/dev-del)"; exit 1; }
-		# Счётчик берём ДО do_apply: тот переиспользует свои `_n`/`_id` (`for _n in 2 3 4 5 6 7`,
-		# set_count) — busybox sh без `local` (та же грабля, что в add-bound выше).
-		_added=$(store_members "$(mfile "$2")")
+		_tm="$G/.mem.$$"
+		_added=$(store_members "$_tm")
+		grp_reg_locked grp_set_members_commit "$2" "$_tm" || exit 1
 		do_apply >/dev/null
 		echo "в группе записей: $_added"
 		;;
@@ -652,9 +757,7 @@ case "$1" in
 		# СОСТАВ — ДО СТРОКИ РЕЕСТРА: `new` обещает группу ВМЕСТЕ с составом, и ноль легших записей (всё отбросила проверка
 		# is_dom/is_cidr, она строже панельной) — это отказ, а не пустая включённая группа. Прежде строка вставала первой,
 		# и панель честно писала «группа не создана», а в «Группах правил» появлялась пустая группа с этим именем.
-		# Состав пишем во ВРЕМЕННЫЙ файл, а номер берём прямо перед строкой реестра: разбор состава — секунды (процессы на
-		# каждую запись), и номер, взятый до него, успел бы занять параллельный `new`/`dev-add` — две строки с одним id и
-		# общий файл состава.
+		# Состав пишем во ВРЕМЕННЫЙ файл, а номер берём прямо перед строкой реестра под grp_reg_locked.
 		_tm="$G/.new.$$"
 		_added=$(store_members "$_tm")
 		case "$_added" in ''|*[!0-9]*) _added=0 ;; esac
@@ -662,12 +765,37 @@ case "$1" in
 			rm -f "$_tm" 2>/dev/null
 			echo "ни одного домена или адреса — группа не создана"; exit 1
 		fi
-		_id=$(next_id)
-		mv "$_tm" "$(mfile "$_id")"
-		printf '%s\t1\t%s\t%s\t%s\n' "$_id" "$_dir" "$_slot" "$_name" >> "$REG"
+		_id=$(grp_reg_locked grp_add_commit "$_dir" "$_slot" "$_name" "$_tm") || { rm -f "$_tm" 2>/dev/null; exit 1; }
 		_out=$(printf '%s\t%s' "$_id" "$_added")   # собрать ДО do_apply: он затирает _id
 		do_apply >/dev/null
 		printf '%s\n' "$_out"
+		;;
+
+	sig)  # sig <id> — content signature + sanitized name from registry (owner of group identity for import undo)
+		valid_id "$2" || { echo "битый id"; exit 1; }
+		_sl=$(reg_get "$2"); [ -n "$_sl" ] || { echo "нет такой группы"; exit 1; }
+		_sg=$(grp_sig "$2") || exit 1
+		printf '%s\t%s\n' "$_sg" "$(printf '%s' "$_sl" | cut -f5)"
+		;;
+
+	batch-undo)  # batch-undo < stdin(id\tsig\torig_name) — remove untouched imported groups in ONE locked commit + ONE rebuild
+		_bu_pf="$G/.bundo.$$"
+		lbl_commit_out "$_bu_pf" cat || { rm -f "$_bu_pf" 2>/dev/null; echo "группы: не удалось подготовить отмену"; exit 1; }
+		_bu_out=$(grp_reg_locked grp_batch_undo_commit "$_bu_pf"); _bu_rc=$?
+		rm -f "$_bu_pf" 2>/dev/null
+		[ "$_bu_rc" = 0 ] || { printf '%s\n' "$_bu_out"; exit 1; }
+		_bu_rem=$(printf '%s\n' "$_bu_out" | sed -n 's/^grp_removed=//p' | head -1)
+		case "$_bu_rem" in ''|*[!0-9]*) _bu_rem=0 ;; esac
+		if [ "$_bu_rem" -gt 0 ] || [ -f "$GRP_PENDING" ]; then
+			_bu_aout=$(do_apply); _bu_arc=$?
+			if [ "$_bu_arc" -ne 0 ]; then
+				[ -n "$_bu_aout" ] || _bu_aout="группы: реестр обновлён, но применить правила не удалось"
+				printf '%s\n' "$_bu_aout"
+				exit "$_bu_arc"
+			fi
+		fi
+		printf '%s\n' "$_bu_out"
+		exit 0
 		;;
 
 	# --- ПРАВИЛА КОНКРЕТНОГО УСТРОЙСТВА (группы с непустым src) -----------------------------
@@ -682,44 +810,11 @@ case "$1" in
 		is_slot "$4" || { echo "выход: 0|2..7"; exit 1; }
 		_dip="$2"; _ddir="$3"; _dsl="$4"; [ "$_ddir" = vpn ] || _dsl=0
 		_val=$(norm_member "$5") || { echo "нужен домен или IP/CIDR"; exit 1; }
-		# ZAPRET-выход правилу устройства не назначается — по той же причине, что и устройству
-		# целиком (см. rebuild_force в apply-bypass.sh): он единственный работает БЕЗ марки
-		# (ACCEPT + scoped NFQUEUE по адресам НАЗНАЧЕНИЯ), `ip rule` под 0xN для него нет ⇒
-		# правило встало бы, а трафик уехал бы напрямую и БЕЗ десинка. Отказ с причиной — в
-		# движке, а не только в панели: из CLI должно быть так же безопасно.
 		if [ "$_dsl" != 0 ] && [ -f "$ENODIA_DIR/slots.sh" ] &&
 		   sh "$ENODIA_DIR/slots.sh" list 2>/dev/null | awk -F"$TAB" -v i="$_dsl" '$1==i && $3=="zapret"{f=1} END{exit !f}'; then
 			echo "выход №$_dsl — десинк (zapret): он работает по адресам назначения, направить в него правило устройства нельзя"; exit 1
 		fi
-		# Ключ группы = устройство + направление + выход. Совпал — дописываем член, нет — заводим.
-		_gid=$(awk -F"$TAB" -v ip="$_dip" -v d="$_ddir" -v s="$_dsl" '$6==ip && $3==d && $4==s{print $1; exit}' "$REG" 2>/dev/null)
-		if [ -z "$_gid" ]; then
-			# Имя служебное (человек эти группы заводит НЕ руками и видит их на экране устройства,
-			# а не в списке групп), но держим его КОРОТКИМ осознанно: san режет по 40 БАЙТАМ, а
-			# кириллица — два байта на букву, и длинная подпись обрубилась бы посреди символа
-			# (битый UTF-8 ломает JSON панели).
-			case "$_ddir" in
-				vpn)    _dnm="в VPN" ;;
-				bypass) _dnm="напрямую" ;;
-				*)      _dnm="блок" ;;
-			esac
-			[ "$_dsl" = 0 ] || _dnm="выход №$_dsl"
-			_gid=$(next_id)
-			printf '%s\t1\t%s\t%s\t%s\t%s\n' "$_gid" "$_ddir" "$_dsl" "$(san "$_dip · $_dnm")" "$_dip" >> "$REG"
-			: > "$(mfile "$_gid")"
-		fi
-		# Направление у ОДНОГО значения ровно одно: перед добавлением вычищаем его из ОСТАЛЬНЫХ
-		# групп этого устройства (зеркало port-add и domain.sh). Иначе у устройства оказались бы
-		# два правила на один домен, и молча выигрывало бы то, что выше в цепочке.
-		for _og in $(awk -F"$TAB" -v ip="$_dip" -v keep="$_gid" '$6==ip && $1!=keep{print $1}' "$REG" 2>/dev/null); do
-			_omf=$(mfile "$_og"); [ -f "$_omf" ] || continue
-			grep -qxF "$_val" "$_omf" 2>/dev/null || continue
-			lbl_commit_out "$_omf" lbl_grep -vxF "$_val" "$_omf" 2>/dev/null
-			[ -s "$_omf" ] || { reg_del_line "$_og"; rm -f "$_omf" 2>/dev/null; }
-		done
-		grep -qxF "$_val" "$(mfile "$_gid")" 2>/dev/null || echo "$_val" >> "$(mfile "$_gid")"
-		# Сообщение собираем ДО do_apply: он гоняет свои циклы до EOF и обнуляет общие имена
-		# (та же грабля, что в add-bound — у busybox sh нет `local`).
+		grp_reg_locked grp_dev_add_commit "$_dip" "$_ddir" "$_dsl" "$_val" || exit 1
 		_msg="правило устройства $_dip: $_val"
 		do_apply >/dev/null
 		echo "$_msg"
@@ -728,17 +823,7 @@ case "$1" in
 	dev-del)   # dev-del <IP> <домен|CIDR> — снять правило (опустевшая группа удаляется целиком)
 		is_ip4 "$2" || { echo "нужен IPv4 устройства"; exit 1; }
 		_val=$(norm_member "$3") || { echo "нужен домен или IP/CIDR"; exit 1; }
-		_hit=0
-		for _gid in $(awk -F"$TAB" -v ip="$2" '$6==ip{print $1}' "$REG" 2>/dev/null); do
-			_mf=$(mfile "$_gid"); [ -f "$_mf" ] || continue
-			grep -qxF "$_val" "$_mf" 2>/dev/null || continue
-			lbl_commit_out "$_mf" lbl_grep -vxF "$_val" "$_mf" 2>/dev/null
-			_hit=1
-			# Пустая группа устройства — служебный мусор: человек её не заводил и в списке групп
-			# не увидит, а строка реестра и сет остались бы навсегда.
-			[ -s "$_mf" ] || { reg_del_line "$_gid"; rm -f "$_mf" 2>/dev/null; }
-		done
-		[ "$_hit" = 1 ] || { echo "такого правила у устройства нет"; exit 1; }
+		grp_reg_locked grp_dev_del_commit "$2" "$_val" || exit 1
 		do_apply >/dev/null
 		echo "правило снято"
 		;;
@@ -768,9 +853,7 @@ case "$1" in
 
 	dev-purge) # dev-purge <IP> — снять ВСЕ правила устройства разом
 		is_ip4 "$2" || { echo "нужен IPv4 устройства"; exit 1; }
-		for _gid in $(awk -F"$TAB" -v ip="$2" '$6==ip{print $1}' "$REG" 2>/dev/null); do
-			reg_del_line "$_gid"; rm -f "$(mfile "$_gid")" 2>/dev/null
-		done
+		grp_reg_locked grp_dev_purge_commit "$2" || exit 1
 		do_apply >/dev/null
 		echo "правила устройства сняты"
 		;;

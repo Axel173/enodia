@@ -64,7 +64,7 @@ daemon_raise_nofile() {
 }
 # Detached daemons have their own lifetime. Inherited marks would keep an
 # abandoned switch lock live or let a daemon report into its caller's update.
-daemon_exec_nofile() ( unset ENODIA_SWITCH_HOLDER ENODIA_UPD_PROG; daemon_raise_nofile; "$@" )
+daemon_exec_nofile() ( unset ENODIA_SWITCH_HOLDER ENODIA_UPD_PROG ENODIA_GO_MAIN_TRANSPORT ENODIA_GO_RETURN_PROBE; daemon_raise_nofile; "$@" )
 
 # Without start-stop-daemon, fork the script inside the detached environment
 # so the optional pidfile still names the script itself.
@@ -595,6 +595,320 @@ daemon_ram_room() {   # growth KiB [strict [reserve KiB]]
     return 1
 }
 
+# ONE POOL OF GO HEADROOM FOR EVERY ROLE (MOD-1b; dev notes lead-modular «DESIGN-STEP1» §1b and «RAM-PROFILE»). A 128-MB router has
+# room for one loaded Go carrier and its road, not for every Go daemon the settings name: main + six exits + home access + the warm
+# reserve + tests is up to nine, each with a 64-MiB heap ceiling and ~20 MB of unpacked code (two loaded AmneziaWG already miss the
+# 128-MB model by ~14 MiB). net-tune.sh owns the NUMBER (`memlimit-grant`: the pool, the rank of a role, the cap, the verdict); this
+# library owns WHO is counted and the reservation:
+#   · a live identity — an executable (amneziawg-go, xray, hysteria) by PID + start in /proc: charged the GOMEMLIMIT it was started
+#     with (its environ; started uncapped — the model's top cap), its role read by the owners' keys (the awg interface, the
+#     enodia-*.pid files — the keys packages.sh::rst_unit restarts by);
+#   · a pending start — a lease in GO_LEASE_DIR written by go_admit under the SHORT admission lock (daemon_admit_try, proc-ref): the
+#     launcher's pid.start in its name; family, role, id, the granted cap and the tick it was written inside. Charged while the
+#     launcher lives and until go_release (after the PID is in /proc, or the start failed); a daemon of that role started after the
+#     lease is the lease's own start and counts ONCE. A replaced daemon is charged until it is GONE: a switch's old and new PIDs both
+#     count, the old one leaves with its process.
+# The verdict: main and its road are never deferred (the route goes through its owners' recovery and fallback, GOMEMLIMIT is a soft
+# target); exits/home, the warm AmneziaWG reserve and tests are DEFERRED with words (GO_WHY) when the pool cannot keep the minimum
+# for every wanted role of a higher rank that is not running yet, or when the RSS loan check fails — in every mode, auto, manual or
+# off. Observed RSS is already out of MemAvailable, so only the live daemons' prospective growth (to their cap, at most a loaded
+# carrier's growth) and this start's own need are asked of it. The intent (slots, flags) is never touched: the next legitimate start
+# (the tick, a person) asks again and gets the cap recalculated. Only the main route may start without accounting.
+GO_ADMIT_LOCK=${ENODIA_GO_ADMIT_LOCK:-/tmp/enodia-go-admit.lock}
+GO_LEASE_DIR=${ENODIA_GO_LEASE_DIR:-/tmp/enodia-go-lease.d}
+GO_PROC=${GO_PROC:-/proc}            # the daemons' side of /proc (a stand plants its own); owners' liveness is always /proc
+GO_PIDDIR=${GO_PIDDIR:-/tmp}         # where the owners' enodia-*.pid live
+GO_GROWTH_KB=${GO_GROWTH_KB:-16384}  # a loaded Go carrier over its idle RSS: ~15 MB (RAM-PROFILE: two AmneziaWG 25.3 → 55.9 MB)
+GO_AWG_NEED_KB=${GO_AWG_NEED_KB:-24576}   # amneziawg-go at its start: ~23 MB idle (AX3600); xray/hysteria — DAEMON_GO_NEED_KB
+GO_LEASE=''; GO_CAP=''; GO_WHY=''; GO_RANK=''; GO_LAUNCHING=0
+_GO_SEQ=0
+go_implied_transport() {
+    _git=$(head -n1 "$ENODIA_STATE/.transport" 2>/dev/null | tr -d ' \t\r\n')
+    [ -n "$_git" ] || { [ -f "$ENODIA_STATE/awg.conf" ] && _git=awg; }
+    printf '%s' "$_git"
+}
+# The road of the MAIN carrier (road.sh's `.cfg-via`: kind/file ⇥ exit) — that exit is protected like the main itself.
+go_main_road() {
+    carrier_barred && return 0
+    _gmr_t=${ENODIA_GO_MAIN_TRANSPORT:-$(go_implied_transport)}
+    go_config_road "$_gmr_t" "$(go_carrier_cfg "$_gmr_t")"
+}
+go_carrier_cfg() {
+    case "$1" in
+        awg) _gcc_file=.active ;;
+        xray|hy2|trusttunnel) _gcc_file=.$1-active ;;
+        *) return 0 ;;
+    esac
+    head -n1 "$ENODIA_STATE/$_gcc_file" 2>/dev/null | tr -d '\r'
+}
+go_config_road() {
+    [ -n "$2" ] || return 0
+    awk -F '\t' -v k="$1/$2" '($1 "") == (k "") && $2 ~ /^[2-7]$/ { print $2; exit }' "$ENODIA_STATE/.cfg-via" 2>/dev/null
+}
+go_role_of() {   # pid, family, active transport -> "role id"
+    case "$2" in
+        awg)
+            _gro_if=$(tr '\000' ' ' 2>/dev/null < "$GO_PROC/$1/cmdline" | awk '{ print $2 }')
+            case "$_gro_if" in
+                awg0) case "$3" in ''|awg) echo 'main -' ;; *) echo 'warm -' ;; esac ;;
+                awg[2-7]) echo "exit ${_gro_if#awg}" ;;
+                awgs0) echo 'home -' ;;
+                *) echo "test ${_gro_if:--}" ;;
+            esac
+            return 0 ;;
+    esac
+    _gro_n=xray; [ "$2" = hy2 ] && _gro_n=hysteria
+    for _gro_f in "$GO_PIDDIR/enodia-$_gro_n.pid" "$GO_PIDDIR/enodia-$_gro_n"-s[2-7].pid; do
+        [ -f "$_gro_f" ] && [ "$(tr -cd '0-9' < "$_gro_f" 2>/dev/null)" = "$1" ] || continue
+        _gro_f=${_gro_f%.pid}
+        case "$_gro_f" in
+            *-s[2-7]) echo "exit ${_gro_f##*-s}" ;;
+            *) echo 'main -' ;;
+        esac
+        return 0
+    done
+    if [ "$2" = xray ]; then
+        for _gro_f in "$GO_PIDDIR"/enodia-xray-test.*.pid; do
+            [ -f "$_gro_f" ] && [ "$(tr -cd '0-9' < "$_gro_f" 2>/dev/null)" = "$1" ] || continue
+            _gro_f=${_gro_f%.pid}
+            echo "test ${_gro_f##*.}"
+            return 0
+        done
+    fi
+    echo 'test -'
+}
+_go_lease_read() {   # the optional second line binds a detached launch to its own process generation
+    _gl_line=''; _gl_pid=''; _gl_start=''
+    { read -r _gl_line && { read -r _gl_pid _gl_start || :; }; } < "$1" 2>/dev/null
+}
+_go_lease_child() {   # 0 loading, 1 gone/unbound, 2 exec visible as a live Go process
+    [ -n "$_gl_start" ] && [ "$(proc_start_id "$_gl_pid" "$GO_PROC")" = "$_gl_start" ] || return 1
+    _gl_exe=$(readlink "$GO_PROC/$_gl_pid/exe" 2>/dev/null)
+    _gl_exe=${_gl_exe% (deleted)}
+    case "${_gl_line%% *}:${_gl_exe##*/}" in awg:amneziawg-go|xray:xray|hy2:hysteria) return 2 ;; esac
+    return 0
+}
+_go_leases() {   # [prune] — walk GO_LEASE_DIR; without arg fills _glr_pend and prints pending rows
+    [ -d "$GO_LEASE_DIR" ] && [ ! -L "$GO_LEASE_DIR" ] || return 0
+    for _gl_f in "$GO_LEASE_DIR"/*.*.*; do
+        [ -f "$_gl_f" ] && [ ! -L "$_gl_f" ] || continue
+        _gl_o=${_gl_f##*/}; _gl_os=${_gl_o#*.}
+        _go_lease_read "$_gl_f" || continue
+        _gl_child=0; _go_lease_child || _gl_child=$?
+        if [ "$_gl_child" != 0 ] && ! proc_ref_alive "${_gl_o%%.*}" "${_gl_os%%.*}"; then
+            [ "${1:-}" = prune ] && rm -f "$_gl_f"
+        elif [ "${1:-}" != prune ] && [ "$_gl_child" != 2 ]; then
+            set -f; set -- $_gl_line; set +f
+            [ "$#" = 5 ] || continue
+            printf '%s %s %s %s pending -\n' "$1" "$2" "$3" "$4"
+            _glr_pend="$_glr_pend$1 $2 $3 $5 ${_gl_pid:--} ${_gl_start:--}
+"
+        fi
+    done
+}
+# Every counted Go identity, each once: "family role id cap live|pending rssKiB" (cap «-» = started without a ceiling).
+go_live_rows() {
+    _glr_t=$(go_implied_transport)
+    _glr_pend=''
+    _go_leases
+    ls -l "$GO_PROC"/[0-9]*/exe 2>/dev/null | sed -n "s#^.* $GO_PROC/\\([0-9][0-9]*\\)/exe -> \\(.*\\)\$#\\1 \\2#p" |
+    while read -r _glr_p _glr_x; do
+        _glr_x=${_glr_x% (deleted)}
+        case "${_glr_x##*/}" in amneziawg-go) _glr_fa=awg ;; xray) _glr_fa=xray ;; hysteria) _glr_fa=hy2 ;; *) continue ;; esac
+        _glr_st=$(proc_start_id "$_glr_p" "$GO_PROC")
+        [ -n "$_glr_st" ] || continue
+        _glr_ri=$(go_role_of "$_glr_p" "$_glr_fa" "$_glr_t")
+        printf '%s' "$_glr_pend" | awk -v k="$_glr_fa $_glr_ri" -v p="$_glr_p" -v s="$_glr_st" '
+            ($5 == p && $6 == s) || ($5 == "-" && ($1 " " $2 " " $3) == k && $4 + 0 <= s + 0) { f = 1 }
+            END { exit !f }' && continue
+        _glr_c=$(tr '\000' '\n' 2>/dev/null < "$GO_PROC/$_glr_p/environ" | sed -n 's/^GOMEMLIMIT=\([0-9][0-9]*\)MiB$/\1/p' | head -n 1)
+        _glr_r=$(awk '/^VmRSS:/ { print $2 + 0; exit }' "$GO_PROC/$_glr_p/status" 2>/dev/null)
+        printf '%s %s %s live %s\n' "$_glr_fa" "$_glr_ri" "${_glr_c:--}" "${_glr_r:-0}"
+    done
+}
+# Every Go role the settings want running now: "family role id" (main matches transport.sh::implied, exits by slot_rows, home by `.on`, warm by home mode + cfg + both bins).
+go_intent_rows() {
+    if ! carrier_barred; then
+        _gir_t=$(go_implied_transport)
+        case "$_gir_t" in
+            awg|xray|hy2) printf '%s main -\n' "$_gir_t" ;;
+        esac
+        _gir_b=${BIN_RESIDENT:-${ENODIA_BIN:-}}
+        case "$_gir_t" in
+            ''|awg|none) ;;
+            *) [ "$(tr -d ' \t\r\n' 2>/dev/null < "$ENODIA_STATE/.transport-home")" = awg ] &&
+               [ "$(tr -d ' \t\r\n' 2>/dev/null < "$ENODIA_STATE/.failover-mode")" = home ] &&
+               [ -f "$ENODIA_STATE/awg.conf" ] &&
+               [ -n "$_gir_b" ] && [ -x "$_gir_b/amneziawg-go" ] && [ -x "$_gir_b/awg" ] &&
+               echo 'awg warm -' ;;
+        esac
+    fi
+    slot_rows admitted | awk -F '\t' '$2 == "awg" || $2 == "xray" || $2 == "hy2" { print $2, "exit", $1 }'
+    [ ! -f "$ENODIA_STATE/server/.on" ] || echo 'awg home -'
+}
+# The verdict without a reservation: GO_CAP / GO_RANK, GO_WHY. 0 — start, 1 — deferred, 2 — no accounting here (old net-tune.sh).
+go_judge() {   # family role [id [exclude_key]]
+    GO_CAP=''; GO_WHY=''; GO_RANK=''
+    _gj_rows=$(go_live_rows)
+    _gj_intent=$(go_intent_rows)
+    _gj_ex_rss=0
+    if [ -n "${4:-}" ]; then
+        _gj_ex_rss=$(printf '%s\n' "$_gj_rows" | awk -v ex="$4" '($1 " " $2 " " $3) == ex && $5 == "live" { s += $6 + 0 } END { print s + 0 }')
+        _gj_rows=$(printf '%s\n' "$_gj_rows" | awk -v ex="$4" '($1 " " $2 " " $3) != ex || $5 != "live"')
+        _gj_intent=$(printf '%s\n' "$_gj_intent" | awk -v ex="$4" '($1 " " $2 " " $3) != ex')
+    fi
+    _gj_road=$(go_main_road)
+    _gj_role=$2
+    case "${ENODIA_GO_RETURN_PROBE:-}:$1:$2:${3:-}" in 1:awg:test:awgt0) _gj_role=return ;; esac
+    # A return replaces the main carrier. Count actual resident daemons plus the
+    # prospective road; the probe uses the place of the incoming main.
+    if [ "$_gj_role" = return ]; then
+        _gj_intent=$(printf '%s\n' "$_gj_intent" | awk -v id="$_gj_road" '$2 == "exit" && $3 == id')
+    fi
+    _gj_out=$(ENODIA_GO_ROWS=$_gj_rows ENODIA_GO_INTENT=$_gj_intent ENODIA_GO_ROAD=$_gj_road \
+        sh "$ENODIA_DIR/net-tune.sh" memlimit-grant "$1" "$_gj_role" "${3:--}" 2>/dev/null | head -n 1)
+    case "$_gj_out" in
+        'grant '[0-9-]*' '[0-3]) _gj_out=${_gj_out#grant }; GO_RANK=${_gj_out#* }; GO_CAP=${_gj_out%% *}
+            [ "$GO_CAP" != - ] || GO_CAP='' ;;
+        'defer '[0-3]' '*) _gj_out=${_gj_out#defer }; GO_RANK=${_gj_out%% *}; GO_WHY=${_gj_out#* }; return 1 ;;
+        *) return 2 ;;
+    esac
+    [ "$GO_RANK" != 0 ] || return 0
+    # The RSS loan: what live daemons may still take (to their cap, at most a loaded carrier's growth; uncapped — that growth),
+    # pending starts their whole need, and this start's own need — asked of MemAvailable, which already lacks their resident RSS.
+    _gj_need=$DAEMON_GO_NEED_KB; [ "$1" = awg ] && _gj_need=$GO_AWG_NEED_KB
+    _gj_need=$((_gj_need - _gj_ex_rss)); [ "$_gj_need" -ge 0 ] || _gj_need=0
+    _gj_loan=$(printf '%s\n' "$_gj_rows" | awk -v g="$GO_GROWTH_KB" -v na="$GO_AWG_NEED_KB" -v nx="$DAEMON_GO_NEED_KB" '
+        NF < 6 { next }
+        $5 == "pending" { s += ($1 == "awg") ? na : nx; next }
+        { h = g; if ($4 ~ /^[0-9]+$/) { h = $4 * 1024 - $6; if (h < 0) h = 0; if (h > g) h = g }; s += h }
+        END { print s + 0 }')
+    daemon_ram_room "$((_gj_need + _gj_loan))" && return 0
+    if [ "$_gj_loan" -gt 0 ]; then
+        DAEMON_RAM_WHY="$DAEMON_RAM_WHY, из них $(( (_gj_loan + 1023) / 1024 )) МБ — запас на рост работающих"
+    fi
+    GO_WHY="мало свободной памяти ($DAEMON_RAM_WHY)"
+    return 1
+}
+go_admit_unreserved() {
+    case "$2" in
+        main) return 0 ;;
+        exit) [ -n "${3:-}" ] && [ "$3" = "$(go_main_road)" ] && return 0 ;;
+    esac
+    GO_WHY="${GO_WHY:-не удалось зарезервировать память для Go-демона}"
+    return 1
+}
+go_lock_take() {
+    daemon_step_init
+    _glt_i=0
+    until daemon_admit_try "$GO_ADMIT_LOCK" '' "$1" nosleep proc-ref; do
+        _glt_i=$((_glt_i + 1))
+        [ "$_glt_i" -lt "${GO_ADMIT_TRIES:-50}" ] || return 1
+        daemon_step
+    done
+    return 0
+}
+# go_admit family role [id] — 0: a published reservation or main route recovery, 1: deferred (GO_WHY).
+# GO_LEASE is exported as ENODIA_GO_LEASE for the launch line's role-aware memlimit-env.
+# The lock covers count + verdict + lease only: take it LAST, after the caller's own locks, and wait for readiness outside it;
+# go_release once the PID is in /proc or the start failed.
+go_admit() {
+    go_release   # one reservation per launcher at a time: a previous one not handed back is over
+    GO_CAP=''; GO_WHY=''; GO_RANK=''
+    _ga_st=$(proc_start_id "$$")
+    if [ -z "$_ga_st" ] || [ ! -f "$ENODIA_DIR/net-tune.sh" ]; then go_admit_unreserved "$@"; return $?; fi
+    _ga_tok="$$.$_ga_st"
+    if ! go_lock_take "$_ga_tok"; then
+        GO_WHY="учёт памяти Go-демонов занят"
+        go_admit_unreserved "$@"; return $?
+    fi
+    _go_leases prune
+    _ga_rc=0; go_judge "$@" || _ga_rc=$?
+    if [ "$_ga_rc" = 0 ] && _daemon_priv_dir "$GO_LEASE_DIR"; then
+        _GO_SEQ=$((_GO_SEQ + 1))
+        _ga_file="$GO_LEASE_DIR/$_ga_tok.$_GO_SEQ"
+        _ga_tick=$(proc_start_id self)
+        if [ -n "$_ga_tick" ] && (set -C; printf '%s %s %s %s %s\n' "$1" "$2" "${3:--}" "${GO_CAP:--}" "$_ga_tick" > "$_ga_file") 2>/dev/null; then
+            GO_LEASE=$_ga_file
+        fi
+    fi
+    daemon_admit_drop "$GO_ADMIT_LOCK" "$_ga_tok"
+    # The launch line's `net-tune.sh memlimit-env <family> <role> [id]` reads the cap from the lease it is handed in the environment
+    # (it answers only for the role the lease names, so a child launching another role is not misled).
+    if [ -n "$GO_LEASE" ]; then ENODIA_GO_LEASE=$GO_LEASE; export ENODIA_GO_LEASE; return 0; fi
+    [ "$_ga_rc" != 1 ] || return 1
+    go_admit_unreserved "$@"
+}
+go_lease_matches() {   # lease path, family, role, id
+    [ -n "$1" ] && [ -f "$1" ] && [ ! -L "$1" ] &&
+        read -r _gal_f _gal_r _gal_i _gal_rest < "$1" 2>/dev/null &&
+        [ "$_gal_f $_gal_r $_gal_i" = "$2 $3 ${4:--}" ]
+}
+go_admit_log() {   # family role id log_prefix [replaced live role] -> 0 admitted (or reused), 7 deferred
+    go_lease_matches "$GO_LEASE" "$1" "$2" "$3" && return 0
+    go_admit "$1" "$2" "$3" "${5:-}"
+    [ "$?" = 1 ] || return 0
+    log "$4 — $GO_WHY"
+    return 7
+}
+go_slot_road_before() {
+    [ -s "$ENODIA_STATE/.cfg-via" ] && [ -f "$ENODIA_DIR/transport.sh" ] || return 0
+    sh "$ENODIA_DIR/transport.sh" slot-road-before "$@"
+}
+go_release() {
+    if [ -n "$GO_LEASE" ]; then
+        if [ "$GO_LAUNCHING" = 0 ]; then
+            rm -f "$GO_LEASE"
+        elif _go_lease_read "$GO_LEASE" && [ -n "$_gl_pid" ] && ! _go_lease_child; then
+            rm -f "$GO_LEASE"
+        fi
+    fi
+    GO_LEASE=''; GO_LAUNCHING=0; unset ENODIA_GO_LEASE
+    return 0
+}
+# The child claims the lease before attempting exec. If pruning wins the lock after a killed launcher,
+# an unaccounted optional child cannot start. A child already in exec stays charged regardless of its parent.
+go_handoff() {
+    _gh_st=$(proc_start_id "$$")
+    [ -n "$_gh_st" ] || return 1
+    _gh_tok="$$.$_gh_st"
+    go_lock_take "$_gh_tok" || return 1
+    _gh_rc=1
+    if [ -f "$1" ] && _go_lease_read "$1"; then
+        _gh_tmp=$(mktemp "$GO_LEASE_DIR/.handoff.XXXXXX")
+        if [ -n "$_gh_tmp" ]; then
+            printf '%s\n%s %s\n' "$_gl_line" "$$" "$_gh_st" > "$_gh_tmp" && mv -f "$_gh_tmp" "$1" && _gh_rc=0
+            [ "$_gh_rc" = 0 ] || rm -f "$_gh_tmp"
+        fi
+    fi
+    daemon_admit_drop "$GO_ADMIT_LOCK" "$_gh_tok"
+    return "$_gh_rc"
+}
+go_launch() {
+    [ -z "$GO_LEASE" ] || GO_LAUNCHING=1
+    daemon_exec_nofile "$@"
+}
+go_handoff_code() {
+    [ -n "$GO_LEASE" ] || return 0
+    printf '%s' 'if [ -f "$1" ]; then . "$1"; fi; go_handoff "$ENODIA_GO_LEASE" || [ "$2" = 0 ] || exit 1; unset ENODIA_GO_LEASE; '
+}
+# A start through start-stop-daemon is visible as the daemon once its pidfile's PID executes the program (`env`/`sh` before it would
+# be counted by nobody): release then, or once that PID is gone. Past this short wait the child's reference protects the lease.
+go_release_pidfile() {   # pidfile, program file name
+    [ -n "$GO_LEASE" ] || return 0
+    daemon_step_init; _grp_i=0
+    while [ "$_grp_i" -lt 10 ]; do
+        _grp_p=$(cat "$1" 2>/dev/null | tr -cd '0-9')
+        if [ -n "$_grp_p" ]; then
+            [ -d "$GO_PROC/$_grp_p" ] || break
+            case "$(ls -l "$GO_PROC/$_grp_p/exe" 2>/dev/null)" in *"/$2"|*"/$2 (deleted)") break ;; esac
+        fi
+        daemon_step; _grp_i=$((_grp_i + 1))
+    done
+    [ "$_grp_i" -lt 10 ] && go_release
+    return 0
+}
+
 # The download, installer and component engine share one admission token.
 UPDATE_WORK_LOCK=${ENODIA_UPDATE_WORK_LOCK:-/tmp/enodia-update-work.lock}
 update_work_ref_alive() {
@@ -616,19 +930,36 @@ update_work_alive() {
 # and token-verified writes/release. Also checks `$1/sup.pid` and `$1/xray.pid`
 # so a dying CGI/importer/updater never opens admission while its child runs.
 _DAEMON_ADMIT_SEQ=0
-_daemon_admit_dir() {   # $1 = lock dir -> sets _DAF_DIR (private 0700 owner-only) and _DAF_BASE
-    _DAF_DIR=''; _DAF_BASE=''
-    _daf_p=$(dirname "$1"); _daf_b=$(basename "$1")
-    _daf_d="$_daf_p/.enodia-flock.d"
+_daemon_priv_dir() {   # $1 = dir -> 0 if private 0700 dir owned by current uid (sets _daf_uid)
     _daf_uid=$(id -u 2>/dev/null)
     case "$_daf_uid" in ''|*[!0-9]*) return 1 ;; esac
-    if [ ! -e "$_daf_d" ] && [ ! -L "$_daf_d" ]; then
-        ( umask 077; mkdir "$_daf_d" ) 2>/dev/null || :
+    if [ ! -e "$1" ] && [ ! -L "$1" ]; then
+        ( umask 077; mkdir "$1" ) 2>/dev/null || :
     fi
-    [ ! -L "$_daf_d" ] && [ -d "$_daf_d" ] || return 1
-    [ "$(stat -c '%u %a' "$_daf_d" 2>/dev/null)" = "$_daf_uid 700" ] || return 1
-    _DAF_DIR=$_daf_d; _DAF_BASE=$_daf_b
-    return 0
+    [ ! -L "$1" ] && [ -d "$1" ] || return 1
+    [ "$(stat -c '%u %a' "$1" 2>/dev/null)" = "$_daf_uid 700" ]
+}
+_daemon_admit_dir() {   # $1 = lock dir -> sets _DAF_DIR (private 0700 owner-only) and _DAF_BASE
+    _DAF_DIR=''; _DAF_BASE=''
+    _daf_d="$(dirname "$1")/.enodia-flock.d"
+    _daemon_priv_dir "$_daf_d" || return 1
+    _DAF_DIR=$_daf_d; _DAF_BASE=$(basename "$1")
+}
+
+# Serialize a short-lived script command and its children without leaking a
+# lock fd into a daemon it starts. Only the admitting shell owns the claim.
+daemon_command_claim() {   # $1 = lock dir, $2 = seconds to wait
+    _dcc_start=$(proc_start_id "$$") || return 1
+    _dcc_token="$$.$_dcc_start"
+    _dcc_left=$2
+    until daemon_admit_try "$1" '' "$_dcc_token" nosleep proc-ref; do
+        [ "$_dcc_left" -gt 0 ] || return 1
+        sleep 1
+        _dcc_left=$((_dcc_left - 1))
+    done
+    _dcc_lock=$1
+    trap 'daemon_admit_drop "$_dcc_lock" "$_dcc_token" >/dev/null 2>&1' EXIT
+    trap 'exit 1' HUP INT TERM PIPE
 }
 _daemon_admit_flock_file() {   # $1 = lock dir -> sets _DAF_PATH (regular file in private 0700 dir)
     _DAF_PATH=''
@@ -858,8 +1189,8 @@ daemon_xray_ready() {
 }
 # A diagnostic keeps PID start identity when stopping its own detached work.
 proc_start_id() {
-	case "$1" in ''|*[!0-9]*|0|1) return 1 ;; esac
-	awk '{ sub(/^.*\) /, ""); if ($1 != "Z" && NF >= 20) print $20 }' "/proc/$1/stat" 2>/dev/null
+	case "$1" in self) ;; ''|*[!0-9]*|0|1) return 1 ;; esac
+	awk '{ sub(/^.*\) /, ""); if ($1 != "Z" && NF >= 20) print $20 }' "${2:-/proc}/$1/stat" 2>/dev/null
 }
 
 proc_ref_alive() { [ -n "$2" ] && [ "$(proc_start_id "$1")" = "$2" ]; }

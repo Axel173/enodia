@@ -294,6 +294,16 @@ cat_label() {
 		*)       echo "$1" ;;
 	esac
 }
+# Legacy bare keys share the exact same URL as their rfip-* counterparts ($RF/<name>.txt).
+# Canonicalize them in one place so actions.tsv never holds two keys for one source.
+cat_canon() {
+	case "$1" in
+		ru-blocked) echo rfip-ru-blocked ;;
+		re-filter) echo rfip-re-filter ;;
+		ru-blocked-community) echo rfip-ru-blocked-community ;;
+		*) echo "$1" ;;
+	esac
+}
 cat_url() {
 	case "$1" in
 		v2fly-*) echo "v2fly:${1#v2fly-}" ;;
@@ -336,7 +346,7 @@ reg_locked() (
 )
 # reg_set <key> <action>: upsert строки. off — строку УБИРАЕМ (нет строки = нет действия).
 reg_set() {
-	_k="$1"; _a="$2"
+	_k=$(cat_canon "$1"); _a="$2"
 	# сохраняем прежние cnt/ts, если строка была (чтобы UI не мигал нулём до следующего update)
 	_old=$(reg_get "$_k"); _c=$(printf '%s' "$_old" | cut -f3); _t=$(printf '%s' "$_old" | cut -f4)
 	case "$_c" in ''|*[!0-9]*) _c=0 ;; esac
@@ -349,6 +359,107 @@ reg_set() {
 	_rgl=""; [ "$_a" = off ] || _rgl="$_k$TAB$_a$TAB$_c$TAB$_t$TAB$_s"
 	lbl_commit_out "$REG" lbl_without "$REG" "^$_k$TAB" "$_rgl"   # no line (off) — the key is gone
 }
+reg_cat_awk() {   # reg_cat_awk <type> <keep|count> <reg-file> — ONE catalog-type classifier for cat-off
+	if [ ! -s "$3" ]; then [ "$2" = count ] && echo 0; return 0; fi
+	awk -F"$TAB" -v t="$1" -v mode="$2" '
+		NF==0 { next }
+		{
+			k=$1; kt=""
+			if (k ~ /^(rfip-|rfgs-)/ || k=="ru-blocked" || k=="re-filter" || k=="ru-blocked-community") kt="blocked"
+			else if (k ~ /^(v2fly-|rf-)/) kt="service"
+			else if (length(k)==2) kt="country"
+			if (mode == "keep") { if (kt != t) print }
+			else if (($2=="vpn" || $2=="bypass" || $2=="block" || $2=="desync") && kt == t) n++
+		}
+		END { if (mode == "count") print n+0 }
+	' "$3"
+}
+reg_cat_off_run() {   # under reg_locked: count + ONE atomic registry write removing <type>
+	_rcn=$(reg_cat_awk "$1" count "$REG")
+	if [ "$_rcn" -gt 0 ]; then
+		lbl_commit_out "$REG" reg_cat_awk "$1" keep "$REG" || return 1
+	fi
+	printf '%s\n' "$_rcn"
+}
+reg_set_diff() {   # under reg_locked: capture prev action/slot, commit new choice, emit key\tprev_a\tprev_s\tnew_a\tnew_s
+	_dk=$(cat_canon "$1"); _da="$2"
+	_dold=$(reg_get "$_dk")
+	_pa=$(printf '%s' "$_dold" | cut -f2)
+	case "$_pa" in vpn|bypass|block|desync) ;; *) _pa=off ;; esac
+	_ps=$(printf '%s' "$_dold" | cut -f5)
+	case "$_ps" in [2-7]) ;; *) _ps=0 ;; esac
+	[ "$_pa" = vpn ] || _ps=0
+	_ns=${3:-$_ps}
+	case "$_ns" in [2-7]) ;; *) _ns=0 ;; esac
+	[ "$_da" = vpn ] || _ns=0
+	if [ "$_pa" != "$_da" ] || [ "$_ps" != "$_ns" ]; then
+		reg_set "$_dk" "$_da" "$_ns" || return 1
+	fi
+	printf '%s\t%s\t%s\t%s\t%s\n' "$_dk" "$_pa" "$_ps" "$_da" "$_ns"
+}
+reg_slot_diff() {   # under reg_locked: update slot and emit key\tact\tslot
+	_sdk=$(cat_canon "$1")
+	reg_slot "$_sdk" "$2" || return 1
+	_sca=$(reg_action "$_sdk")
+	printf '%s\t%s\t%s\n' "$_sdk" "$_sca" "$2"
+}
+reg_batch_undo_awk() {   # $1=plan (key\tset_a\tset_s\tprev_a\tprev_s), $2=report|reg
+	awk -F"$TAB" -v OFS="$TAB" -v RG="$REG" -v mode="$2" '
+		FILENAME==RG {
+			if (NF==0) next
+			ord[++n]=$1; seen[$1]=1; row[$1]=$0; act[$1]=$2; cnt[$1]=$3; ts[$1]=$4
+			slt[$1]=($5 ~ /^[2-7]$/ ? $5 : "0")
+			next
+		}
+		NF>=5 {
+			k=$1; sa=$2; ss=($3 ~ /^[2-7]$/ ? $3 : "0"); pa=$4; ps=($5 ~ /^[2-7]$/ ? $5 : "0")
+			if (k=="ru-blocked" || k=="re-filter" || k=="ru-blocked-community") k="rfip-" k
+			if (sa != "vpn") ss="0"
+			if (pa != "vpn") ps="0"
+			cur_a=(k in row) ? act[k] : "off"
+			cur_s=(k in row && cur_a=="vpn") ? slt[k] : "0"
+			if ((sa == pa && (sa != "vpn" || ss == ps)) || (cur_a == pa && (pa != "vpn" || cur_s == ps))) {
+				already++
+			} else if (cur_a == sa && (sa != "vpn" || cur_s == ss)) {
+				if (pa == "off") { delete row[k] }
+				else {
+					c=(k in cnt && cnt[k] ~ /^[0-9]+$/) ? cnt[k] : "0"
+					t=(k in ts && ts[k] ~ /^[0-9]+$/) ? ts[k] : "0"
+					if (!(k in seen)) { ord[++n]=k; seen[k]=1 }
+					row[k]=k OFS pa OFS c OFS t OFS ps
+					act[k]=pa; slt[k]=ps
+				}
+				restored++
+			} else {
+				kept++
+				lb=k; sub(/^(v2fly|rfip|rfgs|rf)-/, "", lb)
+				kl[++kn]="kept_geo" OFS k OFS lb
+			}
+		}
+		END {
+			if (mode == "reg") {
+				for (i=1; i<=n; i++) if (ord[i] in row) print row[ord[i]]
+			} else {
+				printf "geo_restored=%d\ngeo_already=%d\ngeo_kept=%d\n", restored+0, already+0, kept+0
+				for (i=1; i<=kn; i++) print kl[i]
+			}
+		}
+	' "$REG" "$1"
+}
+reg_batch_undo_run() {   # under reg_locked: evaluate plan, commit ONE atomic actions.tsv write if restored>0
+	_burep=$(reg_batch_undo_awk "$1" report) || return 1
+	_burn=$(printf '%s\n' "$_burep" | sed -n 's/^geo_restored=//p' | head -1)
+	case "$_burn" in ''|*[!0-9]*) _burn=0 ;; esac
+	if [ "$_burn" -gt 0 ]; then
+		_bu_hp=0; [ -f "$RAM/.pending-build" ] && _bu_hp=1
+		: > "$RAM/.pending-build" 2>/dev/null
+		if ! lbl_commit_out "$REG" reg_batch_undo_awk "$1" reg; then
+			[ "$_bu_hp" = 1 ] || rm -f "$RAM/.pending-build" 2>/dev/null
+			return 1
+		fi
+	fi
+	printf '%s\n' "$_burep"
+}
 reg_slot() {
     _ln=$(reg_get "$1"); [ -n "$_ln" ] || { echo "категория выключена — сначала выберите действие"; return 1; }
     if [ "$2" != 0 ] && [ "$(printf '%s' "$_ln" | cut -f2)" != vpn ]; then
@@ -359,12 +470,49 @@ reg_slot() {
 reg_set_meta() {  # reg_set_meta <key> <cnt> <ts>
 	reg_locked lbl_commit_out "$REG" awk -F"$TAB" -v OFS="$TAB" -v k="$1" -v c="$2" -v t="$3" '$1==k{$3=c;$4=t} {print}' "$REG" 2>/dev/null
 }
-# Миграция реестра 4-col → 5-col (slot добавлен ПОСЛЕДНИМ полем — прежние позиции не задеты).
-# Идемпотентна (5-col строки проходят как есть), атомарна (tmp+mv); зеркало migrate_reg groups.sh.
+# Normalize a registry file to 5 columns, canonicalize legacy keys, and deduplicate
+# keeping the newer timestamp (canonical wins ties) and preserving a non-zero vpn slot.
+reg_norm_out() {
+	[ -s "$1" ] || return 0
+	awk -F"$TAB" -v OFS="$TAB" '
+		NF==0 { next }
+		{
+			k=$1; leg=0
+			if (k=="ru-blocked" || k=="re-filter" || k=="ru-blocked-community") { k="rfip-" k; leg=1 }
+			a=$2
+			c=($3 ~ /^[0-9]+$/) ? $3 : "0"
+			t=($4 ~ /^[0-9]+$/) ? $4+0 : 0
+			s=(NF>=5 && $5 ~ /^[2-7]$/) ? $5 : "0"
+			if (a != "vpn") s="0"
+			if (!(k in seen)) {
+				ord[++n]=k; seen[k]=1
+				act[k]=a; cnt[k]=c; ts[k]=t; slt[k]=s; canon[k]=(!leg)
+			} else {
+				take=0
+				if (t > ts[k]) take=1
+				else if (t == ts[k] && (!leg || !canon[k])) take=1
+				if (take) {
+					if (a == "vpn" && s == "0" && slt[k] != "0") s=slt[k]
+					act[k]=a; cnt[k]=c; ts[k]=t; slt[k]=s; canon[k]=(!leg)
+				} else {
+					if (act[k] == "vpn" && slt[k] == "0" && s != "0") slt[k]=s
+				}
+			}
+		}
+		END { for (i=1; i<=n; i++) { k=ord[i]; print k, act[k], cnt[k], ts[k], slt[k] } }
+	' "$1"
+}
+# Миграция реестра 4-col → 5-col + канонизация legacy-ключей (ru-blocked → rfip-ru-blocked) и дедупликация.
+# Идемпотентна, атомарна (tmp+mv); не берёт лок и не трогает флеш, если реестр уже чистый.
 migrate_reg() {
 	[ -s "$REG" ] || return 0
-	awk -F"$TAB" 'NF>0 && NF!=5{c=1} END{exit c?0:1}' "$REG" || return 0
-	reg_locked lbl_commit_out "$REG" awk -F"$TAB" -v OFS="$TAB" 'NF==4{print $1,$2,$3,$4,"0"; next} NF>0{print}' "$REG"
+	awk -F"$TAB" '
+		NF>0 {
+			if (NF!=5 || $1=="ru-blocked" || $1=="re-filter" || $1=="ru-blocked-community" || seen[$1]++) c=1
+		}
+		END { exit c?0:1 }
+	' "$REG" || return 0
+	reg_locked lbl_commit_out "$REG" reg_norm_out "$REG"
 }
 # An existing registry, even an empty one, records the owner's choices. Older
 # versions removed the row for "off", so absence of a row cannot authorize a
@@ -405,9 +553,42 @@ fi
 # The flash cap is the flash's (lists-lib.sh::snap_room): on our drive only its room counts. An older lists-lib without it — the
 # old rule, line for line.
 command -v snap_room >/dev/null 2>&1 || snap_room() { SNAP_WHY="$2 строк > лимита $MAX_FLASH_CIDR"; [ "$2" -le "$MAX_FLASH_CIDR" ]; }
+# Top-3 heaviest active categories from $REG (router-measured counts > 0) for the skipped snapshot.
+geo_heavy_hint() {
+	[ -s "$REG" ] || return 0
+	_hkind=""; _hact=""; _hslot=""
+	case "$1" in
+		"$SNAP_DNS")    _hkind=domain; _hact=route ;;
+		"$SNAP_DNSBLK") _hkind=domain; _hact=block ;;
+		"$GEO"/.snap-vpn-s[2-7]) _hkind=cidr; _hact=vpn; _hslot=${1##*-s} ;;
+		"$SNAP_VPN")    _hkind=cidr; _hact=vpn; _hslot=0 ;;
+		"$SNAP_OUT")    _hkind=cidr; _hact=bypass ;;
+		"$SNAP_BLK")    _hkind=cidr; _hact=block ;;
+		"$SNAP_DSY")    _hkind=cidr; _hact=desync ;;
+	esac
+	awk -F"$TAB" -v hk="$_hkind" -v ha="$_hact" -v hs="$_hslot" -v es="${_en_slots:-}" '
+		($3+0) > 0 {
+			k=$1; a=$2; n=$3+0
+			s=($5 ~ /^[2-7]$/) ? $5 : "0"
+			if (es != "" && s != "0" && index(es, " " s " ") == 0) s="0"
+			if (k ~ /^(v2fly-|rf-|rfgs-)/) kd="domain"; else kd="cidr"
+			if (hk != "" && kd != hk) next
+			if (ha == "route" && a == "block") next
+			if (ha != "" && ha != "route" && a != ha) next
+			if (hs != "" && s != hs) next
+			if (k ~ /^v2fly-/) { lb=substr(k,7); src="v2fly" }
+			else if (k ~ /^rfip-/) { lb=substr(k,6); src="runetfreedom geoip" }
+			else if (k ~ /^rfgs-/) { lb=substr(k,6); src="runetfreedom geosite" }
+			else if (k ~ /^rf-/) { lb=substr(k,4); src="runetfreedom geosite" }
+			else { lb=k; src=(length(k)==2 ? "ipdeny" : "runetfreedom geoip") }
+			printf "%010d\t%s (%s, %d)\n", n, lb, src, n
+		}
+	' "$REG" 2>/dev/null | sort -r | head -n 3 | cut -f2 | awk 'NR>1{printf ", "} {printf "%s", $0}'
+}
 snap_flash() {
 	_dst="$1"; _src="$2"
 	_ln=$(grep -c '' "$_src" 2>/dev/null); case "$_ln" in ''|*[!0-9]*) _ln=0 ;; esac
+	[ "$_ln" = 0 ] && { rm -f "$_dst" 2>/dev/null; return 0; }
 	if ! snap_room "$_dst" "$_ln" "$_src"; then
 		echo "снимок гео пропущен: $SNAP_WHY (маршрут в RAM работает, офлайн-ребут не переживёт)"
 		# …и ТОЛЬКО `echo` тут мало. Пересборка почти всегда идёт ФОНОМ (`start-stop-daemon -b` в
@@ -418,14 +599,19 @@ snap_flash() {
 		# заведён как «то, что случилось в фоне, а человек обязан увидеть»; свой лог гео не
 		# заводим (это четвёртый реестр логов: RAM_LOGS, DUMP_LOGS и дамп). Схлопывание повторов
 		# — сутки: пересборка бежит на каждом буте и по расписанию.
+		_gh=""
+		if [ -n "${REG:-}" ] && [ -s "${REG:-}" ] && command -v geo_heavy_hint >/dev/null 2>&1; then
+			_gh=$(geo_heavy_hint "$_dst")
+		fi
 		case "$SNAP_WHY" in
 			*накопител*) _gsw="На накопителе не хватает места для снимка категорий ($_ln строк)" ;;
-			*)           _gsw="Категория слишком велика для снимка на флеш ($_ln строк при лимите $MAX_FLASH_CIDR)" ;;
+			*)           _gsw="Слишком много записей для снимка на флеш ($_ln строк при лимите $MAX_FLASH_CIDR)" ;;
 		esac
+		_ght="${_gh:+ Самые крупные: $_gh.}"
 		if [ -f "$ENODIA_DIR/events.sh" ]; then
 			sh "$ENODIA_DIR/events.sh" add geo-snap-skip 86400 \
-				"Гео-категория не переживёт перезагрузку" \
-				"$_gsw. Сейчас она работает, но после перезагрузки роутера начнёт действовать не сразу — сперва её нужно будет заново скачать (несколько минут). Уменьшить ожидание можно, отключив самые крупные категории." >/dev/null 2>&1
+				"Гео-категории не переживут перезагрузку" \
+				"$_gsw. Сейчас они работают, но после перезагрузки роутера начнут действовать не сразу — сперва их нужно будет заново скачать (несколько минут).$_ght Отключить лишние категории или целый каталог можно в «Маршрутизация → Гео-списки»." >/dev/null 2>&1
 		fi
 		rm -f "$_dst" 2>/dev/null; return 0
 	fi
@@ -441,6 +627,33 @@ dns_reload() { sh "$ENODIA_DIR/dns-merge.sh" reload 2>/dev/null \
 # Файл ПРОГРЕССА, который опрашивает панель, пишем АТОМАРНО (рядом + `mv`): `>` сперва обрезает, и опрос в это окно читал пусто —
 # «кончилось» до конца (разбор у packages.sh::set_state; следит C105).
 ustate() { { echo "$1" > "$RAM/.update.state.new" && mv -f "$RAM/.update.state.new" "$RAM/.update.state"; } 2>/dev/null; }
+upd_gen_get() { _ug=$(cat "$RAM/.update.gen" 2>/dev/null | tr -cd '0-9'); printf '%s' "${_ug:-0}"; }
+upd_gen_bump() {
+	_ug=$(( $(upd_gen_get) + 1 ))
+	{ printf '%s\n' "$_ug" > "$RAM/.update.gen.new" && mv -f "$RAM/.update.gen.new" "$RAM/.update.gen"; } 2>/dev/null
+}
+# Snapshot upd_gen serialized against do_build: if a build holds GEO_LOCK,
+# mark GEO_DIRTY (preserving refetch=1) so it cannot publish a stale DONE
+# before spawn_bg apply runs; if idle, take/drop GEO_LOCK around reading
+# upd_gen so we never straddle a finishing build's upd_gen_bump.
+geo_no_build_gen() (
+	_sl="$RAM/.state.lock"
+	_got_sl=0
+	if geo_wait_lock "$_sl" 5 1; then
+		_got_sl=1
+		trap 'ls_lock_drop "$_sl"' EXIT
+		trap 'exit 1' INT TERM HUP PIPE
+	fi
+	_nbd=$(cat "$GEO_DIRTY" 2>/dev/null | tr -d ' \r\n'); [ "$_nbd" = 1 ] || _nbd=0
+	if ls_lock_take "$GEO_LOCK" "$GEO_DIRTY" "$_nbd"; then
+		_nbg=$(upd_gen_get)
+		ls_lock_drop "$GEO_LOCK"
+	else
+		_nbg=$(upd_gen_get)
+	fi
+	[ "$_got_sl" = 1 ] && ls_lock_drop "$_sl"
+	printf '%s\n' "$_nbg"
+)
 # uprogress <обработано> <в очереди> — счётчик долгой распаковки дерева include (см. fetch_v2fly).
 # Пустые аргументы = «прогресса нет», файл убираем: панель тогда рисует обычное «обновляю…».
 uprogress() {
@@ -514,22 +727,33 @@ v2_raw_dir() {
 	printf '%s/.v2raw.%s' "$RAM" "$_vrk"
 }
 
+v2_flush() {
+	curl $_vca -sfL --max-time 120 $_vargs >/dev/null 2>&1; _vrc=$?
+	if [ -z "$_vca" ] && { [ "$_vrc" = 60 ] || [ "$_vrc" = 77 ]; } && command -v curl_ca_opt >/dev/null 2>&1; then
+		_vca=$(curl_ca_opt "$V2FLY/$_vfirst")
+		[ -n "$_vca" ] && curl $_vca -sfL --max-time 120 $_vargs >/dev/null 2>&1
+	fi
+}
+
 # v2_fetch_level <каталог> <файл-со-списком-имён> — докачать в каталог всё, чего там ещё нет.
 # Пачками по 24: длина командной строки конечна, а разбивка ещё и ограничивает цену одного таймаута.
 v2_fetch_level() {
 	_vd="$1"; _vargs=""; _vn=0; _vgot="$RAM/.v2got.$$"; : > "$_vgot"
+	_vca=""; _vfirst=""
+	if command -v curl_ca_opt >/dev/null 2>&1; then _vca=$(curl_ca_opt); fi
 	while IFS= read -r _v || [ -n "$_v" ]; do
 		[ -n "$_v" ] || continue
 		[ -s "$_vd/$_v" ] && continue
+		[ -n "$_vfirst" ] || _vfirst="$_v"
 		_vargs="$_vargs -o $_vd/$_v $V2FLY/$_v"
 		echo "$_v" >> "$_vgot"
 		_vn=$((_vn + 1))
 		if [ "$_vn" -ge 24 ]; then
-			curl -sfL --max-time 120 $_vargs >/dev/null 2>&1
-			_vargs=""; _vn=0
+			v2_flush
+			_vargs=""; _vn=0; _vfirst=""
 		fi
 	done < "$2"
-	[ "$_vn" -gt 0 ] && curl -sfL --max-time 120 $_vargs >/dev/null 2>&1
+	[ "$_vn" -eq 0 ] || v2_flush
 	# ОБРЫВ ЗАКАЧКИ ОСТАВЛЯЕТ ФАЙЛ, КОТОРЫЙ ВЫГЛЯДИТ ЖИВЫМ. Пачка идёт одним curl'ом, её код
 	# возврата относится к последнему переносу и всё равно проглочен, а половина файла на диске
 	# непустая ⇒ разбор ниже возьмёт её гардом `[ -s ]` и не позовёт `fetch_url`. Категория молча
@@ -849,6 +1073,39 @@ _wanted_pass() {
 	return 0
 }
 
+# Drop RAM caches for keys no longer active in $REG and not wanted by any consumer (access-sched).
+cache_prune() {
+	_cpw=$(want_keys)
+	_cpv2=0
+	for _cpf in "$CACHE"/*; do
+		[ -f "$_cpf" ] || continue
+		_cpn=${_cpf##*/}
+		case "$_cpn" in
+			*.[0-9]*)
+				_cpp=${_cpn##*.}
+				case "$_cpp" in ''|*[!0-9]*) ;; *) [ -d "/proc/$_cpp" ] && continue ;; esac ;;
+		esac
+		_cpk=${_cpn%@[46]}
+		if [ -s "$REG" ] && grep -q "^$_cpk$TAB" "$REG" 2>/dev/null; then
+			case "$_cpk" in v2fly-*) _cpv2=1 ;; esac
+			continue
+		fi
+		if [ -n "$_cpw" ] && printf '%s\n' "$_cpw" | grep -qxF -- "$_cpk"; then
+			case "$_cpk" in v2fly-*) _cpv2=1 ;; esac
+			continue
+		fi
+		rm -f "$_cpf" 2>/dev/null
+	done
+	if [ "$_cpv2" = 0 ]; then
+		if [ -s "$REG" ] && grep -q "^v2fly-" "$REG" 2>/dev/null; then _cpv2=1; fi
+		case "$_cpw" in *v2fly-*) _cpv2=1 ;; esac
+	fi
+	if [ "$_cpv2" = 0 ]; then
+		for _cpv in "$RAM"/.v2raw.*; do [ -d "$_cpv" ] && rm -rf "$_cpv" 2>/dev/null; done
+	fi
+	return 0
+}
+
 # --- сборка: агрегировать включённые ключи → сеты/conf → снимки → правила -------------
 # refetch=1 (update) перекачивает кэш; refetch=0 (apply) собирает из существующего кэша (быстро).
 # _build_pass — ОДИН проход; ВСЕГДА под локом do_build (см. ниже).
@@ -974,6 +1231,7 @@ _build_pass() {
 	if [ "$_refetch" = 1 ]; then _wanted_pass 1 >/dev/null 2>&1; fi
 	rm -f "$_vpn" "$_out" "$_blk" "$_dsy" "$_dv" "$_do" "$_db" "$_dd" 2>/dev/null
 	for _sn in 2 3 4 5 6 7; do rm -f "$RAM/.agg-vpn-s$_sn" "$RAM/.dom-vpn-s$_sn" 2>/dev/null; done
+	cache_prune
 	# ustate DONE ставит ОБЁРТКА (do_build) после ПОСЛЕДНЕГО прохода: иначе dirty-повтор мигнул бы
 	# панели «готово» в середине работы и та перестала бы поллить.
 	printf 'гео применено: CIDR в VPN %s / мимо %s / блок %s / десинк %s; домены маршрут %s / блок %s%s%s\n' \
@@ -995,11 +1253,11 @@ do_build() {
 		geo_wait_lock "$GEO_LOCK" 720 5 || return 1
 	elif [ -n "$_rebind" ]; then
 		ls_lock_take "$GEO_LOCK" "$GEO_DIRTY.rebind" 1 || return $?
-	elif ! ls_lock_take "$GEO_LOCK" "$GEO_DIRTY" "$_want"; then
+	elif ! ls_lock_take "$GEO_LOCK" "$GEO_DIRTY" "$([ "$_want" = 1 ] || [ "$(cat "$GEO_DIRTY" 2>/dev/null | tr -d ' \r\n')" = 1 ] && echo 1 || echo 0)"; then
 		echo 'гео: сборка уже идёт — учту свежий выбор в ней'
 		return 0
 	fi
-	trap 'ls_lock_drop "$GEO_LOCK"' EXIT
+	trap 'ls_lock_drop "$GEO_LOCK"; ls_lock_drop "$RAM/.state.lock"' EXIT
 	trap 'exit 1' INT TERM HUP PIPE
 	_sum=''; _rc=0
 	while :; do
@@ -1009,8 +1267,24 @@ do_build() {
 		fi
 		rm -f "$GEO_DIRTY" "$GEO_DIRTY.rebind" 2>/dev/null
 		_sum=$(_build_pass "$_want" "$_rebind"); _rc=$?
-		[ -f "$GEO_DIRTY" ] || [ -f "$GEO_DIRTY.rebind" ] || ustate DONE
-		ls_replay_again "$GEO_LOCK" "$GEO_DIRTY" || break
+		_fin=0
+		if [ ! -f "$GEO_DIRTY" ] && [ ! -f "$GEO_DIRTY.rebind" ]; then
+			_got_sl=0; geo_wait_lock "$RAM/.state.lock" 5 1 && _got_sl=1
+			if [ ! -f "$GEO_DIRTY" ] && [ ! -f "$GEO_DIRTY.rebind" ]; then
+				if [ "$_rc" = 0 ]; then ustate DONE; rm -f "$RAM/.pending-build" 2>/dev/null; else ustate FAILED; fi
+				upd_gen_bump
+				ls_lock_drop "$GEO_LOCK"
+				_fin=1
+			fi
+			[ "$_got_sl" = 1 ] && ls_lock_drop "$RAM/.state.lock"
+		fi
+		if [ "$_fin" = 1 ]; then
+			if [ -f "$GEO_DIRTY" ] || [ -f "$GEO_DIRTY.rebind" ]; then
+				ls_lock_take "$GEO_LOCK" /dev/null || break
+			else
+				break
+			fi
+		fi
 		_rebind=1; _want=0
 	done
 	trap - EXIT INT TERM HUP PIPE
@@ -1119,8 +1393,17 @@ resolve_upstream() { lbl_commit_out "$SHAS" shas_filled; }
 # свежести нет (панель покажет вкладку без даты): единственное, что теряется при частичной установке.
 ipdeny_iso() {
 	command -v http_date_iso >/dev/null 2>&1 || return 1
-	_lm=$(curl -sI --max-time 20 "$IPDENY/ru-aggregated.zone" 2>/dev/null \
+	_ica=""
+	command -v curl_ca_opt >/dev/null 2>&1 && _ica=$(curl_ca_opt)
+	_lm=$(curl $_ica -sI --max-time 20 "$IPDENY/ru-aggregated.zone" 2>/dev/null \
 	      | grep -i '^last-modified:' | head -1 | sed 's/^[Ll]ast-[Mm]odified:[ ]*//')
+	if [ -z "$_lm" ] && [ -z "$_ica" ] && command -v curl_ca_opt >/dev/null 2>&1; then
+		_ica=$(curl_ca_opt "$IPDENY/ru-aggregated.zone")
+		if [ -n "$_ica" ]; then
+			_lm=$(curl $_ica -sI --max-time 20 "$IPDENY/ru-aggregated.zone" 2>/dev/null \
+			      | grep -i '^last-modified:' | head -1 | sed 's/^[Ll]ast-[Mm]odified:[ ]*//')
+		fi
+	fi
 	[ -n "$_lm" ] || return 1
 	http_date_iso "$_lm"
 }
@@ -1223,8 +1506,9 @@ emit_head() {
 	# (вопрос подписчика 07.09.2026). Отдаём второй признак отдельным полем, чтобы панель могла не
 	# предлагать действие, которого сейчас нет. Читаем ТОТ ЖЕ файл, что и владелец-гейт.
 	_zon=false; [ -f "$ENODIA_STATE/.zapret-on" ] && _zon=true
-	printf '{"update_state":"%s","upd_done":%s,"upd_queue":%s,"now":%s,"set_vpn":%s,"set_out":%s,"set_blk":%s,"set_dsy":%s,"zapret":%s,"zapret_on":%s,"dns_route":%s,"dns_block":%s,' \
-		"$st" "$_pdone" "$_pq" "$(date +%s)" "$(ipset_count "$SET_VPN")" "$(ipset_count "$SET_OUT")" "$(ipset_count "$SET_BLK")" "$(ipset_count "$SET_DSY")" "$_zi" "$_zon" "$(dns_dom_count)" "$(dns_blk_count)"
+	_ugen=$(cat "$RAM/.update.gen" 2>/dev/null | tr -cd '0-9'); [ -n "$_ugen" ] || _ugen=0
+	printf '{"update_state":"%s","upd_done":%s,"upd_queue":%s,"upd_gen":%s,"now":%s,"set_vpn":%s,"set_out":%s,"set_blk":%s,"set_dsy":%s,"zapret":%s,"zapret_on":%s,"dns_route":%s,"dns_block":%s,' \
+		"$st" "$_pdone" "$_pq" "$_ugen" "$(date +%s)" "$(ipset_count "$SET_VPN")" "$(ipset_count "$SET_OUT")" "$(ipset_count "$SET_BLK")" "$(ipset_count "$SET_DSY")" "$_zi" "$_zon" "$(dns_dom_count)" "$(dns_blk_count)"
 }
 # Вердикт о взаимном перекрытии категорий — СЧИТАЕТ РОУТЕР (в момент сборки), панель только
 # показывает. Своей арифметики во фронте не заводить: ACCEPT-приоритет — свойство цепочек
@@ -1312,7 +1596,7 @@ emit_active() {
 }
 
 case "$1" in
-    import-actions) [ -f "$2" ] && reg_locked lbl_commit_out "$REG" cat "$2" ;;
+    import-actions) [ -f "$2" ] && reg_locked lbl_commit_out "$REG" reg_norm_out "$2" ;;
     defaults) : ;;   # The registry is ready; heal owns the offline replay and background download.
     default-pending) default_pending ;;
     default-deferred) default_deferred ;;
@@ -1324,12 +1608,61 @@ case "$1" in
 	list) emit_json ;;
 	active) emit_active ;;
 	set)   # set <key> <vpn|bypass|block|desync|off> — записать выбор действия (мгновенно), сборку зовёт update/apply
-		[ -n "$(cat_url "$2")" ] || { echo "неизвестный ключ гео"; exit 1; }
+		_sk=$(cat_canon "$2")
+		[ -n "$(cat_url "$_sk")" ] || { echo "неизвестный ключ гео"; exit 1; }
 		case "$3" in vpn|bypass|block|desync|off) ;; *) echo "действие: vpn|bypass|block|desync|off"; exit 1 ;; esac
 		case "$3:${4:-}" in *:|vpn:0|vpn:[2-7]) ;; *) echo "слот: 0|2..7"; exit 1 ;; esac
-		reg_locked reg_set "$2" "$3" "${4:-}" || { echo "гео «$2»: выбор не записался (нет места на разделе настроек?)"; exit 1; }
-		echo "гео «$2»: $(case "$3" in vpn) echo 'в VPN' ;; bypass) echo 'мимо VPN' ;; block) echo 'заблокировано' ;; desync) echo 'в десинк' ;; *) echo 'выкл' ;; esac)"
+		reg_locked reg_set "$_sk" "$3" "${4:-}" || { echo "гео «$_sk»: выбор не записался (нет места на разделе настроек?)"; exit 1; }
+		echo "гео «$_sk»: $(case "$3" in vpn) echo 'в VPN' ;; bypass) echo 'мимо VPN' ;; block) echo 'заблокировано' ;; desync) echo 'в десинк' ;; *) echo 'выкл' ;; esac)"
 		;;
+	set-diff)   # set-diff <key> <act> [slot] — atomic set + emit canonical key, prev action/slot, new action/slot
+		_sk=$(cat_canon "$2")
+		[ -n "$(cat_url "$_sk")" ] || { echo "неизвестный ключ гео"; exit 1; }
+		case "$3" in vpn|bypass|block|desync|off) ;; *) echo "действие: vpn|bypass|block|desync|off"; exit 1 ;; esac
+		case "$3:${4:-}" in *:|vpn:0|vpn:[2-7]) ;; *) echo "слот: 0|2..7"; exit 1 ;; esac
+		reg_locked reg_set_diff "$_sk" "$3" "${4:-}" || { echo "гео «$_sk»: выбор не записался (нет места на разделе настроек?)"; exit 1; }
+		;;
+	slot-diff)   # slot-diff <key> <0|2..7> — atomic slot set + emit canonical key, act, slot
+		_sk=$(cat_canon "$2")
+		[ -n "$(cat_url "$_sk")" ] || { echo "неизвестный ключ гео"; exit 1; }
+		case "$3" in 0|[2-7]) ;; *) echo "слот: 0|2..7"; exit 1 ;; esac
+		reg_locked reg_slot_diff "$_sk" "$3" || exit 1
+		;;
+	batch-undo)   # batch-undo [--no-build] < stdin(key\tset_a\tset_s\tprev_a\tprev_s) — restore unchanged items in ONE pass
+		_bu_nb=0; [ "${2:-}" = "--no-build" ] && _bu_nb=1
+		_bu_pf="$RAM/.bundo.$$"
+		lbl_commit_out "$_bu_pf" cat || { rm -f "$_bu_pf" 2>/dev/null; echo "гео: не удалось подготовить отмену"; exit 1; }
+		_bu_out=$(reg_locked reg_batch_undo_run "$_bu_pf"); _bu_rc=$?
+		rm -f "$_bu_pf" 2>/dev/null
+		[ "$_bu_rc" = 0 ] || { echo "гео: не удалось обновить реестр (нет места на разделе настроек?)"; exit 1; }
+		_bu_rn=$(printf '%s\n' "$_bu_out" | sed -n 's/^geo_restored=//p' | head -1)
+		case "$_bu_rn" in ''|*[!0-9]*) _bu_rn=0 ;; esac
+		_bu_need=0
+		if [ "$_bu_rn" -gt 0 ] || [ -f "$RAM/.pending-build" ]; then _bu_need=1; fi
+		_bu_brc=0
+		if [ "$_bu_nb" = 1 ]; then
+			if [ "$_bu_need" = 1 ]; then _bu_g=$(geo_no_build_gen); else _bu_g=$(upd_gen_get); fi
+		else
+			_bu_g=$(upd_gen_get)
+			if [ "$_bu_need" = 1 ]; then
+				do_build 0 >/dev/null; _bu_brc=$?
+			fi
+		fi
+		printf '%s\ngeo_need_build=%s\ngen=%s\n' "$_bu_out" "$_bu_need" "$_bu_g"
+		exit "$_bu_brc" ;;
+	cat-off)   # cat-off <service|blocked|country> [--no-build] — выключить все категории каталога одним проходом
+		case "$2" in service|blocked|country) ;; *) echo "каталог: service|blocked|country"; exit 1 ;; esac
+		_coff_n=$(reg_locked reg_cat_off_run "$2") || { echo "гео «$2»: не удалось обновить реестр (нет места на разделе настроек?)"; exit 1; }
+		case "$_coff_n" in ''|*[!0-9]*) _coff_n=0 ;; esac
+		if [ "${3:-}" = "--no-build" ]; then
+			if [ "$_coff_n" -gt 0 ]; then _coff_g=$(geo_no_build_gen); else _coff_g=$(upd_gen_get); fi
+			printf 'off=%s gen=%s\n' "$_coff_n" "$_coff_g"
+			exit 0
+		fi
+		[ "$_coff_n" -gt 0 ] || { echo "отключено категорий: 0 (в каталоге нет включённых)"; exit 0; }
+		_coff_sum=$(do_build 0); _coff_rc=$?
+		printf 'отключено категорий: %s; %s\n' "$_coff_n" "$_coff_sum"
+		exit "$_coff_rc" ;;
 	desync-list)   # что выбрано «в десинк» — key|label|доменов/адресов. Читает карточка Zapret:
 		# вшитых категорий у неё больше нет, единственный источник выбора — этот реестр.
 		_cf="$RAM/.dsy-cat.$$"
@@ -1344,9 +1677,10 @@ case "$1" in
 		;;
 	slot)  # slot <key> <0|2..7> — привязать категорию к доп-выходу (0 = основной; только action=vpn).
 	       # Пишет ТОЛЬКО реестр (мгновенно, как set) — пересборку зовёт фронт следом (geo_apply).
-		[ -n "$(cat_url "$2")" ] || { echo "неизвестный ключ гео"; exit 1; }
+		_sk=$(cat_canon "$2")
+		[ -n "$(cat_url "$_sk")" ] || { echo "неизвестный ключ гео"; exit 1; }
 		case "$3" in 0|[2-7]) ;; *) echo "слот: 0|2..7"; exit 1 ;; esac
-		reg_locked reg_slot "$2" "$3" || exit 1
+		reg_locked reg_slot "$_sk" "$3" || exit 1
 		echo "выход: $([ "$3" = 0 ] && echo 'Основной' || echo "слот №$3")"
 		;;
 	# want <consumer> [<key>…] — the consumer's whole set of keys (none = it wants nothing); domain and cidr keys alike — each
@@ -1378,8 +1712,9 @@ case "$1" in
 			for _wf in $(want_forms "$_wn" | awk '{ print $1 }'); do
 				_wc="$CACHE/$_wf"
 				if [ ! -f "$_wc" ] && [ -f "$WSNAP/$_wf.gz" ]; then
-					gunzip -c "$WSNAP/$_wf.gz" > "$_wc.$$" 2>/dev/null && mv -f "$_wc.$$" "$_wc"
-					rm -f "$_wc.$$" 2>/dev/null
+					_wt="$CACHE/.$_wf.$$"
+					gunzip -c "$WSNAP/$_wf.gz" > "$_wt" 2>/dev/null && mv -f "$_wt" "$_wc"
+					rm -f "$_wt" 2>/dev/null
 				fi
 				case "$_wf" in
 					*@4) if [ -f "$_wc" ]; then _wrd=1; printf '%s\tcidr\t%s\n' "$_wn" "$_wc"; fi ;;
@@ -1483,7 +1818,7 @@ case "$1" in
 	freshness) resolve_upstream; echo ok ;;    # обновить $SHAS (sha+даты; панель зовёт async при открытии)
 	*)
 		echo "geo.sh — гео-категории (страны/сервисы/заблок-в-РФ → в VPN / мимо VPN / блок)"
-		echo "  list | active | set <key> <vpn|bypass|block|desync|off> | slot <key> <0|2..7> | apply | update | reapply | enabled"
+		echo "  list | active | set <key> <vpn|bypass|block|desync|off> | cat-off <service|blocked|country> | slot <key> <0|2..7> | apply | update | reapply | enabled"
 		echo "  desync-list | want <consumer> [<key>…] | ready <key>… | about <key>… | wanted"
 		echo "  provider <type> | provider-set <type> <pid> | freshness"
 		exit 1

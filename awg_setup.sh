@@ -97,6 +97,19 @@ if [ ! -f "$config_file" ]; then
     echo "File $config_file not found"
     exit 1
 fi
+# Warm reserve admission runs BEFORE creating/rewriting awg0.conf or resolving a domain Endpoint (H2): a deferred
+# reserve must neither churn flash nor hit DNS. Main awg0 (rank 0) admits after the old awg0 daemon is confirmed gone.
+go_role=main; [ "${ENODIA_AWG_RESERVE:-}" = 1 ] && go_role=warm
+if [ "$go_role" = warm ] && command -v go_admit >/dev/null 2>&1 &&
+    ! { command -v go_lease_matches >/dev/null 2>&1 && go_lease_matches "${ENODIA_GO_LEASE:-}" awg warm; }; then
+    go_admit awg "$go_role"
+    if [ "$?" = 1 ]; then
+        echo "тёплый резерв awg0 отложен: $GO_WHY" >&2
+        exit 3
+    fi
+    trap 'go_release' EXIT
+    trap 'exit 1' HUP INT TERM PIPE
+fi
 
 # Парсим Address устойчиво к формату конфига: «=» с пробелами ИЛИ без, dual-stack
 # через запятую (берём первый токен = IPv4), хвостовой CR. Старый `-F' = '` требовал
@@ -247,10 +260,10 @@ echo "AmneziaWG binaries exist, setting up awg0 interface"
 # несущей не было, «доступ домой» отваливался до следующего ребута. Матчим РОВНО awg0 по
 # /proc/*/cmdline — зеркало awg_kill_daemon (transport-awg.sh) и srv_kill_daemon (vpn-server.sh).
 awg0_daemon_pids() {
-    for p in /proc/[0-9]*; do
-        [ -r "$p/cmdline" ] || continue
-        case "$(tr '\0' ' ' 2>/dev/null < "$p/cmdline") " in
-            *"amneziawg-go awg0 "*) echo "${p#/proc/}" ;;
+    # Prefilter /proc/[0-9]*/cmdline with one grep (C115) instead of forking `tr` per process; exact iface match follows after tr.
+    for _adp_f in $(grep -l '[a]mneziawg-go' /proc/[0-9]*/cmdline 2>/dev/null); do   # argv0: prefilter by binary name, exact iface match follows after tr (C115)
+        case "$(tr '\0' ' ' 2>/dev/null < "$_adp_f") " in
+            *"amneziawg-go awg0 "*) _adp_p=${_adp_f#/proc/}; echo "${_adp_p%/cmdline}" ;;
         esac
     done
 }
@@ -279,7 +292,15 @@ rm -f /var/run/amneziawg/awg0.sock /var/run/wireguard/awg0.sock 2>/dev/null
 if [ "${ENODIA_SELECTION_INPUT##*/}" = B ]; then
     sh "$ENODIA_DIR/transport.sh" select-cache "$ENODIA_SELECTION_TOKEN" || exit 1
 fi
-go_quiet daemon_exec_nofile env $(sh "$ENODIA_DIR/net-tune.sh" memlimit-env 2>/dev/null | grep -E '^GOMEMLIMIT=[0-9]+MiB$') "$ENODIA_BIN/amneziawg-go" awg0
+# THE SHARED GO POOL (daemon-lib.sh::go_admit; net-tune.sh header, MOD-1b): main awg0 asks once the previous awg0 daemon
+# is GONE (a replaced PID is charged until its stop is confirmed) and always starts with its recalculated cap; warm AWG
+# was already admitted above before any flash write or DNS lookup.
+if [ "$go_role" != warm ] && command -v go_admit >/dev/null 2>&1; then
+    go_admit awg "$go_role"
+fi
+go_quiet daemon_exec_nofile env $(sh "$ENODIA_DIR/net-tune.sh" memlimit-env awg "$go_role" 2>/dev/null | grep -E '^GOMEMLIMIT=[0-9]+MiB$') "$ENODIA_BIN/amneziawg-go" awg0
+# The daemon is in /proc now (counted by its own GOMEMLIMIT) — the reservation has done its job.
+command -v go_release >/dev/null 2>&1 && go_release
 "$ENODIA_BIN/awg" setconf awg0 "$interface_config"
 if [ -n "$address" ]; then
     ip a add "$address" dev awg0

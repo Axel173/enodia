@@ -38,11 +38,13 @@ import subprocess
 import tarfile
 import getpass as _getpass
 import threading
+import uuid
 from collections import namedtuple
+from contextlib import contextmanager
 
 # Версия PC-стороны проекта. Держится В СИНХРОНЕ с `version` в pyproject.toml и requirements.txt
 # (копии сознательные — uv-путь и pip-путь; разъезд ловит C35). См. CHANGELOG.md.
-PROJECT_VERSION = "1.5.0"
+PROJECT_VERSION = "1.6.0"
 
 # --- Зависимость paramiko (in-process SSH) — с авто-доустановкой ---
 # paramiko ОБЯЗАТЕЛЕН (in-process SSH). Если его нет — НЕ падаем молча с кодом 1: на
@@ -1408,7 +1410,7 @@ class App:
     def __init__(self, force_install=False, force_manage=False, no_rollback=False):
         self.router_ip = DEFAULT_ROUTER_IP
         self.lan_subnet = DEFAULT_LAN_SUBNET
-        self.awg_state = "INSTALLED"   # INSTALLED | FRESH | UNKNOWN
+        self.awg_state = "UNKNOWN"     # INSTALLED | FRESH | UNKNOWN
         self.unknown_reason = ""       # 'offline' | 'auth'
         self.router_summary = None     # список строк для шапки
         self.last_verify_carrier_up = False  # итог _verify_install: несущая поднялась?
@@ -1549,6 +1551,9 @@ class App:
 
     # ---- IP роутера ----
     def set_router_host(self, ip):
+        if ip != self.router_ip:
+            self.awg_state = "UNKNOWN"
+            self.unknown_reason = ""
         self.router_ip = ip
         sub = get_lan_subnet(ip)
         if sub:
@@ -2080,6 +2085,9 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
         ok(L(f"{D} (+ настройки, бинари) доступны для записи",
              f"{D} (+ settings, binaries) are writable"))
         self.show_router_resources(L("Ресурсы роутера (до установки)", "Router resources (before installing)"))
+        # Only a current positive detection can relax the fresh-install space limits.
+        self.awg_state = self.detect_awg_state()
+        self.unknown_reason = self.unknown_reason_from_router() if self.awg_state == "UNKNOWN" else ""
         if not self._check_data_space(dry, tight_ok):
             return False
         ok("Pre-flight OK")
@@ -2194,15 +2202,11 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
     def space_verdict(self):
         """ЕДИНСТВЕННЫЙ владелец ответа «влезет ли payload на НАШ том флеша».
         Возвращает (вердикт, free, total, biggest, reserve):
-          none — не влезет даже крупнейший файл · tight — с нуля не хватает на весь payload ·
-          near — влезет, но съест неснижаемый резерв · ok — влезет · unknown — не спросили df.
-        ТРИ ПОРОГА, А НЕ ОДИН — потому что точного ответа «влезет ли» у нас НЕТ и быть не может:
-        UBIFS СЖИМАЕТ, и наш payload (1.2 МБ одного panel.js текстом) ляжет заметно плотнее
-        своего размера на ПК. Мерить сжатие с ПК нечем, вычитать du из df нельзя (см. карту проекта).
-        Поэтому ОТКАЗЫВАЕМ только там, где безнадёжно арифметически, а «впритык» отдаём человеку
-        решением: ложный отказ здесь хуже предупреждения — он останавливает установку, которая
-        прошла бы. Переустановка считается по КРУПНЕЙШЕМУ файлу: upload пишет <файл>.up.tmp
-        РЯДОМ и лишь потом mv, то есть лишним на флеше лежит ОДИН файл, а не вся пачка.
+          none — с нуля свободно меньше крупнейшего файла · tight — с нуля меньше всего payload ·
+          near — мало места · ok — есть запас · unknown — не спросили df.
+        For an in-place update the largest raw member is an estimate. Identical files
+        skip the copy and UBIFS can compress changed files. pkg-install.sh measures
+        the actual code volume and accounts for growth, overlap and the reserve.
         Отдельным методом — потому что то же число показывает ЭКРАН мастера, а вторая копия
         этой арифметики дала бы два разных ответа про одно место (уже чинили в панели)."""
         # Ключ — точка монтирования, которую назвал РОУТЕР (OURMP), а не литерал «/data»:
@@ -2213,10 +2217,11 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
         reserve = data_reserve_kb()
         if free is None:
             return "unknown", None, total, biggest, reserve
-        if free < biggest:
-            return "none", free, total, biggest, reserve
-        if self.awg_state != "INSTALLED" and free < total:
-            return "tight", free, total, biggest, reserve
+        if self.awg_state != "INSTALLED":
+            if free < biggest:
+                return "none", free, total, biggest, reserve
+            if free < total:
+                return "tight", free, total, biggest, reserve
         if free < total + reserve:
             return "near", free, total, biggest, reserve
         return "ok", free, total, biggest, reserve
@@ -2276,6 +2281,10 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
                 return bool(tight_ok)
             return confirm(L("Всё равно пробовать?", "Try anyway?"))
         if verdict == "near":
+            if self.awg_state == "INSTALLED":
+                warn(L(f"На {mp} свободно {free} КБ. Установщик проверит место для замены файлов на роутере.",
+                       f"{mp} has {free} KB free. The installer will check space for file replacement on the router."))
+                return True
             warn(L(f"На {mp} свободно {free} КБ: payload {total} КБ + неснижаемый резерв {reserve} КБ — впритык",
                    f"{mp} has {free} KB free: payload {total} KB + a {reserve} KB reserve that cannot be used — only just"))
             info(L("  Поставится, но списки и обновление потом могут упереться в флеш.",
@@ -2451,31 +2460,39 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
         pk = local_package()
         if pk.get("error"):
             err(pk["error"]); return False
-        need = pk["size"] * 6 // 1024 + 2048
-        r = self.router.run(
-            f"rm -rf {PKG_TMP}; mkdir -p {PKG_TMP}/root || exit 3; "
-            f"f=$(df -k /tmp 2>/dev/null | awk 'NR==2{{print $4+0}}'); case \"$f\" in ''|*[!0-9]*) f=0 ;; esac; "
-            f"[ \"$f\" -ge {need} ] && echo TMPOK || echo \"TMPLOW $f\"", silent=True)
-        if "TMPOK" not in r.out:
-            err(L(f"Под распаковку пакета в /tmp роутера нужно ≥ {need} КБ, а свободно меньше ({r.out.strip()})",
-                  f"Unpacking the package in the router /tmp needs ≥ {need} KB, and less is free ({r.out.strip()})"))
-            self.router.run(f"rm -rf {PKG_TMP}", silent=True)
-            return False
-        name = os.path.basename(pk["path"])
-        info(f"  -> {name} ({round(pk['size'] / 1024)} KB) -> {PKG_TMP}")
-        if not self.router.upload_data(pk["blob"], f"{PKG_TMP}/pkg.tar.gz", name):
-            self.router.run(f"rm -rf {PKG_TMP}", silent=True)
-            err(L(f"Загрузка {name} сорвалась", f"Uploading {name} failed")); return False
-        r = self.router.run(f"tar -xzf {PKG_TMP}/pkg.tar.gz -C {PKG_TMP}/root && rm -f {PKG_TMP}/pkg.tar.gz && echo UNPACKED",
-                            silent=True)
-        if "UNPACKED" not in r.out:
-            self.router.run(f"rm -rf {PKG_TMP}", silent=True)
-            err(L(f"{name} не распаковался на роутере (мало памяти?)", f"{name} did not unpack on the router (low memory?)"))
-            if r.out.strip():
-                cprint(r.out, C.GRAY)
+        if not self._stage_package(pk, PKG_TMP):
             return False
         ok(L("Бутстрап залит, пакет кода распакован в ОЗУ роутера", "Bootstrap uploaded, code package unpacked in the router RAM"))
         return True
+
+    def _stage_package(self, pk, tmp):
+        """Leave the extracted package in tmp/root on success. Its caller owns that workspace."""
+        staged = False
+        try:
+            need = pk["size"] * 6 // 1024 + 2048
+            r = self.router.run(
+                f"rm -rf {tmp}; mkdir -p {tmp}/root || exit 3; "
+                f"f=$(df -k /tmp 2>/dev/null | awk 'NR==2{{print $4+0}}'); case \"$f\" in ''|*[!0-9]*) f=0 ;; esac; "
+                f"[ \"$f\" -ge {need} ] && echo TMPOK || echo \"TMPLOW $f\"", silent=True)
+            if "TMPOK" not in r.out:
+                err(L(f"Под распаковку пакета в /tmp роутера нужно ≥ {need} КБ, а свободно меньше ({r.out.strip()})",
+                      f"Unpacking the package in the router /tmp needs ≥ {need} KB, and less is free ({r.out.strip()})"))
+                return False
+            name = os.path.basename(pk["path"])
+            info(f"  -> {name} ({round(pk['size'] / 1024)} KB) -> {tmp}")
+            if not self.router.upload_data(pk["blob"], f"{tmp}/pkg.tar.gz", name):
+                err(L(f"Загрузка {name} сорвалась", f"Uploading {name} failed")); return False
+            r = self.router.run(f"tar -xzf {tmp}/pkg.tar.gz -C {tmp}/root && rm -f {tmp}/pkg.tar.gz && echo UNPACKED",
+                                silent=True)
+            staged = "UNPACKED" in r.out
+            if not staged:
+                err(L(f"{name} не распаковался на роутере (мало памяти?)", f"{name} did not unpack on the router (low memory?)"))
+                if r.out.strip():
+                    cprint(r.out, C.GRAY)
+            return staged
+        finally:
+            if not staged:
+                self.router.run(f"rm -rf {tmp}", silent=True)
 
     def run_followed(self, cmd, pidf, logf, wait, rcf=None, pre="", sync_note=""):
         """ДОЛГАЯ РАБОТА НА РОУТЕРЕ — ОТЦЕПЛЕННО, а ПК лишь СЛЕДИТ за ней. Возвращает
@@ -2831,14 +2848,17 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
         section("Удаление с роутера")
         if not self._preflight_remote():
             err("Нет связи с роутером, удаление отменено"); return
-        fresh, error = self.uninstall_refresh()
-        if error:
-            err(error); return
+        with self.uninstall_refresh(plan_only=True) as (script, fresh, error):
+            if error:
+                err(error); return
+            self._confirm_uninstall(script, fresh)
+
+    def _confirm_uninstall(self, script, fresh):
         if not fresh:
-            warn("Удаление пойдёт ПРЕЖНЕЙ копией скрипта — она может не знать про часть подсистем")
+            warn("Пакет кода недоступен — упрощённый режим (используются библиотеки роутера, старая установка может не дать полного удаления)")
             if not confirm("Продолжать с тем, что лежит на роутере?"):
                 warn("Отмена"); return
-        p = self.uninstall_plan()
+        p = self.uninstall_plan(script)
         warn("Будет снято:")
         print("  - маркировка, ip rule/таблицы, цепочки вырезов и блокировок")
         print(f"  - несущая ({p.get('transport') or 'нет'}), доп-выходы: {p.get('slots', '?')}")
@@ -2865,101 +2885,154 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
         full = confirm(f"Стереть ТАКЖЕ все файлы в {ENODIA_DIR} (вариант 2)?")
         if full and not confirm("Точно? Настройки, ключи и панель исчезнут безвозвратно"):
             warn("Отмена"); return
-        self.uninstall_run(full)
+        if full and not fresh:
+            self._uninstall_legacy(script)
+        self.uninstall_run(full, script)
 
-    def uninstall_refresh(self):
-        """Положить на роутер СВЕЖИЙ uninstall.sh и честно сказать, тот ли он там лежит.
-        Возвращает (fresh, error); непустой error — снимать нечем, дальше идти нельзя.
-        Ядро без единого вопроса: его зовут и меню, и мастер — спрашивают они по-своему,
-        а «как снять систему» знает один uninstall.sh НА РОУТЕРЕ."""
-        # Свежий uninstall.sh кладём ВСЕГДА: на роутере может лежать сборка, которая его
-        # ещё не знает, а удалять надо тем, что знает про сегодняшний роутер.
-        # РЕЗУЛЬТАТ ЗАЛИВКИ ПРОВЕРЯЕМ. Провал upload оставляет на роутере СТАРУЮ копию, а она
-        # молча отстаёт ровно на то, чего в ней нет (слоты, awgs0, zapret, второй uhttpd) —
-        # и снимет ПОЛОВИНУ системы, что хуже, чем не начать вовсе. Прежняя проба «в выводе
-        # есть слово usage» такую копию пропускала: usage печатает и версия трёхмесячной
-        # давности. Судим по ФАКТУ — сверяем md5 того, что ЛЕЖИТ на роутере, с локальным.
-        # Байты — ИЗ ПАКЕТА: ровно их знают суммы установленного набора (.pkg-sums), и исходник поверх них
-        # «Целостность» показала бы правкой на роутере. Пакета нет (архив неполный) — исходник рядом: снять
-        # систему важнее, чем сверка сумм.
-        # РОУТЕР ЗАНЯТ — ОТКАЗ ДО ЗАЛИВКИ (ревью ветки, круг 3). Через нас идут все три входа снятия (меню, план и снятие
-        # мастера). Посреди установки или обновления кода uninstall.sh откажет и сам (un_gate), но мы бы уже переписали его
-        # под идущим установщиком, а ответ «снялось не всё — перезагрузите роутер» звал бы ребут посреди установки.
+    @contextmanager
+    def uninstall_refresh(self, *, plan_only=False, lost_store=False):
+        """Provide (script, fresh, error) for one CLI operation or wizard request.
+        Refuses mode=='none' (missing full-layout drive) by default; an explicitly confirmed
+        caller for lost-drive flash cleanup passes lost_store=True."""
         self.paths_forget()
-        _busy = self.router_busy()
-        if _busy:
-            return False, self.busy_text(_busy)
+        mode = self.router_paths()["mode"]
+        if mode == "none":
+            if not lost_store:
+                yield None, False, L(
+                    "Система установлена на внешний накопитель, а накопителя на роутере нет — подключите его и повторите удаление.",
+                    "The system is installed on an external drive, and the drive is not on the router — plug it in and retry removal.")
+                return
+        elif lost_store:
+            yield None, False, L(
+                "Накопитель найден или система установлена во флеш — используйте обычное удаление.",
+                "The drive is present or the system is installed on flash — use normal removal.")
+            return
+        busy = self.router_busy()
+        if busy:
+            yield None, False, self.busy_text(busy)
+            return
+        pk = local_package()
+        tmp = None
+        if pk.get("error"):
+            if lost_store:
+                yield None, False, L(
+                    "Пакет кода недоступен — без него удалить остатки на роутере нельзя. ",
+                    "The code package is unavailable — router leftovers cannot be removed without it. ") + pk["error"]
+                return
+            warn(L("Пакет кода недоступен — упрощённый режим удаления (используются библиотеки роутера). ",
+                   "The code package is unavailable — degraded removal mode (using the router's libraries). ") + pk["error"])
+            script = f"{self.code_dir()}/uninstall.sh"
+            if not plan_only:
+                self._uninstall_legacy(script)
+            fresh = False
+        else:
+            # A wizard preview or an idle CLI prompt can overlap another request. Each removal owns its staging path.
+            tmp = f"{PKG_TMP}-uninstall.{uuid.uuid4().hex}"
+            if not self._stage_package(pk, tmp):
+                yield None, False, L("Не удалось подготовить пакет для удаления.",
+                                     "Could not prepare the package for removal.")
+                return
+            script = f"{tmp}/root/uninstall.sh"
+            fresh = True
+        try:
+            usage = self.router.get(self.renv() + f"sh {_shq(script)} 2>&1")
+            if "deactivate" not in usage or "purge" not in usage:
+                if tmp:
+                    yield None, False, L(
+                        "Распакованный пакет для удаления не прошёл проверку — повторите удаление",
+                        "The staged removal package did not pass the self-check — retry removal")
+                else:
+                    yield None, False, L(f"На роутере нет рабочего {script} — обновите установку и повторите",
+                                         f"There is no working {script} on the router — update the installation and retry")
+            else:
+                yield script, fresh, ""
+        finally:
+            if tmp:
+                self.router.run(f"rm -rf {tmp}", silent=True)
+
+    def _uninstall_legacy(self, script):
+        # Usage alone accepts an old script. Check the bytes when refreshing from a source-only archive.
         data = payload_file("uninstall.sh")
-        fresh = False
         if data is not None:
-            # Каталог — АКТИВНЫЙ: в режиме полной установки на накопитель код лежит не на
-            # флеше, и свежая копия уехала бы мимо той, которую мы потом позовём.
-            _cd = self.code_dir()
-            if self.router.upload_data(data, f"{_cd}/uninstall.sh", "uninstall.sh"):
-                self.router.run(f"chmod +x {_shq(_cd)}/uninstall.sh", silent=True)
+            if self.router.upload_data(data, script, "uninstall.sh"):
+                self.router.run(f"chmod +x {_shq(script)}", silent=True)
                 want = hashlib.md5(data).hexdigest()
-                got = self.router.get(f"md5sum {_shq(_cd)}/uninstall.sh 2>/dev/null").split(" ")[0]
-                fresh = bool(want) and got == want
-                if not fresh:
-                    warn(L("Залитый uninstall.sh на роутере не совпал с локальным (md5)",
-                           "The uploaded uninstall.sh does not match the local one (md5)"))
+                got = self.router.get(f"md5sum {_shq(script)} 2>/dev/null").split(" ")[0]
+                if got == want:
+                    return True
+                warn(L("Залитый uninstall.sh на роутере не совпал с локальным (md5)",
+                       "The uploaded uninstall.sh does not match the local one (md5)"))
             else:
                 warn(L("Не удалось залить свежий uninstall.sh — на роутере осталась прежняя копия",
                        "Could not upload a fresh uninstall.sh — the router keeps the previous copy"))
         else:
             warn(L("Локального uninstall.sh нет — удалять буду тем, что уже лежит на роутере",
                    "No local uninstall.sh — removing with whatever already sits on the router"))
-        # Вербы, которые мы реально позовём. Их отсутствие — отказ, а не предупреждение.
-        _cd = self.code_dir()
-        usage = self.router.get(self.renv() + f"sh {_shq(_cd)}/uninstall.sh 2>&1")
-        if "deactivate" not in usage or "purge" not in usage:
-            return False, L(f"На роутере нет рабочего {_cd}/uninstall.sh — обновите установку и повторите",
-                            f"There is no working {_cd}/uninstall.sh on the router — update the installation and retry")
-        return fresh, ""
+        return False
 
-    def uninstall_plan(self):
+    def uninstall_plan(self, script):
         """Что именно будет снято — спрашиваем У РОУТЕРА: там единственная истина, и она
         меняется вместе с подсистемами. Пустой словарь = ответ не разобрали."""
-        plan = self.router.get(self.renv() + f"sh {_shq(self.code_dir())}/uninstall.sh plan")
+        plan = self.router.get(self.renv() + f"sh {_shq(script)} plan")
         try:
             return json.loads(plan[plan.index("{"):plan.rindex("}") + 1])
         except Exception:
             return {}
 
-    def uninstall_run(self, full):
+    def uninstall_run(self, full, script, *, lost_store=False):
         """Снять: purge (всё) или deactivate (VPN снят, панель и настройки остаются).
-        Возвращает (ok, message) — вердикт ПО ФАКТУ, а не по намерению."""
+        Возвращает (ok, message) — вердикт ПО ФАКТУ, а не по намерению.
+        lost_store=True permits only flash-side purge when mode=='none'."""
+        if lost_store:
+            if not full:
+                return False, L("Без накопителя возможно только удаление остатков с роутера.",
+                                "Without the drive, only removing router leftovers is possible.")
+            self.paths_forget()
+            if self.router_paths()["mode"] != "none":
+                return False, L("Накопитель найден или система установлена во флеш — используйте обычное удаление.",
+                                "The drive is present or the system is installed on flash — use normal removal.")
         verb = "purge" if full else "deactivate"
         # Код возврата ЧЕСТНЫЙ (uninstall.sh проверяет результат по факту: что из цепочек, марок,
         # демонов, cron-строк и сниппетов dnsmasq пережило снятие). Раньше здесь печаталось
         # безусловное «VPN снят, интернет идёт напрямую» — и человек шёл искать причину куда
         # угодно, только не в отчёт.
-        res = self.router.run(self.renv() + f"sh {_shq(self.code_dir())}/uninstall.sh {verb} 2>&1")
+        env_extra = "ENODIA_LOST_STORE=1 " if lost_store else ""
+        res = self.router.run(self.renv() + env_extra + f"sh {_shq(script)} {verb} 2>&1")
         if res.out:
             cprint(res.out, C.GRAY)
+        if res.code == 5 and lost_store:
+            self.paths_forget()
+            return False, L("Не подтверждено, что накопитель отсутствует. Удаление не начато.",
+                            "The drive could not be confirmed missing. Removal did not start.")
         if res.code == 4:
             # Отказ гарда снятия (un_gate): идёт установка или обновление кода, НИЧЕГО не тронуто. «Снялось не всё —
             # перезагрузите роутер» здесь звало бы ребут посреди живой установки (ревью ветки, круг 3).
             err(self.busy_text("code"))
             return False, self.busy_text("code")
         if full:
-            left = self.router.get(f"[ -d {_shq(self.code_dir())} ] && echo LEFT || echo GONE")
+            if lost_store:
+                left = self.router.get(f"([ -d {_shq(ENODIA_BOOT)} ] || [ -d {_shq(ENODIA_DIR)} ]) && echo LEFT || echo GONE")
+            else:
+                left = self.router.get(f"[ -d {_shq(self.code_dir())} ] && echo LEFT || echo GONE")
             if "GONE" in left and res.code == 0:
                 ok(L("Роутер вернулся к стоковому состоянию.", "The router is back to its stock state."))
                 self.awg_state = "FRESH"
                 self.router_summary = None
+                self.paths_forget()
                 return True, L("Роутер вернулся к стоковому состоянию.", "The router is back to its stock state.")
             if "GONE" in left:
                 warn(L("Файлы удалены. Роутер не подтвердил полную очистку сетевых настроек.",
                        "Files removed. The router could not confirm that all network settings were cleared."))
                 self.awg_state = "FRESH"
                 self.router_summary = None
+                self.paths_forget()
                 return False, L("Файлы удалены. Подробности проверки — в отчёте на роутере.",
                                 "Files removed. See the verification details in the report on the router.")
-            warn(L(f"{ENODIA_DIR} остался — проверьте вывод выше и отчёт /data/usr/enodia-uninstall.log",
-                   f"{ENODIA_DIR} is still there — check the output above and /data/usr/enodia-uninstall.log"))
-            return False, L(f"{ENODIA_DIR} остался — смотрите вывод и отчёт /data/usr/enodia-uninstall.log",
-                            f"{ENODIA_DIR} is still there — see the output and /data/usr/enodia-uninstall.log")
+            _left_dir = ENODIA_BOOT if lost_store else self.code_dir()
+            warn(L(f"{_left_dir} остался — проверьте вывод выше и отчёт /data/usr/enodia-uninstall.log",
+                   f"{_left_dir} is still there — check the output above and /data/usr/enodia-uninstall.log"))
+            return False, L(f"{_left_dir} остался — смотрите вывод и отчёт /data/usr/enodia-uninstall.log",
+                            f"{_left_dir} is still there — see the output and /data/usr/enodia-uninstall.log")
         if res.code == 0:
             ok(L("VPN снят, интернет идёт напрямую. Файлы, настройки и панель на месте.",
                  "VPN is off, traffic goes directly. Files, settings and the panel are in place."))
@@ -3360,25 +3433,25 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
         # Адрес роутера: при первом запуске спрашиваем, дальше применяем сохранённый.
         self.initialize_router_host()
 
-        if not self.force_manage:
-            if self.force_install:
-                self.awg_state = "FRESH"
+        if self.force_install and not self.force_manage:
+            self.awg_state = "FRESH"
+        else:
+            section(f"Проверяю состояние роутера ({self.router_ip})")
+            if not test_router_reachable(self.router_ip):
+                self.awg_state = "UNKNOWN"
+                self.unknown_reason = "offline"
+                info("Установка/управление невозможны, пока роутер не ответит — дождитесь загрузки или почините связь.")
             else:
-                section(f"Проверяю состояние роутера ({self.router_ip})")
-                if not test_router_reachable(self.router_ip):
-                    self.awg_state = "UNKNOWN"
-                    self.unknown_reason = "offline"
-                    info("Установка/управление невозможны, пока роутер не ответит — дождитесь загрузки или почините связь.")
-                else:
-                    self.awg_state = self.detect_awg_state()
-                    if self.awg_state == "UNKNOWN":
-                        self.unknown_reason = self.unknown_reason_from_router()
-                        if self.unknown_reason == "negotiation":
-                            warn("Роутер на связи, но SSH-сессия не согласована — несовместимый host key/шифр/KEX (старый dropbear).")
-                            info(f"Обновите enodia.py до свежей версии; не помогло — пришлите лог: {LOG_FILE}")
-                        else:
-                            warn("Роутер на связи, но проверить установку не вышло — похоже, пароль не сохранён/неверен.")
-                            info(f"В меню: «{MENU_ACCESS}» -> пароль root, затем «Диагностика».")
+                self.awg_state = self.detect_awg_state()
+                if self.awg_state == "UNKNOWN":
+                    self.unknown_reason = self.unknown_reason_from_router()
+                    if self.unknown_reason == "negotiation":
+                        warn("Роутер на связи, но SSH-сессия не согласована — несовместимый host key/шифр/KEX (старый dropbear).")
+                        info(f"Обновите enodia.py до свежей версии; не помогло — пришлите лог: {LOG_FILE}")
+                    else:
+                        warn("Роутер на связи, но проверить установку не вышло — похоже, пароль не сохранён/неверен.")
+                        info(f"В меню: «{MENU_ACCESS}» -> пароль root, затем «Диагностика».")
+        if not self.force_manage:
             if self.awg_state == "FRESH":
                 warn("Панель на роутере не найдена (роутер свежий или систему сняли).")
                 if confirm("Установить веб-панель сейчас?"):
@@ -4485,37 +4558,43 @@ def wizard_diag(app):
     return {"ok": True, "path": path, "kb": kb}
 
 
-def wizard_remove_plan(app):
-    """Что именно будет снято — спрашиваем у роутера ПЕРЕД показом экрана. Заодно кладём
-    туда свежий uninstall.sh: снимать надо тем, что знает про сегодняшние подсистемы."""
+def wizard_remove_plan(app, *, lost_store=False):
+    """Read the plan using the same package as removal (read-only if no package)."""
     section(L("Что будет снято", "What will be removed"))
-    fresh, error = app.uninstall_refresh()
-    if error:
-        err(error)
-        return {"ok": False, "error": error}
-    plan = app.uninstall_plan()
-    return {"ok": True, "fresh": fresh, "plan": plan, "dir": app.code_dir()}
+    with app.uninstall_refresh(plan_only=True, lost_store=lost_store) as (script, fresh, error):
+        if error:
+            err(error)
+            return {"ok": False, "error": error}
+        plan = app.uninstall_plan(script)
+        return {"ok": True, "fresh": fresh, "degraded": not fresh, "plan": plan, "dir": app.code_dir(),
+                "mode": app.router_paths()["mode"]}
 
 
-def wizard_remove(app, full):
-    """Снятие. Свежесть скрипта проверяем ЗАНОВО (экран плана мог быть открыт давно, а
-    uninstall_refresh идемпотентен), вердикт отдаёт uninstall_run — по факту."""
+def wizard_remove(app, full, *, lost_store=False):
+    """Stage again after confirmation, which can arrive long after the plan.
+    Explicitly confirmed lost-drive callers pass full=True, lost_store=True."""
     section(L("Снятие с роутера", "Removing from the router"))
     # ОТКАЗ ДО НАЧАЛА — не «снялось не всё»: роутер не тронут, и экран обязан сказать это и ПРИЧИНУ (`started: false`).
     # Прежде отказ ехал полем `error`, а страница читала только `message` — «роутер занят установкой кода» превращалось
     # в «Снялось не всё — смотрите вывод ниже» (ревью ветки pkg-update, круг 3: снятие при занятом роутере).
+    if lost_store and not full:
+        msg = L("Без накопителя возможно только удаление остатков с роутера.",
+                "Without the drive, only removing router leftovers is possible.")
+        err(msg)
+        return {"ok": False, "started": False, "message": msg}
     if not app._preflight_remote():
         return {"ok": False, "started": False, "message": L("Нет связи с роутером — снятие не начиналось",
                                                             "No connection to the router — the removal never started")}
-    fresh, error = app.uninstall_refresh()
-    if error:
-        err(error)
-        return {"ok": False, "started": False, "message": error}
-    if not fresh:
-        warn(L("Снимаю ПРЕЖНЕЙ копией скрипта — она может не знать про часть подсистем",
-               "Removing with the OLD copy of the script — it may not know about some subsystems"))
-    done, msg = app.uninstall_run(full)
-    return {"ok": done, "full": full, "message": msg}
+    with app.uninstall_refresh(plan_only=not full, lost_store=lost_store) as (script, fresh, error):
+        if error:
+            err(error)
+            return {"ok": False, "started": False, "message": error}
+        if not fresh:
+            warn(L("Пакет кода недоступен — упрощённый режим снятия (используются библиотеки роутера)",
+                   "Code package unavailable — degraded removal mode (using the router's libraries)"))
+        mode = app.router_paths()["mode"]
+        done, msg = app.uninstall_run(full, script, lost_store=lost_store)
+    return {"ok": done, "full": full, "mode": mode, "degraded": not fresh, "message": msg}
 
 
 # Утилита открытия доступа (xmir-patcher). Для нас это ЧЁРНЫЙ ЯЩИК: зовём её готовые скрипты
@@ -5297,8 +5376,8 @@ def _wizard_handler(app_state):
                 "/api/storemode": lambda: wizard_store_mode(app, str(body.get("mode") or ""),
                                                             str(body.get("dev") or "")),
                 "/api/diag": lambda: wizard_diag(app),
-                "/api/removeplan": lambda: wizard_remove_plan(app),
-                "/api/remove": lambda: wizard_remove(app, bool(body.get("full"))),
+                "/api/removeplan": lambda: wizard_remove_plan(app, lost_store=body.get("lost_store") is True),
+                "/api/remove": lambda: wizard_remove(app, bool(body.get("full")), lost_store=body.get("lost_store") is True),
                 "/api/access": lambda: wizard_open_access(
                     str(body.get("ip") or app_state["host"]).strip(),
                     bool(body.get("backup", True)),

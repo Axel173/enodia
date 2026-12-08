@@ -652,11 +652,11 @@ spawn_bg() {  # spawn_bg <pidfile> <argv для /bin/sh…>:  spawn_bg /tmp/enod
 	pf="$1"; shift
 	rm -f "$pf" 2>/dev/null
 	if [ -x /sbin/start-stop-daemon ]; then
-		daemon_exec_nofile start-stop-daemon -S -b -m -p "$pf" -x /bin/sh -- "$@" >/dev/null 2>&1
+		daemon_exec_nofile start-stop-daemon -S -b -m -p "$pf" -x /bin/sh -- "$@" >/dev/null 2>&1 || return 1
 	else
 		# Фолбэк тоже пишет пидфайл: по нему «идёт ли» судят гарды кнопок (`upd-busy`, `packages.sh busy`), и без него на прошивке
 		# без start-stop-daemon они не срабатывали никогда (ревью шага 6c, круг 2).
-		daemon_fork_sh "$pf" "$@"
+		daemon_fork_sh "$pf" "$@" || return 1
 	fi
 	# The daemonizing child writes the pidfile after the parent has returned.
 	# fixed-wait: the file is the handshake, before the worker's life can be judged.
@@ -665,6 +665,7 @@ spawn_bg() {  # spawn_bg <pidfile> <argv для /bin/sh…>:  spawn_bg /tmp/enod
 		if command -v usleep >/dev/null 2>&1; then usleep 100000; else sleep 1; _sw=$((_sw+9)); fi
 		_sw=$((_sw+1))
 	done
+	[ -s "$pf" ]
 }
 
 relay_pid_live() {
@@ -689,13 +690,36 @@ relay_pid_live() {
 # START OF A COMPONENTS OPERATION in the background — one sequence for «Применить» and «Перезапустить»: status, log and plan are
 # written HERE, before the spawn, or the screen's first poll would read the previous operation and call this one finished.
 pkg_spawn() {  # pkg_spawn <строка плана: ставим⇥снимаем⇥обновляем[⇥перезапускаем]> <верб движка> [аргументы…]
-	# Атомарно (запись рядом + `mv`) — разбор у packages.sh::set_state: читатель обрезанного файла видит «IDLE».
-	echo RUNNING > "$ENODIA_STATE/.proto-install.state.new" && mv -f "$ENODIA_STATE/.proto-install.state.new" "$ENODIA_STATE/.proto-install.state"
-	: > "$ENODIA_STATE/.proto-install.log"
-	printf '%s\n' "$1" > "$ENODIA_STATE/.proto-install.plan"
+	# Атомарно и с проверкой записи (label-lib.sh, C135): на ro/полном хранилище отказ ДО запуска фона, а не зелёный тост и обрыв.
+	lbl_commit_out "$ENODIA_STATE/.proto-install.log" true || fail "не удалось записать состояние операции — хранилище только для чтения или нет места"
+	lbl_commit_out "$ENODIA_STATE/.proto-install.plan" printf '%s\n' "$1" || fail "не удалось записать план операции — хранилище только для чтения или нет места"
+	lbl_commit_out "$ENODIA_STATE/.proto-install.state" printf '%s\n' RUNNING || fail "не удалось записать состояние операции — хранилище только для чтения или нет места"
 	shift
 	spawn_bg /tmp/enodia-proto-install.pid "$ENODIA_DIR/packages.sh" "$@"
 }
+gh_spawn() {  # mode, progress enabled, snapshot acknowledgement, retry code, optional force
+	spawn_bg /tmp/enodia-gh-update.pid -c "
+		. \"\$ENODIA_DIR/label-lib.sh\"
+		[ ! -f \"\$ENODIA_DIR/prog-lib.sh\" ] || . \"\$ENODIA_DIR/prog-lib.sh\"
+		touch /tmp/enodia-gh-update.lock
+		case '$1' in rollback) good=RBOK; bad=RBFAIL ;; *) good=OK; bad=FAIL ;; esac
+		outcome=\$bad; reason=
+		if {
+			if PKG_RETRY_CODE=$4 ENODIA_UPD_PROG=$2 PKG_SNAP_ACK=$3 sh \"\$ENODIA_DIR/gh-update.sh\" $1 $5 >&3 2>&1; then
+				outcome=\$good
+			fi
+			:
+		} 3>>\"\$ENODIA_STATE/.gh-update.log\"; then :; else reason=log; fi
+		if command -v prog_gh_finish >/dev/null 2>&1; then
+			prog_gh_finish \"\$ENODIA_STATE/.gh-update.state\" \"\$outcome\" \"\$bad\" \"\$reason\"
+		else
+			lbl_commit_out \"\$ENODIA_STATE/.gh-update.state\" printf '%s\\n' \"\$outcome\"
+		fi
+		rc=\$?
+		rm -f /tmp/enodia-gh-update.lock
+		exit \"\$rc\""
+}
+
 pkg_bg() {  # pkg_bg <ставим|-> <снимаем|-> <сообщение об успехе>
 	[ -f "$ENODIA_DIR/packages.sh" ] || fail "packages.sh не установлен (обновите скрипты с GitHub)"
 	# «Идёт ли установка» спрашиваем У ДВИЖКА — единственного владельца ответа (packages.sh busy).
@@ -1064,7 +1088,7 @@ doh_edit() {
 			fi ;;
 		esac
 		doh_edit_unwire
-		echo "$v" > "$ENODIA_STATE/.doh-proto"
+		lbl_commit_out "$ENODIA_STATE/.doh-proto" printf '%s\n' "$v" || fail "не удалось записать протокол DNS"
 		# Новый выбор человека — прежний вердикт о порте забыт: выбранный DoT сперва пробуем честно, а не
 		# продолжаем шифровать по DoH, куда его увела прошлая проверка (doh-lib.sh::doh_dot_fallback).
 		command -v doh_fb_forget >/dev/null 2>&1 && doh_fb_forget
@@ -1272,7 +1296,17 @@ if [ "$_va_worker" = 1 ]; then
 fi
 action_check_form
 
-case "$act" in
+# Preserve reads and job polls when the panel itself lives on a read-only store.
+    if [ "$CGI_STORE_RO" = 1 ]; then
+	case "$act" in
+		ping|task_get|cron_raw_get|task_file_get|get_config_raw|inspect_xray_raw|get_config_info|\
+		import_sub_status|events_read|warp_status|warp_info|premium_status|premium_info|chebur_state|chebur_get) ;;
+		stock_svc) [ "$(field verb)" = status ] || fail "Накопитель доступен только для чтения" ;;
+		*) fail "Накопитель доступен только для чтения" ;;
+	esac
+    fi
+
+    case "$act" in
 	set_server|set_xray_server|set_hy2_server|set_trusttunnel_server)
 		[ "$(field async)" = 1 ] && command -v pj_vpn_admit >/dev/null 2>&1 || fail "Обновите страницу для выбора сервера."
 		pj_vpn_admit "$act"; exit $? ;;
@@ -1542,7 +1576,7 @@ case "$act" in
 		printf '{"ok":%s,"code":%s,"status":%s}\n' "$([ "$code" -eq 0 ] && echo true || echo false)" "$code" "${out:-null}"
 		exit 0 ;;
 	support_off)
-		raw=$(sh "$ENODIA_DIR/support.sh" down 2>/dev/null)
+		raw=$(sh "$ENODIA_DIR/support.sh" down 2>/dev/null) || fail "Закрытие доступа не подтверждено. Повторите попытку."
 		out=$(printf '%s\n' "$raw" | grep '^{' | tail -n1)   # тот же гард — только JSON-строка (см. support_on)
 		printf '{"ok":true,"code":0,"msg":"Доступ закрыт","status":%s}\n' "${out:-null}"
 		exit 0 ;;
@@ -1674,7 +1708,7 @@ case "$act" in
 			_tm_ack=$(ENODIA_STATE="$IN_DIR" sh "$ENODIA_DIR/net-tune.sh" mtu-flag 2>/dev/null | grep -Ex '[1-9][0-9]{3}' | head -n 1)
 			[ "$_tm_ack" = "$mtu" ] || fail "MTU вне диапазона 1280..1500"
 		fi
-		echo "$mtu" > "$ENODIA_STATE/.tun-mtu"
+		lbl_commit_out "$ENODIA_STATE/.tun-mtu" printf '%s\n' "$mtu" || fail "не удалось сохранить MTU"
 		sh "$ENODIA_DIR/net-tune.sh" mtu >/dev/null 2>&1
 		printf '{"ok":true,"code":0,"msg":"MTU awg0 = %s"}\n' "$mtu"; exit 0 ;;
 	# Потолок кучи Go у демонов AmneziaWG. Значение ПРИМЕНЯЕТСЯ СТАРТОМ демона (на лету потолок
@@ -1684,21 +1718,21 @@ case "$act" in
 		[ -f "$ENODIA_DIR/net-tune.sh" ] || fail "net-tune.sh не установлен (обновите панель)"
 		gv=$(field value | tr -cd 'a-z0-9')
 		case "$gv" in
-			auto)   rm -f "$ENODIA_STATE/.go-memlimit" 2>/dev/null; gm="автоматически" ;;
-			off)    echo off > "$ENODIA_STATE/.go-memlimit"; gm="без ограничения" ;;
+			auto)   rm -f "$ENODIA_STATE/.go-memlimit" 2>/dev/null || fail "не удалось сохранить потолок памяти"; gm="автоматически" ;;
+			off)    lbl_commit_out "$ENODIA_STATE/.go-memlimit" printf '%s\n' off || fail "не удалось сохранить потолок памяти"; gm="без ограничения" ;;
 			[0-9]*) { [ "$gv" -ge 16 ] && [ "$gv" -le 512 ]; } 2>/dev/null || fail "значение вне диапазона 16..512 МиБ"
-			        echo "$gv" > "$ENODIA_STATE/.go-memlimit"; gm="$gv МиБ" ;;
+			        lbl_commit_out "$ENODIA_STATE/.go-memlimit" printf '%s\n' "$gv" || fail "не удалось сохранить потолок памяти"; gm="$gv МиБ" ;;
 			*)      fail "нет значения" ;;
 		esac
 		printf '{"ok":true,"code":0,"msg":"потолок памяти: %s — вступит в силу при следующем подъёме туннеля"}\n' "$gm"; exit 0 ;;
 	ipv6_block_on)
 		[ -f "$ENODIA_DIR/net-tune.sh" ] || fail "net-tune.sh не установлен (обновите панель)"
-		: > "$ENODIA_STATE/.ipv6-block"
+		( : > "$ENODIA_STATE/.ipv6-block" ) 2>/dev/null || fail "не удалось записать настройку IPv6"
 		sh "$ENODIA_DIR/net-tune.sh" ipv6 >/dev/null 2>&1
 		printf '{"ok":true,"code":0,"msg":"IPv6-интернет клиентам заблокирован"}\n'; exit 0 ;;
 	ipv6_block_off)
 		[ -f "$ENODIA_DIR/net-tune.sh" ] || fail "net-tune.sh не установлен (обновите панель)"
-		rm -f "$ENODIA_STATE/.ipv6-block" 2>/dev/null
+		rm -f "$ENODIA_STATE/.ipv6-block" 2>/dev/null || fail "не удалось записать настройку IPv6"
 		sh "$ENODIA_DIR/net-tune.sh" ipv6 >/dev/null 2>&1
 		printf '{"ok":true,"code":0,"msg":"IPv6-интернет клиентам разрешён"}\n'; exit 0 ;;
 	# Xray TCP REDIRECT (net-tune.sh xray-tcp on|off): on arms immediately if a redirect-capable Xray
@@ -1729,6 +1763,10 @@ case "$act" in
 		[ -n "$_xreq" ] || fail "роутер ещё не поддерживает эту настройку (обновите скрипты)"
 		[ "$_xreq" = off ] || fail "не удалось выключить ускорение TCP для Xray — повторите через пару секунд"
 		printf '{"ok":true,"code":0,"msg":"ускорение TCP для Xray выключено — новые соединения переведены на tun2socks"}\n'; exit 0 ;;
+	# Capture output in a file before invoking ethtool so a lost client cannot cut the change short.
+	wired_tso_off|wired_tso_on)
+		[ -f "$ENODIA_DIR/net-tune.sh" ] || fail "net-tune.sh не установлен (обновите панель)"
+		owner_relay net-tune.sh wired-tso "${act#wired_tso_}" json ;;
 
 	# --- Шифрованный DNS (DoH): тумблер + выбор резолвера. Слой doh-lib.sh (supervise локального
 	# https_dns_proxy + каталог резолверов). Live-переигрыш DNS активного транспорта — через
@@ -1740,7 +1778,7 @@ case "$act" in
 		[ -f "$ENODIA_DIR/doh-lib.sh" ] || fail "doh-lib.sh не установлен (обновите панель)"
 		ENODIA_DIR="$ENODIA_DIR"; . "$ENODIA_DIR/doh-lib.sh"
 		dns_rewire_hold   # чужая операция — отказ, тик сторожа — подождать; дальше под своим локом
-		echo on > "$ENODIA_STATE/.doh-on"
+		lbl_commit_out "$ENODIA_STATE/.doh-on" printf '%s\n' on || fail "не удалось записать настройку DNS"
 		# Включение — новое намерение: выбранный DoT пробуем заново, а не шифруем по DoH, куда его когда-то увела
 		# проверка ДРУГОГО пути (иначе хвост ответа говорил бы «DoT не проходит» о пути, который никто не проверял).
 		# Переезд был, а прокси жив (держал авто-режим) — он ещё на DoH: снять его правила и поднять под DoT.
@@ -1867,12 +1905,12 @@ case "$act" in
 		v=$(field value | tr -cd 'a-z')
 		case "$v" in on|off) : ;; *) fail "ожидается on|off" ;; esac
 		if [ "$v" = off ]; then
-			echo off > "$ENODIA_STATE/.doh-auto"
+			lbl_commit_out "$ENODIA_STATE/.doh-auto" printf '%s\n' off || fail "не удалось записать настройку DNS"
 			doh_auto_active && doh_auto_rollback   # авто держит DNS прямо сейчас → снять до reapply
 			sh "$ENODIA_DIR/transport.sh" dns >/dev/null 2>&1
 			printf '{"ok":true,"code":0,"msg":"Авто-DNS в прямых режимах выключен"}\n'; exit 0
 		fi
-		rm -f "$ENODIA_STATE/.doh-auto" 2>/dev/null          # отсутствие файла = разрешено (дефолт)
+		rm -f "$ENODIA_STATE/.doh-auto" 2>/dev/null || fail "не удалось записать настройку DNS"          # отсутствие файла = разрешено (дефолт)
 		# DoQ/DoH3 chosen: whether QUIC answers is asked by doh_apply_dns's direct path — exactly where the auto mode takes DNS.
 		sh "$ENODIA_DIR/transport.sh" dns >/dev/null 2>&1
 		printf '{"ok":true,"code":0,"msg":"Авто-DNS в прямых режимах включён"}\n'; exit 0 ;;
@@ -1981,7 +2019,7 @@ case "$act" in
 		# Слова — по ФАКТУ (ревью шага 7a, круг 2, замер на BE7000): прежний ответ всегда говорил «доступ снаружи снят вместе с ним»,
 		# и при закрытом входе снаружи панель сообщала о действии, которого роутер не делал. Вердикт — по состоянию после.
 		w=0; sh "$ENODIA_DIR/web-ui.sh" json 2>/dev/null | grep -q '"wan_on":true' && w=1
-		sh "$ENODIA_DIR/web-ui.sh" tls-off >/dev/null 2>&1
+		wui_run tls-off || fail "Не удалось подтвердить выключение HTTPS и закрытие доступа снаружи"
 		st=$(sh "$ENODIA_DIR/web-ui.sh" json 2>/dev/null | grep '^{' | tail -1)
 		case "$st" in *'"tls_on":false'*'"tls_running":false'*) : ;; *) fail "HTTPS не выключился" ;; esac
 		if [ "$w" = 1 ]; then printf '{"ok":true,"code":0,"msg":"HTTPS выключен, вход снаружи закрыт вместе с ним"}\n'
@@ -2002,7 +2040,7 @@ case "$act" in
 	# этом нельзя, иначе человек будет искать поломку у себя.
 	panel_wan_on)
 		[ -f "$ENODIA_DIR/web-ui.sh" ] || fail "web-ui.sh не установлен (обновите панель)"
-		wui_run wan-on
+		wui_run wan-on || fail "$(printf '%s\n' "$WUI_OUT" | head -n 1 | sed 's/:$//' | jesc 200)"
 		st=$(sh "$ENODIA_DIR/web-ui.sh" json 2>/dev/null | grep '^{' | tail -1)
 		# ВЕРДИКТ — ПО СОСТОЯНИЮ, А НЕ ПО СКЛЕЙКЕ ВЫВОДА (ревью шага 7a, круг 3): флаг встал, а правило ждёт внешнего адреса (WAN не поднят) —
 		# это «включено, правило встанет само», а не красный отказ с CLI-текстом при включённом тумблере. Отказ — первой строкой web-ui.sh
@@ -2019,7 +2057,7 @@ case "$act" in
 		exit 0 ;;
 	panel_wan_off)
 		[ -f "$ENODIA_DIR/web-ui.sh" ] || fail "web-ui.sh не установлен (обновите панель)"
-		sh "$ENODIA_DIR/web-ui.sh" wan-off >/dev/null 2>&1
+		wui_run wan-off || fail "Не удалось подтвердить закрытие доступа снаружи"
 		printf '{"ok":true,"code":0,"msg":"Доступ снаружи закрыт"}\n'; exit 0 ;;
 	# Доустановка panel-tls ПО ВОЗДУХУ — та же схема, что doh_fetch_bin: обновившиеся из панели
 	# (apply-scripts везёт только скрипты манифеста) иначе остались бы без бинаря и без способа
@@ -3256,6 +3294,14 @@ EOF
 			   printf '{"ok":false,"code":1,"msg":"%s"}\n' "$(printf '%s' "$last" | jesc 300)"; exit 0 ;;
 		esac
 		case "$gn" in ''|*[!0-9]*) gn=0 ;; esac
+		batch=$(field batch)
+		if [ "$code" -eq 0 ] && [ "$gn" -gt 0 ] && [ -f "$ENODIA_DIR/rt-import.sh" ] && printf '%s' "$batch" | grep -qE '^[a-z0-9_-]{4,40}$'; then
+			_gsig=$(sh "$ENODIA_DIR/groups.sh" sig "$gid" 2>/dev/null | head -1)
+			if [ -n "$_gsig" ]; then
+				_gs=$(printf '%s' "$_gsig" | cut -f1); _gnm=$(printf '%s' "$_gsig" | cut -f2-)
+				sh "$ENODIA_DIR/rt-import.sh" stage-grp "$batch" "$gid" "$_gs" "$_gnm" >/dev/null 2>&1 || true
+			fi
+		fi
 		printf '{"ok":%s,"code":%s,"id":"%s","n":%s}\n' \
 			"$([ "$code" -eq 0 ] && echo true || echo false)" "$code" "$gid" "$gn"
 		exit 0 ;;
@@ -3539,8 +3585,8 @@ EOF
 		printf '{"ok":true,"code":0,"msg":"гостевая сеть → %s"}\n' "$w"; exit 0 ;;
 
 	# --- Уведомления ----------------------------------------------------------
-	notify_on)  rm -f "$ENODIA_STATE/.notify-off"; printf '{"ok":true,"code":0,"msg":"Уведомления включены"}\n'; exit 0 ;;
-	notify_off) : > "$ENODIA_STATE/.notify-off"; printf '{"ok":true,"code":0,"msg":"Уведомления выключены"}\n'; exit 0 ;;
+	notify_on)  rm -f "$ENODIA_STATE/.notify-off" 2>/dev/null || fail "не удалось записать настройку уведомлений"; printf '{"ok":true,"code":0,"msg":"Уведомления включены"}\n'; exit 0 ;;
+	notify_off) ( : > "$ENODIA_STATE/.notify-off" ) 2>/dev/null || fail "не удалось записать настройку уведомлений"; printf '{"ok":true,"code":0,"msg":"Уведомления выключены"}\n'; exit 0 ;;
 	# «О чём писать»: письма по ПОВОДАМ. Классы и формат файла выбора знает events.sh — CGI в него не лезет, как и в журнал.
 	# Код 1 у events.sh — это usage СТАРОЙ копии (верба нет): «обновите», а не её английская строка в тосте. Свои отказы новый
 	# events.sh отдаёт другими кодами (2 · 4 · 5) и своими словами — сбой записи не читается как «старый роутер».
@@ -3630,8 +3676,8 @@ EOF
 		mode=$(field mode); esc=$(field esc)
 		case "$mode" in off|sticky|home) ;; *) fail "режим: off|sticky|home" ;; esac
 		case "$esc"  in cross|direct) ;; *) esc=cross ;; esac
-		echo "$mode" > "$ENODIA_STATE/.failover-mode"
-		echo "$esc"  > "$ENODIA_STATE/.failover-escalate"
+		lbl_commit_out "$ENODIA_STATE/.failover-mode" printf '%s\n' "$mode" || fail "не удалось сохранить режим Failover"
+		lbl_commit_out "$ENODIA_STATE/.failover-escalate" printf '%s\n' "$esc" || fail "не удалось сохранить настройки Failover"
 		if [ "$mode" = home ] && [ ! -s "$ENODIA_STATE/.failover-home" ]; then
 			a=$(cat "$ENODIA_STATE/.active" 2>/dev/null | tr -d ' \r\n')
 			if [ -n "$a" ]; then
@@ -3774,6 +3820,7 @@ EOF
 	# Отчёт движка кладём в лог: в фоне stdout уходит в /dev/null (start-stop-daemon -b), а
 	# разбирать «почему не переехало» по пустому месту невозможно.
 	store_mode)
+		command -v store_ro >/dev/null 2>&1 && store_ro && fail "Накопитель доступен только для чтения"
 		[ -f "$ENODIA_DIR/usb-offload.sh" ] || fail "usb-offload.sh не установлен (обновите скрипты с GitHub)"
 		smd=$(field mode)
 		case "$smd" in data|bins|full) : ;; *) fail "неизвестный режим" ;; esac
@@ -3868,13 +3915,13 @@ EOF
 		# uninstall.sh откажет в фоне, и экран увидел бы лишь FAIL. Занят = код 0 И названа причина: старый uninstall.sh без верба
 		# `busy` отвечает usage с кодом 2, а пустой ответ с нулём (обрезанный файл) — не повод запирать «Удалить».
 		ubw=$(sh "$ENODIA_DIR/uninstall.sh" busy 2>/dev/null) && [ -n "$ubw" ] && fail "$ubw — дождитесь конца и повторите"
-		# «ИДЁТ» — ДО запуска и атомарно: в файле лежит вердикт ПРОШЛОГО снятия (он на флеше и переживает всё), и опрос
+		# «ИДЁТ» — ДО запуска и атомарно (label-lib.sh, C135): в файле лежит вердикт ПРОШЛОГО снятия (он на флеше и переживает всё), и опрос
 		# экрана, пришедший раньше, чем сам скрипт перепишет строку, прочитал бы прежний OK как итог этого запуска (раньше
-		# панель гадала задержкой первого опроса). Запись — рядом + `mv` (C105).
-		echo RUNNING > "$ENODIA_STATE/.uninstall.state.new" && mv -f "$ENODIA_STATE/.uninstall.state.new" "$ENODIA_STATE/.uninstall.state"
+		# панель гадала задержкой первого опроса). На ro/полном хранилище отказ ДО запуска фона.
 		# Режим — рядом с пидфайлом и тоже ДО запуска: план отдаёт его экрану, открытому посреди снятия (`mode`), — иначе тот не отличал
 		# отключение от полного удаления (разбор у uninstall.sh::cmd_plan).
-		echo "$umode" > /tmp/enodia-uninstall.mode.new && mv -f /tmp/enodia-uninstall.mode.new /tmp/enodia-uninstall.mode
+		lbl_commit_out /tmp/enodia-uninstall.mode printf '%s\n' "$umode" || fail "не удалось записать режим удаления"
+		lbl_commit_out "$ENODIA_STATE/.uninstall.state" printf '%s\n' RUNNING || fail "не удалось записать состояние удаления — хранилище только для чтения или нет места"
 		spawn_bg /tmp/enodia-uninstall.pid "$ENODIA_DIR/uninstall.sh" "$umode"
 		if [ "$umode" = purge ]; then
 			# Путь отчёта — тот, куда его пишет uninstall.sh (`REPORT`, на томе кода); прежний `/data/…` был литералом другого
@@ -3908,10 +3955,11 @@ EOF
 		# ХОД ЭТАПАМИ (экран «Обновление»): файл хода начинается ЗДЕСЬ, до строки RUNNING — опрос между кликом и первым этапом иначе
 		# показал бы этапы прошлого прогона; флаг ENODIA_UPD_PROG=1 отдаётся прогону, и говорят только его писатели (prog-lib.sh).
 		# Флаг — только прогону, чей файл хода начат (каталог наш, 0700): не начат — прогон молчит, экран рисует его по-прежнему.
-		_upf=""; if [ -f "$ENODIA_DIR/prog-lib.sh" ]; then . "$ENODIA_DIR/prog-lib.sh"; prog_begin apply && _upf=1; fi
 		_sa=0; [ "$(field snap_ack)" != 1 ] || _sa=1
-		echo RUNNING > "$ENODIA_STATE/.gh-update.state.new" && mv -f "$ENODIA_STATE/.gh-update.state.new" "$ENODIA_STATE/.gh-update.state"
-		spawn_bg /tmp/enodia-gh-update.pid -c "touch /tmp/enodia-gh-update.lock; if PKG_RETRY_CODE=$_retry_code ENODIA_UPD_PROG=$_upf PKG_SNAP_ACK=$_sa sh '$ENODIA_DIR/gh-update.sh' apply $_force_arg >'$ENODIA_STATE/.gh-update.log' 2>&1; then s=OK; else s=FAIL; fi; echo \$s >'$ENODIA_STATE/.gh-update.state.new' && mv -f '$ENODIA_STATE/.gh-update.state.new' '$ENODIA_STATE/.gh-update.state'; rm -f /tmp/enodia-gh-update.lock"
+		lbl_commit_out "$ENODIA_STATE/.gh-update.log" true || fail "не удалось записать журнал обновления — хранилище только для чтения или нет места"
+		_upf=""; if [ -f "$ENODIA_DIR/prog-lib.sh" ]; then . "$ENODIA_DIR/prog-lib.sh"; prog_begin apply && _upf=1; fi
+		lbl_commit_out "$ENODIA_STATE/.gh-update.state" printf '%s\n' RUNNING || fail "не удалось записать состояние обновления — хранилище только для чтения или нет места"
+		gh_spawn apply "$_upf" "$_sa" "$_retry_code" "$_force_arg" || fail "не удалось запустить операцию"
 		# «Примените правила» — больше не совет: установщик новой версии ставит их сам (install.sh, шаг 5b; решение пользователя 30.10.2026).
 		printf '{"ok":true,"code":0,"msg":"Обновление запущено — его ход виден этапами. Страницу можно закрыть: обновление идёт на роутере."}\n'; exit 0 ;;
 	gh_rollback)
@@ -3927,10 +3975,10 @@ EOF
 		# замены файлов (грабля «uhttpd, потеряв клиента, бьёт CGI SIGKILL»). Держатель «занято» — фон по пидфайлу, состояние RBRUN.
 		# Строка начала — в журнал ДО отката: вторая вкладка во время RBRUN иначе показывала бы под «Идёт откат» хвост журнала прошлого
 		# обновления (ревью шага 6c, круг 3).
-		printf '%s\n' '[rollback] откат к последнему снимку начат' > "$ENODIA_STATE/.gh-update.log" 2>/dev/null
+		lbl_commit_out "$ENODIA_STATE/.gh-update.log" printf '%s\n' '[rollback] откат к последнему снимку начат' || fail "не удалось записать журнал отката — хранилище только для чтения или нет места"
 		_upf=""; if [ -f "$ENODIA_DIR/prog-lib.sh" ]; then . "$ENODIA_DIR/prog-lib.sh"; prog_begin rollback && _upf=1; fi   # ход этапами — как у обновления
-		echo RBRUN > "$ENODIA_STATE/.gh-update.state.new" && mv -f "$ENODIA_STATE/.gh-update.state.new" "$ENODIA_STATE/.gh-update.state"
-		spawn_bg /tmp/enodia-gh-update.pid -c "touch /tmp/enodia-gh-update.lock; if ENODIA_UPD_PROG=$_upf sh '$ENODIA_DIR/gh-update.sh' rollback >>'$ENODIA_STATE/.gh-update.log' 2>&1; then s=RBOK; else s=RBFAIL; fi; echo \$s >'$ENODIA_STATE/.gh-update.state.new' && mv -f '$ENODIA_STATE/.gh-update.state.new' '$ENODIA_STATE/.gh-update.state'; rm -f /tmp/enodia-gh-update.lock"
+		lbl_commit_out "$ENODIA_STATE/.gh-update.state" printf '%s\n' RBRUN || fail "не удалось записать состояние отката — хранилище только для чтения или нет места"
+		gh_spawn rollback "$_upf" 0 "" "" || fail "не удалось запустить операцию"
 		printf '{"ok":true,"code":0,"msg":"Откат к последнему снимку запущен. Когда кончится — обновите страницу и примените правила: «Починить правила» или перезагрузка."}\n'; exit 0 ;;
 
 	# --- Браузер-свип ByeDPI: применяем стратегии ВЖИВУЮ к боевому ciadpi, а реальный браузер
@@ -3990,7 +4038,7 @@ EOF
 		args=$(urldecode "$(field args)")
 		args=$(printf '%s' "$args" | tr '\r\n' '  ' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//; s/[[:space:]]\{1,\}/ /g')
 		if [ -z "$args" ]; then
-			rm -f "$ENODIA_STATE/.zapret-args"
+			rm -f "$ENODIA_STATE/.zapret-args" 2>/dev/null || fail "не удалось сохранить стратегию"
 			msg="Стратегия сброшена на дефолт"
 		else
 			echo "$args" | grep -qE '^[A-Za-z0-9 +,.:/=_@-]+$' || fail "недопустимые символы — разрешены флаги nfqws (буквы, цифры, пробел, + , . : / = _ @ -)"
@@ -4193,19 +4241,33 @@ EOF
 	geo_set)
 		# ВАЖНО: поле выбора называем act, НЕ action — иначе оно КОЛЛИДИРУЕТ с action=geo_set
 		# (верб), и field action вернул бы первый матч «geo_set» вместо направления → всегда fail.
-		key=$(field key); gact=$(field act)
+		key=$(field key); gact=$(field act); batch=$(field batch)
 		# key санируем charset'ом (в shell уходит только [a-z0-9-]); geo.sh set сам сверяет с каталогом.
 		echo "$key" | grep -qE '^[a-z0-9-]+$' || fail "недопустимый ключ"
 		case "$gact" in vpn|bypass|block|desync|off) ;; *) fail "действие: vpn|bypass|block|desync|off" ;; esac
 		[ -f "$ENODIA_DIR/geo.sh" ] || fail "geo.sh не установлен (обновите панель)"
+		if [ -n "$batch" ] && [ -f "$ENODIA_DIR/rt-import.sh" ] && printf '%s' "$batch" | grep -qE '^[a-z0-9_-]{4,40}$'; then
+			cap_run geo.sh set-diff "$key" "$gact" || fail "$(printf '%s' "$CAP_OUT" | tail -n 1 | jesc 300)"
+			_gd=$(printf '%s\n' "$CAP_OUT" | tail -n 1)
+			_gk=$(printf '%s' "$_gd" | cut -f1); _gpa=$(printf '%s' "$_gd" | cut -f2); _gps=$(printf '%s' "$_gd" | cut -f3)
+			_gna=$(printf '%s' "$_gd" | cut -f4); _gns=$(printf '%s' "$_gd" | cut -f5)
+			[ -n "$_gk" ] && sh "$ENODIA_DIR/rt-import.sh" stage-geo "$batch" "$_gk" "$_gpa" "$_gps" "$_gna" "$_gns" >/dev/null 2>&1 || true
+			printf '{"ok":true,"code":0,"msg":"%s"}\n' "$(printf 'гео «%s»: %s' "$_gk" "$gact" | jesc 200)"; exit 0
+		fi
 		run geo.sh set "$key" "$gact" ;;
 	geo_slot)
 		# Привязка гео-категории к доп-выходу (Ф1b, зеркало grp_slot): пишет ТОЛЬКО реестр —
 		# пересборку фронт зовёт следом (geo_apply), как после geo_set.
-		key=$(field key); slot=$(field slot)
+		key=$(field key); slot=$(field slot); batch=$(field batch)
 		echo "$key" | grep -qE '^[a-z0-9-]+$' || fail "недопустимый ключ"
 		case "$slot" in 0|[2-7]) ;; *) fail "доп-выход: 0 или 2..7" ;; esac
 		[ -f "$ENODIA_DIR/geo.sh" ] || fail "geo.sh не установлен (обновите панель)"
+		if [ -n "$batch" ] && [ -f "$ENODIA_DIR/rt-import.sh" ] && printf '%s' "$batch" | grep -qE '^[a-z0-9_-]{4,40}$'; then
+			cap_run geo.sh slot-diff "$key" "$slot" || fail "$(printf '%s' "$CAP_OUT" | tail -n 1 | jesc 300)"
+			_gsk=$(printf '%s\n' "$CAP_OUT" | tail -n 1 | cut -f1)
+			[ -n "$_gsk" ] && sh "$ENODIA_DIR/rt-import.sh" stage-geo-slot "$batch" "$_gsk" "$slot" >/dev/null 2>&1 || true
+			printf '{"ok":true,"code":0,"msg":"%s"}\n' "$([ "$slot" = 0 ] && echo 'выход: Основной' || echo "выход: слот №$slot")"; exit 0
+		fi
 		run geo.sh slot "$key" "$slot" ;;
 	geo_preset)
 		# Publish the preset and its exit in one registry write before starting the background rebuild.
@@ -4219,6 +4281,26 @@ EOF
 		spawn_bg /tmp/enodia-geo.pid "$ENODIA_DIR/geo.sh" apply
 		printf '{"ok":true,"code":0,"msg":"%s"}\n' \
 			"$([ "$on" = 1 ] && echo 'Привязываю пресет к выходу (фоном)' || echo 'Отвязываю пресет (фоном)')"; exit 0 ;;
+	geo_cat_off)
+		# Выключить все активные категории одного каталога одним проходом: запись реестра синхронно, пересборка фоном.
+		gtype=$(field type)
+		case "$gtype" in service|blocked|country) ;; *) fail "каталог: service|blocked|country" ;; esac
+		[ -f "$ENODIA_DIR/geo.sh" ] || fail "geo.sh не установлен (обновите панель)"
+		cap_run geo.sh cat-off "$gtype" --no-build || fail "$(printf '%s' "$CAP_OUT" | tail -n 1 | jesc 300)"
+		_gco_n=$(printf '%s\n' "$CAP_OUT" | sed -n 's/.*off=\([0-9][0-9]*\).*/\1/p' | tail -n 1)
+		_gco_g=$(printf '%s\n' "$CAP_OUT" | sed -n 's/.*gen=\([0-9][0-9]*\).*/\1/p' | tail -n 1)
+		case "$_gco_n" in ''|*[!0-9]*) _gco_n=0 ;; esac
+		case "$_gco_g" in ''|*[!0-9]*) _gco_g=0 ;; esac
+		if [ "$_gco_n" -gt 0 ]; then
+			if spawn_bg /tmp/enodia-geo.pid "$ENODIA_DIR/geo.sh" apply; then
+				printf '{"ok":true,"code":0,"off":%s,"before_gen":%s,"running":true,"msg":"Выключаю категории каталога (%s) — пересобираю списки (фоном)"}\n' "$_gco_n" "$_gco_g" "$_gco_n"
+			else
+				fail "категории сняты в реестре, но пересборку запустить не удалось — нажмите «Обновить списки»"
+			fi
+		else
+			printf '{"ok":true,"code":0,"off":0,"before_gen":%s,"running":false,"msg":"В каталоге нет включённых категорий"}\n' "$_gco_g"
+		fi
+		exit 0 ;;
 	geo_apply)
 		[ -f "$ENODIA_DIR/geo.sh" ] || fail "geo.sh не установлен (обновите панель)"
 		spawn_bg /tmp/enodia-geo.pid "$ENODIA_DIR/geo.sh" apply
@@ -4240,6 +4322,51 @@ EOF
 		[ -f "$ENODIA_DIR/geo.sh" ] || fail "geo.sh не установлен (обновите панель)"
 		spawn_bg /tmp/enodia-geo-fresh.pid "$ENODIA_DIR/geo.sh" freshness
 		printf '{"ok":true,"code":0,"msg":"Обновляю даты апстрима (фоном)"}\n'; exit 0 ;;
+	import_commit)
+		batch=$(field batch); label=$(urldecode "$(field label)")
+		printf '%s' "$batch" | grep -qE '^[a-z0-9_-]{4,40}$' || fail "битый токен импорта"
+		[ -f "$ENODIA_DIR/rt-import.sh" ] || fail "rt-import.sh не установлен (обновите панель)"
+		cap_run rt-import.sh commit "$batch" "$label" || fail "$(printf '%s' "$CAP_OUT" | tail -n 1 | jesc 300)"
+		_ic_id=$(printf '%s\n' "$CAP_OUT" | sed -n 's/^id=//p' | head -1)
+		_ic_gn=$(printf '%s\n' "$CAP_OUT" | sed -n 's/^geo_n=//p' | head -1)
+		_ic_rn=$(printf '%s\n' "$CAP_OUT" | sed -n 's/^grp_n=//p' | head -1)
+		case "$_ic_gn" in ''|*[!0-9]*) _ic_gn=0 ;; esac
+		case "$_ic_rn" in ''|*[!0-9]*) _ic_rn=0 ;; esac
+		printf '{"ok":true,"code":0,"id":"%s","geo_n":%s,"grp_n":%s,"msg":"Импорт сохранён"}\n' "$(printf '%s' "$_ic_id" | jesc 60)" "$_ic_gn" "$_ic_rn"
+		exit 0 ;;
+	import_undo)
+		# Отменить пачку импорта одним действием: реестры откатываются синхронно, пересборка гео (если нужна) — фоном.
+		bid=$(field id)
+		printf '%s' "$bid" | grep -qE '^[a-z0-9_-]{4,40}$' || fail "битый id импорта"
+		[ -f "$ENODIA_DIR/rt-import.sh" ] || fail "rt-import.sh не установлен (обновите панель)"
+		cap_run rt-import.sh undo "$bid" --no-geo-build || fail "$(printf '%s' "$CAP_OUT" | tail -n 1 | jesc 300)"
+		_iu_gr=$(printf '%s\n' "$CAP_OUT" | sed -n 's/^geo_restored=//p' | head -1)
+		_iu_ga=$(printf '%s\n' "$CAP_OUT" | sed -n 's/^geo_already=//p' | head -1)
+		_iu_rr=$(printf '%s\n' "$CAP_OUT" | sed -n 's/^grp_removed=//p' | head -1)
+		_iu_ra=$(printf '%s\n' "$CAP_OUT" | sed -n 's/^grp_already=//p' | head -1)
+		_iu_bg=$(printf '%s\n' "$CAP_OUT" | sed -n 's/^before_gen=//p' | head -1)
+		_iu_gnb=$(printf '%s\n' "$CAP_OUT" | sed -n 's/^geo_need_build=//p' | head -1)
+		for _iuv in _iu_gr _iu_ga _iu_rr _iu_ra _iu_bg _iu_gnb; do
+			eval "_iuvv=\$$_iuv"; case "$_iuvv" in ''|*[!0-9]*) eval "$_iuv=0" ;; esac
+		done
+		_iu_j() { printf '%s\n' "$CAP_OUT" | tr -d '\000-\010\013-\037\177' | awk -F'\t' -v t="$1" -v k1="$2" -v k2="$3" '
+			function esc(s){ gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s); return s }
+			$1==t && NF>=3 { if(f) printf ","; f=1; printf "{\"%s\":\"%s\",\"%s\":\"%s\"}", k1, esc($2), k2, esc($3) }
+		'; }
+		_iu_kg=$(_iu_j kept_geo key label)
+		_iu_kr=$(_iu_j kept_grp id name)
+		if [ "$_iu_gr" -gt 0 ] || [ "$_iu_gnb" = 1 ]; then
+			if spawn_bg /tmp/enodia-geo.pid "$ENODIA_DIR/geo.sh" apply; then
+				printf '{"ok":true,"code":0,"id":"%s","geo_restored":%s,"geo_already":%s,"grp_removed":%s,"grp_already":%s,"kept_geo":[%s],"kept_grp":[%s],"before_gen":%s,"running":true,"msg":"Отменяю импорт — пересобираю списки (фоном)"}\n' \
+					"$(printf '%s' "$bid" | jesc 60)" "$_iu_gr" "$_iu_ga" "$_iu_rr" "$_iu_ra" "$_iu_kg" "$_iu_kr" "$_iu_bg"
+			else
+				fail "реестр откатался, но пересборку гео запустить не удалось — нажмите «Обновить списки»"
+			fi
+		else
+			printf '{"ok":true,"code":0,"id":"%s","geo_restored":0,"geo_already":%s,"grp_removed":%s,"grp_already":%s,"kept_geo":[%s],"kept_grp":[%s],"before_gen":%s,"running":false,"msg":"Импорт отменён"}\n' \
+				"$(printf '%s' "$bid" | jesc 60)" "$_iu_ga" "$_iu_rr" "$_iu_ra" "$_iu_kg" "$_iu_kr" "$_iu_bg"
+		fi
+		exit 0 ;;
 
 	*)           fail "неизвестное действие" ;;
 esac

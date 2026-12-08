@@ -92,6 +92,7 @@ command -v uptime_s >/dev/null 2>&1 || uptime_s() { _cl_u=$(awk '{print int($1)}
 if [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi
 command -v daemon_exec_nofile >/dev/null 2>&1 || daemon_exec_nofile() { "$@"; }
 command -v go_quiet >/dev/null 2>&1 || go_quiet() { "$@"; }   # the shim of a missing library: the launch as it was, with the banner
+command -v go_release >/dev/null 2>&1 || go_release() { :; }
 command -v carrier_barred >/dev/null 2>&1 || carrier_barred() { return 1; }
 command -v carrier_run >/dev/null 2>&1 || carrier_run() { [ "$1" != -s ] || shift 2; shift; "$@"; }
 # The config probe's lock (cmd_try) — label-lib.sh's shared lock directory (the holder is judged by daemon-lib.sh's pid_runs). No
@@ -263,8 +264,10 @@ ensure_carrier() {
     done
     if ! ip link show "$IFACE" >/dev/null 2>&1 && [ -f "$AWG_SETUP" ]; then
         _ec_gen=$(fw3_gen)
-        ( cd "$ENODIA_DIR" && sh ./awg_setup.sh >/tmp/enodia-transport-awg-setup.log 2>&1 )
+        ( cd "$ENODIA_DIR" && sh ./awg_setup.sh >/tmp/enodia-transport-awg-setup.log 2>&1 ); _ec_rc=$?
         [ "$(fw3_gen)" = "$_ec_gen" ] || FW3_WIPED=1
+        # 3 — the shared Go pool deferred the warm reserve (daemon-lib.sh::go_admit): nothing was raised, return distinct rc 7.
+        if [ "$_ec_rc" = 3 ]; then log "$(tail -n 1 /tmp/enodia-transport-awg-setup.log 2>/dev/null)"; return 7; fi
     fi
     i=0; while [ $i -lt 15 ]; do
         ip link show "$IFACE" >/dev/null 2>&1 && return 0
@@ -333,10 +336,11 @@ slot_ifconf()  { echo "$ENODIA_BIN/awg$1.conf"; }        # сгенериров�
 # домой»). Копий этого перебора в проекте ЧЕТЫРЕ и они объявлены зеркалами (switch-vpn.sh,
 # vpn-server.sh, awg_setup.sh) — правя одну, держи их ОДИНАКОВЫМИ либо своди к одному владельцу.
 awg_daemon_pids() {   # $1 = iface (awg0 | awgN)
-    for _p in /proc/[0-9]*; do
-        [ -r "$_p/cmdline" ] || continue
-        case "$(tr '\0' ' ' 2>/dev/null < "$_p/cmdline") " in
-            *"amneziawg-go $1 "*) echo "${_p#/proc/}" ;;
+    # Prefilter /proc/[0-9]*/cmdline with one grep (C115: busybox grep sees each NUL-separated arg as a line)
+    # instead of forking `tr` for every process on the system; the exact "amneziawg-go <iface> " match stays after tr.
+    for _adp_f in $(grep -l '[a]mneziawg-go' /proc/[0-9]*/cmdline 2>/dev/null); do   # argv0: prefilter by binary name, exact iface match follows after tr (C115)
+        case "$(tr '\0' ' ' 2>/dev/null < "$_adp_f") " in
+            *"amneziawg-go $1 "*) _adp_p=${_adp_f#/proc/}; echo "${_adp_p%/cmdline}" ;;
         esac
     done
 }
@@ -467,9 +471,11 @@ slot_carrier_up() {   # $1 = id ; $2 = cfg ; SLOT_FRESH=1 — the daemon was sta
         cmd_slot_down "$_id"
         ip link show "$_if" >/dev/null 2>&1 && return 1
     fi
-    _am=$(slot_carrier_conf "$_id" "$_cfg") || return 1
+    awg_go_admit exit "$_id" "слот №$_id" "$_if" || return $?
+    _am=$(slot_carrier_conf "$_id" "$_cfg") || { go_release; return 1; }
     slot_exclude_endpoint "$_id" "$_cfg"                # the anti-loop BEFORE the first packet (see the header)
     slot_carrier_start "$_id" "$_am" && { SLOT_FRESH=1; return 0; }
+    go_release
     carrier_endpoint "$_id" ""   # withdraw the failed cold publication
     return 1
 }
@@ -490,6 +496,10 @@ slot_carrier_conf() {   # $1 = id ; $2 = cfg
 slot_carrier_start() {   # $1 = id ; $2 = "ADDRESS<TAB>MTU"
     awg_if_start "$(slot_iface "$1")" "$(slot_ifconf "$1")" "$2" "слот №$1"
 }
+awg_go_admit() {   # role, id, who, iface -> 0 admitted (or reused), 7 deferred
+    command -v go_admit_log >/dev/null 2>&1 || return 0
+    go_admit_log awg "$1" "$2" "$3: $4 не поднимаю"
+}
 # An AmneziaWG daemon on interface $1 from an ALREADY built ifconf $2 ($3 — "ADDRESS<TAB>MTU", $4 — who, for the log). ONE start code
 # for an exit (slot_carrier_start) and the config probe (cmd_try): GOMEMLIMIT, the wait for the interface, keepalive before the first
 # packet — no second copy.
@@ -497,11 +507,18 @@ awg_if_start() {   # $1 = iface ; $2 = ifconf ; $3 = "ADDRESS<TAB>MTU" ; $4 = к
     _if="$1"; _dst="$2"; _wh="$4"
     _addr=$(printf '%s' "$3" | cut -f1); _mtu=$(printf '%s' "$3" | cut -f2)
     awg_kill_daemon "$_if"                      # добить возможный stale-демон/сокет ИМЕННО этого интерфейса
+    # THE SHARED GO POOL (daemon-lib.sh::go_admit, MOD-1b), asked after the old daemon of this interface is gone: an exit (the main
+    # carrier's road — protected, never deferred; any other exit — optional) or the probe's awgt0 (a test, the lowest rank). Deferred —
+    # no daemon, rc 7, the words in the log; the exit stays configured and the next tick asks again with the cap recalculated.
+    case "$_if" in awg[2-7]) _ais_r=exit; _ais_i=${_if#awg} ;; *) _ais_r=test; _ais_i=$_if ;; esac
+    awg_go_admit "$_ais_r" "$_ais_i" "$_wh" "$_if" || return $?
     # GOMEMLIMIT — см. разбор в шапке net-tune.sh (он единственный владелец значения). Слот такой
     # же демон, как awg0: без потолка его куча растёт по трафику, а на тесной модели их несколько.
     # grep по ФОРМЕ — гард на рассинхрон версий: старый net-tune.sh печатает на этот верб `usage: …`
     # в stdout, и оно стало бы первым аргументом env (демон не стартует). См. шапку net-tune.sh.
-    go_quiet daemon_exec_nofile env $(sh "$ENODIA_DIR/net-tune.sh" memlimit-env 2>/dev/null | grep -E '^GOMEMLIMIT=[0-9]+MiB$') "$ENODIA_BIN/amneziawg-go" "$_if" || { log "$_wh: amneziawg-go $_if не стартовал"; return 1; }
+    go_quiet daemon_exec_nofile env $(sh "$ENODIA_DIR/net-tune.sh" memlimit-env awg "$_ais_r" "$_ais_i" 2>/dev/null | grep -E '^GOMEMLIMIT=[0-9]+MiB$') "$ENODIA_BIN/amneziawg-go" "$_if"; _ais_rc=$?
+    command -v go_release >/dev/null 2>&1 && go_release   # in /proc now (or never started) — counted by its own GOMEMLIMIT
+    [ "$_ais_rc" = 0 ] || { log "$_wh: amneziawg-go $_if не стартовал"; return 1; }
     _i=0; while ! ip link show "$_if" >/dev/null 2>&1 && [ "$_i" -lt 10 ]; do sleep 1; _i=$((_i+1)); done
     ip link show "$_if" >/dev/null 2>&1 || { log "$_wh: $_if не появился"; awg_kill_daemon "$_if"; return 1; }
     # setconf rejects a config WHOLE (wg-quick lines, a name in Endpoint, empty I1..I5) — the interface would stay without a peer: an
@@ -606,7 +623,9 @@ cmd_slot_up() {   # $1 = id, $2 = cfg
         ip link show "$(slot_iface "$_id")" >/dev/null 2>&1 && cmd_slot_down "$_id"
         return 1
     fi
-    if ! slot_carrier_up "$_id" "$_cfg"; then
+    slot_carrier_up "$_id" "$_cfg"; _scu_rc=$?
+    [ "$_scu_rc" != 7 ] || return 7
+    if [ "$_scu_rc" != 0 ]; then
         log "слот №$_id: несущая awg не поднялась → выход живёт по fallback-политике (mark-core)"
         return 1
     fi
@@ -665,13 +684,14 @@ cmd_slot_probe() {   # $1 = id, $2 = cfg
         log "слот №$_id: пробу возврата не делаю — $_kb"
         return 3
     fi
-    _am=$(slot_carrier_conf "$_id" "$_cfg") || return 4
-    slot_reg_is "$_id" "$_cfg" || return 6       # выключили/сменили, пока тик шёл к нам — ничего не поднимаем
+    awg_go_admit exit "$_id" "слот №$_id" "$_if" || return $?
+    _am=$(slot_carrier_conf "$_id" "$_cfg") || { go_release; return 4; }
+    slot_reg_is "$_id" "$_cfg" || { go_release; return 6; }       # выключили/сменили, пока тик шёл к нам — ничего не поднимаем
     slot_exclude_endpoint "$_id" "$_cfg"                # проба: анти-петля ДО первого пакета (см. шапку)
     _spr=4; _spp=""; _spr_route=0
     # Пока собирали конфиг (резолв Endpoint — секунды), выход могла поднять панель: slot_carrier_start первым делом гасит демон на
     # awgN — чужой, — так что ещё раз спрашиваем, прежде чем стартовать (ревью с.96, круг 3).
-    if ip link show "$_if" >/dev/null 2>&1; then log "слот №$_id: пока собирали конфиг, выход поднял кто-то другой — пробу не начинаю"; return 5; fi
+    if ip link show "$_if" >/dev/null 2>&1; then go_release; log "слот №$_id: пока собирали конфиг, выход поднял кто-то другой — пробу не начинаю"; return 5; fi
     if slot_carrier_start "$_id" "$_am"; then
         _spr=1
         # ДЕМОН ЭТОЙ ПРОБЫ — по пиду (ревью с.93, круг 3). За 15 секунд панель может сменить выходу сервер или выключить и
@@ -817,10 +837,16 @@ cmd_try() {   # $1 = путь конфига ; $2 = URL ; $3 = потолок з
             _ttab=$(slot_table "$_trv")
         fi
     fi
-    try_road_tab "$_tep"
+    if [ "${ENODIA_GO_RETURN_PROBE:-}" = 1 ] && [ -n "${TRY_REQUIRE_ROAD:-}" ]; then
+        _ttab=$(slot_table "$TRY_REQUIRE_ROAD")
+    else
+        try_road_tab "$_tep"
+    fi
+    _try_road_rc=1
+    [ "${ENODIA_GO_RETURN_PROBE:-}" != 1 ] || _try_road_rc=6
     # An automatic return needs a working road. The shared address can still be on the reserve's road until the switch.
     if [ -n "${TRY_REQUIRE_ROAD:-}" ] && [ "$_ttab" = main ]; then
-        _tep=""; return 1
+        _tep=""; return "$_try_road_rc"
     fi
     # A rider's MTU ceiling — the config's own road's (road.sh mtu-cap), when that is the road taken.
     if [ "$_ttab" != main ] && [ -n "$_trc" ] && [ "$_ttab" = "$(slot_table "${_trv:-0}")" ]; then
@@ -828,12 +854,14 @@ cmd_try() {   # $1 = путь конфига ; $2 = URL ; $3 = потолок з
         [ "$_tmu" -gt "$_trc" ] 2>/dev/null && _tam=$(printf '%s\t%s' "$(printf '%s' "$_tam" | cut -f1)" "$_trc")
     fi
     try_rule_put || return 4
-    [ -z "${TRY_REQUIRE_ROAD:-}" ] || try_road_verified || return 1
-    awg_if_start "$TRY_IF" "$TRY_CONF" "$_tam" "проба" >&2 || return 4
+    [ -z "${TRY_REQUIRE_ROAD:-}" ] || try_road_verified || return "$_try_road_rc"
+    awg_if_start "$TRY_IF" "$TRY_CONF" "$_tam" "проба" >&2
+    case "$?" in 0) : ;; 7) return 7 ;; *) return 4 ;; esac
     _tca=$(curl_ca_opt "$2" --interface "$TRY_IF")   # the CA probe — by the probe's own path, not the default route
     if [ -n "${TRY_REQUIRE_ROAD:-}" ]; then
-        _trbody=$(try_request "$2" "${3:-}") || return 1
-        try_road_verified || return 1
+        _tr_req=0; _trbody=$(try_request "$2" "${3:-}") || _tr_req=$?
+        try_road_verified || return "$_try_road_rc"
+        [ "$_tr_req" = 0 ] || return 1
         printf '%s\n' "$_trbody"
     else
         try_request "$2" "${3:-}" || return 1
@@ -1008,8 +1036,15 @@ cmd_rewarm() {
         ""|awg) log "rewarm: AmneziaWG сейчас несёт трафик — это основной канал, а не резерв"; return 1 ;;
     esac
     _rewarm_replay=${1:-repair}
-    cmd_cold
-    if ENODIA_AWG_RESERVE=1 ensure_carrier; then
+    if command -v go_admit_log >/dev/null 2>&1; then
+        go_admit_log awg warm '' 'тёплый резерв awg0 отложен' 'awg warm -' || return $?
+    fi
+    if ip link show "$IFACE" >/dev/null 2>&1 || [ -n "$(awg_daemon_pids "$IFACE")" ]; then
+        cmd_cold
+    fi
+    ENODIA_AWG_RESERVE=1 ensure_carrier; _rw_rc=$?
+    go_release
+    if [ "$_rw_rc" = 0 ]; then
         replay_fw3 "$_rewarm_replay"
         # THE ROADS AFTER THE RESERVE IS UP (review s.152 r2/r3): road.sh derives the main rule from `.active`'s Endpoint, and a
         # NAME there is read off awg0.conf — which install_config removed and ensure_carrier's awg_setup has just rebuilt. Wired
@@ -1020,6 +1055,7 @@ cmd_rewarm() {
         log "тёплый резерв AmneziaWG поднят заново ($IFACE)"; return 0
     fi
     replay_fw3 "$_rewarm_replay"
+    [ "$_rw_rc" = 7 ] && return 7
     log "rewarm: $IFACE не поднялся"
     return 1
 }

@@ -56,6 +56,8 @@ command -v bin_path >/dev/null 2>&1 || bin_path() { printf '%s' "$ENODIA_BIN/$1"
 if [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi
 command -v daemon_exec_nofile >/dev/null 2>&1 || daemon_exec_nofile() { "$@"; }
 command -v daemon_raise_nofile >/dev/null 2>&1 || daemon_raise_nofile() { :; }
+command -v go_release_pidfile >/dev/null 2>&1 || { go_release() { :; }; go_release_pidfile() { :; }; }   # no Go pool: the old start
+command -v go_launch >/dev/null 2>&1 || { go_launch() { daemon_exec_nofile "$@"; }; go_handoff_code() { :; }; }
 # lbl_commit_out — a config is replaced whole or not at all (access_off; C135): `cat tmp > config` truncated the config FIRST, and
 # a full partition left the server's config empty (review s.136, L9).
 if [ -f "$ENODIA_DIR/label-lib.sh" ]; then . "$ENODIA_DIR/label-lib.sh"; fi
@@ -254,10 +256,20 @@ cmd_access_purge() {
 # what ate it, not measured). The FORM is
 # filtered here, next to the launch (net-tune.sh's reader contract): a word other than the variable would become the command and
 # the daemon would not start at all. Prints `env GOMEMLIMIT=<N>MiB ` or nothing — then the launch line is the old one byte for byte.
+# The role (MOD-1b): $1 = the launch id (1 — the main carrier, 2..7 — an exit); the cap is the one xray_go_admit reserved for it.
 xray_go_cap() {
-    _xgc=$(sh "$ENODIA_DIR/net-tune.sh" memlimit-env 2>/dev/null | grep -E '^GOMEMLIMIT=[0-9]+MiB$')
+    _xgr=main; _xgi=-; case "${1:-1}" in [2-7]) _xgr=exit; _xgi=$1 ;; esac
+    _xgc=$(sh "$ENODIA_DIR/net-tune.sh" memlimit-env xray "$_xgr" "$_xgi" 2>/dev/null | grep -E '^GOMEMLIMIT=[0-9]+MiB$')
     [ -n "$_xgc" ] && printf 'env %s ' "$_xgc"
     return 0
+}
+# The start's share of the shared Go pool (daemon-lib.sh::go_admit), asked by BOTH launchers right before start-stop-daemon — after
+# the caller stopped the previous daemon (a replaced PID is charged until it is gone). The main carrier and its road are never
+# deferred; another exit is — with the words in the log, its setting kept, the next tick asks again. One lease per launch.
+xray_go_admit() {   # launch id, [replaced live role]
+    command -v go_admit_log >/dev/null 2>&1 || return 0
+    _xga_r=main; _xga_i=''; case "$1" in [2-7]) _xga_r=exit; _xga_i=$1 ;; esac
+    go_admit_log xray "$_xga_r" "$_xga_i" "xray${_xga_i:+ выхода №$_xga_i} не запускаю" "${2:-}"
 }
 # Endpoint lifecycle belongs to startup, not its callers. Every terminal state
 # replaces the complete set: ready=current, stopped/failed=empty. A failed main
@@ -300,7 +312,7 @@ xray_endpoint_run() {   # <slot> <stop function> <start function> [args...]
     xray_endpoints begin "$_xer_slot" || return 1
     "$@"; _xer_rc=$?
     # A busy launch never acquired ownership of the running instance.
-    [ "$_xer_rc" != 2 ] || return 2
+    case "$_xer_rc" in 2|7) return "$_xer_rc" ;; esac
     if [ "$_xer_rc" = 0 ]; then
         xray_endpoints ready "$_xer_slot" && return 0
         _xer_rc=1
@@ -479,15 +491,19 @@ xray_launch_redirect() {   # id, sanitized source, PID file, log, SOCKS port
     XRD_LOCK_BUSY=2 xrd_locked xray_launch_locked "$@"
 }
 xray_launch_socks() {   # same arguments as xray_launch_redirect
-    daemon_exec_nofile start-stop-daemon -S -b -m -p "$3" -x /bin/sh -- -c "XRAY_LOCATION_ASSET='$(xp_asset_dir "$XRAY")' exec $(xray_go_cap)'$XRAY' run -c '$2' >>'$4' 2>&1" || return 1
+    xray_go_admit "$1" || return $?
+    go_launch start-stop-daemon -S -b -m -p "$3" -x /bin/sh -- -c "$(go_handoff_code)XRAY_LOCATION_ASSET='$(xp_asset_dir "$XRAY")' exec $(xray_go_cap "$1")'$XRAY' run -c '$2' >>'$4' 2>&1" enodia-go "$ENODIA_DIR/daemon-lib.sh" "${GO_RANK:-}" || { go_release; return 1; }
+    go_release_pidfile "$3" xray
 }
 xray_launch_locked() {
     xray_launch_redirect_locked "$@"
-    case "$?" in 0) return 0 ;; 2) return 2 ;; esac
+    case "$?" in 0) return 0 ;; 2) return 2 ;; 3) return 1 ;; 7) return 7 ;; esac
     # Keep admission until the background SOCKS launch has registered its PID and listener.
     [ ! -e "$(xrd_runtime_file "$1").stopping" ] || return 2
     pid_runs "$(cat "$3" 2>/dev/null)" xray && return 2
-    xray_launch_socks "$@" && daemon_wait_port "$3" xray 8 "$SOCKS_ADDR" "$5" || return 1
+    xray_launch_socks "$@" && daemon_wait_port "$3" xray 8 "$SOCKS_ADDR" "$5"; _xll_rc=$?
+    go_release
+    return "$_xll_rc"
 }
 xray_launch_redirect_locked() {
     xrd_requested || return 1
@@ -514,9 +530,10 @@ xray_launch_redirect_locked() {
         rm -f "$_xlr_stage"
         return 1
     fi
-    if daemon_exec_nofile start-stop-daemon -S -b -m -p "$3" -x /bin/sh -- -c "XRAY_LOCATION_ASSET='$(xp_asset_dir "$XRAY")' exec $(xray_go_cap)'$XRAY' run -c '$_xlr_runtime' >>'$4' 2>&1" &&
+    xray_go_admit "$1" || { _xga_rc=$?; xray_redir_release "$1" >/dev/null 2>&1; return "$_xga_rc"; }
+    if go_launch start-stop-daemon -S -b -m -p "$3" -x /bin/sh -- -c "$(go_handoff_code)XRAY_LOCATION_ASSET='$(xp_asset_dir "$XRAY")' exec $(xray_go_cap "$1")'$XRAY' run -c '$_xlr_runtime' >>'$4' 2>&1" enodia-go "$ENODIA_DIR/daemon-lib.sh" "${GO_RANK:-}" &&
         daemon_wait_port "$3" xray 8 "$SOCKS_ADDR" "$5" &&
-        xray_redir_listeners "$3" "$_xlr_port" "$_xlr_lan" "$_xlr_guest"; then return 0; fi
+        xray_redir_listeners "$3" "$_xlr_port" "$_xlr_lan" "$_xlr_guest"; then go_release; return 0; fi
     log "TCP REDIRECT listener unavailable, using hev"
     _xlr_pid=$(cat "$3" 2>/dev/null)
     start-stop-daemon -K -p "$3" >/dev/null 2>&1
@@ -657,9 +674,11 @@ start_daemons_impl() {
     # Ждём порт, ПОКА ЖИВ ПРОЦЕСС (daemon-lib.sh): 8 с — срок для флеша, на накопителе владелец
     # поднимет потолок сам. Труп же не ждём вовсе — отказ приходит сразу и НАЗЫВАЕТ причину.
     if ! daemon_wait_port "$XRAY_PID" xray 8 "$SOCKS_ADDR" "$SOCKS_PORT"; then
+        go_release
         log "xray не слушает $SOCKS_PORT: $DAEMON_WAIT_WHY. Лог:"; tail -n 15 "$XRAY_LOG" 2>/dev/null
         return 1
     fi
+    go_release
     daemon_xray_ready "$XRAY_PID" "$XRAY_JSON" "$SOCKS_PORT" || { log "$DAEMON_WAIT_WHY"; return 1; }
     socks_ours || { log "socks $SOCKS_PORT держит ЧУЖОЙ демон — наш xray не забиндил (несущую поверх чужого socks не поднимаю)"; return 1; }
     access_retire_after_start
@@ -760,9 +779,10 @@ restart_xray_impl() {
         log "restart_xray: xray не запущен"; return 1
     }
     if [ -n "${ENODIA_SELECTION_TOKEN:-}" ] && ip link show "$TUN" >/dev/null 2>&1; then
-        carrier_trial_track xray 0 "$TUN" "$(cat "$XRAY_PID" 2>/dev/null)" xray || return 1
+        carrier_trial_track xray 0 "$TUN" "$(cat "$XRAY_PID" 2>/dev/null)" xray || { go_release; return 1; }
     fi
-    daemon_wait_port "$XRAY_PID" xray 8 "$SOCKS_ADDR" "$SOCKS_PORT" || { log "restart_xray: $DAEMON_WAIT_WHY"; return 1; }
+    daemon_wait_port "$XRAY_PID" xray 8 "$SOCKS_ADDR" "$SOCKS_PORT" || { go_release; log "restart_xray: $DAEMON_WAIT_WHY"; return 1; }
+    go_release
     daemon_xray_ready "$XRAY_PID" "$XRAY_JSON" "$SOCKS_PORT" || return 1
     socks_ours || return 1
     if command -v xray_redir_refresh >/dev/null 2>&1; then xray_redir_refresh 1; fi
@@ -1111,6 +1131,8 @@ slot_gen_conf() {   # $1 = id ; $2 = имя конфига ; 0 = готов
 }
 
 slot_start_daemons() {   # $1 = id ; $2 = имя конфига
+    xray_go_admit "$1" "xray exit $1" || return $?
+    if command -v go_slot_road_before >/dev/null 2>&1; then go_slot_road_before xray "$2" "$1" || return $?; fi
     xray_endpoint_run "$1" slot_stop_daemons slot_start_daemons_impl "$1" "$2"
 }
 slot_start_daemons_impl() {   # $1 = id ; $2 = config name
@@ -1128,9 +1150,11 @@ slot_start_daemons_impl() {   # $1 = id ; $2 = config name
         xray_launch_redirect "$_id" "$(slot_conf "$_id")" "$(slot_xray_pid "$_id")" "$(slot_xray_log "$_id")" "$_port" || return $?
     fi
     if ! slot_wait_socks "$_port" "$(slot_xray_pid "$_id")" xray; then
+        go_release
         log "слот №$_id: xray не слушает :$_port ($DAEMON_WAIT_WHY). Лог:"; tail -n 15 "$(slot_xray_log "$_id")" 2>/dev/null
         return 1
     fi
+    go_release
     daemon_xray_ready "$(slot_xray_pid "$_id")" "$(slot_conf "$_id")" "$_port" || return 1
     slot_hev_up "$_id"          # hev + ожидание xtunN (общий слой)
 }
@@ -1163,7 +1187,10 @@ cmd_slot_up() {   # $1 = id ; $2 = имя конфига
     _id="$1"; _cfg="$2"
     case "$_id" in [2-7]) ;; *) log "слот: id = 2..7"; return 1 ;; esac
     [ -n "$_cfg" ] && [ "$_cfg" != "-" ] || { log "слот №$_id: не задан конфиг сервера"; return 1; }
-    if ! slot_start_daemons "$_id" "$_cfg"; then
+    slot_start_daemons "$_id" "$_cfg"; _ssd_rc=$?
+    go_release
+    [ "$_ssd_rc" != 7 ] || return 7
+    if [ "$_ssd_rc" != 0 ]; then
         log "слот №$_id: xray-несущая не поднялась -> выход живёт по fallback-политике (mark-core)"
         return 1
     fi

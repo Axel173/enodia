@@ -152,12 +152,14 @@ stst=none; storetot=0; storefree=0; storepct=0
 if [ -f "$D/store-lib.sh" ]; then . "$D/store-lib.sh"; fi
 if command -v store_state >/dev/null 2>&1; then
 	stst=$(store_state)
-	if [ "$stst" = ok ]; then
+	if [ "$stst" = ok ] || [ "$stst" = ro ]; then
 		# fs_line печатает «<всего_КБ> <свободно_КБ> <точка>»: точка ПОСЛЕДНЕЙ (в ней бывает пробел), числа
 		# берём С НАЧАЛА.
 		# КИЛОБАЙТЫ, а не байты: 32-ГБ накопитель в байтах — 3.4e10, а арифметика шелла
 		# тут не обязана быть 64-битной; КБ (3.3e7) помещаются с запасом.
-		_sl=$(fs_line "$(store_root)")
+		_st_p=$(store_root); [ -n "$_st_p" ] || _st_p=$(store_ro_root)
+		_sl=$(fs_line "$_st_p")
+		unset _st_p
 		if [ -n "$_sl" ]; then
 			storetot=${_sl%% *}; _sl=${_sl#* }; storefree=${_sl%% *}
 			# ЧИСЛОВОЙ ГАРД ПЕРЕД АРИФМЕТИКОЙ, и он не formality: `$(( слово/1024 ))` в busybox ash —

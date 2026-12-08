@@ -934,13 +934,29 @@ slot_key_guard() {
 # A HEAVY EXIT (Xray, Hysteria2) is a second Go daemon beside the main tunnel, and on a 393-MB router the second one took the tunnel
 # down with it (BE6500 tester, OOM 24.10.2026). Created or switched on only while there is room (daemon-lib.sh::daemon_ram_room);
 # AmneziaWG, ByeDPI and Zapret are light and pass. The person's action is asked, not the watchdog's re-raise of a running exit.
-slot_ram_guard() {   # $1 = transport
+# Since MOD-1b the heavy exit asks the SHARED GO POOL's verdict (daemon-lib.sh::go_judge) — the one its launch will get: the pool's
+# room after the main carrier, its road and the other wanted roles of a higher rank, and the RSS loan. An AmneziaWG exit still passes
+# here: its launch asks the same verdict and is deferred with words, the exit kept. An older library — the plain RAM check.
+slot_ram_guard() {   # $1 = transport, [$2 = exit id; none — a new exit], [$3 = replaced transport]
     case "$1" in
         xray) _srg=Xray; _need_kb=$DAEMON_GO_NEED_KB ;;
         hy2) _srg=Hysteria2; _need_kb=$DAEMON_GO_NEED_KB ;;
         trusttunnel) _srg=TrustTunnel; _need_kb=$DAEMON_TT_NEED_KB ;;
         *) return 0 ;;
     esac
+    if [ "$1" != trusttunnel ] && command -v go_judge >/dev/null 2>&1; then
+        _srg_ex=''; [ "${3:-}" = awg ] && [ -n "${2:-}" ] && _srg_ex="awg exit $2"
+        go_judge "$1" exit "${2:--}" "$_srg_ex"
+        case "$?" in
+            0) return 0 ;;
+            1)
+                case "$GO_WHY" in
+                    'мало свободной памяти ('*) echo "[slots] мало свободной памяти для ещё одного $_srg ($DAEMON_RAM_WHY) — выход не поднимаю: он уронил бы основной туннель" ;;
+                    *) echo "[slots] выход $_srg не поднимаю: $GO_WHY" ;;
+                esac
+                return 1 ;;
+        esac
+    fi
     command -v daemon_ram_room >/dev/null 2>&1 || return 0
     daemon_ram_room "$_need_kb" && return 0
     echo "[slots] мало свободной памяти для ещё одного $_srg ($DAEMON_RAM_WHY) — выход не поднимаю: он уронил бы основной туннель"
@@ -1100,7 +1116,7 @@ cmd_set() {
                     echo "[slots] слот №$id: $updated"
                     return 0
                 fi
-                slot_ram_guard "$old_t" || return 1
+                slot_ram_guard "$old_t" "$id" || return 1
                 reup=1
             fi
             old_keep=$new_keep ;;
@@ -1116,7 +1132,8 @@ cmd_set() {
     # A heavy daemon replacing a light one on an exit that runs (AmneziaWG → Xray) is a second Go daemon now: asked as add/enable are;
     # heavy → heavy frees its own memory first (review s.166 r1).
     if [ "$field" = transport ] && [ "$old_en" = on ]; then
-        case "$(echo "$line" | cut -f3)" in xray|hy2) ;; *) slot_ram_guard "$old_t" || return 1 ;; esac
+        _old_tr=$(echo "$line" | cut -f3)
+        case "$_old_tr" in xray|hy2) ;; *) slot_ram_guard "$old_t" "$id" "$_old_tr" || return 1 ;; esac
     fi
     if [ "$field" = config ] && [ -f "$ENODIA_DIR/road.sh" ] && [ -n "$(sh "$ENODIA_DIR/road.sh" get "$old_t" "$old_cfg" 2>/dev/null)" ]; then
         slot_road_guard "$id" "ставьте ему конфиг, который сам едет по дороге" || return 1
@@ -1317,7 +1334,7 @@ cmd_toggle() {
         slot_config_present "$_tl_kind" "$_tl_name" && slot_key_guard "$_tl_kind" "$_tl_name" "$id" || return 1
         if [ "$_tl_kind" = awg ]; then slot_road_clash "$id" "$_tl_name" || return 1; fi
         # Already on (a second tab): its daemon runs and is counted in the memory already — no second admission.
-        if [ "$(printf '%s' "$_tl" | cut -f6)" != on ]; then slot_ram_guard "$_tl_kind" || return 1; fi
+        if [ "$(printf '%s' "$_tl" | cut -f6)" != on ]; then slot_ram_guard "$_tl_kind" "$id" || return 1; fi
         # Порядок: сперва пишем on (диспетч slot-up в плагин ТРЕБУЕТ включённый слот —
         # _slot_dispatch читает поле en), затем ввод в строй. Запись не прошла (реестр занят) —
         # НЕ активируем: диспетч всё равно увидел бы off, а мы отрапортовали бы «включён».

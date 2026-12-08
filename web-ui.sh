@@ -55,22 +55,32 @@ ENODIA_DIR=${ENODIA_DIR:-/data/usr/app/enodia}
 ENODIA_BIN=${ENODIA_BIN:-/data/usr/app/enodia-bin}
 ENODIA_STATE=${ENODIA_STATE:-/data/usr/app/enodia-state}
 DOCROOT="$ENODIA_DIR/web"
-# Пароль панели — у владельца (totp.sh: pw_set/pw_verify/pw_migrate, файл .panel-pass). Сорсим
-# как библиотеку; без неё (payload старее) setpass откажет, а start не поднимет панель без пароля.
-TOTP_LIB=1
-if [ -f "$ENODIA_DIR/totp.sh" ]; then . "$ENODIA_DIR/totp.sh"; fi
-# router-lib.sh — ради lan_if ниже (имя LAN-моста спрашиваем у владельца, см. LISTEN).
-if [ -f "$ENODIA_DIR/router-lib.sh" ]; then . "$ENODIA_DIR/router-lib.sh"; fi
+# When run staged from a package (e.g. PC uninstall), prefer libraries beside this script over
+# $ENODIA_DIR so old/missing/corrupt installed libraries cannot break teardown or skip daemon_wait_gone.
+WUI_HERE=$(dirname "$0")
+UN_HERE=${UN_HERE:-$WUI_HERE}
+if [ -f "$WUI_HERE/label-lib.sh" ]; then . "$WUI_HERE/label-lib.sh"
+elif [ -f "$ENODIA_DIR/label-lib.sh" ]; then . "$ENODIA_DIR/label-lib.sh"; fi
 # ip-lib.sh — имя WAN (wan_iface) и «приватный ли адрес» (is_private_ip) для вердикта «достучатся
 # ли снаружи»; clock-lib.sh — «настоящие ли часы» (clock_sane) для выписки сертификата. Владельцы
 # ответов — там (следят C81/C82); шимы стоят у мест использования.
-if [ -f "$ENODIA_DIR/ip-lib.sh" ]; then . "$ENODIA_DIR/ip-lib.sh"; fi
-if [ -f "$ENODIA_DIR/clock-lib.sh" ]; then . "$ENODIA_DIR/clock-lib.sh"; fi
+if [ -f "$WUI_HERE/clock-lib.sh" ]; then . "$WUI_HERE/clock-lib.sh"
+elif [ -f "$ENODIA_DIR/clock-lib.sh" ]; then . "$ENODIA_DIR/clock-lib.sh"; fi
 command -v clock_sane >/dev/null 2>&1 || clock_sane() { _csn=${1:-$(date +%s 2>/dev/null)}; case "$_csn" in ''|*[!0-9]*) return 1 ;; esac; [ "$_csn" -gt 1700000000 ] 2>/dev/null && [ "$_csn" -lt 4102444800 ] 2>/dev/null; }
 # Аптайм — у владельца (clock-lib.sh::uptime_s, следит C83); ниже шим. ПОВЕДЕНИЕ БЕЗ БИБЛИОТЕКИ
 # СТАЛО ЧЕСТНЕЕ, а не «как было»: прежний шим отвечал 999999999 ВСЕГДА, то есть на буте без lib
 # печаталось «ВНИМАНИЕ: WAN не определён»; теперь читаем /proc сами и говорим «идёт бут».
 command -v uptime_s >/dev/null 2>&1 || uptime_s() { _cl_u=$(awk '{print int($1)}' /proc/uptime 2>/dev/null); case "$_cl_u" in ''|*[!0-9]*) _cl_u=999999999 ;; esac; echo "$_cl_u"; }
+# Пароль панели — у владельца (totp.sh: pw_set/pw_verify/pw_migrate, файл .panel-pass). Сорсим
+# как библиотеку; без неё (payload старее) setpass откажет, а start не поднимет панель без пароля.
+TOTP_LIB=1
+if [ -f "$WUI_HERE/totp.sh" ]; then . "$WUI_HERE/totp.sh"
+elif [ -f "$ENODIA_DIR/totp.sh" ]; then . "$ENODIA_DIR/totp.sh"; fi
+# router-lib.sh — ради lan_if ниже (имя LAN-моста спрашиваем у владельца, см. LISTEN).
+if [ -f "$WUI_HERE/router-lib.sh" ]; then . "$WUI_HERE/router-lib.sh"
+elif [ -f "$ENODIA_DIR/router-lib.sh" ]; then . "$ENODIA_DIR/router-lib.sh"; fi
+if [ -f "$WUI_HERE/ip-lib.sh" ]; then . "$WUI_HERE/ip-lib.sh"
+elif [ -f "$ENODIA_DIR/ip-lib.sh" ]; then . "$ENODIA_DIR/ip-lib.sh"; fi
 # LISTEN — реальный LAN-IP роутера, НЕ хардкод: роутер не всегда на .1 (бывает
 # .100/.31), а захардкоженный .1 → uhttpd не забиндится на несуществующий адрес и панель
 # не поднимется. Берём адрес основного LAN-бриджа; фолбэк на .1, если детект не удался.
@@ -82,6 +92,7 @@ LISTEN=$(ip -4 addr show "$LAN_IF" 2>/dev/null | awk '/inet /{print $2; exit}' |
 [ -n "$LISTEN" ] || LISTEN=192.168.31.1
 PORT=8088
 PIDFILE=/tmp/enodia-uhttpd-web.pid
+PANEL_LOCK=/tmp/enodia-panel-access.lock
 UHTTPD=/usr/sbin/uhttpd
 
 # --- HTTPS-терминатор -------------------------------------------------------
@@ -89,7 +100,8 @@ UHTTPD=/usr/sbin/uhttpd
 # на съёмный носитель нельзя (выдернул флешку — потерял вход в панель, в том числе снаружи), и
 # держит это не проверка здесь, а БЕЛЫЙ список $STORE_MOVABLE в store-lib.sh, куда panel-tls
 # сознательно не входит: движку оффлоада просто нечего с ним делать. Здесь мы читаем факт.
-if [ -f "$ENODIA_DIR/store-lib.sh" ]; then . "$ENODIA_DIR/store-lib.sh"; fi
+if [ -f "$WUI_HERE/store-lib.sh" ]; then . "$WUI_HERE/store-lib.sh"
+elif [ -f "$ENODIA_DIR/store-lib.sh" ]; then . "$ENODIA_DIR/store-lib.sh"; fi
 command -v bin_path >/dev/null 2>&1 || bin_path() { printf '%s' "$ENODIA_BIN/$1"; }
 TLS_BIN=$(bin_path panel-tls)
 TLS_FLAG="$ENODIA_STATE/.panel-tls"      # есть файл = HTTPS включён; содержимое = порт (персист на /data)
@@ -101,6 +113,7 @@ TLS_PORT_DEF=8443                   # 443 занят стоковым nginx — 
 
 # --- Доступ снаружи (WAN) ---------------------------------------------------
 WAN_FLAG="$ENODIA_STATE/.panel-wan"      # есть файл = порт открыт наружу (персист на /data)
+WAN_CLOSE="$ENODIA_STATE/.panel-wan-close"
 WAN_CHAIN=PANEL_WAN                 # СВОЯ цепочка (как ENODIA_GEOBLK/VPN_PORTS) — снимается целиком
 WAN_DNAT=PANEL_WAN_DNAT             # она же в nat: заводит пакет с WAN на LAN-сокет panel-tls
 WAN_HOOK=input_wan_rule             # штатный пустой хук fw3 внутри zone_wan_input
@@ -110,26 +123,48 @@ WAN_RATE=30/min                     # новых соединений с адр�
 WAN_BURST=60                        # запас на первый заход (панель тянет статику+CGI параллельно)
 WAN_IP_FILE="$ENODIA_STATE/.panel-wan-ip"  # последний известный внешний адрес (персист) — см. wan_ip_watch
 
-# Сброс УЖЕ УСТАНОВЛЕННЫХ соединений (ct-lib.sh) — нужен ровно одному месту: «закрыл доступ
-# снаружи» обязано оборвать уже открытые снаружи сессии. Шим = прежнее поведение.
-if [ -f "$ENODIA_DIR/ct-lib.sh" ]; then . "$ENODIA_DIR/ct-lib.sh"; fi
 # «Слушает ли кто-то порт» — у владельца (daemon-lib.sh::daemon_port_listens); шим — та же строка.
-if [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi
+if [ -f "$WUI_HERE/daemon-lib.sh" ]; then . "$WUI_HERE/daemon-lib.sh"
+elif [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi
 command -v daemon_port_listens >/dev/null 2>&1 || daemon_port_listens() { netstat -ltn 2>/dev/null | grep -q "$1:$2 "; }
 command -v daemon_wait_gone >/dev/null 2>&1 || daemon_wait_gone() { return 0; }   # старая библиотека — не ждём, как раньше
-# Ожидание xtables-лока: ipt-lib.sh подменяет команду `iptables` и добавляет `-w`. Лок занят
-# чужим кроном ⇒ без ожидания правило МОЛЧА не встаёт. Нет файла — прежний путь байт-в-байт.
-if [ -f "$ENODIA_DIR/ipt-lib.sh" ]; then . "$ENODIA_DIR/ipt-lib.sh"; fi
+# Ожидание xtables-лока: ipt-lib.sh подменяет команду `iptables` и добавляет `-w` (BEFORE ct-lib.sh so ct-lib does not source installed ipt-lib).
+if [ -f "$WUI_HERE/ipt-lib.sh" ]; then . "$WUI_HERE/ipt-lib.sh"
+elif [ -f "$ENODIA_DIR/ipt-lib.sh" ]; then . "$ENODIA_DIR/ipt-lib.sh"; fi
+# Сброс УЖЕ УСТАНОВЛЕННЫХ соединений (ct-lib.sh) — нужен ровно одному месту: «закрыл доступ
+# снаружи» обязано оборвать уже открытые снаружи сессии. Шим = прежнее поведение.
+if [ -f "$WUI_HERE/ct-lib.sh" ]; then . "$WUI_HERE/ct-lib.sh"
+elif [ -f "$ENODIA_DIR/ct-lib.sh" ]; then . "$ENODIA_DIR/ct-lib.sh"; fi
 command -v ct_flush_dport >/dev/null 2>&1 || ct_flush_dport() { [ -n "$1" ] && conntrack -D -p tcp --dport "$1" >/dev/null 2>&1; return 0; }
 
 # Язык событийных писем — общий с остальными скриптами (шим, если файла ещё нет).
-if [ -f "$ENODIA_DIR/nf-i18n.sh" ]; then . "$ENODIA_DIR/nf-i18n.sh"; fi
+if [ -f "$WUI_HERE/nf-i18n.sh" ]; then . "$WUI_HERE/nf-i18n.sh"
+elif [ -f "$ENODIA_DIR/nf-i18n.sh" ]; then . "$ENODIA_DIR/nf-i18n.sh"; fi
 command -v nf_lang >/dev/null 2>&1 || nf_lang() { echo ru; }
 
 # «Текст роутера → строка внутри JSON» (cmd_json ниже) — одна копия на проект, в json-lib.sh.
-if [ -f "$ENODIA_DIR/json-lib.sh" ]; then . "$ENODIA_DIR/json-lib.sh"; fi
+if [ -f "$WUI_HERE/json-lib.sh" ]; then . "$WUI_HERE/json-lib.sh"
+elif [ -f "$ENODIA_DIR/json-lib.sh" ]; then . "$ENODIA_DIR/json-lib.sh"; fi
 command -v jesc >/dev/null 2>&1 || {
 	jesc() { tr -d '\033\r' | tr '\n\t' '  ' | cut -c1-"$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+}
+
+panel_lock_hold() {
+	daemon_command_claim "$PANEL_LOCK" 20 || { echo "настройки доступа заняты — повторите позже"; return 1; }
+}
+panel_purge_active() {
+	_ppa=$(cat /tmp/enodia-uninstall.pid 2>/dev/null | tr -cd '0-9')
+	[ -n "$_ppa" ] || return 1
+	if command -v pid_runs >/dev/null 2>&1; then
+		pid_runs "$_ppa" 'uninstall\.sh purge'
+	else
+		[ -d "/proc/$_ppa" ] && [ "$(cat /tmp/enodia-uninstall.mode 2>/dev/null | tr -d ' \r\n')" = purge ]
+	fi
+}
+
+panel_start_skipped() {
+	panel_purge_active || return 1
+	echo "идёт полное удаление — панель не поднимаю"
 }
 
 is_running() {
@@ -190,6 +225,54 @@ tls_orphan_on() {   # $1 — порт: его держит наш сирота?
 	return 1
 }
 tls_pid_ours() { [ -n "$1" ] && tr '\000' ' ' 2>/dev/null < "/proc/$1/cmdline" | grep -q "panel-tls"; }
+# СВОИ ОСИРОТЕВШИЕ uhttpd ПАНЕЛИ — тот же класс, что у терминатора выше (осмотр AX 07.12.2026): пидфайл потерян, а сервер жив
+# 2,8 суток. `stop` его не видел («не запущен»), удаление писало «Панель остановлена», каждый новый `start` падал на занятом порту,
+# а сирота раздавал ту же папку — подмену никто не замечал, и после полного удаления порт так и держал процесс без единого файла.
+# Своего узнаём по argv: uhttpd, раздающий НАШУ папку (`-h $DOCROOT` — им запускается каждый наш uhttpd), кроме записанного в
+# пидфайле. У заглушки накопителя своя папка (её снимает uninstall.sh по своему пидфайлу), у стокового — /www: под шаблон не попадают.
+panel_uhttpd_match() {   # $1 — /proc/<pid>/cmdline; verifies argv[0] is uhttpd and exact -h $DOCROOT
+	[ -r "$1" ] || return 1
+	tr '\000' '\n' 2>/dev/null < "$1" | awk -v root="$DOCROOT" '
+		NR == 1 { httpd = ($0 ~ /(^|\/)uhttpd$/); next }
+		httpd && previous == "-h" && $0 == root { found = 1; exit }
+		{ previous = $0 }
+		END { exit !found }
+	'
+}
+panel_orphans() {
+	[ -r /proc/self/cmdline ] || return 1
+	_upo=$(cat "$PIDFILE" 2>/dev/null)
+	for _upf in $(grep -l "[u]httpd" /proc/[0-9]*/cmdline 2>/dev/null); do   # argv0: ищем САМУ программу (/usr/sbin/uhttpd); скобка — чтобы grep не нашёл себя (C115)
+		_upp=${_upf#/proc/}; _upp=${_upp%/cmdline}
+		[ "$_upp" = "$_upo" ] && continue
+		panel_uhttpd_match "$_upf" && echo "$_upp"
+	done
+	return 0
+}
+panel_orphans_stop() {   # гасит сирот (SIGTERM → SIGKILL) и ждёт, пока порт отпустят (0=снят, 1=не было, 2=пережил)
+	_upl=$(panel_orphans)
+	[ -n "$_upl" ] || return 1
+	for _o in $_upl; do kill "$_o" 2>/dev/null; done
+	_up_left=""
+	for _o in $_upl; do
+		daemon_wait_gone "$_o" 2 || _up_left="$_up_left $_o"
+	done
+	if [ -n "$_up_left" ]; then
+		for _o in $_up_left; do
+			panel_uhttpd_match "/proc/$_o/cmdline" && kill -9 "$_o" 2>/dev/null
+		done
+		_up_still=""
+		for _o in $_up_left; do
+			daemon_wait_gone "$_o" 3 || _up_still="$_up_still $_o"
+		done
+		if [ -n "$_up_still" ]; then
+			echo "сирота панели не остановился (pid $(echo $_up_still))"
+			return 2
+		fi
+	fi
+	echo "сирота панели снят (pid $(echo $_upl))"
+	return 0
+}
 
 # Самоподписанный сертификат живёт на /data (переживает ребут; /etc = ramfs).
 # ГЕЙТ ПО ЧАСАМ ОБЯЗАТЕЛЕН: RTC на роутере нет, до ntpsetclock время = 1970, и выписанный
@@ -240,13 +323,14 @@ tls_stop() {
 	tls_pid_ours "$_tsp" && kill "$_tsp" 2>/dev/null
 	for _o in $_tso; do kill "$_o" 2>/dev/null; done
 	# Порт отпускает только мёртвый: перезапуск (перевыпуск и перечитывание сертификата) биндит ТОТ ЖЕ порт сразу за нами.
-	[ "$_tsour" = 1 ] && daemon_wait_gone "$_tsp" 5
-	for _o in $_tso; do daemon_wait_gone "$_o" 5; done
+	if [ "$_tsour" = 1 ]; then daemon_wait_gone "$_tsp" 5 || return 1; fi
+	for _o in $_tso; do daemon_wait_gone "$_o" 5 || return 1; done
 	: > "$TLS_PID"
 	echo "HTTPS остановлен"
 }
 
-wan_enabled() { [ -f "$WAN_FLAG" ]; }
+# Keep the 2FA gate closed while residual exposure is still possible.
+wan_enabled() { [ -f "$WAN_FLAG" ] || [ -f "$WAN_CLOSE" ]; }
 
 # WAN-интерфейс — у владельца (ip-lib.sh::wan_iface, сорсится в шапке; следит C81): dev дефолта
 # main, свои несущие исключены. До 05.09.2026 тут жила СВОЯ версия — uci, а фолбэком `ip route
@@ -317,20 +401,21 @@ Access from outside is still on, the login is still the panel password." >/dev/n
 # Правило ставим ИДЕМПОТЕНТНО и пересобираем цепочку с нуля: TLS-порт мог смениться, а старое
 # правило осталось бы открытым портом в интернет — ровно тот случай, где «досборка» опаснее пересборки.
 wan_rule_apply() {
+	if [ -f "$WAN_CLOSE" ]; then wan_close_finish; return $?; fi
 	wan_enabled || return 0
 	tls_enabled || return 0     # без HTTPS наружу не открываем НИКОГДА (см. шапку)
 	# …И БЕЗ ЖИВОГО ТЕРМИНАТОРА ТОЖЕ (ревью шага 7a): флаг HTTPS ещё не значит, что порт слушает НАШ panel-tls. Не поднялся — порт
 	# наружу закрываем (снятое правило вернёт следующий тик, когда терминатор встанет), а не заводим трафик в пустоту или в
 	# чужую службу на том же порту.
 	if ! tls_running; then
-		if iptables -L "$WAN_CHAIN" -n >/dev/null 2>&1 || wan_rule_active; then wan_rule_clear; fi
+		if ! wan_tables_clean; then wan_rule_clear || return 1; fi
 		echo "HTTPS не работает — порт наружу закрыт до его подъёма"
 		return 0
 	fi
 	iptables -L "$WAN_HOOK" -n >/dev/null 2>&1 || { echo "нет цепочки $WAN_HOOK (fw3 не поднят?)"; return 1; }
 	p=$(tls_port)
 	iptables -N "$WAN_CHAIN" 2>/dev/null
-	iptables -F "$WAN_CHAIN" 2>/dev/null
+	iptables -F "$WAN_CHAIN" 2>/dev/null || return 1
 	# Порядок внутри цепочки = порядок отказов: сперва потолок одновременных, затем темп новых,
 	# и только потом ACCEPT. Не попавшее в ACCEPT проваливается обратно в zone_wan_input → REJECT.
 	# Код возврата лимитов ПРОВЕРЯЕМ: `-m hashlimit --help` доказывает лишь наличие библиотеки
@@ -343,7 +428,7 @@ wan_rule_apply() {
 		--hashlimit-above "$WAN_RATE" --hashlimit-burst "$WAN_BURST" \
 		--hashlimit-mode srcip --hashlimit-name paneltls -j DROP 2>/dev/null || lim=0
 	iptables -A "$WAN_CHAIN" -p tcp --dport "$p" -j ACCEPT || { wan_rule_clear; echo "не удалось поставить правило"; return 1; }
-	iptables -C "$WAN_HOOK" -j "$WAN_CHAIN" 2>/dev/null || iptables -I "$WAN_HOOK" 1 -j "$WAN_CHAIN"
+	iptables -C "$WAN_HOOK" -j "$WAN_CHAIN" 2>/dev/null || iptables -I "$WAN_HOOK" 1 -j "$WAN_CHAIN" || return 1
 	[ "$lim" = 1 ] || echo "ВНИМАНИЕ: ограничитель частоты подключений не встал — порт открыт без защиты от перебора"
 	# panel-tls слушает ЛОКАЛЬНЫЙ LAN-адрес, и пакет, пришедший на WAN-адрес, до этого сокета сам
 	# не доедет: разрешающего правила мало, слушателя на внешнем адресе просто нет («порт закрыт»
@@ -353,9 +438,9 @@ wan_rule_apply() {
 	wi=$(wan_iface)
 	if [ -n "$wi" ]; then
 		iptables -t nat -N "$WAN_DNAT" 2>/dev/null
-		iptables -t nat -F "$WAN_DNAT" 2>/dev/null
+		iptables -t nat -F "$WAN_DNAT" 2>/dev/null || return 1
 		iptables -t nat -A "$WAN_DNAT" -i "$wi" -p tcp --dport "$p" -j DNAT --to-destination "$LISTEN:$p" 2>/dev/null \
-			|| echo "ВНИМАНИЕ: не удалось завернуть WAN-трафик на панель (DNAT) — снаружи не откроется"
+			|| { echo "не удалось завернуть WAN-трафик на панель (DNAT)"; return 1; }
 		# HAIRPIN (NAT loopback): ИЗ ДОМА внешний адрес не открывался — пакет к WAN-IP приходит на
 		# br-lan, правило выше его не ловит (`-i <wan>`), слушателя на внешнем адресе нет ⇒ RST.
 		# Одна и та же ссылка обязана работать в любой сети, иначе «снаружи открывается, а дома нет»
@@ -369,7 +454,7 @@ wan_rule_apply() {
 				-j DNAT --to-destination "$LISTEN:$p" 2>/dev/null \
 				|| echo "ВНИМАНИЕ: не удалось завернуть домашний трафик на внешний адрес (hairpin)"
 		fi
-		iptables -t nat -C PREROUTING -j "$WAN_DNAT" 2>/dev/null || iptables -t nat -I PREROUTING 1 -j "$WAN_DNAT"
+		iptables -t nat -C PREROUTING -j "$WAN_DNAT" 2>/dev/null || iptables -t nat -I PREROUTING 1 -j "$WAN_DNAT" || return 1
 	else
 		# На буте WAN (PPPoE, медленный DHCP) может ещё не подняться: heal зовёт нас в 5.17 раньше
 		# дозвона, а cron `start` (*/5) переиграет правило, как только дефолт появится — это ожидание,
@@ -392,24 +477,47 @@ wan_limits_ok() {
 	[ "${n:-0}" -ge 2 ] 2>/dev/null
 }
 
-wan_rule_clear() {
-	# Ссылок может быть несколько (переигрыш поверх недоснятой) — снимаем, пока снимается.
+# A successful table read proves absence even on firmware where a failed
+# selector check can mean either a missing chain or a read error.
+wan_table_clean() {
+	_wtc_rules=$(iptables -t "$1" -S 2>/dev/null) || return 1
+	printf '%s\n' "$_wtc_rules" | awk -v chain="$2" '
+		$1 == "-N" && $2 == chain { found=1 }
+		$1 == "-A" { for (i=3; i<NF; i++) if (($i=="-j" || $i=="-g") && $(i+1)==chain) found=1 }
+		END { exit found }'
+}
+
+wan_tables_clean() {
+	_wtc_ok=0
+	wan_table_clean filter "$WAN_CHAIN" || _wtc_ok=1
+	wan_table_clean nat "$WAN_DNAT" || _wtc_ok=1
+	return "$_wtc_ok"
+}
+
+wan_rules_remove() {
+	_wrc_had=0
+	# Several jumps can accumulate on a partial replay — remove all of them.
 	while iptables -C "$WAN_HOOK" -j "$WAN_CHAIN" 2>/dev/null; do
 		iptables -D "$WAN_HOOK" -j "$WAN_CHAIN" 2>/dev/null || break
+		_wrc_had=1
 	done
-	iptables -F "$WAN_CHAIN" 2>/dev/null
-	iptables -X "$WAN_CHAIN" 2>/dev/null
+	iptables -F "$WAN_CHAIN" 2>/dev/null && _wrc_had=1
+	iptables -X "$WAN_CHAIN" 2>/dev/null && _wrc_had=1
 	while iptables -t nat -C PREROUTING -j "$WAN_DNAT" 2>/dev/null; do
 		iptables -t nat -D PREROUTING -j "$WAN_DNAT" 2>/dev/null || break
+		_wrc_had=1
 	done
-	iptables -t nat -F "$WAN_DNAT" 2>/dev/null
-	iptables -t nat -X "$WAN_DNAT" 2>/dev/null
-	# Старые соединения переживают снятие правил (NSS/conntrack держит трансляцию) — гасим их,
-	# иначе уже открытая снаружи сессия продолжает работать после «закрыл доступ». Владелец
-	# сброса один — ct-lib.sh: на ядре 4.4 утилиты conntrack нет, и проверка `command -v` честно
-	# отказывалась, оставляя чужую сессию живой; там сброс делает ручка ускорителя.
-	ct_flush_dport "$(tls_port)"
-	return 0
+	iptables -t nat -F "$WAN_DNAT" 2>/dev/null && _wrc_had=1
+	iptables -t nat -X "$WAN_DNAT" 2>/dev/null && _wrc_had=1
+	wan_tables_clean
+}
+
+wan_rule_clear() {
+	wan_rules_remove; _wrc_rc=$?
+	# Routine panel stop flushes only when it changed the firewall. The no-tool
+	# fallback defuncts ECM flows for the whole router.
+	[ "$_wrc_had" = 1 ] && ct_flush_dport "$(tls_port)"
+	return "$_wrc_rc"
 }
 
 # «Правило стоит» = ОБА звена: разрешение в filter И заворот в nat. Без второго снаружи будет
@@ -442,6 +550,7 @@ totp_on() {
 # его раньше этой проверки, — и выяснилось бы это в отъезде. Для таких установок панель показывает
 # предупреждение рядом с тумблером.
 wan_on() {
+	if [ -f "$WAN_CLOSE" ]; then wan_close_finish || return 1; fi
 	tls_enabled || { echo "сперва включите HTTPS ($0 tls-on) — наружу открываем только его"; return 1; }
 	tls_running || { echo "HTTPS включён, но panel-tls не работает — сперва почините его"; return 1; }
 	_2fa=0; totp_on && _2fa=1
@@ -451,8 +560,8 @@ wan_on() {
 		echo "осознанно открыть без него: $0 wan-on --force"
 		return 1
 	fi
-	: > "$WAN_FLAG"
-	wan_rule_apply || { rm -f "$WAN_FLAG"; return 1; }
+	: > "$WAN_FLAG" || return 1
+	wan_rule_apply || { wan_off >/dev/null; return 1; }
 	# ГОНКА С «ВЫКЛЮЧИТЬ ВТОРОЙ ФАКТОР» ИЗ ДРУГОЙ ВКЛАДКИ (ревью шага 7a, круг 2): тот проверил «снаружи закрыто», пока мы
 	# проверяли «второй фактор есть», — и оба прошли. Проверка ПОСЛЕ записи с обеих сторон (там — после снятия) закрывает окно:
 	# кто кончил последним, тот и видит чужой итог.
@@ -477,9 +586,48 @@ wan_on() {
 	fi
 }
 
+wan_close_error() { echo "не удалось подтвердить закрытие доступа снаружи — очистка будет повторена"; return 1; }
+
+wan_close_finish() {
+	read -r _wcf_mode _wcf_cut < "$WAN_CLOSE" || return 1
+	rm -f "$WAN_FLAG" || { wan_close_error; return 1; }
+	wan_rules_remove || { wan_close_error; return 1; }
+	if [ "$_wcf_cut" = 1 ] || [ "$_wrc_had" = 1 ]; then
+		ct_flush_dport "$(tls_port)"
+	fi
+	# Established input may still pass and ECM defunct leaves the NAT binding
+	# intact. Retire the TLS sockets themselves before restoring LAN HTTPS.
+	if [ "$_wcf_cut" = 1 ] || [ "$_wrc_had" = 1 ] || [ "$_wcf_mode" = tls ]; then
+		tls_stop >/dev/null || { wan_close_error; return 1; }
+	fi
+	if [ "$_wcf_mode" = tls ]; then
+		tls_enabled && panel_guard_move "$(tls_port)" ""
+		rm -f "$TLS_FLAG" || return 1
+	fi
+	rm -f "$WAN_CLOSE" || return 1
+	if [ "$_wcf_mode" = wan ] && [ "$_wcf_cut:$_wrc_had" != 0:0 ]; then
+		# The usual panel replay retries a failed LAN listener start.
+		tls_start || true
+	fi
+}
+
+wan_close() {
+	_wcl_mode=$1; _wcl_cut=0
+	if [ -f "$WAN_CLOSE" ]; then
+		read -r _wcl_prev _wcl_cut < "$WAN_CLOSE" || return 1
+		[ "$_wcl_prev" != tls ] || _wcl_mode=tls
+	elif wan_enabled || ! wan_tables_clean; then
+		_wcl_cut=1
+	elif [ "$_wcl_mode" = wan ]; then
+		return 0
+	fi
+	# Publish a retryable close before changing either table or removing intent.
+	printf '%s %s\n' "$_wcl_mode" "$_wcl_cut" > "$WAN_CLOSE.new" && mv -f "$WAN_CLOSE.new" "$WAN_CLOSE" || return 1
+	wan_close_finish
+}
+
 wan_off() {
-	rm -f "$WAN_FLAG"
-	wan_rule_clear
+	wan_close wan || return 1
 	echo "доступ снаружи закрыт"
 }
 
@@ -609,7 +757,10 @@ setpass() {
 	# (кодом до формы входа) — браузер спрашивал бы пароль дважды, и первый раз — старый. Из CGI
 	# не перезапускаем (мы его потомок, унесли бы собственный ответ): это сделает cron-овский start.
 	if [ "$_sp_flag" = "--no-restart" ] || [ -n "$GATEWAY_INTERFACE" ]; then return 0; fi
-	if basic_running; then echo "снимаю HTTP-Basic (вход теперь формой) — перезапуск"; stop >/dev/null 2>&1; start; fi
+	if basic_running; then
+		panel_lock_hold || return 1
+		if basic_running; then echo "снимаю HTTP-Basic (вход теперь формой) — перезапуск"; stop >/dev/null 2>&1; start; fi
+	fi
 }
 
 # uhttpd поднят ещё с Basic? ` -c ` в его cmdline (NUL-разделённой).
@@ -653,6 +804,8 @@ start_why() {
 }
 
 start() {
+	# Purge may have begun while this command queued for admission.
+	panel_start_skipped && return 0
 	[ -x "$UHTTPD" ] || { echo "нет $UHTTPD"; return 1; }
 	[ -f "$DOCROOT/index.html" ] || { echo "нет $DOCROOT/index.html"; return 1; }
 	# Пароль — у владельца (totp.sh): миграция прежнего web/uhttpd.conf в .panel-pass бежит ЗДЕСЬ
@@ -697,10 +850,22 @@ start() {
 			# перезапуск делает ближайший cron-овский start, один раз на роутер.
 			echo "поднимаю число CGI разом до 8 (было 3 — клик ждал в очереди за фоновыми проверками) — перезапуск"; stop >/dev/null 2>&1
 		else
-			echo "уже работает (pid $(cat "$PIDFILE"))"; tls_start; wan_rule_apply; return 0
+			echo "уже работает (pid $(cat "$PIDFILE"))"
+			[ -f "$WAN_CLOSE" ] || tls_start
+			wan_rule_apply; return $?
 		fi
 	fi
-	[ -f "$PIDFILE" ] && : > "$PIDFILE"
+	# Порт держит НАШ сирота (разбор у panel_orphans) — без замены новый uhttpd упал бы на bind, а сирота так и раздавал бы
+	# панель без пидфайла. Из CGI не меняем: этот CGI — его потомок, ответ ушёл бы вместе с ним; заменит cron-овский start.
+	# Do NOT truncate $PIDFILE before orphan handling: a concurrent start would otherwise see an empty pidfile and kill a fresh uhttpd.
+	if [ -n "$(panel_orphans)" ]; then
+		if [ -n "$GATEWAY_INTERFACE" ]; then
+			echo "панель работает без пидфайла — заменит ближайший плановый запуск"
+			return 0
+		fi
+		panel_orphans_stop; _orc=$?
+		[ "$_orc" = 2 ] && return 1
+	fi
 	# -i .html=htmlwrap — отдавать ДОКУМЕНТ панели с `Cache-Control: no-cache` (заголовков у uhttpd
 	# нет, но есть интерпретатор по расширению). Без этого браузер кэширует index.html эвристически
 	# и после обновления держит СТАРЫЙ документ со СТАРОЙ ссылкой `?v=` ⇒ «фича не приехала»,
@@ -726,30 +891,56 @@ start() {
 	# занят. Ключ есть у стокового uhttpd AX3600 и BE7000 (`uhttpd -h`, 30.10.2026), у прочих моделей не проверен — поэтому его
 	# ставим, только когда этот uhttpd о нём знает (uh_has_n): незнакомый ключ уронил бы старт, и панель не встала бы никогда.
 	_uhn=""; if uh_has_n; then _uhn="-n 8"; fi
+	[ -f "$PIDFILE" ] && : > "$PIDFILE"
 	set -- -f -h "$DOCROOT" -x /cgi-bin \
 		-t 180 -T 120 $_uhn \
 		-p "$LISTEN:$PORT" -I index.html -D -S "$@"
 	start-stop-daemon -S -b -m -p "$PIDFILE" -x "$UHTTPD" -- "$@"
 	sleep 1
 	if is_running; then echo "поднят: http://$LISTEN:$PORT  (pid $(cat "$PIDFILE"))"
-	else echo "не удалось поднять uhttpd: $(start_why "$@")"; return 1; fi
-	tls_start
+	else
+		echo "не удалось поднять uhttpd: $(start_why "$@")"
+		return 1
+	fi
+	[ -f "$WAN_CLOSE" ] || tls_start
 	wan_rule_apply
 }
 
 stop() {
-	wan_rule_clear     # порт наружу без живой панели не держим (флаг остаётся — start вернёт)
-	tls_stop           # сперва терминатор: без бэкенда он всё равно бесполезен
+	_st_rc=0
 	if is_running; then
-		start-stop-daemon -K -p "$PIDFILE" -x "$UHTTPD" 2>/dev/null
+		start-stop-daemon -K -p "$PIDFILE" -x "$UHTTPD" >/dev/null 2>&1
 		# Сигнал ушёл — это ещё не выход: за stop идут бинд того же порта (restart) и снос docroot с настройками (смена раскладки),
 		# и живой ещё сервер отвечал из полуснесённого каталога «нужен вход» (разбор у daemon_wait_gone).
-		daemon_wait_gone "$pid" 5
-		: > "$PIDFILE"
-		echo "остановлен"
+		if ! daemon_wait_gone "$pid" 2; then
+			if panel_uhttpd_match "/proc/$pid/cmdline"; then
+				kill -9 "$pid" 2>/dev/null
+				daemon_wait_gone "$pid" 3 || _st_rc=1
+			fi
+		fi
+		if [ "$_st_rc" = 0 ]; then
+			: > "$PIDFILE"
+			echo "остановлен"
+		else
+			echo "панель не остановилась (pid $pid)"
+		fi
+		panel_orphans_stop; _orc=$?
+		[ "$_orc" = 2 ] && _st_rc=1
 	else
-		echo "не запущен"
+		panel_orphans_stop; _orc=$?
+		case "$_orc" in
+			0) ;;
+			1) echo "не запущен" ;;
+			*) _st_rc=1 ;;
+		esac
 	fi
+	# Only tear down HTTPS/WAN access once the panel uhttpd itself actually stopped: on a failed
+	# purge stop, an HTTPS :8443 tab must stay reachable to read FAIL instead of reporting "Панель удалена".
+	if [ "$_st_rc" = 0 ]; then
+		wan_rule_clear
+		tls_stop
+	fi
+	return "$_st_rc"
 }
 
 tls_on() {
@@ -831,17 +1022,26 @@ tls_reload() {
 # Выключение HTTPS снимает и доступ снаружи, причём ВМЕСТЕ с флагом: иначе следующий tls-on
 # молча вернул бы панель в интернет — неожиданное самораскрытие хуже лишнего клика.
 tls_off() {
-	wan_enabled && { wan_off; echo "(доступ снаружи снят вместе с HTTPS)"; }
-	tls_enabled && panel_guard_move "$(tls_port)" ""
-	tls_stop
-	rm -f "$TLS_FLAG"
+	wan_close tls || return 1
 	echo "HTTPS выключен"
 }
+
+# Admit the entire command. Internal start/stop calls (restart and uhttpd migrations)
+# run in that same shell and keep admission through TLS and WAN replay.
+[ "$1" = start ] && panel_start_skipped && exit 0
+case "$1" in
+	start|stop|restart|tls-on|tls-off|tls-cert|tls-reload|wan-on|wan-off|wan-rule)
+		panel_lock_hold || exit 1 ;;
+esac
+case "$1" in
+	tls-on|tls-cert|tls-reload) if [ -f "$WAN_CLOSE" ]; then wan_close_finish || exit 1; fi ;;
+esac
 
 case "$1" in
 	start)     start ;;
 	stop)      stop ;;
 	restart)   stop; start ;;
+	orphans)   panel_orphans ;;    # pid uhttpd на порту панели без пидфайла (uninstall.sh сверяет снятие по факту)
 	setpass)   setpass "$2" "$3" ;;
 	haspass)   pw_exists ;;        # код 0 — пароль задан (ПК при переустановке: Enter = «оставить прежний»)
 	tls-on)    tls_on "$2" ;;
@@ -859,7 +1059,8 @@ case "$1" in
 	                   if tls_running; then echo "HTTPS: работает (pid $(cat "$TLS_PID")) на https://$LISTEN:$(tls_port)"
 	                   else echo "HTTPS: включён, но НЕ работает (порт $(tls_port); см. $TLS_LOG)"; fi
 	           else echo "HTTPS: выключен"; fi
-	           if wan_enabled; then
+	           if [ -f "$WAN_CLOSE" ]; then echo "Снаружи: закрытие ещё не подтверждено"
+	           elif wan_enabled; then
 	                   v=$(wan_verdict); set -- $v
 	                   if wan_rule_active; then st="правило стоит"; else st="ВКЛЮЧЁН, но правила НЕТ (fw3 смыл?)"; fi
 	                   case "$1" in

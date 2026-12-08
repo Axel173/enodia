@@ -303,10 +303,10 @@ awg_save_backup() (
 # месте, панель показывает «включено», а несущей нет. Матчим по /proc/*/cmdline — зеркало
 # awg_kill_daemon (transport-awg.sh) и srv_kill_daemon (vpn-server.sh).
 awg0_daemon_pids() {
-    for _p in /proc/[0-9]*; do
-        [ -r "$_p/cmdline" ] || continue
-        case "$(tr '\0' ' ' 2>/dev/null < "$_p/cmdline") " in
-            *"amneziawg-go awg0 "*|*"amnezia-wg awg0 "*|*"wireguard-go awg0 "*) echo "${_p#/proc/}" ;;
+    # Prefilter /proc/[0-9]*/cmdline with one grep (C115) instead of forking `tr` per process; exact iface match follows after tr.
+    for _adp_f in $(grep -El '[a]mneziawg-go|[a]mnezia-wg|[w]ireguard-go' /proc/[0-9]*/cmdline 2>/dev/null); do   # argv0: prefilter by binary name, exact iface match follows after tr (C115)
+        case "$(tr '\0' ' ' 2>/dev/null < "$_adp_f") " in
+            *"amneziawg-go awg0 "*|*"amnezia-wg awg0 "*|*"wireguard-go awg0 "*) _adp_p=${_adp_f#/proc/}; echo "${_adp_p%/cmdline}" ;;
         esac
     done
 }
@@ -1090,6 +1090,10 @@ case "$1" in
     --live-only)
         [ "$#" = 2 ] || exit 1
         switch_to "$2" live-only
+        ;;
+    --live-only-probe)
+        [ "$#" = 2 ] || exit 1
+        switch_to "$2" live-only-probe
         ;;
     *)
         switch_to "$1"

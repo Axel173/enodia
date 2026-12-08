@@ -34,7 +34,6 @@ fi
 echo "Content-Type: application/json; charset=utf-8"
 echo "Cache-Control: no-store"
 echo ""
-
 D=${ENODIA_DIR:-/data/usr/app/enodia}
 DS=${ENODIA_STATE:-/data/usr/app/enodia-state}
 DB=${ENODIA_BIN:-/data/usr/app/enodia-bin}
@@ -1559,6 +1558,11 @@ case "$sec" in
 	notify)   emit_notify ;;
 	settings) emit_settings ;;
 	prefs)    emit_prefs ;;
+	wired_tso)
+		# Only the network-tune screen needs this probe. Ignore the usage/KV output of older owners.
+		wt_status=$(sh "$D/net-tune.sh" wired-tso status json 2>/dev/null)
+		case "$wt_status" in '{"supported":true,'*) printf '%s\n' "$wt_status" ;;
+			*) printf '{"supported":false}\n' ;; esac ;;
 	subs)     emit_subs ;;
 	subs_run) emit_subs_run ;;
 	doh)      emit_doh ;;
@@ -1626,6 +1630,12 @@ case "$sec" in
 	# полсотни forks, которые незачем платить в таком ритме. Панель тянет это ЛЕНИВО, по клику.
 	ram) if [ -f "$D/ram-usage.sh" ]; then sh "$D/ram-usage.sh" json
 	     else printf '{"engine":false,"total_b":0,"free_b":0,"avail_b":0,"buffers_b":0,"cached_b":0,"ours_b":0,"ours_n":0,"others_b":0,"others_n":0,"procs":[],"others":[],"rest_b":0,"rest_n":0}\n'; fi ;;
+	# procs — ЕДИНЫЙ СРЕЗ ЦП, ОЗУ И ВСЕХ ПРОЦЕССОВ (ram-usage.sh procs-json) для экрана «Память и процессы».
+	procs)
+		pj=""
+		[ -f "$D/ram-usage.sh" ] && pj=$(sh "$D/ram-usage.sh" procs-json 2>/dev/null | grep '^{' | tail -1)
+		if [ -n "$pj" ]; then printf '%s\n' "$pj"
+		else printf '{"engine":false,"now":0,"up_s":0,"cpu":{"busy_pct":null,"user_pct":0,"sys_pct":0,"irq_pct":0,"iowait_pct":0,"dt":0,"window_s":1,"cores":0,"mhz":0,"per_core":[]},"mem":{"total_b":0,"free_b":0,"avail_b":0,"buffers_b":0,"cached_b":0,"ours_b":0,"fw_b":0,"tmpfs_b":0,"dnsmasq_conf_b":0,"ipset_b":0},"list":[]}\n'; fi ;;
 	stock_svc) if [ -f "$D/stock-svc.sh" ]; then sh "$D/stock-svc.sh" list || printf '{"ok":false}\n'
 	           else printf '{"ok":false,"engine":false}\n'; fi ;;
 	# store — ВНЕШНИЙ НАКОПИТЕЛЬ: включён ли, что на нём лежит, что роутер видит воткнутым.
@@ -1633,7 +1643,7 @@ case "$sec" in
 	# Нет файла (роутер не обновлял скрипты) ⇒ «выключено» с пустыми списками: экран места и
 	# «Компоненты» обязаны работать на роутере БЕЗ накопителя ровно как раньше.
 	store) if [ -f "$D/usb-offload.sh" ]; then sh "$D/usb-offload.sh" json
-	       else printf '{"engine":false,"on":false,"ready":false,"state":"none","store":"","fs":"","store_free_b":0,"store_total_b":0,"store_used_b":0,"data_free_b":0,"data_total_b":0,"bins":[],"cands":[]}\n'; fi ;;
+	       else printf '{"engine":false,"on":false,"ready":false,"ro":false,"state":"none","store":"","fs":"","store_free_b":0,"store_total_b":0,"store_used_b":0,"data_free_b":0,"data_total_b":0,"bins":[],"cands":[]}\n'; fi ;;
 	# Удаление: что именно исчезнет (несущая, выходы, «доступ домой», cron, сеты, размер каталога).
 	# Считает РОУТЕР (uninstall.sh plan) — тот же файл, который потом и удаляет; экран
 	# подтверждения обязан показывать факты, а не список из головы фронта.
@@ -1707,5 +1717,9 @@ case "$sec" in
 		j=""
 		[ -f "$D/geo.sh" ] && j=$(sh "$D/geo.sh" active 2>/dev/null | grep '^{' | tail -1)
 		if [ -n "$j" ]; then printf '%s\n' "$j"; else printf '{"engine":false,"items":[]}\n'; fi ;;
+	import_batches)
+		j=""
+		[ -f "$D/rt-import.sh" ] && j=$(sh "$D/rt-import.sh" list 2>/dev/null | grep '^{' | tail -1)
+		if [ -n "$j" ]; then printf '%s\n' "$j"; else printf '{"engine":false,"batches":[]}\n'; fi ;;
 	*)        printf '{"error":"unknown section"}\n' ;;
 esac

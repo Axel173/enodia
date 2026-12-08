@@ -117,7 +117,9 @@ if [ -f "$ENODIA_STATE/.gh-update.recovery" ] && command -v update_ws_recover >/
         trap 'exit 1' HUP INT TERM
         pkg_install_alive && exit 0
         switch_hold "$SWITCH_LOCK" 0 || exit 0
-        update_ws_recover || echo "    [!] не удалось завершить восстановление прежнего обновления" >> "$LOG"
+        _heal_recovery=
+        [ "$REPLAY" != 0 ] || _heal_recovery=boot
+        update_ws_recover "$_heal_recovery" || echo "    [!] не удалось завершить восстановление прежнего обновления" >> "$LOG"
     )
 fi
 
@@ -422,6 +424,7 @@ elif [ "$REPLAY" = 0 ] && [ -f "$ENODIA_STATE/awg.conf" ]; then
                 sh ./awg_setup.sh
             else
                 ENODIA_AWG_RESERVE=1 sh ./awg_setup.sh
+                [ "$?" = 0 ] || sh ./awg_setup.sh guest-dns
             fi
         else
             # The DNS redirect belongs to the guest network even while awg0 is cold.
@@ -876,7 +879,12 @@ fi
 prog_now home
 if [ -f ./vpn-server.sh ] && [ -f "$ENODIA_STATE/server/.on" ]; then
     echo "--- vpn-server: доступ домой (несущая awgs0 + правила) ---"
-    sh ./vpn-server.sh recover || echo "    [!] доступ домой не поднялся"
+    sh ./vpn-server.sh recover
+    case "$?" in
+        0) : ;;
+        7) echo "    доступ домой отложен из-за нехватки памяти" ;;
+        *) echo "    [!] доступ домой не поднялся" ;;
+    esac
 fi
 
 # 5.14. DoH-прокси (шифрованный DNS): демон https_dns_proxy на 127.0.0.1:5053. При активном

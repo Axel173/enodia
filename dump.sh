@@ -1089,6 +1089,7 @@ if [ -f "$ENODIA_DIR/store-lib.sh" ]; then . "$ENODIA_DIR/store-lib.sh"; fi
 if command -v store_state >/dev/null 2>&1; then
     case "$(store_state)" in
         ok)   echo "Хранилище: включено и доступно ($(store_root))" ;;
+        ro)   echo "Хранилище: ТОЛЬКО ЧТЕНИЕ ($(store_ro_root)) — запись настроек и обновлений невозможна" ;;
         lost) echo "Хранилище: ВКЛЮЧЕНО, НО НЕ НАЙДЕНО — бинари протоколов с него не запустятся" ;;
         *)    echo "Хранилище: не используется" ;;
     esac

@@ -27,6 +27,14 @@
 #                не переносится: там MaxSegmentSize 1700, у нас 65535).
 #                Значение вступает в силу при СЛЕДУЮЩЕМ подъёме несущей (демону нельзя сменить
 #                потолок на лету) — переигрывать нечего, поэтому в heal.sh replay нас нет.
+#                ONE POOL FOR ALL ROLES (MOD-1b): «auto» no longer hands every daemon the model's cap — on 128 MB
+#                nine Go daemons at 64 MiB each are a promise the RAM cannot keep. A launch names its role
+#                (`memlimit-env <family> <role> [id]`) and gets the cap daemon-lib.sh::go_admit reserved for it from
+#                one pool (memlimit_grant: max(128 MiB, half the RAM), main and its road first, then exits and home
+#                access, the warm reserve, tests); an optional start that does not fit is DEFERRED with words, its
+#                setting kept. Without a role the answer is the old one — the model's cap; manual and off unchanged.
+#                Verbs: `memlimit-env [<family> <role> [id]]`, `memlimit-grant <family> <role> <id>` (read-only, the
+#                pool's verdict for daemon-lib.sh::go_judge, counts in its environment).
 #                КОНТРАКТ ЧИТАТЕЛЯ: наш вывод фильтруется ПО ФОРМЕ на стороне вызывателя
 #                (`| grep -E '^GOMEMLIMIT=[0-9]+MiB$'` перед env, `grep '^key='` в CGI). Причина —
 #                РАССИНХРОН ВЕРСИЙ: у старой копии этого файла верба нет, она проваливается в `*)`
@@ -40,7 +48,15 @@
 #                IPv6 (ULA/link-local) НЕ трогаем (2000::/3 = только глобал-юникаст). На стоке без
 #                IPv6-аплинка это no-op; у кого провайдер даёт IPv6 — перебивает стоковый lan→wan6 ACCEPT.
 #
+#   .wired-tso-off присутствует = выключить аппаратную TSO (tcp-segmentation-offload) на проводных портах
+#                br-lan (только физические eth*, с маппингом VLAN sub-if → родитель, и только где TSO не [fixed]).
+#                Зачем: на BE6500 (IPQ5332) аппаратная TSO вешает крупные GSO-пакеты из TUN (amneziawg-go и др.),
+#                роняя скачивание по кабелю до 2–3 Мбит/с при нормальном Wi-Fi. Прежние значения каждого порта
+#                пишутся один раз в .wired-tso-orig (iface⇥value, через lbl_commit) и точно возвращаются на `on`/удалении.
+#                Без флага — сток байт-в-байт; переигрывается на буте (heal.sh → apply) и сторожем по живому факту ethtool.
+#
 #   net-tune.sh xray-tcp on|off|status — opt in on the next Xray start. Off immediately withdraws the selectors.
+#   net-tune.sh wired-tso off|on|status|apply|wired
 #   net-tune.sh apply|mtu|mtu-flag|ipv6|detect|memlimit-env|memlimit-info   (mtu-flag — READ-ONLY: ручной MTU или пусто)
 #   net-tune.sh mtu-of <config name> — read-only: mtu source road cap exit_mtu exit_source; "-" for absent road/cap.
 
@@ -48,7 +64,9 @@ ENODIA_DIR=${ENODIA_DIR:-/data/usr/app/enodia}
 ENODIA_STATE=${ENODIA_STATE:-/data/usr/app/enodia-state}
 # Ожидание xtables-лока: ipt-lib.sh подменяет команду `iptables` и добавляет `-w`. Лок занят
 # чужим кроном ⇒ без ожидания правило МОЛЧА не встаёт. Нет файла — прежний путь байт-в-байт.
-if [ -f "$ENODIA_DIR/ipt-lib.sh" ]; then . "$ENODIA_DIR/ipt-lib.sh"; fi
+case "$1" in
+	apply|ipv6|wired|xray-tcp) [ ! -f "$ENODIA_DIR/ipt-lib.sh" ] || . "$ENODIA_DIR/ipt-lib.sh" ;;
+esac
 if [ -f "$ENODIA_DIR/label-lib.sh" ]; then . "$ENODIA_DIR/label-lib.sh"; fi
 command -v lbl_conf_mtu >/dev/null 2>&1 || lbl_conf_mtu() { [ -f "$1" ] || return 0; _lcm=$(grep -E '^[[:space:]]*MTU[[:space:]]*=' "$1" 2>/dev/null | head -n 1 | tr -d '\r' | sed 's/^[^=]*=[[:space:]]*//; s/#.*//; s/[[:space:]]*$//'); case "$_lcm" in ''|0*|*[!0-9]*) return 0 ;; esac; printf '%s\n' "$_lcm" | cut -c1-5; }
 
@@ -168,34 +186,107 @@ xray_tcp() {
 # memlimit_value — ЕДИНСТВЕННЫЙ владелец числа «сколько МиБ разрешить куче демона». Печатает
 # число или НИЧЕГО (= не ставить потолок вовсе). Копий этого правила не заводить: the readers are
 # awg_setup.sh (awg0), transport-awg.sh (exits awgN, the probe), vpn-server.sh (awgs0),
-# xray-transport.sh and transport-hy2.sh (main + exits), xray-test.sh; разъехавшиеся копии
+# xray-transport.sh and transport-hy2.sh (main + exits), xray-test.sh, xray-profile-lib.sh (the import check); разъехавшиеся копии
 # дали бы роутер, где одна несущая зажата, а вторая нет.
-memlimit_value() {
+# With a role (`<family> <role> [id]`, MOD-1b) auto gives the cap daemon-lib.sh::go_admit reserved for THIS start — its lease, named by
+# ENODIA_GO_LEASE and matching the role; no lease (an older daemon-lib.sh, accounting unavailable) — the model's cap, as without a role.
+# Shared parse of `.go-memlimit` (manual 16..512 / off / auto) and `/proc/meminfo` (<512 MB → 64 MiB soft ceiling, ≥512 MB → 128 MiB).
+memlimit_cfg() {
 	v=$(cat "$ENODIA_STATE/.go-memlimit" 2>/dev/null | tr -cd 'a-z0-9')
-	case "$v" in
-		off) return 0 ;;
-		[0-9]*)
-			# Ручное значение пользователя. Диапазон 16..512: ниже 16 демон не поднимется вовсе,
-			# выше 512 потолок бессмысленен (столько ОЗУ нет ни у одной поддержанной модели).
-			{ [ "$v" -ge 16 ] && [ "$v" -le 512 ]; } 2>/dev/null && echo "$v"
-			return 0 ;;
-	esac
-	# auto (default) — a ceiling on EVERY model, the number by RAM size (/proc/meminfo; the model is no sign).
-	# Until 26.10.2026 auto set nothing at ≥ 256 MB («no problem there») — refuted on BE7000 22.10.2026 (header).
-	#   < 512 MB (BE3600 176, BE6500 384, AX3600 393) — 64 MiB: measured free (×1.0 CPU, peak 80→37 MB, local/awg-ram-lab/);
-	#     the knee is between 64 and 48, below it ×6..8 CPU;
-	#   ≥ 512 MB (BE7000 804, BE10000) — 128 MiB: set by hand on BE7000 since 22.10 — 4 days without one OOM, peak awg0
-	#     92 MB, the road awg4 68 MB (the ceiling was not reached: it is there for a burst).
-	# The ceiling is SOFT: live data above it is not cut (only more GC), so auto never goes below 64 whatever the RAM.
 	t=$(awk '/^MemTotal:/{print $2+0}' /proc/meminfo 2>/dev/null)
-	case "$t" in ''|*[!0-9]*) return 0 ;; esac
-	if [ "$t" -lt 524288 ] 2>/dev/null; then echo 64; else echo 128; fi
+	case "$t" in ''|*[!0-9]*) t=0 ;; esac
+	mode=auto; fix=-; top=''
+	case "$v" in
+		off) mode=off ;;
+		[0-9]*) mode=manual; { [ "$v" -ge 16 ] && [ "$v" -le 512 ]; } 2>/dev/null && fix=$v ;;
+	esac
+	if [ "$t" -lt 524288 ] 2>/dev/null; then top=64; else top=128; fi
+}
+memlimit_value() {
+	case "$mode" in
+		off) return 0 ;;
+		manual) [ "$fix" != - ] && echo "$fix"; return 0 ;;
+	esac
+	[ "$t" -gt 0 ] && [ -n "$top" ] || return 0
+	if [ -n "${1:-}" ] && [ -n "${ENODIA_GO_LEASE:-}" ] && [ -f "$ENODIA_GO_LEASE" ] && [ ! -L "$ENODIA_GO_LEASE" ]; then
+		read -r _ml_f _ml_r _ml_i _ml_c _ml_t < "$ENODIA_GO_LEASE" 2>/dev/null
+		if [ "$_ml_f $_ml_r $_ml_i" = "$1 $2 ${3:--}" ]; then
+			case "$_ml_c" in ''|*[!0-9]*) ;; *) { [ "$_ml_c" -ge 64 ] && [ "$_ml_c" -le "$top" ]; } 2>/dev/null && { echo "$_ml_c"; return 0; } ;; esac
+		fi
+	fi
+	echo "$top"
 	return 0
 }
 
-# Строка для `env` перед запуском демона: «GOMEMLIMIT=64MiB» либо ПУСТО.
+# memlimit_grant <family> <role> <id> — THE SHARED POOL (MOD-1b; dev notes lead-modular «DESIGN-STEP1» §1b). Who is counted comes
+# from the caller, daemon-lib.sh::go_judge, under its admission lock: ENODIA_GO_ROWS (live and pending Go identities: «family role id
+# cap live|pending rss»), ENODIA_GO_INTENT (the roles the settings want: «family role id»), ENODIA_GO_ROAD (the main carrier's road
+# exit). Prints «grant <cap MiB|-> <rank>» or «defer <rank> <words>». Ranks: 0 main and its road (a road counted once, though also
+# an exit) · 1 exits, home access · 2 the warm AmneziaWG reserve · 3 tests. Manual and off keep their number (no pool, never deferred
+# here — the caller's RSS check still asks). Auto: the pool is max(128 MiB, half of MemTotal) — provisional, until BE3600 numbers;
+# every counted identity is charged its cap (a daemon started uncapped — the model's top), a wanted role of a higher rank that is not
+# running yet keeps the 64-MiB minimum, and the start takes what is left: never above the model's top (64/128), never below 64. A
+# rank-0 start never waits on this (below 64 left — it starts at 64: the route first); a lower one with less than 64 left is deferred.
+memlimit_grant() {
+	memlimit_cfg
+	[ "$mode" = auto ] && [ "$t" -gt 0 ] || mode=fixed
+	{ printf '%s\n' "${ENODIA_GO_ROWS:-}"; echo '--'; printf '%s\n' "${ENODIA_GO_INTENT:-}"; } |
+	awk -v f="$1" -v r="$2" -v i="${3:--}" -v road="${ENODIA_GO_ROAD:-}" -v t="$t" -v mode="$mode" -v fix="$fix" '
+		BEGIN { nr = 0; nw = 0 }
+		function rank(ro, id) {
+			if (ro == "main") return 0
+			if (ro == "exit") return (road != "" && (id "") == (road "")) ? 0 : 1
+			if (ro == "home") return 1
+			if (ro == "return") return 1
+			if (ro == "warm") return 2
+			return 3
+		}
+		function fam(x) { return (x == "awg") ? "AmneziaWG" : (x == "xray") ? "Xray" : (x == "hy2") ? "Hysteria2" : x }
+		function label(fa, ro, id) {
+			if (ro == "main") return "основного канала (" fam(fa) ")"
+			if (ro == "exit") return (road != "" && (id "") == (road "")) ? ("дороги к серверу (выход №" id ")") : ("выхода №" id " (" fam(fa) ")")
+			if (ro == "home") return "«доступа домой»"
+			if (ro == "warm") return "тёплого резерва AmneziaWG"
+			return "проверки (" fam(fa) ")"
+		}
+		$0 == "--" { sep = 1; next }
+		NF < 3 { next }
+		!sep { rows[nr++] = $0; have[$1 " " $2 " " $3] = 1; next }
+		{ want[nw] = $1 " " $2 " " $3; wf[nw] = $1; wro[nw] = $2; wi[nw] = $3; wr[nw] = rank($2, $3); nw++ }
+		END {
+			me = rank(r, i)
+			if (mode != "auto") { printf "grant %s %d\n", fix, me; exit }
+			top = (t < 524288) ? 64 : 128; min = 64
+			pool = int(t / 2048); if (pool < 128) pool = 128
+			for (k = 0; k < nr; k++) { split(rows[k], c, " "); used += (c[4] ~ /^[0-9]+$/) ? c[4] : top }
+			key = f " " r " " i
+			peers = 1
+			for (k = 0; k < nw; k++) {
+				if (want[k] == key || (want[k] in have) || (want[k] in held)) continue
+				if (wr[k] < me || (me == 0 && wr[k] == 0)) {
+					held[want[k]] = 1; keep += min
+					if (names != "") names = names ", "
+					names = names label(wf[k], wro[k], wi[k])
+				} else if (me > 0 && wr[k] == me && !(want[k] in peer_seen)) {
+					peer_seen[want[k]] = 1; peers++
+				}
+			}
+			room = pool - used - keep
+			if (me > 0 && room < min) {
+				printf "defer %d общий бюджет Go-демонов исчерпан: занято %d из %d МиБ", me, used, pool
+				if (keep) printf ", ещё %d МиБ оставлено для %s", keep, names
+				printf "\n"
+				exit
+			}
+			cap = int(room / peers); if (cap > top) cap = top; if (cap < min) cap = min
+			printf "grant %d %d\n", cap, me
+		}'
+}
+
+# Строка для `env` перед запуском демона: «GOMEMLIMIT=64MiB» либо ПУСТО. Аргументы — роль запуска (см. memlimit_value).
 memlimit_env() {
-	m=$(memlimit_value)
+	memlimit_cfg
+	m=$(memlimit_value "$@")
 	[ -n "$m" ] && echo "GOMEMLIMIT=${m}MiB"
 	return 0
 }
@@ -203,16 +294,10 @@ memlimit_env() {
 # Для панели: режим, действующее значение и объём ОЗУ роутера — чтобы экран мог объяснить,
 # ПОЧЕМУ здесь стоит именно это.
 memlimit_info() {
-	v=$(cat "$ENODIA_STATE/.go-memlimit" 2>/dev/null | tr -cd 'a-z0-9')
-	case "$v" in
-		off)    mode=off ;;
-		[0-9]*) mode=manual ;;
-		*)      mode=auto ;;
-	esac
-	t=$(awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo 2>/dev/null)
+	memlimit_cfg
 	echo "mode=$mode"
-	echo "value=$(memlimit_value)"
-	echo "total=${t:-0}"
+	echo "value=$(memlimit_value "$@")"
+	echo "total=$((t / 1024))"
 }
 
 # One reader for the manual awg0 MTU. A missing or invalid flag leaves the config's MTU in effect.
@@ -283,8 +368,283 @@ detect_v6uplink() {
 	echo "uplink=$up"
 }
 
+WT_SYS_NET=${WT_SYS_NET:-/sys/class/net}
+WT_VLAN_CFG=${WT_VLAN_CFG:-/proc/net/vlan/config}
+WT_TAB=$(printf '\t')
+WT_NL='
+'
+
+wt_real_dev() {
+	_wrd=$1; _wrh=0
+	while [ "$_wrh" -lt 4 ]; do
+		_wrh=$((_wrh + 1))
+		_wrp=""
+		if [ -f "$WT_VLAN_CFG" ]; then
+			_wrp=$(awk -F'|' -v d="$_wrd" 'NF>=3 { a=$1; gsub(/^[ \t]+|[ \t]+$/,"",a); if ((a "") == (d "")) { p=$3; gsub(/^[ \t]+|[ \t]+$/,"",p); print p; exit } }' "$WT_VLAN_CFG" 2>/dev/null)
+		fi
+		if [ -z "$_wrp" ]; then
+			for _wrl in "$WT_SYS_NET/$_wrd"/lower_*; do
+				if [ -e "$_wrl" ] || [ -L "$_wrl" ]; then
+					_wrp=${_wrl##*/lower_}
+					break
+				fi
+			done
+		fi
+		if [ -z "$_wrp" ] || [ "$_wrp" = "$_wrd" ]; then break; fi
+		_wrd=$_wrp
+	done
+	printf '%s\n' "$_wrd"
+}
+
+WT_ETH_RE='^eth[0-9]+$'
+WT_FLAG="$ENODIA_STATE/.wired-tso-off"
+WT_ORIG="$ENODIA_STATE/.wired-tso-orig"
+WT_LOCK=${WT_LOCK:-/tmp/enodia-wired-tso.lock}
+
+# TSO is an aggregate. A fixed on child keeps it on even if a different child can change.
+wt_probe_port() {
+	ethtool -k "$1" 2>/dev/null | awk '
+		/^tcp-segmentation-offload:/ { tso=$2; fixed=($0 ~ /\[fixed\]/); in_tso=1; next }
+		in_tso && /^[ \t]+tx-tcp/ {
+			f=($0 ~ /\[fixed\]/)
+			if (!f && $2 == tso) mutable=1
+			if (f && $2 == "on") fixed=1
+			next
+		}
+		{ in_tso=0 }
+		END {
+			if (tso != "on" && tso != "off") exit 1
+			print tso, (!fixed && mutable ? "mutable" : "fixed")
+		}'
+}
+
+wt_br_eth_ports() {
+	[ ! -f "$ENODIA_DIR/router-lib.sh" ] || . "$ENODIA_DIR/router-lib.sh"
+	_wt_br=$(lan_if 2>/dev/null || echo br-lan)   # lan-lit: fallback when router-lib.sh is absent
+	for _wt_e in "$WT_SYS_NET/$_wt_br/brif"/*; do
+		[ -e "$_wt_e" ] || [ -L "$_wt_e" ] || continue
+		_wt_member=${_wt_e##*/}
+		_wt_p=$(wt_real_dev "$_wt_member")
+		[ -d "$WT_SYS_NET/$_wt_p" ] && printf '%s\n' "$_wt_p"
+	done | grep -E "$WT_ETH_RE" | sort -u
+}
+
+wt_originals() {
+	lbl_list "$WT_ORIG" "$WT_ETH_RE" | awk -F '\t' '$2 == "on" || $2 == "off"'
+}
+
+wt_csv() { printf '%s' "$*" | tr ' ' ','; }
+
+# The mutation lock also prevents a reconnect poll from accepting a flag while a write is in flight.
+wt_status() {
+	off=false; [ ! -f "$WT_FLAG" ] || off=true
+	ready=true; [ ! -d "$WT_LOCK" ] || ready=false
+	[ "$off" = false ] || wt_apply_intent || ready=false
+	available=false; eligible=; ports=; missing=; fixed=; originals=; seen=
+	if command -v ethtool >/dev/null 2>&1; then
+		available=true
+		orig=$(wt_originals)
+		for p in $(wt_br_eth_ports) $(printf '%s\n' "$orig" | cut -f1); do
+			case " $seen " in *" $p "*) continue ;; esac
+			seen="$seen $p"
+			if [ ! -d "$WT_SYS_NET/$p" ]; then missing="${missing:+$missing }$p"; continue; fi
+			probe=$(wt_probe_port "$p") || { ready=false; continue; }
+			case "$probe" in
+				*fixed) fixed="${fixed:+$fixed }$p"; continue ;;
+				'on mutable') [ "$off" = false ] || ready=false ;;
+				'off mutable') [ "$off" = true ] || continue ;;
+			esac
+			eligible="${eligible:+$eligible }$p"
+			ports="${ports:+$ports }$p:${probe%% *}"
+		done
+		originals=$(printf '%s\n' "$orig" | tr '\t' ':')
+	fi
+	[ "$off" = false ] || [ -n "$ports" ] || ready=false
+	[ ! -d "$WT_LOCK" ] || ready=false
+	if [ "$1" = json ]; then
+		printf '{"supported":true,"available":%s,"off":%s,"ready":%s,"eligible":[' "$available" "$off" "$ready"
+		wt_json_list "$eligible" names
+		printf '],"ports":['; wt_json_list "$ports" ports
+		printf '],"missing":['; wt_json_list "$missing" names
+		printf ']}\n'
+	else
+		printf 'available=%s\nflag=%s\neligible=%s\nports=%s\norig=%s\nmissing=%s\nfixed=%s\n' \
+			"$([ "$available" = true ] && echo 1 || echo 0)" "$([ "$off" = true ] && echo 1 || echo 0)" \
+			"$(wt_csv "$eligible")" "$(wt_csv "$ports")" "$(printf '%s' "$originals" | tr '\n' ',')" \
+			"$(wt_csv "$missing")" "$(wt_csv "$fixed")"
+	fi
+}
+
+wt_json_list() {
+	# Names come from WT_ETH_RE, states from wt_probe_port.
+	printf '%s\n' "$1" | awk -v mode="$2" '{
+		for (i=1; i<=NF; i++) {
+			if (i>1) printf ","
+			if (mode=="names") printf "\"%s\"", $i
+			else { split($i,p,":"); printf "{\"if\":\"%s\",\"tso\":\"%s\"}",p[1],p[2] }
+		}
+	}'
+}
+
+wt_set() {
+	ethtool -K "$1" tso "$2" >/dev/null 2>&1
+	_wt_check=$(wt_probe_port "$1")
+	[ "${_wt_check%% *}" = "$2" ]
+}
+
+wt_apply_intent() {
+	[ -f "$WT_FLAG" ] || return 1
+	read -r intent < "$WT_FLAG"
+	[ "$intent" != restore ]
+}
+
+wt_wired() {
+	wt_apply_intent && command -v ethtool >/dev/null 2>&1 || return 0
+	_wt_rc=0
+	for p in $(wt_br_eth_ports); do
+		probe=$(wt_probe_port "$p") || { _wt_rc=2; continue; }
+		[ "$probe" != 'on mutable' ] || return 3
+	done
+	return "$_wt_rc"
+}
+
+wt_disable() {
+	[ "$mode" != apply ] || wt_apply_intent || return 0
+	if ! command -v ethtool >/dev/null 2>&1; then
+		[ "$mode" = apply ] && return 0
+		result=unavailable; return 1
+	fi
+	orig=$(wt_originals); todo=; stock_off=
+	for p in $(wt_br_eth_ports); do
+		case "$(wt_probe_port "$p")" in
+			'on mutable') todo="$todo $p" ;;
+			'off mutable') stock_off="$stock_off $p" ;;
+		esac
+	done
+	if [ "$mode" = off ]; then
+		if [ -z "$todo$orig" ] && [ ! -f "$WT_FLAG" ]; then result=no_eligible; return 1; fi
+		wt_apply_intent || lbl_commit "$WT_FLAG" 1 || { result=error; return 1; }
+	fi
+	new=$orig; rollback=
+	for p in $todo $stock_off; do
+		value=off
+		case "$todo " in
+			*" $p "*)
+				wt_set "$p" off || { failed="${failed:+$failed }$p"; continue; }
+				changed="${changed:+$changed }$p"; value=on ;;
+		esac
+		ports="${ports:+$ports }$p:off"
+		case "$WT_NL$orig" in
+			*"$WT_NL$p$WT_TAB"*) continue ;;
+		esac
+		new="${new:+$new$WT_NL}$p$WT_TAB$value"
+		[ "$value" = off ] || rollback="$rollback $p"
+	done
+	# Persist verified changes and their stock-off siblings together. A failed retry writes nothing.
+	if [ "$new" != "$orig" ] && { [ "$mode" = off ] || [ -n "$changed" ]; }; then
+		if ! lbl_commit "$WT_ORIG" "$new"; then
+			for p in $rollback; do wt_set "$p" on; done
+			result=error; return 1
+		fi
+	fi
+	[ -z "$failed" ] || { result=error; return 1; }
+}
+
+wt_restore() {
+	orig=$(wt_originals)
+	if [ -n "$orig" ]; then
+		command -v ethtool >/dev/null 2>&1 || { result=unavailable; return 1; }
+		# Keep the entire snapshot for retry, and pause boot/watchdog replay before restoring anything.
+		if wt_apply_intent || [ ! -f "$WT_FLAG" ]; then
+			lbl_commit "$WT_FLAG" restore || { result=error; return 1; }
+		fi
+		while IFS="$WT_TAB" read -r p value; do
+			if [ ! -d "$WT_SYS_NET/$p" ]; then skipped="${skipped:+$skipped }$p"; continue; fi
+			probe=$(wt_probe_port "$p")
+			if [ "${probe%% *}" = "$value" ] || wt_set "$p" "$value"; then
+				ports="${ports:+$ports }$p:$value"
+			else
+				failed="${failed:+$failed }$p"
+			fi
+		done <<EOF
+$orig
+EOF
+	fi
+	[ -z "$failed" ] && rm -f "$WT_ORIG" "$WT_FLAG" || { result=error; return 1; }
+}
+
+wt_reply() {
+	if [ "$1" != json ]; then
+		printf 'result=%s\nchanged=%s\nports=%s\nrestored=%s\nskipped=%s\nfailed=%s\n' \
+			"$result" "$(wt_csv "$changed")" "$(wt_csv "$ports")" "$(wt_csv "$ports")" \
+			"$(wt_csv "$skipped")" "$(wt_csv "$failed")"
+		return
+	fi
+	ok=false
+	case "$result:$mode" in
+		ok:*)
+			ok=true; ons=; offs=
+			for pair in $ports; do
+				case "$pair" in
+					*:on) ons="${ons:+$ons, }${pair%:*}" ;;
+					*:off) offs="${offs:+$offs, }${pair%:*}" ;;
+				esac
+			done
+			detail="${ons:+$ons — включена}"
+			[ -z "$offs" ] || detail="${detail:+$detail; }$offs — выключена"
+			# All ports in the verb's own state ⇒ just the ports («TSO выключена: eth2, eth3»): repeating «— выключена» after
+			# them read as a stutter (eye walk 04.12). The per-port state stays only when the ports differ (a restore can leave
+			# a port that was off before off).
+			[ -z "$offs" ] || [ -n "$ons" ] || [ "$mode" != off ] || detail="$offs"
+			[ -z "$ons" ] || [ -n "$offs" ] || [ "$mode" != on ] || detail="$ons"
+			case "$mode" in
+				off) msg="TSO выключена${detail:+: $detail}" ;;
+				on) if [ -n "$detail" ]; then msg="TSO возвращена: $detail"
+				    elif [ -n "$skipped" ]; then msg="Флаг снят"
+				    else msg="Флаг снят — прежних значений портов не было"; fi ;;
+			esac
+			[ -z "$skipped" ] || msg="$msg (пропущены пропавшие: $(wt_csv "$skipped" | sed 's/,/, /g'))" ;;
+		unavailable:*) msg="На роутере нет утилиты ethtool — изменить TSO нельзя" ;;
+		no_eligible:*) msg="Нет проводных портов с управляемой TSO" ;;
+		*:on) msg="Не удалось вернуть прежние значения TSO" ;;
+		*) msg="Не удалось выключить TSO на проводных портах" ;;
+	esac
+	if [ -n "$failed" ]; then
+		verb=изменить; [ "$mode" != on ] || verb=вернуть
+		msg="Не удалось $verb TSO на портах: $(wt_csv "$failed" | sed 's/,/, /g')"
+	fi
+	off=false; [ ! -f "$WT_FLAG" ] || off=true
+	printf '{"ok":%s,"code":%s,"msg":"%s","off":%s}\n' "$ok" "$2" "$msg" "$off"
+}
+
+wired_tso() {
+	mode=$1
+	case "$mode" in
+		status) wt_status "$2"; return ;;
+		wired) wt_wired; return ;;
+		apply) wt_apply_intent && command -v ethtool >/dev/null 2>&1 || return 0 ;;
+		off|on) ;;
+		*) return 2 ;;
+	esac
+	result=ok; changed=; ports=; skipped=; failed=; rc=0
+	if [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi
+	if ! command -v pid_runs >/dev/null 2>&1 || ! lbl_lock_take "$WT_LOCK" 'net-tune\.sh'; then
+		result=error; rc=1
+	else
+		trap 'lbl_lock_drop "$WT_LOCK"' EXIT
+		trap 'exit 1' HUP INT TERM
+		case "$mode" in
+			on) wt_restore; rc=$? ;;
+			*) wt_disable; rc=$? ;;
+		esac
+	fi
+	if [ "$mode" != apply ] || [ "$rc" != 0 ]; then wt_reply "$2" "$rc"
+	elif [ -n "$changed" ]; then printf '[net-tune] wired-tso: off (%s)\n' "$changed"; fi
+	return "$rc"
+}
+
 case "$1" in
-	apply)  apply_mtu; apply_ipv6 ;;
+	apply)  apply_mtu; apply_ipv6; wired_tso apply ;;
 	mtu)    apply_mtu ;;
 	mtu-flag) mtu_flag ;;
 	mtu-of) mtu_of "$2" ;;
@@ -297,8 +657,10 @@ case "$1" in
 		case "$_nwr" in 0) exit 0 ;; 1) exit 3 ;; *) exit 2 ;; esac ;;
 	detect) detect_v6uplink ;;
 	# Оба верба READ-ONLY: их зовут из горячего пути подъёма несущей и из CGI панели.
-	memlimit-env)  memlimit_env ;;
-	memlimit-info) memlimit_info ;;
+	memlimit-env)  shift; memlimit_env "$@" ;;
+	memlimit-info) shift; memlimit_info "$@" ;;
+	memlimit-grant) memlimit_grant "$2" "$3" "$4" ;;
 	xray-tcp) xray_tcp "$2" ;;
-	*)      echo "usage: net-tune.sh apply|mtu|mtu-flag|mtu-of <config name>|ipv6|detect|memlimit-env|memlimit-info|xray-tcp on|off|status" ;;
+	wired-tso) wired_tso "$2" "$3" ;;
+	*)      echo "usage: net-tune.sh apply|mtu|mtu-flag|mtu-of <config name>|ipv6|detect|memlimit-env|memlimit-info|xray-tcp on|off|status|wired-tso off|on|status|apply|wired" ;;
 esac

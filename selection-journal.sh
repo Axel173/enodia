@@ -589,10 +589,15 @@ sel_worker() (
             return 1
         fi ;;
     esac
-    _sel_published=0
+    _sel_published=0; _sel_applied=1
     if sel_publish B; then
         _sel_published=1
-        if { [ "$SEL_MODE" = stage ] || { ! sel_live_barred && sel_verify_candidate && sel_apply "$SEL_KIND" trial; }; } && sel_accept; then
+        if [ "$SEL_MODE" = stage ]; then
+            _sel_applied=0
+        elif ! sel_live_barred && sel_verify_candidate; then
+            _sel_applied=0; sel_apply "$SEL_KIND" trial || _sel_applied=$?
+        fi
+        if [ "$_sel_applied" = 0 ] && sel_accept; then
             sel_recover accept; return
         fi
     elif [ -n "$SEL_AWG" ]; then
@@ -613,6 +618,7 @@ sel_worker() (
             return 5
         fi
         if [ "$_sel_rolled_back" = 0 ]; then
+            case "${SEL_HOME_PROBE:-0}:$_sel_applied" in 1:7|1:8) return "$_sel_applied" ;; esac
             if [ "$_sel_published" = 1 ]; then printf 'Не удалось подтвердить новое подключение.\n' >&2; fi
             printf 'Прежнее подключение восстановлено.\n' >&2
             return 4

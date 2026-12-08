@@ -259,8 +259,9 @@ load_libs() {
     # ровно за этим бутстрап их и держит. Гард `if [ -f ]` обязателен: провалившийся `.` в
     # busybox ash убивает шелл НА МЕСТЕ, мимо любого `|| true`.
     ENODIA_BOOT="$BOOT_DIR"
-    if [ -f "$BOOT_DIR/store-lib.sh" ]; then . "$BOOT_DIR/store-lib.sh"; fi
-    if [ -f "$BOOT_DIR/mount-lib.sh" ]; then . "$BOOT_DIR/mount-lib.sh"; fi
+    _bl_src=${1:-$BOOT_DIR}
+    if [ -f "$_bl_src/store-lib.sh" ]; then . "$_bl_src/store-lib.sh"; fi
+    if [ -f "$_bl_src/mount-lib.sh" ]; then . "$_bl_src/mount-lib.sh"; fi
     command -v store_locate >/dev/null 2>&1 || return 1
     libs_loaded=1
     return 0
@@ -360,6 +361,22 @@ find_store() {
     [ "$_fs_old" = "$STORE_FOUND" ] || printf '%s\n' "$STORE_FOUND" > "$STORE_CACHE" 2>/dev/null
     FOUND_STORE="$STORE_FOUND"
     return 0
+}
+
+# Inspect mounted stores without repairing, mounting or caching them.
+find_mounted_full() {
+    load_libs || return 1
+    _bm_hint=; _bm_id=
+    if [ -f "$FULL_STORE" ]; then
+        { IFS= read -r _bm_hint && IFS= read -r _bm_id; } < "$FULL_STORE" || return 1
+        [ -n "$_bm_id" ] || return 1
+    fi
+    if [ -n "$_bm_hint" ] && store_device "$_bm_hint" "$1" >/dev/null &&
+        store_is_ours "$_bm_hint" && store_matches_layout "$_bm_hint" full "$_bm_id"; then
+        FOUND_STORE=$_bm_hint
+    else
+        FOUND_STORE=$(find_mounted_store full "" "$_bm_id" "$1") || return 1
+    fi
 }
 
 # --- заглушка ---------------------------------------------------------------------------------
@@ -506,7 +523,14 @@ resolve() {
         R_DIR="$DATA_DIR"; R_STATE="$DATA_STATE"; R_BIN="$DATA_BIN"
         return 0
     fi
-    find_store || return 1
+    case "${1:-}" in
+        mounted) find_mounted_full rw || find_mounted_full ro || return 1 ;;
+        ro)
+            [ -f "$FULL_STORE" ] && find_mounted_full ro &&
+                [ -f "$FOUND_STORE/enodia/heal.sh" ] && [ -d "$FOUND_STORE/enodia-state" ] || return 1
+            ;;
+        *) find_store || return 1 ;;
+    esac
     R_MODE=full
     R_STORE="$FOUND_STORE"
     R_DIR="$FOUND_STORE/enodia"
@@ -682,7 +706,16 @@ cmd_doh_early() {
 }
 
 cmd_paths() {
-    if resolve; then
+    _bp_ro=
+    if [ "$1" = mounted ]; then
+        # The PC can run this from its staged package against an older bootstrap.
+        load_libs "${0%/*}" || return 2
+        resolve mounted || :
+    elif ! resolve && resolve ro; then
+        _bp_ro=1
+    fi
+    if [ -n "$R_MODE" ]; then
+        [ -z "$_bp_ro" ] || echo "store_ro=1"
         echo "mode=$R_MODE"
         echo "dir=$R_DIR"
         echo "state=$R_STATE"
@@ -699,7 +732,7 @@ cmd_paths() {
 }
 
 cmd_status() {
-    if ! resolve; then
+    if ! resolve && ! resolve ro; then
         echo "Режим: full (код на накопителе), но накопитель НЕ НАЙДЕН"
         if stub_running; then echo "Заглушка: поднята (порт $STUB_PORT)"; else echo "Заглушка: не поднята"; fi
         return 1
@@ -738,7 +771,7 @@ case "$1" in
     # инстанс на том же порту (сирота до ребута). Поэтому у миграции есть свой верб, и его зовёт
     # заливка.
     ram-migrate) resolve || :; ram_mig "$R_DIR"; exit 0 ;;
-    paths)   cmd_paths;   exit $? ;;
+    paths)   cmd_paths "$2";   exit $? ;;
     commit-store) commit_store "$2" "$3"; exit $? ;;
     status)  cmd_status;  exit $? ;;
     sync)

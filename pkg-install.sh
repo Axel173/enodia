@@ -181,13 +181,18 @@ elif [ -f "$ENODIA_DIR/label-lib.sh" ]; then . "$ENODIA_DIR/label-lib.sh"; fi
 command -v lbl_commit_out >/dev/null 2>&1 || lbl_commit_out() { _lcf=$1; shift; "$@" > "$_lcf.$$.new" && mv -f "$_lcf.$$.new" "$_lcf" && return 0; rm -f "$_lcf.$$.new"; return 1; }   # write-blind: the shim of a missing library is the old line
 pi_mark_pending() {   # $1 = rotate|swap
     [ "${PI_WS:-0}" = 1 ] && command -v update_ws_mark_pending >/dev/null 2>&1 || return 0
-    _pmp_ps=
+    _pmp_ps=; _pmp_boot=$(update_ws_boot_id); _pmp_plog=0
     if command -v proc_start_id >/dev/null 2>&1; then _pmp_ps=$(proc_start_id "$$"); fi
-    _pmp_body=$(printf 'stage=%s\nboot_id=%s\nwork=%s\nwork_id=%s\nws=%s\nws_id=%s\ndir=%s\ndir_id=%s\nstate=%s\nstate_id=%s\nsnap=%s\nmode=%s\nfresh=%s\nram_only=%s\nrotated=%s\npending_snap=%s\ntight_created=%s\nsaved_snaps=%s\npsn=%s\npid=%s\npid_start=%s\nlockd=%s\nswlock=%s' \
-        "$1" "$(update_ws_boot_id)" "$T" "$PI_T_ID" "${UPDATE_WS_DIR:-}" "${UPDATE_WS_ID:-}" "$ENODIA_DIR" "$PI_LIVE_ID" \
+    # Record panel-log ownership inside the synced recovery journal so the update log never carries internal markers.
+    if [ "$1:$MODE:${PKG_NEED_PRIOR:-0}" = swap:install:1 ] &&
+        [ "/proc/$$/fd/1" -ef "$ENODIA_STATE/.gh-update.log" ]; then
+        _pmp_plog=1
+    fi
+    _pmp_body=$(printf 'stage=%s\nboot_id=%s\nwork=%s\nwork_id=%s\nws=%s\nws_id=%s\ndir=%s\ndir_id=%s\nstate=%s\nstate_id=%s\nsnap=%s\nmode=%s\nfresh=%s\nram_only=%s\nrotated=%s\npending_snap=%s\ntight_created=%s\nsaved_snaps=%s\npsn=%s\npid=%s\npid_start=%s\nlockd=%s\nswlock=%s\npanel_log=%s' \
+        "$1" "$_pmp_boot" "$T" "$PI_T_ID" "${UPDATE_WS_DIR:-}" "${UPDATE_WS_ID:-}" "$ENODIA_DIR" "$PI_LIVE_ID" \
         "$ENODIA_STATE" "$PI_STATE_ID" "$SNAP" "$MODE" "$FRESH" "$RAM_ONLY" "$ROTATED" \
         "$PI_PENDING_SNAP" "$PI_TIGHT_CREATED" "$PI_SAVED_SNAPS" "${_psn:-}" "$$" "$_pmp_ps" \
-        "$PI_LOCKD" "$SWITCH_LOCK")
+        "$PI_LOCKD" "$SWITCH_LOCK" "$_pmp_plog")
     update_ws_mark_pending "$_pmp_body" "$T" "$PI_T_ID"
 }
 pi_clear_pending() {
@@ -253,6 +258,7 @@ pi_ws_fail() {
     return 1
 }
 command -v prog_bound >/dev/null 2>&1 || prog_bound() { :; }
+PI_WORK_B=262144
 pi_ws_open() {
     if ! command -v update_ws_take >/dev/null 2>&1; then
         T=$(mktemp -d /tmp/enodia-pkg-inst.XXXXXX) || return 1
@@ -274,9 +280,13 @@ pi_ws_open() {
         if fs_same_volume "$SRC" "$UPDATE_WS_RAM"; then
             UPDATE_WS_RAM_BASE=$(update_ws_used "$SRC") || return 1
         fi
-        # Leave room for the archive and any saved rollback point beside the
-        # swap reserve. With low RAM, try the smaller plan and admit real growth.
-        { update_ws_parent 262144 0 0 "$UPDATE_WS_RAM_B" || update_ws_parent 262144; } &&
+        # The unpacked tree is already paid for on its own volume. Budget only
+        # our work and rescue on persistent staging before offering tmpfs.
+        _pwo_persist=$PI_WORK_B
+        if [ "$UPDATE_WS_RAM_RESCUE" != 1 ]; then
+            _pwo_persist=$(pi_stage_bytes) || _pwo_persist=$UPDATE_WS_RAM_B
+        fi
+        update_ws_parent "$PI_WORK_B" 0 0 "$_pwo_persist" &&
             update_ws_open || return 1
     fi
     PI_LIVE=$(fs_anchor "$ENODIA_DIR")
@@ -289,10 +299,10 @@ pi_ws_open() {
         # Tight-flash rescue stays in RAM. Resident code must also remain
         # recoverable if its separate staging drive leaves.
         PI_T_KIND=RAM
-        update_ws_room "$UPDATE_WS_RAM" RAM 262144 "${UPDATE_WS_RAM_BASE:-0}" || return 1
+        update_ws_room "$UPDATE_WS_RAM" RAM "$PI_WORK_B" "${UPDATE_WS_RAM_BASE:-0}" || return 1
         T=$(umask 077; mktemp -d "$UPDATE_WS_RAM/enodia-pkg-inst.XXXXXX") || return 1
     else
-        update_ws_grow 262144 || return 1
+        update_ws_grow "$PI_WORK_B" || return 1
         T="$UPDATE_WS_DIR/work"
         (umask 077; mkdir "$T") || { T=; return 1; }
     fi
@@ -368,12 +378,13 @@ pi_check_src() {
 pi_have() {
     lbl_commit_out "$T/old" pi_list "$ENODIA_DIR/$MAN" || return 1
     [ -s "$T/old" ] || cp "$T/new" "$T/old" || return 1
-    : > "$T/have" || return 1
+    pi_have_names < "$T/old" > "$T/have"
+}
+pi_have_names() {
     while IFS= read -r _r || [ -n "$_r" ]; do
         update_ws_safe_rel "$_r" || continue
-        if [ -f "$ENODIA_DIR/$_r" ]; then printf '%s\n' "$_r" >> "$T/have" || return 1; fi
-    done < "$T/old"
-    return 0
+        if [ -f "$ENODIA_DIR/$_r" ]; then printf '%s\n' "$_r" || return 1; fi
+    done
 }
 pi_cache_bins() {
     # Read the installed manifest before the swap. The incoming verifier knows
@@ -385,6 +396,31 @@ pi_cache_bins() {
 }
 
 pi_archive_names() { ls -1 "$SNAP_DIR" 2>/dev/null | grep '^[0-9]\{8\}-[0-9]\{6\}\.tar\.gz$'; }
+
+pi_stage_bytes() (
+    _psb_list=$(pi_list "$ENODIA_DIR/$MAN")
+    [ -n "$_psb_list" ] || _psb_list=$(pi_list "$SRC/$MAN")
+    _psb_have=$(printf '%s\n' "$_psb_list" | pi_have_names) || return 1
+    if [ -z "$_psb_have" ]; then
+        printf '%s\n' "$PI_WORK_B"
+        return 0
+    fi
+    # Measure compressed bytes without staging an archive on either volume.
+    # The guarded writes still recheck space when the snapshot is made or rotated.
+    _psb_snap=$(
+        exec 3>&1
+        { printf '%s\n' "$_psb_have"; pi_snapshot_sums; } |
+            { tar -czf - -C "$ENODIA_DIR" -T /dev/stdin 2>/dev/null || printf 'error\n' >&3; } |
+            wc -c
+    )
+    case "$_psb_snap" in ''|*[!0-9]*) return 1 ;; esac
+    _psb_saved=0
+    if [ "$MODE" = install ]; then
+        [ ! -L "$SNAP_DIR" ] || return 1
+        _psb_saved=$(pi_archive_names | pi_saved_snap_kb) || return 1
+    fi
+    printf '%s\n' "$((PI_WORK_B + _psb_snap + _psb_saved * 1024))"
+)
 
 pi_snap_same_volume() (
     if [ -f "$SRC/store-lib.sh" ]; then . "$SRC/store-lib.sh"
@@ -436,13 +472,15 @@ pi_ram_room() {
     return 1
 }
 
+pi_snapshot_sums() { if [ -f "$ENODIA_DIR/$SUMS" ]; then printf '%s\n' "$SUMS"; fi; }
+
 # Кладёт путь снимка в SNAP.
 pi_snapshot() {    # $1 = destination file · $2 = ram (check capacity first)
     pi_have
     [ -s "$T/have" ] || { stop "на роутере не нашлось ни одного файла установленного набора — снимать нечего"; return 1; }
     # Суммы установленного пакета едут в снимке: откат обязан вернуть и их, иначе «Целостность» сверяла бы
     # возвращённый набор с суммами того, от которого откатились.
-    [ -f "$ENODIA_DIR/$SUMS" ] && printf '%s\n' "$SUMS" >> "$T/have"
+    pi_snapshot_sums >> "$T/have" || return 1
     if [ "${PI_WS:-0}" = 1 ]; then
         _pis_bytes=
         pi_ws_guard || return 1
@@ -493,15 +531,20 @@ pi_rotate() {
     return "$_prc"
 }
 
+pi_saved_snap_kb() {
+    while IFS= read -r _psname; do
+        [ -f "$SNAP_DIR/$_psname" ] && [ ! -L "$SNAP_DIR/$_psname" ] &&
+            stat -c %s "$SNAP_DIR/$_psname" || printf 'unknown\n'
+    done | awk '/^[0-9]+$/ { kb += int(($1+1023)/1024) + 4; next }
+        { bad=1 } END { if (bad) exit 1; printf "%.0f", kb }'
+}
+
 pi_save_snaps() {
     pi_snap_guard || return 1
     [ -d "$SNAP_DIR" ] || return 0
     pi_archive_names > "$T/save-list" || :
     [ -s "$T/save-list" ] || return 0
-    _psave_kb=$(while IFS= read -r _psname; do
-        stat -c %s "$SNAP_DIR/$_psname" || printf 'unknown\n'
-    done < "$T/save-list" | awk '/^[0-9]+$/ { kb += int(($1+1023)/1024) + 4; next }
-        { bad=1 } END { if (!bad && NR) printf "%.0f", kb }')
+    _psave_kb=$(pi_saved_snap_kb < "$T/save-list") || return 1
     pi_ram_room "$_psave_kb" || return 1
     mkdir "$T/saved-snaps" || return 1
     while IFS= read -r _psname; do
@@ -539,15 +582,18 @@ pi_abort_snapshots() {
 
 pi_snapshot_fits() {    # $1 = reclaim credit on the snapshot volume
     [ -z "$_psfree" ] || [ "$((_psfree + $1))" -ge "$_psneed" ] || return 1
-    [ "$_pssame" = 0 ] || pi_space_ok 0 "$((_snap_kb - $1))"
+    [ "$_pssame" = 0 ] || pi_space_ok 0 "$((_pscopy_kb - $1))"
 }
 
 pi_public_snapshot() {
     pi_snap_guard || { pi_ws_fail; return 1; }
     pi_snapshot "$T/snap.tar.gz" ram || return 1
-    _snap_kb=$(stat -c %s "$SNAP") || return 1
-    _snap_kb=$(((_snap_kb + 1023) / 1024))
-    _psneed=$_snap_kb
+    _pscopy_kb=0
+    if ! fs_same_volume "$SNAP" "$SNAP_DIR"; then
+        _pscopy_kb=$(stat -c %s "$SNAP") || return 1
+        _pscopy_kb=$(((_pscopy_kb + 1023) / 1024))
+    fi
+    _psneed=$_pscopy_kb
     [ "$_psneed" -ge "$UPDATE_SWAP_MINFREE_KB" ] || _psneed=$UPDATE_SWAP_MINFREE_KB
     _psfree=$(pi_free_kb "$SNAP_DIR")
     case "$_psfree" in *[!0-9]*) _psfree="" ;; esac
@@ -582,10 +628,16 @@ pi_public_snapshot() {
     PI_PENDING_SNAP="$_psn"
     pi_mark_pending rotate || { stop "не удалось записать журнал восстановления"; return 1; }
     pi_ws_guard && pi_snap_guard || return 1
-    if ! cp "$SNAP" "$_psn.part" || ! mv -f "$_psn.part" "$_psn"; then
+    # The journal already owns the destination. On the staging volume an
+    # atomic rename publishes the rescue without allocating a second copy.
+    if [ "$_pscopy_kb" = 0 ]; then
+        mv -f "$SNAP" "$_psn"
+    else
+        cp "$SNAP" "$_psn.part" && mv -f "$_psn.part" "$_psn"
+    fi || {
         stop "снимок не лёг на место — ничего не заменено"
         return 1
-    fi
+    }
     SNAP="$_psn"
     log "снимок для отката: ${SNAP##*/}"
     return 0

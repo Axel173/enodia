@@ -157,6 +157,7 @@ amnezia-gw.pem
 lists-update.sh
 groups.sh
 geo.sh
+rt-import.sh
 geo-v2fly-catalog.txt
 geo-rfip-catalog.txt
 geo-rfgs-catalog.txt

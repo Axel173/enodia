@@ -227,6 +227,10 @@
   /* Группа мер — кнопка (роль и tabindex ставит panel.js), и без своей рамки фокуса она была бы
      кнопкой, которую с клавиатуры не видно. Тот же вид, что у пунктов навигации. */
   .badges.si-open:focus-visible{outline:2px solid var(--acc);outline-offset:3px;border-radius:10px}
+  /* On desktop/tablet each resource pill is its own button; outline takes no box space (0 layout shift). */
+  .badges .gchip[role=button]{cursor:pointer}
+  @media (hover:hover){ .badges .gchip[role=button]:hover{opacity:.82} }
+  .badges .gchip[role=button]:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
   .si-sec{margin-top:16px}
   .si-sec:first-child{margin-top:0}
   .si-h{font-size:11px;font-weight:600;color:var(--text-tertiary);text-transform:uppercase;letter-spacing:.04em;margin-bottom:4px}
@@ -787,11 +791,26 @@
   .phsheet .hd b{font-size:15px;color:var(--ink)}
   .phsheet .hd span{font-size:12px;color:var(--ink3);text-align:right}
   .phsheet .rw{display:flex;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid var(--line);font-size:14px}
+  .phsheet button.rw{width:100%;background:none;border:0;border-bottom:1px solid var(--line);font:inherit;text-align:left;cursor:pointer;color:inherit;margin:0;border-radius:0;white-space:normal}
+  @media (hover:hover){ .phsheet button.rw:hover .nm{color:var(--acc-deep)} .phsheet button.rw:hover .chev{color:var(--ink)} }
+  .phsheet button.rw:focus-visible{outline:2px solid var(--acc);outline-offset:2px;border-radius:8px}
+  .phsheet .rw .chev{width:14px;height:14px;color:var(--ink3);flex:none;margin-left:2px}
   .phsheet .rw .gauge,.phsheet .rw svg.ring{width:26px;height:26px}
-  .phsheet .rw .nm{flex:1;color:var(--ink)}
-  .phsheet .rw .ds{color:var(--ink3);font-size:12px;margin-right:6px}
+  .phsheet .rw .nm{flex:1 1 auto;min-width:0;color:var(--ink)}
+  .phsheet .rw .ds{color:var(--ink3);font-size:12px;margin-right:4px;min-width:0;text-align:right}
   .phsheet .rw .ds:empty{display:none}
-  .w-phone .phead.mark .phsheet .rw{column-gap:8px}
+  .w-phone .phead.mark .phsheet .rw:not([hidden]),
+  .w-phone .phead.two .phsheet .rw:not([hidden]){display:grid;grid-template-columns:26px minmax(0,1fr) auto 14px;column-gap:8px;row-gap:1px;align-items:center}
+  .w-phone .phead.mark .phsheet .rw .gauge,
+  .w-phone .phead.two .phsheet .rw .gauge{grid-row:1 / span 2}
+  .w-phone .phead.mark .phsheet .rw .nm,
+  .w-phone .phead.two .phsheet .rw .nm{grid-column:2;grid-row:1}
+  .w-phone .phead.mark .phsheet .rw .ds,
+  .w-phone .phead.two .phsheet .rw .ds{grid-column:2 / 4;grid-row:2;margin-right:0;text-align:left}
+  .w-phone .phead.mark .phsheet .rw .v,
+  .w-phone .phead.two .phsheet .rw .v{grid-column:3;grid-row:1}
+  .w-phone .phead.mark .phsheet .rw .chev,
+  .w-phone .phead.two .phsheet .rw .chev{grid-column:4;grid-row:1 / span 2;margin-left:0}
   .phsheet .rw .v{font-variant-numeric:tabular-nums;font-weight:600;color:var(--ink);white-space:nowrap}
   .phsheet .rw.wr .v{color:var(--st-warn)}
   .phsheet .rw.bd .v{color:var(--st-bad)}
@@ -975,6 +994,9 @@
   @container view (min-width:700px) and (max-width:1149px){
     .vwrap{grid-template-columns:repeat(auto-fit,minmax(max(330px,calc((100% - 10px) / 2)),1fr))}
     .vwrap>.w2,.vwrap>.tpane>.w2{grid-column:span 1}
+    /* fill2 — the ODD one of a row of three short peers: at three columns it completes the row, at two it would stand beside the
+       next tall card with a blank under itself (mockup 04.12, «Параметры сети»: IPv6 · TSO · Xray, then MTU + memory) — the row. */
+    .vwrap>.fill2,.vwrap>.tpane>.fill2{grid-column:1/-1}
   }
   /* A SCREEN BUILT OF «2+1» PAIRS (`.vwrap.c3`: the tasks screens): EXACTLY three columns, not as many as fit — at 1920 auto-fit
      gave four (a full-row card keeps every track alive, so auto-fit collapses none), the pair took three, and an empty column
@@ -983,6 +1005,10 @@
   @container view (min-width:700px){
     .vwrap.c3{grid-template-columns:repeat(2,minmax(0,1fr))}
     .vwrap.c3>.w2{grid-column:span 1}
+    /* c2 — a screen of HALVES (mockup 04.12, «Память и процессы»: two summary cards side by side,
+       the rest full row): exactly two columns from 700 px up; two classes outrank the wide-monitor `.vwrap` rule. */
+    .vwrap.c2{grid-template-columns:repeat(2,minmax(0,1fr))}
+    .vwrap.c2>.w2,.vwrap.c2>.tpane>.w2{grid-column:span 1}
   }
   @container view (min-width:1150px){
     .vwrap.c3{grid-template-columns:repeat(3,minmax(0,1fr))}
@@ -1260,7 +1286,7 @@
   @media (hover:hover){ .btn.bad:hover{border-color:var(--bad)} }
   /* Заперта — СЕРЫМ, не прозрачностью (макет `.btn[aria-disabled]`): полупрозрачный белый на зелёном давал 2,2:1, а «нельзя
      нажать» читается и так. */
-  .btn[disabled]{background:var(--soft2)!important;color:var(--ink2)!important;border-color:transparent!important;box-shadow:none;opacity:1;cursor:default}
+  .btn[aria-disabled="true"],.btn[disabled]{background:var(--soft2)!important;color:var(--ink2)!important;border-color:transparent!important;box-shadow:none;opacity:1;cursor:default}
   /* Мелкая строка пояснения внутри карточки — `<div class="tiny" style="margin-top:9px">` макета (так он рисует подпись под
      управлением в 35 местах из 70): кегль и цвет `.tiny`, отступ 9. Прежде — кегль `.kv .v` (12,5) и отступ 10. */
   .cline{font-size:12px;color:var(--ink3);line-height:1.5;margin-top:9px;overflow-wrap:anywhere}
@@ -1395,6 +1421,25 @@
   .tbl td{padding:7px 10px 7px 0;border-top:1px solid var(--line);vertical-align:middle}
   .tbl th.c,.tbl td.c{text-align:center;font-variant-numeric:tabular-nums;white-space:nowrap}
   .tbl tr.on td{background:var(--acc-soft)}
+  .tbl tr.on td:first-child{border-top-left-radius:8px;border-bottom-left-radius:8px}
+  .tbl tr.on td:last-child{border-top-right-radius:8px;border-bottom-right-radius:8px}
+  .tbl tr.det td{background:var(--soft);border-top:0;color:var(--ink2);font-size:12px;white-space:normal;padding:7px 10px 9px;overflow-wrap:anywhere}
+  .tbl th .thb{background:none;border:0;padding:0;font:inherit;letter-spacing:inherit;text-transform:inherit;color:inherit;cursor:pointer;white-space:nowrap}
+  .tbl th .thb.on{color:var(--ink)}
+  .tbl th .thb:focus-visible{outline:2px solid var(--acc);outline-offset:2px;border-radius:4px}
+  .proc .tbl tr.pr{cursor:pointer}
+  @media (hover:hover){ .proc .tbl tr.pr:not(.on):hover td{background:var(--soft)} }
+  .proc .tbl tr.pr:focus-visible{outline:2px solid var(--acc);outline-offset:-2px}
+  .proc .tbl td:first-child{overflow-wrap:anywhere}
+  .proc .pown-p{color:var(--acc-deep)}
+  .proc .pown-k{color:var(--ink3)}
+  .rm-ph-only{display:none}
+  .w-phone .rm-ph-only{display:inline}
+  .w-phone .proc .tbl table{min-width:0}
+  .w-phone .proc .tbl th,.w-phone .proc .tbl td{padding:7px 6px 7px 0}
+  .w-phone .proc .tbl th:last-child,.w-phone .proc .tbl td:last-child{padding-right:0}
+  .w-phone .proc .tbl tr.pr td:first-child{max-width:0;width:40%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .w-phone .proc .tbl th:nth-child(n+5),.w-phone .proc .tbl td:nth-child(n+5){display:none}
   /* Категория в десинке: крестик — кнопка (снимает действие на роутере), с клавиатуры тоже. */
   .chip.zp-cat{display:inline-flex;align-items:center;gap:6px}
   .chip.zp-cat .n{font-weight:400}
@@ -1495,6 +1540,7 @@
   #rq-card>.inrow{margin-bottom:2px}
   /* Подпись справа в шапке карточки — строчными (макет: `.tiny` без капса). */
   .wt>.sp{flex:1}
+  .wt .btn{text-transform:none;letter-spacing:0}
   .wt .wt-r{font-size:12px;font-weight:400;color:var(--ink3);text-transform:none;letter-spacing:0}
   #rq-out{margin-top:4px}
   /* Список адресов имени — складной: у крупного сайта их полдесятка, и одинаковые строки уводили бы
@@ -1644,6 +1690,14 @@
   /* Карточка экрана — сама себе контейнер (как у страницы раздела и у колоды): правила `.kv`/`.opt`/`.segbar` мерят
      КАРТОЧКУ, а не окно. Без этого боковина на узком экране считала бы себя широкой. */
   .geo-split .card{container-name:card;container-type:inline-size;min-width:0}
+  /* Боковина под списком (область уже 900 px — с меню слева это и окно ноутбука до ~1200 px) — «Каталоги» встают ПЕРВОЙ
+     карточкой экрана (глаз пользователя 07.12): под списком из десятков категорий «Выключить все», «Обновить списки» и импорт
+     лежали в 5–7 тыс. px прокрутки. Остальное боковины («Что выбрано», лестница) остаётся под списком. Порог — дополнение
+     к `@container view (min-width:900px)` у `.rp-split`: рядом колонки стоят, только когда правило не действует. */
+  @container view (max-width:899.98px){
+    .geo-split>.rp-aside{display:contents}
+    .geo-split>.rp-aside>#geo-cat{order:-1}
+  }
   /* Строка сети экрана «Wi-Fi и подсети» (`.wf-i`, шаг 5b) — та же коробка «строка + сегменты действия под ней», что у
      категории: вторая копия правил разошлась бы с первой на первой же правке отступа. */
   .geo-i,.wf-i{padding:4px 0 9px}
@@ -1672,6 +1726,12 @@
   .geo-listwrap{margin-top:12px}
   .geo-chips{display:flex;flex-wrap:wrap;gap:7px;margin-bottom:2px}
   .geo-pg{justify-content:center;gap:14px}
+  .geo-cat-meta,.geo-cat-cnt{margin-top:2px}
+  .geo-cat-cnt b{font-weight:500;color:var(--ink)}
+  .geo-imp{margin-top:14px;padding-top:12px}
+  .imp-row .k{overflow-wrap:anywhere}
+  .imp-state,.imp-prog-row,.imp-note{margin-top:6px}
+  .imp-verdict b{font-weight:500;color:var(--ink)}
   .prow{display:flex;align-items:center;gap:10px;margin:10px 0 5px;min-width:0}
 
   /* ============================================================================
@@ -2033,6 +2093,10 @@
   .svc-actions{justify-content:flex-start;flex-wrap:wrap;gap:8px;margin:4px 0 12px}
   .svc-stack{display:flex;flex-direction:column;gap:12px;min-width:0}
   .vwrap.svc-view>.svc-stack{grid-column:auto / span 1}
+  /* «Показать все N» of the read-only firmware list: the summary is the button, its label flips to «Свернуть» while open. */
+  .svc-more>summary{list-style:none;display:inline-flex;margin:10px 0 2px}
+  .svc-more>summary::-webkit-details-marker{display:none}
+  .svc-more[open] .sm-o,.svc-more:not([open]) .sm-c{display:none}
   .svc-size{text-align:right;max-width:90px;white-space:normal}
   .svc-size span{white-space:nowrap}
   .svc-absent{opacity:.55}

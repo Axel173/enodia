@@ -231,7 +231,7 @@ mark_write() {
 }
 # Снимок уходит ВМЕСТЕ с маркером: без маркера хранилища нет, и «что лежало на нём» остался бы
 # ответом про накопитель, которого система больше не ждёт.
-mark_drop()  { rm -f "$STORE_MARK" "$STORE_SEEN"; if [ -f "$ENODIA_DIR/store-lib.sh" ]; then . "$ENODIA_DIR/store-lib.sh"; fi; }
+mark_drop()  { rm -f "$STORE_MARK" "$STORE_SEEN" || return 1; if [ -f "$ENODIA_DIR/store-lib.sh" ]; then . "$ENODIA_DIR/store-lib.sh"; fi; }
 
 # seen_note — записать снимок «какие наши бинари лежат в хранилище», если он РАЗОШЁЛСЯ с прежним.
 # Зовут её тик (mount-ensure, раз в 2 минуты) и движущие вербы: писатели файлов в хранилище —
@@ -718,7 +718,17 @@ store_rejected() {
 # mount-ensure — сделать хранилище доступным. Зовут heal.sh (ДО подъёма несущей на буте) и
 # watchdog.sh (переткнули флешку на ходу). Молчит, когда делать нечего: в норме это тик cron.
 # Код 0 = хранилище доступно, 1 = нет (в т.ч. «оффлоад не включали» — самый частый случай).
+store_write_guard() {
+    # While waiting for the move lock the kernel can remount the store.
+    if [ -f "$ENODIA_DIR/store-lib.sh" ]; then . "$ENODIA_DIR/store-lib.sh"; fi
+    if store_ro; then
+        echo "Накопитель доступен только для чтения" >&2
+        return 1
+    fi
+}
+
 cmd_mount_ensure() {
+    store_write_guard || return 1
     [ -f "$STORE_MARK" ] || return 1        # маркера нет ⇒ накопитель не наш сценарий, no-op
     # A store already resolved at its recorded path has no admission to gate.
     if store_ready && { [ -f "$MISS_STAMP" ] || [ "${1:-}" = boot ] || [ -n "$ENODIA_ONLY_DEV" ]; }; then
@@ -1038,6 +1048,7 @@ cmd_forget() {
         return 1
     fi
     if ! store_ready; then cmd_mount_ensure >/dev/null 2>&1; fi
+    store_write_guard || return 1
     if store_ready; then
         echo "накопитель на месте ($(store_root)) — забывать его незачем; чтобы перестать им пользоваться, верните бинари на роутер (usb-offload.sh disable)" >&2
         return 1
@@ -1047,7 +1058,7 @@ cmd_forget() {
     if seen_read; then _fk=1; else _fk=0; fi
     _fj=
     for _fx in $SEEN_NAMES; do _fj="${_fj:+$_fj, }$_fx"; done
-    mark_drop
+    mark_drop || return 1
     rm -f "$MISS_STAMP" 2>/dev/null
     # Свою точку отпускаем (стоковую не трогаем — её монтировали не мы): запись о выдернутом диске
     # держала бы $MNT занятой, и следующий накопитель на неё бы не сел.
@@ -1164,6 +1175,12 @@ cmd_status() {
         echo "  хранилище: $_store"
         echo "  ФС: $(fs_of_mount "$_mp" || echo '?'), свободно $(mb "$(df_free_b "$_store")") МБ из $(mb "$(df_total_b "$_store")")"
         echo "  занимаем: $(mb "$(du_b "$_store")") МБ (остальное занятое на накопителе — не наше)"
+    elif store_ro; then
+        _store=$(store_ro_root)
+        _mp=$(store_mp "$_store")
+        echo "Внешний накопитель: ТОЛЬКО ЧТЕНИЕ (ядро перемонтировало том ro)"
+        echo "  хранилище: $_store"
+        echo "  ФС: $(fs_of_mount "$_mp" || echo '?'), свободно $(mb "$(df_free_b "$_store")") МБ из $(mb "$(df_total_b "$_store")")"
     elif [ -f "$STORE_MARK" ]; then
         echo "Внешний накопитель: ВКЛЮЧЁН, но НЕДОСТУПЕН (маркер есть, хранилища нет)"
         echo "  ожидался: $(cat "$STORE_MARK" 2>/dev/null)"
@@ -1208,23 +1225,29 @@ cmd_json() {
     [ -f "$ENODIA_DIR/json-lib.sh" ] || return 1
     . "$ENODIA_DIR/json-lib.sh"
     _store=$(store_root)
+    _jro=false
+    _show=$_store
+    if store_ro; then _jro=true; _show=$(store_ro_root); fi
     _recorded=
     if [ -f "$STORE_MARK" ]; then read -r _recorded < "$STORE_MARK" || :; fi
-    _mp=$(store_mp "$_store")
+    _mp=$(store_mp "$_show")
     # РЕЖИМ РАСКЛАДКИ — у бутстрапа (он владелец ответа «где сейчас код»). Не ответил (бутстрап
     # не собран: установка старее фичи либо `boot.sh sync` не прошёл) — отдаём ПУСТО, а не
     # «data». Разница видна на кнопке: при `data` панель предложила бы «перенести всё на
     # накопитель», а движок отказал бы («бутстрап не собран») уже в фоне — то есть человек
     # нажимал бы кнопку, которая молчит. Пусто ⇒ раздел выбора раскладки не рисуется вовсе.
+    # Когда full-накопитель ушёл в ro на лету, boot.sh paths отдаёт mode=none (rw-проба не проходит),
+    # но мы сами исполняемся с него — честно отдаём full, чтобы разбивка места называла тот том.
     _jm=
     if mode_load 2>/dev/null; then _jm="$M_MODE"; fi
+    if [ "$_jro" = true ] && [ "$_jm" = none ] && [ "$ENODIA_DIR" = "$_show/enodia" ]; then _jm=full; fi
     # Переключение идёт прямо сейчас — фронт обязан знать: кнопки на это время гасятся, а
     # «панель исчезла» получает объяснение. Ответ — у владельца (daemon-lib.sh::store_mode_alive,
     # по живому процессу: pid-файл в /tmp переживает убитый движок, и кнопка залипла бы до ребута).
     _jb=false
     store_mode_alive && _jb=true
-    _jdev=$(store_device "$_store")
-    printf '{"mode":"%s","switching":%s,%s,' "$_jm" "$_jb" "$(store_kind_json "$_recorded")"
+    if [ "$_jro" = true ]; then _jdev=$(store_device "$_show" ro); else _jdev=$(store_device "$_store"); fi
+    printf '{"mode":"%s","switching":%s,%s,' "$_jm" "$_jb" "$(store_kind_json "${_recorded:-$_show}")"
     # store_used_b — НАШЕ на накопителе (du хранилища). Занятое ВСЕГО панель берёт как
     # total−free, чужое = разность: так «разбивка накопителя» сходится с df без обхода чужих
     # файлов. Нет хранилища ⇒ нули, и блок разбивки во фронте просто не рисуется.
@@ -1235,20 +1258,19 @@ cmd_json() {
     # fs_perm — «хранит ли эта ФС права доступа». Считает РОУТЕР (mount-lib.sh::fs_keeps_perms):
     # у фронтов своей таблицы файловых систем нет и быть не должно. Без хранилища отдаём false —
     # это же значение и у неизвестной ФС, а панель в обоих случаях просто не обещает защиты.
-    _jfs=$([ -n "$_store" ] && fs_of_mount "$_mp")
-    # `state` — ГОТОВОЕ СЛОВО про хранилище (none|ok|lost) от владельца (store-lib.sh::store_state).
-    # `on`/`ready` рядом остаются: это СЫРЬЁ, и экран хранилища показывает их по отдельности. А вот
-    # КОМПОЗИЦИЯ «маркер есть, а каталога нет = потерян» обязана быть ОДНА — она жила копиями здесь
-    # и во фронте (siStoreFacts), и разъехалась бы при первой правке любой из них.
-    printf '"on":%s,"ready":%s,"state":"%s","store":"%s","fs":"%s","fs_perm":%s,"store_free_b":%s,"store_total_b":%s,"store_used_b":%s,"data_free_b":%s,"data_total_b":%s' \
+    _jfs=$([ -n "$_show" ] && fs_of_mount "$_mp")
+    # `state` — ГОТОВОЕ СЛОВО про хранилище (none|ok|ro|lost) от владельца (store-lib.sh::store_state).
+    # `on`/`ready`/`ro` рядом остаются: это СЫРЬЁ, и экран хранилища показывает их по отдельности.
+    printf '"on":%s,"ready":%s,"ro":%s,"state":"%s","store":"%s","fs":"%s","fs_perm":%s,"store_free_b":%s,"store_total_b":%s,"store_used_b":%s,"data_free_b":%s,"data_total_b":%s' \
         "$([ -f "$STORE_MARK" ] && echo true || echo false)" \
         "$(store_ready && echo true || echo false)" \
+        "$_jro" \
         "$(store_state)" \
-        "$(store_json_string "$_store")" "$_jfs" \
+        "$(store_json_string "$_show")" "$_jfs" \
         "$(fs_keeps_perms "$_jfs" && echo true || echo false)" \
-        "$([ -n "$_store" ] && df_free_b "$_store" || echo 0)" \
-        "$([ -n "$_store" ] && df_total_b "$_store" || echo 0)" \
-        "$([ -n "$_store" ] && du_b "$_store" || echo 0)" \
+        "$([ -n "$_show" ] && df_free_b "$_show" || echo 0)" \
+        "$([ -n "$_show" ] && df_total_b "$_show" || echo 0)" \
+        "$([ -n "$_show" ] && du_b "$_show" || echo 0)" \
         "$(df_free_b "$ENODIA_BOOT")" "$(df_total_b "$ENODIA_BOOT")"
     # `seen` — что из наших бинарей лежало в хранилище при последней встрече с ним (снимок seen_note),
     # `seen_known:false` — снимка нет, и «ничего» тут было бы выдумкой. Нужно ровно пропавшему
@@ -1831,7 +1853,8 @@ case "$1" in
             exit 1
         fi
         set_traps 'usb_unlock; move_release'
-        # Перенос бинарей закрывает окно от сторожа и heal (move_hold). `mode` берёт его сам — после проверки «режим уже тот»,
+            [ "$1" = mount-ensure ] || store_write_guard || exit 1
+            # Перенос бинарей закрывает окно от сторожа и heal (move_hold). `mode` берёт его сам — после проверки «режим уже тот»,
         # чтобы пустая смена не ждала тика; `forget` и `mount-ensure` бинарей не двигают.
         case "$1" in enable|disable|place) move_hold || exit 1 ;; esac
         ;;

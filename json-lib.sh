@@ -22,9 +22,39 @@
 # ШИМ У ПОТРЕБИТЕЛЕЙ ОБЯЗАТЕЛЕН: файл может не доехать на старую установку. Сорсить только
 # `if [ -f "$lib" ]; then . "$lib"; fi` — провалившийся `.` в busybox ash фатален для шелла.
 
-# jtrim — снять НЕДОБИТУЮ UTF-8 последовательность в конце. Ведущий байт без положенного числа
-# продолжений: 2-байтовый C2..DF, 3-байтовый E0..EF, 4-байтовый F0..F4.
-jtrim() { sed "s/[$(printf '\302-\337')]\$//; s/[$(printf '\340-\357')][$(printf '\200-\277')]\{0,1\}\$//; s/[$(printf '\360-\364')][$(printf '\200-\277')]\{0,2\}\$//"; }
+# jtrim — strip any invalid UTF-8 byte sequence (truncated tails from byte `cut -c` as well as
+# stray/non-UTF-8 bytes in the middle of raw procfs/USB paths) so strict RFC 8259 parsers never fail.
+# Pure-ASCII lines skip the per-byte loop: busybox awk string append is quadratic on long journals.
+# Checking [^\001-\177] avoids high-byte bracket bounds (signed-char portable) and sends NUL to the
+# slow path on gawk, keeping byte-exact parity with the loop; ord[] is built lazily on first slow line.
+jtrim() {
+	LC_ALL=C awk '
+		!/[^\001-\177]/ { print; next }
+		{
+			if (!ord_ok) { for (i = 1; i < 256; i++) ord[sprintf("%c", i)] = i; ord_ok = 1 }
+			out = ""; n = length($0); i = 1
+			while (i <= n) {
+				c = substr($0, i, 1); b = ord[c]
+				if (b > 0 && b < 128) { out = out c; i++ }
+				else if (b >= 194 && b <= 223 && i + 1 <= n) {
+					b2 = ord[substr($0, i + 1, 1)]
+					if (b2 >= 128 && b2 <= 191) { out = out substr($0, i, 2); i += 2 } else i++
+				} else if (b >= 224 && b <= 239 && i + 2 <= n) {
+					b2 = ord[substr($0, i + 1, 1)]; b3 = ord[substr($0, i + 2, 1)]
+					if (b2 >= 128 && b2 <= 191 && b3 >= 128 && b3 <= 191 && !(b == 224 && b2 < 160) && !(b == 237 && b2 >= 160)) {
+						out = out substr($0, i, 3); i += 3
+					} else i++
+				} else if (b >= 240 && b <= 244 && i + 3 <= n) {
+					b2 = ord[substr($0, i + 1, 1)]; b3 = ord[substr($0, i + 2, 1)]; b4 = ord[substr($0, i + 3, 1)]
+					if (b2 >= 128 && b2 <= 191 && b3 >= 128 && b3 <= 191 && b4 >= 128 && b4 <= 191 && !(b == 240 && b2 < 144) && !(b == 244 && b2 >= 144)) {
+						out = out substr($0, i, 4); i += 4
+					} else i++
+				} else i++
+			}
+			print out
+		}
+	'
+}
 
 # jtxt <лимит байт> — ДАННЫЕ со stdin (имя сети, имя устройства) → содержимое JSON-строки. То же, что jesc, но без вырезания
 # ANSI-цветов: в имени сети «[m» и «[5m» — буквы, а не код терминала, и jesc уносил их (ключ «[mi] Home» уезжал в панель как

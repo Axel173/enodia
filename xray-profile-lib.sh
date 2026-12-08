@@ -933,6 +933,7 @@ XP_VERIFIED_CACHE=${XP_VERIFIED_CACHE:-$XP_VERIFIED_DIR/cache}
 _XP_ADMIT_MINE=0
 _XP_ADMIT_SEQ=0
 _XP_ADMIT_TOK=''
+_XP_GML=''
 _XP_STAMP_KEY=''
 _XP_STAMP_VAL=''
 _xp_load_daemon_lib() {
@@ -942,6 +943,16 @@ _xp_load_daemon_lib() {
 }
 xp_ram_room() {   # -> 0 room for a second xray, 1 low RAM
     _xp_load_daemon_lib
+    # The shared Go pool (daemon-lib.sh::go_admit, MOD-1b): the import check is a test — the lowest rank, and the RSS loan. Its lease
+    # names the cap the check's engine runs under (_XP_GML) and goes with xp_admit_drop.
+    _XP_GML=''
+    if command -v go_admit >/dev/null 2>&1; then
+        go_admit xray test
+        case "$?" in
+            0) _XP_GML=$(sh "${ENODIA_DIR:-/data/usr/app/enodia}/net-tune.sh" memlimit-env xray test 2>/dev/null | grep -E '^GOMEMLIMIT=[0-9]+MiB$'); return 0 ;;
+            1) return 1 ;;
+        esac
+    fi
     if command -v daemon_ram_room >/dev/null 2>&1; then
         daemon_ram_room "${DAEMON_GO_NEED_KB:-40960}"
         return $?
@@ -955,6 +966,8 @@ xp_ram_room() {   # -> 0 room for a second xray, 1 low RAM
     [ "$_xrr_kb" -ge $(( ${DAEMON_GO_NEED_KB:-40960} + ${DAEMON_RAM_RESERVE_KB:-49152} )) ]
 }
 xp_admit_drop() {
+    if command -v go_release >/dev/null 2>&1; then go_release; fi
+    _XP_GML=''
     [ "${_XP_ADMIT_MINE:-0}" = 1 ] || return 0
     _XP_ADMIT_MINE=0
     _xp_load_daemon_lib
@@ -1199,7 +1212,7 @@ _xp_run_engine() {   # <bin> [args...] -> sets _XPR_RC, _XPR_OOM (separate FD 3;
                     fi
                 fi
                 # Close FD 3 in the child so neither xray nor any descendant can write to the status channel.
-                ( XRAY_LOCATION_ASSET="$_xpr_dir" exec "$_xpr_bin" "$@" </dev/null >/dev/null ) 3>&- &
+                ( XRAY_LOCATION_ASSET="$_xpr_dir" exec env ${_XP_GML:-} "$_xpr_bin" "$@" </dev/null >/dev/null ) 3>&- &
                 _xpr_pid=$!
                 if [ -n "$_xpr_admit" ]; then
                     _xp_admit_write_if_tok "$_xpr_admit" "$_xpr_tok" xray.pid "$_xpr_pid" || :
@@ -1304,6 +1317,8 @@ xp_verify_file() {   # <pinned binary path> <already-sanitized .json> [keep] -> 
     fi
     if ! xp_ram_room; then xp_admit_drop; return 1; fi
     _xp_run_engine "$1" run -test -c "$2"
+    if command -v go_release >/dev/null 2>&1; then go_release; fi
+    _XP_GML=''
     _xvf_stamp2=''; if _xp_engine_stamp_set "$1" fresh; then _xvf_stamp2=$_XP_STAMP_OUT; fi
     if [ "$_XPR_RC" = 0 ] && [ -n "$_xvf_stamp" ] && [ "$_xvf_stamp" = "$_xvf_stamp2" ]; then
         xp_verified_put "$_xvf_stamp" "$_xvf_md5"
@@ -1351,6 +1366,8 @@ xp_prepare() {   # <source> <private .json destination> <pinned binary path>
                 XP_SKIP_REASON='ram'
             else
                 _xp_run_engine "$3" run -test -c "$2"
+                if command -v go_release >/dev/null 2>&1; then go_release; fi
+                _XP_GML=''
                 if [ "$_XPR_RC" = 125 ]; then
                     xp_admit_drop
                     XP_TEST_SKIPPED=1

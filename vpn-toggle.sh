@@ -590,7 +590,8 @@ cmd_repair() {
     # (тот же урок, что с доп-выходами).
     # -f + `sh`, а не -x: снятый бит превратил бы переигрыш в тихий пропуск (класс Б5-9).
     if [ -f "$ENODIA_DIR/vpn-server.sh" ] && [ -f "$ENODIA_STATE/server/.on" ]; then
-        sh "$ENODIA_DIR/vpn-server.sh" recover >/dev/null 2>&1 || repair_failed=1
+        sh "$ENODIA_DIR/vpn-server.sh" recover >/dev/null 2>&1; _vsr=$?
+        [ "$_vsr" = 0 ] || [ "$_vsr" = 7 ] || repair_failed=1
     fi
 
     # БЛОКИРОВКИ ПО АДРЕСАМ И ЗАПРЕТ IPv6 — их reload сносит так же, а возвращал до сих пор только heal на буте: после правки в

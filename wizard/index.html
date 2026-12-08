@@ -1082,7 +1082,7 @@ scr('rootpw', {step: 1, t: Lbl('Смените пароль root', 'Change the r
 
 /* ═══ 6. ПРОВЕРКА ПЕРЕД УСТАНОВКОЙ — с ЧИСЛАМИ. Тестер 23.08.2026 получил «успех» на
    забитом /data и пошёл искать причину в панели: цифру места ему никто не показал. ══ */
-scr('check', {step: 2, picks: ['tight', 'sbkok'], t: Lbl('Проверка перед установкой', 'Checks before installing'),
+scr('check', {step: 2, picks: ['tight', 'sbkok', 'stlost'], t: Lbl('Проверка перед установкой', 'Checks before installing'),
  sub: Lbl('Смотрю, что за роутер и влезет ли то, что я повезу.',
           'Looking at what this router is and whether what I bring will fit.'),
  body: function(){
@@ -1098,6 +1098,7 @@ scr('check', {step: 2, picks: ['tight', 'sbkok'], t: Lbl('Проверка пе�
       упавшей перепроверке воскресали сменой языка вместе с открытой «Обновить» (ревью шага 8b, круг 2). */
    if (REPAINT && ST.facts) return showFacts(ST.facts);
    if (REPAINT && ST.factsErr) return checkStuck(ST.factsErr);
+   ST.rmLost = false;
    ST.facts = null; ST.factsErr = null;
    /* Исход «Освободить» — в СЕАНСЕ, не только в DOM: смена языка перерисовывает экран из ST.facts, и предупреждение «выбор не
       запомнился» (единственный путь назад) пропадало, а устаревший блок снова предлагал «Освободить» (ревью с.139, круг 3).
@@ -1146,12 +1147,13 @@ function showFacts(f){
                 'a layout switch is running — the installation would write into the directories being copied right now.')}
   };
   var space = {
-    /* «Пик» — это НЕ сумма: заливка кладёт рядом временную копию ОДНОГО файла и лишь потом
-       делает mv, поэтому лишнего на флеше — крупнейший файл, а не весь payload. */
+    /* The agent reports the largest raw package file. The router checks the swap peak. */
     ok:   {mk: 'ok', d: T('повезу ' + kb(f.payload_kb) + ', при заливке временно ещё ' + kb(f.peak_kb),
                           'bringing ' + kb(f.payload_kb) + ', plus ' + kb(f.peak_kb) + ' held temporarily while uploading')},
-    near: {mk: 'wr', d: T('впритык: payload ' + kb(f.payload_kb) + ' + неснижаемый резерв ' + kb(f.reserve_kb),
-                          'only just: payload ' + kb(f.payload_kb) + ' + a reserve of ' + kb(f.reserve_kb) + ' that cannot be used')},
+    near: {mk: 'wr', d: f.installed
+         ? T('установщик проверит место для замены файлов на роутере', 'the installer will check space for file replacement on the router')
+         : T('впритык: payload ' + kb(f.payload_kb) + ' + неснижаемый резерв ' + kb(f.reserve_kb),
+             'only just: payload ' + kb(f.payload_kb) + ' + a reserve of ' + kb(f.reserve_kb) + ' that cannot be used')},
     tight:{mk: 'wr', d: T('меньше, чем payload ' + kb(f.payload_kb) + ' — но UBIFS сжимает, шанс есть',
                           'less than the payload (' + kb(f.payload_kb) + ') — but UBIFS compresses, so it may still fit')},
     none: {mk: 'no', d: T('не влезет даже самый крупный файл (' + kb(f.peak_kb) + ')',
@@ -1340,7 +1342,20 @@ function showFacts(f){
              'and the drive is not in the router right now. Plug it in: the panel and the settings ' +
              'come back on their own. Installing now is not possible — a SECOND installation would ' +
              'grow on the flash, and the old one, with the keys and the panel password, would be ' +
-             'orphaned on the drive.'), 'bad') + '</div>' : '') +
+             'orphaned on the drive.'), 'bad') +
+       (f.store_mode === 'none' && !f.busy ? '<div class="wzgap">' +
+          Note(T('<b>Накопитель потерян или отформатирован?</b> Можно удалить с роутера остатки прежней ' +
+                 'установки (запускатель <code>/data/usr/app/enodia-boot</code>, задания cron, хуки и правила), ' +
+                 'чтобы поставить систему заново. <b>Сам накопитель при этом не трогается.</b> Не делайте этого, ' +
+                 'если флешка просто выдернута — лучше вставьте её обратно и нажмите «Проверить снова».',
+                 '<b>Is the drive lost or formatted?</b> You can remove the leftovers of the previous ' +
+                 'installation from the router (the launcher <code>/data/usr/app/enodia-boot</code>, cron jobs, ' +
+                 'hooks and rules) so you can install fresh. <b>The drive itself is not touched.</b> Do not do ' +
+                 'this if the drive was merely unplugged — plug it back in and click “Check again” instead.'), 'warn') +
+          '<div class="wzgap">' + Chk('stlost', T('Накопитель потерян или отформатирован — удалить остатки с роутера',
+                                                  'The drive is lost or formatted — remove leftovers from the router')) + '</div>' +
+          '<div class="wzgap"><button class="btn" data-act="rmlost" data-need="stlost">' +
+          T('Удалить остатки с роутера', 'Remove leftovers from the router') + '</button></div></div>' : '') + '</div>' : '') +
     (f.busy ? '<div class="wzgap">' +
        Note(T('<b>Установка не начнётся:</b> ', '<b>The installation will not start:</b> ') +
             (BUSY[f.busy] ? BUSY[f.busy].n : esc(f.busy)) +
@@ -1996,7 +2011,8 @@ scr('exists', {step: 2, t: Lbl('Панель уже стоит', 'The panel is a
       d: T('Выключить VPN или снять всё — сначала покажу, что уберётся', 'Switch the VPN off or remove everything — first I show what goes')}
    ]) + '</div>';
  },
- acts: [{t: Lbl('Открыть панель', 'Open the panel'), act: 'openpanel', k: 'pri'}]});
+ acts: [{t: Lbl('Открыть панель', 'Open the panel'), act: 'openpanel', k: 'pri'}],
+ enter: function(){ if (!REPAINT) ST.rmLost = false; }});
 
 /* ═══ 11. ДИАГНОСТИКА. Отчёт собирает и МАСКИРУЕТ сам роутер: решать, что считать секретом,
    на ПК нельзя — два места правды дадут два разных ответа. ═══════════════════ */
@@ -2045,8 +2061,9 @@ scr('remove', {step: 2, picks: ['rm', 'sure'], t: Lbl('Удалить с роу�
  enter: function(){
    /* Смена языка рисует экран из сеанса: план роутера и исход уже известны, а новый план — это заливка uninstall.sh. */
    if (REPAINT && ST.rm) return rmPaint();
+   if (rmLostMode()) actsSet('<button class="btn gh" data-go="check" data-bk="1">' + T('Назад', 'Back') + '</button>');
    ST.rm = null;
-   runJob('/api/removeplan', {}).then(function(r){
+   runJob('/api/removeplan', ST.rmLost ? {lost_store: true} : {}).then(function(r){
      if (r.gone) return;
      ST.rm = {plan: r, done: null, log: []};
      rmPaint();
@@ -2062,8 +2079,12 @@ function rmPaint(){
   var res = document.getElementById('res'), extra = document.getElementById('extra'), r = ST.rm.plan, dn = ST.rm.done;
   /* Вывод удаления — из сеанса: итог «смотрите вывод ниже» без самого вывода — отсылка в пустоту. */
   var logBack = function(){ if (ST.rm.log && ST.rm.log.length) logPush(document.getElementById('wzlog'), ST.rm.log); };
-  if (!r.ok){ res.innerHTML = Note(r.lost ? failTxt(T('Не смог спросить роутер: ', 'Could not ask the router: '), r.lost)
-                                          : esc(r.error || T('Не смог спросить роутер', 'Could not ask the router')), 'bad'); return; }
+  if (!r.ok){
+    res.innerHTML = Note(r.lost ? failTxt(T('Не смог спросить роутер: ', 'Could not ask the router: '), r.lost)
+                                : esc(r.error || T('Не смог спросить роутер', 'Could not ask the router')), 'bad');
+    actsSet('<button class="btn gh" data-go="' + rmBack() + '" data-bk="1">' + T('Назад', 'Back') + '</button>');
+    return;
+  }
   if (dn){
     res.innerHTML = rmDoneRow(dn);
     if (dn.ok){
@@ -2110,7 +2131,14 @@ function rmPlanRows(r){
         d: T('наши строки и сниппеты; резолверы провайдера вернутся',
              'our lines and snippets; the provider’s resolvers come back'),
         v: T('строк: ', 'lines: ') + (p.cron == null ? '?' : p.cron)},
-       r.fresh ? null : {mk: 'wr', t: T('Скрипт снятия — прежней версии', 'The uninstaller is an older one'),
+       r.mode === 'none' ? {mk: 'wr', t: T('Остатки на флеше роутера', 'Leftovers on router flash'),
+        d: T('запускатель /data/usr/app/enodia-boot и хуки; сам накопитель не трогается',
+             'the launcher /data/usr/app/enodia-boot and hooks; the drive itself is not touched'),
+        v: T('удалятся', 'will go')} : null,
+       r.degraded ? {mk: 'wr', t: T('Пакет кода недоступен — упрощённый режим', 'Code package unavailable — degraded mode'),
+        d: T('удаление пойдёт с библиотеками, которые уже лежат на роутере; старая установка может не дать полного удаления',
+             'removal will use the libraries already on the router; an older installation may not complete full removal')} : null,
+       (r.fresh || r.degraded) ? null : {mk: 'wr', t: T('Скрипт снятия — прежней версии', 'The uninstaller is an older one'),
         d: T('свежий залить не вышло: может не знать про часть подсистем',
              'a fresh one could not be uploaded — it may not know about some subsystems')}
      ]);
@@ -2120,6 +2148,19 @@ function rmExtraHtml(){
         прочитать их после клика поздно, а «удалить полностью» необратимо. Галочка же и
         отпирает кнопку, когда выбрано полное удаление (rmActs → data-need → syncNeed), так что
         мимо неё пройти нельзя. */
+     if (rmLostMode()){
+       return '<div id="pre">' +
+         Note(T('Будут удалены только остатки на самом роутере: запускатель <code>/data/usr/app/enodia-boot</code>, ' +
+                'задания cron, хуки и оставшиеся правила. <b>Сам накопитель при этом не трогается.</b> ' +
+                'Если флешка просто выдернута — вернитесь назад, вставьте её и нажмите «Проверить снова».',
+                'Only the leftovers on the router itself will be removed: the launcher <code>/data/usr/app/enodia-boot</code>, ' +
+                'cron jobs, hooks and any remaining rules. <b>The drive itself is not touched.</b> ' +
+                'If the drive was merely unplugged — go back, plug it in and click “Check again”.'), 'warn') +
+         '<div class="wzgap">' + Chk('sure', T('Понимаю: остатки на роутере будут удалены, накопитель не трогается',
+                                               'I understand: router leftovers will be removed, and the drive itself is not touched')) +
+         '</div></div>' +
+         '<div class="wzgap">' + Log('wzlog') + '</div>';
+     }
      return '<div id="pre">' +
        Note(T('Резервную копию настроек умеет делать <b>сама панель</b> («Роутер» → «Бэкап настроек») — и она же умеет их применить обратно. ' +
               'Сделайте её до удаления: файловая копия с компьютера этого не умеет.',
@@ -2139,15 +2180,18 @@ function rmExtraHtml(){
        '<div class="wzgap">' + Log('wzlog') + '</div>';
 }
 
-/* Что выбрано на экране снятия: не выбирали — «Выключить VPN», обратимое. */
-function rmWay(){ return ST.pick.rm === 'purge' ? 'purge' : 'off'; }
+/* Восстановление при mode=none (накопитель потерян/отформатирован): панели на роутере нет, доступно только полное удаление остатков. */
+function rmLostMode(){ return !!((ST.rm && ST.rm.plan && ST.rm.plan.mode === 'none') || ST.rmLost); }
+function rmBack(){ return rmLostMode() ? 'check' : 'exists'; }
+/* Что выбрано на экране снятия: не выбирали — «Выключить VPN», обратимое (кроме восстановления mode=none). */
+function rmWay(){ return (rmLostMode() || ST.pick.rm === 'purge') ? 'purge' : 'off'; }
 /* РЯД КНОПОК СНЯТИЯ: главная — красная и называет выбранное («Выключить VPN» / «Удалить полностью»), полное удаление
    заперто галочкой `sure` (`data-need`). До 8b действие висело на самой карточке — касание плитки и было удалением. */
 function rmActs(){
   var a = document.getElementById('acts');
   if (!a) return;
   var full = rmWay() === 'purge';
-  actsSet('<button class="btn gh" data-go="exists" data-bk="1">' + T('Назад', 'Back') + '</button>' + SP +
+  actsSet('<button class="btn gh" data-go="' + rmBack() + '" data-bk="1">' + T('Назад', 'Back') + '</button>' + SP +
     '<button class="btn bad" data-act="rmgo"' + (full ? ' data-need="sure"' : '') + '>' +
     (full ? T('Удалить полностью', 'Remove everything') : T('Выключить VPN', 'Switch VPN off')) + '</button>');
   syncNeed();
@@ -2251,7 +2295,7 @@ document.addEventListener('change', function(e){
      перерисовали, возвращает их, а не обнуляет. */
   if (e.target && (e.target.id === 'bak' || e.target.id === 'lang') && CUR === 'access') ST.acc[e.target.id] = e.target.checked;
   /* Галочки согласия — в сеанс (переживают смену языка); вход на экран их сбрасывает (`picks` экрана, см. render). */
-  if (e.target && /^(removable|sure|agree|tight|sbkok)$/.test(e.target.id)) ST.pick[e.target.id] = e.target.checked;
+  if (e.target && /^(removable|sure|agree|tight|sbkok|stlost)$/.test(e.target.id)) ST.pick[e.target.id] = e.target.checked;
   /* Накопитель выбирают из списка, и от выбора зависит не только «куда переносить», но и что
      мы обещаем про ключи: права доступа — свойство РАЗМЕТКИ, а размечены накопители по-разному.
      Поэтому смена выбора перерисовывает блок целиком (showStore сам вернёт выбранное значение),
@@ -2758,6 +2802,12 @@ function act(name, node){
       alert(T('Не смог открыть панель: ', 'Could not open the panel: ') + e.message);
     });
   }
+  if (name === 'rmlost'){
+    var stc = document.getElementById('stlost');
+    if (!(stc && stc.checked)) return;
+    ST.rmLost = true;
+    return go('remove');
+  }
   if (name === 'rmgo'){
     var full = (rmWay() === 'purge');
     var sure = document.getElementById('sure');
@@ -2774,7 +2824,8 @@ function act(name, node){
     actsSet('');
     if (sure2) sure2.disabled = true;
     ST.rm.log = [];
-    return runJob('/api/remove', {full: full}, function(lines){
+    var lost = rmLostMode();
+    return runJob('/api/remove', lost ? {full: true, lost_store: true} : {full: full}, function(lines){
       ST.rm.log = ST.rm.log.concat(lines);
       logPush(log, lines);
     }).then(function(r){
@@ -2786,6 +2837,7 @@ function act(name, node){
          на экран «панель уже стоит» — её там может уже не быть. */
       ST.conn = null; ST.facts = null;
       if (r.ok){
+        ST.rmLost = false;
         /* Карточки выбора убираем ВМЕСТЕ с галочкой И советом про бэкап: план того, что
            снимется, только что заменён итогом, и второй клик («а теперь удалить полностью»)
            человек делал бы вслепую. Совет «сделайте копию ДО удаления», оставленный ПОСЛЕ
@@ -2805,7 +2857,7 @@ function act(name, node){
       document.getElementById('res').insertAdjacentHTML('beforeend', '<div class="wzgap">' + Note(lostTxt(e) +
         T('. Снятие на роутере могло продолжиться — вернитесь назад и откройте «Удалить» заново: план покажет, что осталось.',
           '. The removal on the router may have carried on — go back and open “Remove” again: the plan will show what is left.'), 'bad') + '</div>');
-      actsSet('<button class="btn gh" data-go="exists" data-bk="1">' + T('Назад', 'Back') + '</button>');
+      actsSet('<button class="btn gh" data-go="' + rmBack() + '" data-bk="1">' + T('Назад', 'Back') + '</button>');
     });
   }
 }

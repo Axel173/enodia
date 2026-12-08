@@ -425,7 +425,7 @@ cmd_up() {
     [ -n "$t" ] || { echo "[transport] транспорт не настроен — поднимать нечего"; return 1; }
     p=$(plugin_for "$t"); [ -f "$p" ] || { echo "[transport] нет плагина для '$t'"; return 1; }
     apply_marking
-    main_road_before_alt "$t"
+    main_road_before_up "$t"
     sh "$p" up || return $?
     geo_first_up
 }
@@ -499,6 +499,7 @@ cmd_switch() {
     # увёл failover, и возврат не случился бы НИКОГДА. Поэтому умолчание — «автомат»: новый
     # автоматический вызыватель молча не переписывает намерение человека.
     _home_pick=0; [ "$2" = "--home" ] && _home_pick=1
+    _csh_return=0; [ "$2" = --failback ] && _csh_return=1
     # Отказ обязан НАЗВАТЬ ПРИЧИНУ: «нет плагина/конфига» — верно для альтов, но на роутере без
     # NFQUEUE (AX3600) причина другая и лечится не конфигом, а другим роутером. Спрашиваем плагин
     # (verb nfq-ok, ответ кэширован); rc=2 = старая копия не знает верба ⇒ прежний общий текст.
@@ -531,6 +532,13 @@ cmd_switch() {
         set -- verify
     fi
     cur=$(implied)
+    _csh_prepare=0; _csh_tried=0; _fr_started=''
+    if [ "$_csh_return" = 1 ]; then
+        [ "$cur" = awg ] && [ "$(go_carrier_cfg "$new")" ] &&
+            [ "$(cat "$ENODIA_STATE/.failover-mode" 2>/dev/null)" = home ] &&
+            [ "$(cat "$ENODIA_STATE/.transport-home" 2>/dev/null)" = "$new" ] || return 1
+        _csh_old_road=$(go_main_road)
+    fi
     # SWITCH_RESTART (verb `restart`): the same transport goes down too, and COLD — its daemon is then started afresh from the
     # installed file. `down` alone is not enough: AmneziaWG keeps its daemon as a warm reserve there (only `cold` kills it; the
     # alts kill theirs in `down`, their `cold` is a no-op), and `up` over a live carrier is a no-op (ensure_carrier keeps a
@@ -573,10 +581,21 @@ cmd_switch() {
     apply_marking            # гарантируем ядро (на случай прихода из safety_off, где маркировка снята)
     [ "$1" = verify ] || echo "$new" > "$TRANSPORT_FLAG"
     np=$(plugin_for "$new"); [ -f "$np" ] || { echo "[transport] нет плагина для '$new'"; return 1; }
-    main_road_before_alt "$new"
+    if [ "$_csh_return" = 1 ]; then
+        # AWG's ordinary down leaves its daemon resident. A bounded return
+        # gives the candidate that place and restores AWG on failure below.
+        if cmd_cold awg && ! ip link show awg0 >/dev/null 2>&1; then
+            failback_prepare "$new" "$(go_carrier_cfg "$new")" "$_csh_old_road" || _csh_prepare=$?
+        else
+            _csh_prepare=7
+        fi
+    else
+        main_road_before_up "$new"
+    fi
     _restore_pick=0; [ "$1" != verify ] || _restore_pick=1
     _down_ok=1
-    if sh "$np" up "$@"; then
+    if [ "$_csh_prepare" = 0 ] && { _csh_tried=1; sh "$np" up "$@"; } &&
+        { [ "$_csh_return" != 1 ] || ENODIA_CLIENT_CHECK=1 cmd_health "$new"; }; then
         vpn_off_won "$new" && return 1
         # «ДОМАШНИЙ ТРАНСПОРТ» ЗАПИСЫВАЕМ ТОЛЬКО ПОСЛЕ УСПЕШНОГО ПОДЪЁМА. Иначе неудачный ручной
         # выбор (сервер не резолвится, демон не встал) назначил бы домом транспорт, который здесь
@@ -597,6 +616,10 @@ cmd_switch() {
         echo "[transport] не удалось сохранить домашний транспорт '$new'"
         if [ "$cur" != "$new" ]; then sh "$np" down || _down_ok=0; fi
     fi
+    if [ "$_csh_return" = 1 ]; then
+        [ "$_csh_tried" = 0 ] || sh "$np" down || _down_ok=0
+        failback_drop_trial_road
+    fi
     # up НЕ удался (сервер по имени не резолвится / кривой конфиг / демон не встал). Без
     # отката .transport ЗАЛИП бы на дохлом транспорте: heal/watchdog на КАЖДОМ буте поднимали
     # бы именно его, а рабочая старая несущая осталась бы снятой (down выше). Откатываемся:
@@ -610,7 +633,7 @@ cmd_switch() {
         [ "$_restore_pick" = 1 ] || [ "$(implied)" = "$cur" ] || echo "$cur" > "$TRANSPORT_FLAG"
         # Выключили, пока шёл подъём, — прежнюю не поднимаем вовсе: флаг вернули (намерение для `on`), несущая остаётся снятой.
         if [ ! -f "$ENODIA_STATE/.vpn-off" ]; then
-            main_road_before_alt "$cur"
+            main_road_before_up "$cur"
             cp2=$(plugin_for "$cur"); [ -f "$cp2" ] && sh "$cp2" up >/dev/null 2>&1
         fi
     fi
@@ -622,6 +645,7 @@ cmd_switch() {
     # Подъём не удался, а память о деактивации `cron-restore` выше уже съел: подсистемы переигрываем и здесь — иначе любой следующий
     # выбор протокола шёл бы уже без переигрыша, и наборы с сниппетами ждали бы ребута (ревью шага 6d, круг 3).
     redeact_replay
+    [ "$_csh_prepare" != 7 ] || return 7
     return 1
 }
 
@@ -751,9 +775,31 @@ sel_apply() (
     if [ "$1" = awg ]; then
         cmd_cold awg && ! ip link show awg0 >/dev/null 2>&1 || return 1
     fi
-    cmd_up "$_sap_kind" || return 1
-    if [ "$_sap_kind" = awg ]; then AWG_HEALTH_WAIT_FIRST=cold ENODIA_CLIENT_CHECK=1 cmd_health awg
-    else ENODIA_CLIENT_CHECK=1 cmd_health "$_sap_kind"; fi
+    _fr_started=''
+    if [ "${SEL_HOME_PROBE:-}" = 1 ] && [ "$2" = trial ]; then
+        _sap_home=$(go_carrier_cfg awg)
+        _sap_from=$(head -n1 "$SEL_J/A/.active" 2>/dev/null)
+        _sap_probe=0
+        if failback_prepare awg "$_sap_home" "$(go_config_road awg "$_sap_from")"; then
+            failback_awg_probe "$_sap_home" "$_fr_new" || _sap_probe=$?
+            [ "$_sap_probe" != 1 ] || _sap_probe=8   # the admitted probe ran and the home gave no egress
+        else
+            _sap_probe=$?
+        fi
+        if [ "$_sap_probe" != 0 ]; then
+            failback_drop_trial_road
+            return "$_sap_probe"
+        fi
+    fi
+    if cmd_up "$_sap_kind"; then
+        if [ "$_sap_kind" = awg ]; then
+            AWG_HEALTH_WAIT_FIRST=cold ENODIA_CLIENT_CHECK=1 cmd_health awg && return 0
+        else
+            ENODIA_CLIENT_CHECK=1 cmd_health "$_sap_kind" && return 0
+        fi
+    fi
+    failback_drop_trial_road
+    return 1
 )
 sel_direct() (
     for _sd_id in $(printf '%s' "$SEL_TT_IDS" | sed 's/./& /g'); do
@@ -846,6 +892,14 @@ selection_admit() (
 )
 selection_awg() (
     SEL_OFF_AT_ADMIT=$(sel_off_token) || return 1
+    SEL_HOME_PROBE=0
+    if [ "${4:-}" = live-only-probe ]; then
+        [ "$(implied)" = awg ] && ! sel_barred &&
+            [ "$(cat "$ENODIA_STATE/.failover-mode" 2>/dev/null)" = home ] || return 4
+        _sel_home=$(cat "$ENODIA_STATE/.failover-home" 2>/dev/null)
+        [ "${_sel_home:-default}" = "$2" ] || return 4
+        SEL_HOME_PROBE=1
+    fi
     if [ "$1" = stage ] || sel_barred; then
         [ "${4:-}" != live-only ] || return 4
         sel_replace awg "$2" "$3"; return
@@ -963,17 +1017,50 @@ cmd_dns() {
 SLOTS_SH="$ENODIA_DIR/slots.sh"
 TAB=$(printf '\t')
 
-main_road_before_alt() {
+main_road_before_up() {
+    [ -s "$ENODIA_STATE/.cfg-via" ] || return 0
     case "$1" in
-        xray|hy2|trusttunnel) [ ! -s "$ENODIA_STATE/.cfg-via" ] || road_before_alt "$1" "$(head -n1 "$ENODIA_STATE/.$1-active" 2>/dev/null)" ;;
+        awg) _mr_marker=.active ;;
+        xray|hy2|trusttunnel) _mr_marker=.$1-active ;;
+        *) return 0 ;;
     esac
+    ( ENODIA_GO_MAIN_TRANSPORT=$1; export ENODIA_GO_MAIN_TRANSPORT
+      road_before_alt "$1" "$(head -n1 "$ENODIA_STATE/$_mr_marker" 2>/dev/null)" )
+}
+failback_road_up() {
+    [ -n "$1" ] && ip route show table "100$1" 2>/dev/null | grep -q '^default '   # not-wan: road table
+}
+failback_prepare() {   # prospective kind, config, outgoing road
+    _fr_new=$(go_config_road "$1" "$2")
+    if [ "$1" != trusttunnel ] && ! go_judge "$1" return; then
+        # Lend the old road's place only when the new route actually needs it.
+        [ -n "$_fr_new" ] && [ "$3" != "$_fr_new" ] && failback_road_up "$3" || return 7
+        cmd_slot_down "$3" carrier || return 7
+        go_judge "$1" return || return 7
+    fi
+    [ -n "$_fr_new" ] || return 0
+    if ! failback_road_up "$_fr_new"; then
+        _fr_started=$_fr_new
+        road_before_alt "$1" "$2"
+        failback_road_up "$_fr_new" || return 7
+        [ "$1" = trusttunnel ] || go_judge "$1" return || return 7
+    fi
+}
+failback_drop_trial_road() {
+    [ -z "${_fr_started:-}" ] || cmd_slot_down "$_fr_started" carrier
+}
+failback_awg_probe() {
+    _fap_out=$(ENODIA_GO_RETURN_PROBE=1 TRY_REQUIRE_ROAD="$2" TRY_ROAD="$1" \
+        sh "$(plugin_for awg)" try "$ENODIA_STATE/configs/$1.conf" https://1.1.1.1/cdn-cgi/trace 10 </dev/null) || return $?
+    printf '%s\n' "$_fap_out" | grep -q '^ip='
 }
 road_before_alt() (   # only an enabled AWG road, and only when its table is empty
     [ -s "$ENODIA_STATE/.cfg-via" ] && [ -f "$ENODIA_DIR/road.sh" ] || exit 0
-    _rba_id=$(sh "$ENODIA_DIR/road.sh" eligible "$1" "$2" "$3" 2>/dev/null); _rba_peer=$?
+    _rba_id=$(sh "$ENODIA_DIR/road.sh" eligible "$1" "$2" "${3:-}" 2>/dev/null); _rba_peer=$?
     case "$_rba_id" in [2-7]) ;; *) exit 0 ;; esac
     [ "$_rba_peer" = 0 ] && ip route show table "100$_rba_id" 2>/dev/null | grep -q '^default ' && exit 0   # not-wan: road table
-    _slot_dispatch slot-up "$_rba_id" >/dev/null 2>&1 || :
+    _slot_dispatch slot-up "$_rba_id" >/dev/null 2>&1
+    case "$?:${3:-}" in 7:[2-7]) exit 7 ;; esac
 )
 
 # Диспетч верба в плагин транспорта слота БЕЗ переигрыша маркировки (внутренний кирпич:
@@ -1006,7 +1093,7 @@ _slot_dispatch_locked() {
         *)
             slot_admitted "$sid" "$st" || return 4 ;;
     esac
-    case "$sverb:$st" in slot-up:xray|slot-up:hy2|slot-up:trusttunnel) road_before_alt "$st" "$scfg" "$sid" ;; esac
+    case "$sverb:$st" in slot-up:trusttunnel) road_before_alt "$st" "$scfg" "$sid" ;; esac
     sp=$(plugin_for "$st")
     if [ ! -f "$sp" ]; then
         echo "[transport] нет плагина для '$st'"
@@ -1028,7 +1115,7 @@ _slot_dispatch_locked() {
 
 # Plugins retire their carrier's flows. Static lookups do not move on a carrier flap.
 apply_slot_marking() { sh "$MARK_CORE" "slot-${1:-repair}" >/dev/null 2>&1; }
-cmd_slot_up()   { _slot_dispatch slot-up "$1";   src=$?; [ "$2" = carrier ] || apply_slot_marking; return $src; }
+cmd_slot_up()   { _slot_dispatch slot-up "$1";   src=$?; [ "$src" = 7 ] || [ "$2" = carrier ] || apply_slot_marking; return $src; }
 cmd_slot_down() { _slot_dispatch slot-down "$1"; src=$?; [ "$2" = carrier ] || apply_slot_marking; return $src; }
 cmd_slot_rebind() {
     # A tunnel can stay down while its fallback rules apply successfully.
@@ -1218,6 +1305,7 @@ case "$1" in
     slots-up) cmd_slots_up "$2" ;;
     slots-down) cmd_slots_down "$2" ;;
     slot-up)   cmd_slot_up "$2" "$3" ;;
+    slot-road-before) road_before_alt "$2" "$3" "$4" ;;
     slot-down) cmd_slot_down "$2" "$3" ;;
     slot-rebind) cmd_slot_rebind "$2" "$3" ;;
     slot-firewall) _slot_dispatch slot-firewall "$2" ;;

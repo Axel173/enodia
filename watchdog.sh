@@ -859,13 +859,17 @@ home_road_wait() {   # road ID, log prefix
     fi
     return 1
 }
+home_road_cold() {
+    case "$1" in [2-7]) ! ip link show "awg$1" >/dev/null 2>&1 ;; *) return 1 ;; esac
+}
 # ICMP is cheap for a direct AWG home. A routed or Premium home needs egress through its own key on a throwaway interface:
 # the direct path may be blocked and Premium relays do not answer ICMP. slots.sh guards keys held by a live interface.
 home_alive() {   # config name, endpoint address, [required road ID]
     if [ -n "${3:-}" ] || { [ -f "$ENODIA_DIR/premium.sh" ] && sh "$ENODIA_DIR/premium.sh" is "$1" </dev/null >/dev/null 2>&1; }; then
         [ -f "$ENODIA_DIR/transport-awg.sh" ] || return 1
         if [ -f "$ENODIA_DIR/slots.sh" ] && sh "$ENODIA_DIR/slots.sh" key-holder "$1" none live >/dev/null 2>&1 </dev/null; then return 1; fi
-        TRY_REQUIRE_ROAD=${3:-} TRY_ROAD=$1 sh "$ENODIA_DIR/transport-awg.sh" try "$CONFIGS_DIR/$1.conf" https://1.1.1.1/cdn-cgi/trace 10 2>/dev/null </dev/null | grep -q '^ip='
+        _ha_out=$(TRY_REQUIRE_ROAD=${3:-} TRY_ROAD=$1 sh "$ENODIA_DIR/transport-awg.sh" try "$CONFIGS_DIR/$1.conf" https://1.1.1.1/cdn-cgi/trace 10 2>/dev/null </dev/null) || return $?
+        printf '%s\n' "$_ha_out" | grep -q '^ip='
         return $?
     fi
     ping -c 1 -W 2 "$2" >/dev/null 2>&1
@@ -874,7 +878,12 @@ home_alive() {   # config name, endpoint address, [required road ID]
 # the background, laid out once it carries; its own PM_REFRESH_GAP): the only other kick is the tick where the home died, and that
 # tick steps onto a reserve — a kick that did not land there (a key slower than 4 min, «another Amnezia work», the API down) was never
 # repeated, and the return probed a superseded key for good (review s.136 r3, M1). premium_kick returns at once for any other name.
-home_back() { home_alive "$1" "$2" "${3:-}" && return 0; premium_kick "$1"; return 1; }
+home_back() {
+    home_alive "$1" "$2" "${3:-}"
+    case "$?" in 0) return 0 ;; 7) return 7 ;; esac
+    premium_kick "$1"
+    return 1
+}
 # AMNEZIA PREMIUM — A NEW KEY IN THE BACKGROUND, NEVER IN THE TICK (the user's decisions 14.10.2026: «a fresh config of a silent
 # Premium server», then — after the walk measured a fresh key carrying only ~2 min after issue, and one assigned server pair never —
 # «in the background, on standby»). The refresh used to run INSIDE the tick: the API without a time budget while the home had no
@@ -1067,10 +1076,35 @@ slot_retry_next() {   # $1 = id ; $2 = транспорт — следующая
     [ "$_srti" -gt "$SLOT_RETRY_MAX" ] && _srti=$SLOT_RETRY_MAX
     slot_retry_arm "$1" "$_srti" "$2"
 }
+# Backoff for optional Go daemons deferred by the shared memory pool (warm AWG, awgs0, exits): distinct from server-dead
+# SLOT_RETRY so it is not skipped on WAN outages and does not trigger false failure mails or repeated log lines.
+GO_DEFER=/tmp/enodia-go-defer
+GO_DEFER_FIRST=240
+GO_DEFER_MAX=1800
+go_defer_wait() {   # $1 = key (warm|home|slot<id>)
+    _gd=$(cat "$GO_DEFER.$1" 2>/dev/null)
+    _gds=$(printf '%s' "$_gd" | cut -d' ' -f1); _gdi=$(printf '%s' "$_gd" | cut -d' ' -f2)
+    case "$_gdi" in ''|*[!0-9]*) _gdi=0 ;; esac
+    [ "$_gdi" -gt 0 ] && [ $(( $(up_age "$_gds") + 30 )) -lt "$_gdi" ]
+}
+go_defer_next() {   # $1 = key
+    go_defer_wait "$1"
+    if [ "$_gdi" -gt 0 ]; then _gdi=$((_gdi * 2)); else _gdi=$GO_DEFER_FIRST; fi
+    [ "$_gdi" -gt "$GO_DEFER_MAX" ] && _gdi=$GO_DEFER_MAX
+    echo "$(uptime_s) $_gdi" > "$GO_DEFER.$1"
+}
 slot_awg_return() {   # $1=id $2=cfg $3=fallback $4=транспорт выхода
     slot_boot_window && return 0    # на буте выходы поднимает heal: проба гонялась бы с его slot-up за один и тот же awgN
     slot_retry_wait "$1" "$4" && return 0
-    sh "$TRANSPORT_SH" slot-probe "$1" >>"$LOG" 2>&1; _srr=$?
+    go_defer_wait "slot$1" && return 0
+    _sr_out=$(sh "$TRANSPORT_SH" slot-probe "$1" 2>&1); _srr=$?
+    if [ "$_srr" = 7 ]; then
+        [ -f "$GO_DEFER.slot$1" ] || log "slot-health: awg-выход №$1 ($2) отложен — ${_sr_out:-недостаточно памяти}"
+        go_defer_next "slot$1"
+        return 0
+    fi
+    rm -f "$GO_DEFER.slot$1"
+    [ -z "$_sr_out" ] || printf '%s\n' "$_sr_out" >>"$LOG"
     case "$_srr" in
         0) rm -f "$SLOT_RETRY.$1"
            log "slot-health: awg-выход №$1 ($2) — сервер снова отвечает, выход возвращён"
@@ -1133,7 +1167,6 @@ slot_health_sweep() {
     [ -e "$SWITCH_LOCK" ] && return 0
     sh "$SLOTS_SH" retry-pending >>"$LOG" 2>&1
     _sen=$(sh "$SLOTS_SH" list-admitted 2>/dev/null)
-    [ -n "$_sen" ] || return 0
     # Выход выключили или удалили посреди эпизода «недоступен» — отметка осиротела: номер займёт НОВЫЙ выход, и его первый
     # здоровый тик назвался бы «снова работает» (slot_back_event).
     # То же у паузы возврата AmneziaWG-выхода (slot_awg_return): новый выход на этом номере ждал бы чужую паузу.
@@ -1142,6 +1175,10 @@ slot_health_sweep() {
     for _sdm in "$SLOT_DOWN".* "$SLOT_RETRY".* "$ROAD_REPICK".* "$ROAD_SILENT".*; do
         [ -f "$_sdm" ] || continue
         printf '%s\n' "$_sen" | cut -f1 | grep -qx "${_sdm##*.}" || rm -f "$_sdm"
+    done
+    for _sdm in "$GO_DEFER".slot*; do
+        [ -f "$_sdm" ] || continue
+        printf '%s\n' "$_sen" | cut -f1 | grep -qx "${_sdm##*.slot}" || rm -f "$_sdm"
     done
     [ -n "$_sen" ] || return 0
     # THE ORDER: AN EXIT THAT RIDES A ROAD GOES AFTER THE OTHERS — its road among them (a road rides no road: road.sh, «в один
@@ -1260,16 +1297,27 @@ EOF
             slot_road_gate && continue
             case "$st" in trusttunnel) _slot_health_if=tt$sid ;; *) _slot_health_if=xtun$sid ;; esac
             slot_retry_wait "$sid" "$st" && ! ip link show "$_slot_health_if" >/dev/null 2>&1 && continue    # снят (мёртвый путь через туннель или сервер) — ждём паузу до подъёма
-            sh "$TRANSPORT_SH" slot-health "$sid" >>"$LOG" 2>&1; _rc=$?
+            go_defer_wait "slot$sid" && ! ip link show "$_slot_health_if" >/dev/null 2>&1 && continue
+            _sh_out=$(sh "$TRANSPORT_SH" slot-health "$sid" 2>&1); _rc=$?
+            [ "$_rc" != 0 ] && [ "$_rc" != 4 ] && [ "$_rc" != 5 ] || { [ -z "$_sh_out" ] || printf '%s\n' "$_sh_out" >>"$LOG"; }
+            [ "$_rc" = 0 ] && rm -f "$GO_DEFER.slot$sid"
             [ "$_rc" = 0 ] && { rm -f "$SLOT_RETRY.$sid"; slot_back_event "$sid" "$scfg"; continue; }   # выход жив
             [ "$_rc" = 2 ] && continue                  # плагин старой версии (дрейф деплоя) — судить не по чем, не трогаем
             [ "$_rc" = 5 ] && { slot_hevpath_down "$sid" "$scfg" "$sfb" "$st"; continue; }   # сервер жив, путь через hev мёртв
             [ "$_rc" = 4 ] && continue                  # путь через hev мёртв, но идёт смена транспорта — не судили (ни «жив», ни «упал»)
             slot_road_gate probe && continue
             case "$ROAD_BACK" in *" $_sroad "*) continue ;; esac
-            log "slot-health: $st-выход №$sid ($scfg) не отвечает -> переподнимаю на месте"
             _rc=1
-            sh "$TRANSPORT_SH" slot-up "$sid" >>"$LOG" 2>&1; _urc=$?
+            _su_out=$(sh "$TRANSPORT_SH" slot-up "$sid" 2>&1); _urc=$?
+            if [ "$_urc" = 7 ]; then
+                [ -f "$GO_DEFER.slot$sid" ] || log "slot-health: $st-выход №$sid ($scfg) отложен — ${_su_out:-недостаточно памяти}"
+                go_defer_next "slot$sid"
+                continue
+            fi
+            rm -f "$GO_DEFER.slot$sid"
+            [ -z "$_sh_out" ] || printf '%s\n' "$_sh_out" >>"$LOG"
+            log "slot-health: $st-выход №$sid ($scfg) не отвечает -> переподнимаю на месте"
+            [ -z "$_su_out" ] || printf '%s\n' "$_su_out" >>"$LOG"
             if [ "$_urc" = 0 ]; then ENODIA_CLIENT_CHECK=1 sh "$TRANSPORT_SH" slot-health "$sid" >>"$LOG" 2>&1; _rc=$?
             elif [ "$_urc" = 4 ]; then _rc=$_urc; fi
             if [ "$_rc" = 0 ]; then
@@ -1339,7 +1387,7 @@ EOF
             # a backoff after the road came back (review s.123, round 4; «handshake passes, data is cut» is the measured WARP
             # failure on a filtering ISP — a steady state there, not a two-minute window). The road is asked by the result first
             # — only when the probe would really run now (no boot window, no backoff in flight): otherwise it costs nothing.
-            if ! slot_boot_window && ! slot_retry_wait "$sid" "$st" && rider_road_gate "$sid" probe; then
+            if ! slot_boot_window && ! slot_retry_wait "$sid" "$st" && ! go_defer_wait "slot$sid" && rider_road_gate "$sid" probe; then
                 _sroad=$_rof
                 # A line in the log and the mail — once per episode (the log lives in RAM and nobody rotates it): an exit taken
                 # down a tick ago is declared already, one that fell by itself is not.
@@ -1348,13 +1396,13 @@ EOF
                 continue
             fi
             slot_awg_return "$sid" "$scfg" "$sfb" "$st"
-            [ "$_sgone" = 1 ] && ! ip link show "$sif" >/dev/null 2>&1 && slot_fail_event "$sid" "$scfg" "$sfb" gone "$st"
+            [ "$_sgone" = 1 ] && ! ip link show "$sif" >/dev/null 2>&1 && [ ! -f "$GO_DEFER.slot$sid" ] && slot_fail_event "$sid" "$scfg" "$sfb" gone "$st"
             if ip link show "$sif" >/dev/null 2>&1; then ROAD_BACK="$ROAD_BACK$sid "; fi   # back in this tick — its riders are told below
             continue
         fi
         _age=$(slot_hs_age "$sif")
         if [ "$_age" -lt "$HS_DEAD" ]; then              # выход жив — не трогаем; пауза возврата больше не нужна
-            rm -f "$SLOT_RETRY.$sid"
+            rm -f "$SLOT_RETRY.$sid" "$GO_DEFER.slot$sid"
             # …но ЖИВОЙ awgN без маршрута в 100N (поднят, а не достроен: проба, убитая посреди, гонка с панелью) по рукопожатию не
             # отличить от рабочего — keepalive держит его свежим, и выход навсегда остался бы на запасном пути (ревью с.93, круг 2).
             # slot-up идемпотентен: несущую не пересоздаёт, только кладёт маршрут и правила.
@@ -1580,11 +1628,38 @@ ecm_sweep() {
     [ -z "$_ecs" ] || log "ecm: $(printf '%s' "$_ecs" | tr '\n' ' ')"
 }
 
+# Wired LAN TSO (net-tune.sh wired-tso): measured on AX3600 (04.12.2026) that both a link flap (ip link down/up) and
+# /etc/init.d/network restart reset tcp-segmentation-offload back to on. Level-triggered by the live ethtool value (verb
+# `wired-tso wired`: 0 = off/nothing to do, 3 = drifted back to on), not merely the flag; runs in finish() so both VPN-on
+# and VPN-off ticks keep wired ports off without triggering a firewall repair / conntrack flush on cable replug.
+wired_tso_sweep() {
+    local _wts _wt_tried=${WIRED_TSO_TRIED:-/tmp/enodia-wired-tso.tried}
+    if [ ! -f "$ENODIA_STATE/.wired-tso-off" ]; then
+        [ ! -f "$_wt_tried" ] || rm -f "$_wt_tried"
+        return 0
+    fi
+    [ -f "$ENODIA_DIR/net-tune.sh" ] || return 0
+    sh "$ENODIA_DIR/net-tune.sh" wired-tso wired >/dev/null 2>&1
+    case "$?" in
+        0) [ ! -f "$_wt_tried" ] || rm -f "$_wt_tried"; return 0 ;;
+        3) : ;;
+        *) return 0 ;;
+    esac
+    if [ -f "$_wt_tried" ] && [ "$(stamp_age "$_wt_tried")" -lt "$NONVPN_RETRY" ]; then return 0; fi
+    if _wts=$(sh "$ENODIA_DIR/net-tune.sh" wired-tso apply 2>&1); then
+        [ ! -f "$_wt_tried" ] || rm -f "$_wt_tried"
+        [ -z "$_wts" ] || log "$_wts"
+    else
+        [ -f "$_wt_tried" ] || log "wired-tso: $(printf '%s' "$_wts" | tr '\n' ' ')"
+        date +%s > "$_wt_tried" 2>/dev/null
+    fi
+}
+
 # Порядок НЕ произволен: живость DNS проверяем ДО прогрева доменов. Прогрев БЕЗУСЛОВНО
 # переставляет свой часовой штамп, и на тике отката он сжёг бы слот, резолвя через резолвер,
 # который следующей же строкой признаётся мёртвым, — правила по доменам остались бы на протухших
 # адресах ещё на час. Обратной зависимости нет: проба резолвера от прогрева не зависит.
-finish() { slot_health_sweep; doh_health_sweep; domain_warm_sweep; ecm_sweep; exit "${1:-0}"; }
+finish() { slot_health_sweep; doh_health_sweep; domain_warm_sweep; ecm_sweep; wired_tso_sweep; exit "${1:-0}"; }
 
 log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >>"$LOG"; }
 
@@ -1596,7 +1671,7 @@ log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >>"$LOG"; }
 tsw() {
     # Ручная смена идёт ПРЯМО СЕЙЧАС (лок появился после начала тика) — она побеждает: cross поверх неё переписал бы выбор человека.
     if [ "$WD_SWL" != 1 ] && [ -e "$SWITCH_LOCK" ]; then log "идёт смена транспорта (лок) — смену на $1 не делаю, тик дальше не ведёт"; finish; fi
-    sh "$TRANSPORT_SH" switch "$1" >>"$LOG" 2>&1; _tswrc=$?
+    sh "$TRANSPORT_SH" switch "$1" ${2:+"$2"} >>"$LOG" 2>&1; _tswrc=$?
     off_bail "смены на $1"
     return "$_tswrc"
 }
@@ -3159,9 +3234,22 @@ fi
 # `killall amneziawg-go` (сам killall вычищен, но страховка нужна и на прочие смерти демона).
 # Дёшево (одна `ip link show` в тик) и идемпотентно; флаг server/.on = НАМЕРЕНИЕ человека,
 # поэтому решение «поднимать» принимаем по нему, а не по наличию интерфейса.
-if [ -f "$VPNSRV_SH" ] && [ -f "$ENODIA_STATE/server/.on" ] && { ! ip link show awgs0 >/dev/null 2>&1 || [ -f "$ENODIA_STATE/server/.reconcile" ]; }; then
-    log "доступ домой: восстанавливаю включённый сервер awgs0"
-    sh "$VPNSRV_SH" recover >>"$LOG" 2>&1
+if [ -f "$VPNSRV_SH" ] && [ -f "$ENODIA_STATE/server/.on" ]; then
+    if ip link show awgs0 >/dev/null 2>&1 && [ ! -f "$ENODIA_STATE/server/.reconcile" ]; then
+        rm -f "${GO_DEFER:-/tmp/enodia-go-defer}.home"
+    elif ip link show awgs0 >/dev/null 2>&1 || ! command -v go_defer_wait >/dev/null 2>&1 || ! go_defer_wait home; then
+        _vs_out=$(sh "$VPNSRV_SH" recover 2>&1); _vs_rc=$?
+        if [ "$_vs_rc" = 7 ]; then
+            [ -f "${GO_DEFER:-/tmp/enodia-go-defer}.home" ] || log "${_vs_out:-доступ домой: запуск awgs0 отложен из-за нехватки памяти}"
+            command -v go_defer_next >/dev/null 2>&1 && go_defer_next home
+        else
+            rm -f "${GO_DEFER:-/tmp/enodia-go-defer}.home"
+            log "доступ домой: восстанавливаю включённый сервер awgs0"
+            [ -z "$_vs_out" ] || printf '%s\n' "$_vs_out" >>"$LOG"
+        fi
+    fi
+else
+    rm -f "${GO_DEFER:-/tmp/enodia-go-defer}.home"
 fi
 
 # Транспорт-aware. При активном TUNNEL-транспорте (.transport != awg: xray/hy2/…) awg-логику
@@ -3194,9 +3282,18 @@ if [ -n "$TRANSPORT" ] && [ "$TRANSPORT" != "awg" ] && [ -f "$TRANSPORT_SH" ]; t
 
     # A mode change or an OOM can change the reserve between switches. A cold raise here
     # only monitors AWG home. The owner selects the replay mode for all callers.
-    wd_switch_take "сверку резерва AmneziaWG"
-    sh "$TRANSPORT_SH" reserve-awg "$TRANSPORT" >>"$LOG" 2>&1
-    wd_switch_drop
+    if ip link show awg0 >/dev/null 2>&1 || ! go_defer_wait warm; then
+        wd_switch_take "сверку резерва AmneziaWG"
+        _ra_out=$(sh "$TRANSPORT_SH" reserve-awg "$TRANSPORT" 2>&1); _ra_rc=$?
+        wd_switch_drop
+        if [ "$_ra_rc" = 7 ]; then
+            [ -f "$GO_DEFER.warm" ] || log "${_ra_out:-тёплый резерв awg0 отложен из-за нехватки памяти}"
+            go_defer_next warm
+        else
+            rm -f "$GO_DEFER.warm"
+            [ -z "$_ra_out" ] || printf '%s\n' "$_ra_out" >>"$LOG"
+        fi
+    fi
 
     # HEV_CHECK=1 — путь клиентов через hev судит главный health тика (slot-tun-lib.sh::hev_path_check) и ПРОВЕРКИ ТИКА «встали /
     # вернулись» (cross, возврат домой, откат на прежний): тот же health проверяет кандидатов перебора и прогрев, и залипший путь
@@ -3295,7 +3392,7 @@ if [ -n "$TRANSPORT" ] && [ "$TRANSPORT" != "awg" ] && [ -f "$TRANSPORT_SH" ]; t
                 if tsw awg; then
                     failback_event transport "$(transport_label awg)"
                 fi
-            else
+            elif [ ! -f "$GO_DEFER.warm" ]; then
                 # The warm awg0 is silent: an Amnezia Premium home gets its kick here too — a new key laid out under this transport
                 # raises the warm reserve on it (subs-update.sh refresh_awg), and the handshake above can come back (review s.136 r3, M1).
                 premium_kick "$home_cfg"
@@ -4314,10 +4411,13 @@ elif awg_hs_alive "$age"; then
         home_t=$(transport_home)
         if fo_home_transport_back awg \
            && [ "$(stamp_age "$FAILBACK_STAMP")" -ge "$FAILBACK_INTERVAL" ]; then
+            _hf_switch=''
             case "$home_t" in
                 xray|hy2|trusttunnel)
                     home_cfg=$(head -n1 "$ENODIA_STATE/.$home_t-active" 2>/dev/null)
-                    home_road_wait "$(home_road "$home_t" "$home_cfg")" home-transport && finish ;;
+                    home_via=$(home_road "$home_t" "$home_cfg")
+                    if ! home_road_cold "$home_via"; then home_road_wait "$home_via" home-transport && finish; fi
+                    [ -z "$home_via" ] || _hf_switch=--failback ;;
             esac
             # ===== home-транспорт = tunnel (xray/hy2), а мы на awg (после cross) → вернуться на него =====
             # Reality/маскирующиеся туннели НЕ отвечают на ICMP и неотличимы по TCP (под HTTPS)
@@ -4332,9 +4432,11 @@ elif awg_hs_alive "$age"; then
             # Судили бы одним health — не поднявшийся дом читался бы «вернулись»: HEALTHY, а с 16.09.2026 ещё и
             # письмо с событием о возврате раз в FAILBACK_INTERVAL, пока дом мёртв (ревью шага 3c-2, круг 1).
             _fb_ok=1
-            tsw "$home_t" || _fb_ok=0   # оркестратор: релинквиш awg + mark-core + подъём $home_t
+            _fb_rc=0
+            tsw "$home_t" "$_hf_switch" || { _fb_rc=$?; _fb_ok=0; }
             [ "$_fb_ok" = 1 ] && [ "$(cat "$ENODIA_STATE/.transport" 2>/dev/null | tr -d ' \r\n')" = "$home_t" ] || _fb_ok=0
-            if [ "$_fb_ok" = 1 ] && ENODIA_CLIENT_CHECK=1 sh "$TRANSPORT_SH" health "$home_t" >>"$LOG" 2>&1; then
+            if [ "$_fb_ok" = 1 ] && { [ "$_hf_switch" = --failback ] ||
+                ENODIA_CLIENT_CHECK=1 sh "$TRANSPORT_SH" health "$home_t" >>"$LOG" 2>&1; }; then
                 echo HEALTHY > "$XSTATE"; log "home-transport: вернулись на $home_lbl"
                 failback_event transport "$home_lbl"
             else
@@ -4342,7 +4444,11 @@ elif awg_hs_alive "$age"; then
                 # `switch awg` лишь переигрывал бы маркировку, рестарт dnsmasq и сброс соединений раз в FAILBACK_INTERVAL
                 # (ревью шага 3c-2, круг 2). Подъём удался, а проверка — нет: флаг на доме, и возвращаем честно.
                 [ "$(cat "$ENODIA_STATE/.transport" 2>/dev/null | tr -d ' \r\n')" = awg ] || tsw awg
-                log "home-transport: $home_lbl ещё мёртв — остаёмся на awg"
+                if [ "$_fb_rc" = 7 ]; then
+                    log "home-transport: возврат на $home_lbl отложен — дорога или память пока недоступна"
+                else
+                    log "home-transport: $home_lbl ещё мёртв — остаёмся на awg"
+                fi
             fi
         elif [ "$(fo_mode)" = "home" ]; then
             home=$(failover_home_name)
@@ -4350,16 +4456,32 @@ elif awg_hs_alive "$age"; then
             if fo_awg_server_away \
                && [ "$(stamp_age "$FAILBACK_STAMP")" -ge "$FAILBACK_INTERVAL" ]; then
                 home_via=$(home_road awg "$home")
-                home_road_wait "$home_via" home-failback && finish
+                _hf_cold=0
+                if home_road_cold "$home_via"; then _hf_cold=1
+                else home_road_wait "$home_via" home-failback && finish; fi
                 date +%s > "$FAILBACK_STAMP"
                 ep=$(grep -E '^Endpoint' "$CONFIGS_DIR/$home.conf" 2>/dev/null | head -1 | awk -F'= *' '{print $2}' | sed 's/:[0-9]*$//' | tr -d ' ')
-                if [ -n "$ep" ] && home_back "$home" "$ep" "$home_via"; then
+                _hf_probe=1
+                if [ -n "$ep" ]; then
+                    if [ "$_hf_cold" = 1 ]; then _hf_probe=7
+                    else home_back "$home" "$ep" "$home_via"; _hf_probe=$?; fi
+                fi
+                if [ "$_hf_probe" = 0 ]; then
                     log "home-failback: основной '$home' (endpoint $ep) ожил → возврат"
                     # Вернулись ли — по ФАКТУ `.active`, а не по попытке: пинг домашний принял, а рукопожатия
                     # не дал — switch-vpn откатывается на резерв сам (и пишет своё событие об откате).
                     if sh "$SWITCH_VPN" --live-only "$home" >>"$LOG" 2>&1 && [ "$(cat "$ACTIVE_NAME" 2>/dev/null)" = "$home" ]; then
                         failback_event server "$home"
                     fi
+                elif [ "$_hf_probe" = 7 ]; then
+                    # The normal probe left the reserve intact. Try again in its
+                    # place under the same rollback journal as a server selection.
+                    sh "$SWITCH_VPN" --live-only-probe "$home" >>"$LOG" 2>&1
+                    case "$?" in
+                        0) [ "$(cat "$ACTIVE_NAME" 2>/dev/null)" != "$home" ] || failback_event server "$home" ;;
+                        7) log "home-failback: проба основного '$home' отложена — дорога или память пока недоступна" ;;
+                        8) premium_kick "$home" ;;   # verified silence, after the reserve is back
+                    esac
                 else
                     log "home-failback: основной '$home' ещё недоступен — остаёмся на '$active'"
                 fi

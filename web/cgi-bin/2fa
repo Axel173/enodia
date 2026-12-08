@@ -172,8 +172,13 @@ case "$op" in
 		elif wan_open; then
 			# Вход снаружи открыли из другой вкладки, пока мы сверяли код (гонка, разбор у web-ui.sh::wan_on): без второго фактора
 			# наружу не держим — закрываем и говорим это.
-			sh "$ENODIA_DIR/web-ui.sh" wan-off >/dev/null 2>&1
-			say "двухфакторный вход выключен; вход снаружи закрыт — без второго фактора панель наружу не открывается"
+			# The factor is already off, so the reply stays ok. A failed `wan-off` (busy panel lock, unverified firewall) must not
+			# be reported as closed: the panel may still be open to the outside under the password alone.
+			if sh "$ENODIA_DIR/web-ui.sh" wan-off >/dev/null 2>&1; then
+				say "двухфакторный вход выключен; вход снаружи закрыт — без второго фактора панель наружу не открывается"
+			else
+				say "двухфакторный вход выключен, но закрыть вход снаружи не удалось — панель может быть открыта наружу под одним паролем; закройте вход снаружи в «Доступе к панели»"
+			fi
 		else
 			say "двухфакторный вход выключен"
 		fi ;;

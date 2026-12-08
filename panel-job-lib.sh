@@ -39,6 +39,12 @@ pj_fresh() {
 	[ "$(age_since "$_pj_mtime")" -le "$PJ_KEEP" ]
 }
 pj_result() { pj_regular "$PJ_JOB/result" && pj_fresh "$PJ_JOB/result" && pj_read "$PJ_JOB/result"; }
+pj_latest() {
+	pj_private "$PJ_ROOT" && PJ_ID=$(pj_read "$PJ_ROOT/$1.latest") && pj_path "$1" "$PJ_ID"
+}
+pj_set_latest() {
+	pj_path "$1" "$2" && pj_write "$PJ_ROOT/$1.latest" printf '%s\n' "$2"
+}
 pj_sweep() (
 	for PJ_JOB in "$1".??????; do
 		pj_id "${PJ_JOB##*.}" && pj_private "$PJ_JOB" || continue

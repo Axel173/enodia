@@ -26,6 +26,7 @@ command -v bin_path >/dev/null 2>&1 || bin_path() { printf '%s' "$ENODIA_BIN/$1"
 # Нет файла (частичный apply-scripts) — шим повторяет ПРЕЖНИЙ путь: фиксированный срок.
 if [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi
 command -v daemon_exec_nofile >/dev/null 2>&1 || daemon_exec_nofile() { "$@"; }
+command -v go_launch >/dev/null 2>&1 || { go_launch() { daemon_exec_nofile "$@"; }; go_handoff_code() { :; }; }
 command -v daemon_wait_port >/dev/null 2>&1 || daemon_wait_port() {
     DAEMON_WAIT_WHY=''; _dwi=0; while [ "$_dwi" -lt "$3" ]; do netstat -ltn 2>/dev/null | grep -q "$4:$5 " && return 0; sleep 1; _dwi=$((_dwi+1)); done
     netstat -ltn 2>/dev/null | grep -q "$4:$5 " && return 0
@@ -216,19 +217,41 @@ xt_others() {   # another run's test xray is alive → 0
 	return 1
 }
 _adm_tok=''
+# The test's share of the shared Go pool (daemon-lib.sh::go_admit, MOD-1b): the lowest rank — a test never takes the room the
+# carrier, its road, the exits, home access or the warm reserve need, and it asks the RSS loan like every optional start; its lease
+# goes once the port listens (xt_admit_drop) or with this run. An older library — the plain RAM check.
+xt_room() {
+	XT_ROOM_WHY=''
+	if command -v go_admit >/dev/null 2>&1; then
+		go_admit xray test "$TPORT"
+		case "$?" in
+			0) return 0 ;;
+			1) XT_ROOM_WHY=$GO_WHY; return 1 ;;
+		esac
+	fi
+	daemon_ram_room "$DAEMON_GO_NEED_KB" && return 0
+	XT_ROOM_WHY="мало свободной памяти ($DAEMON_RAM_WHY)"
+	return 1
+}
 xt_admit() {
 	_xai=0
 	while :; do
 		if xt_lock "$XT_ADMIT" "$XT_ADMIT_HOLDERS"; then
 			_adm=1; _adm_tok=$_xt_tok
-			daemon_ram_room "$DAEMON_GO_NEED_KB" && return 0
+			xt_room && return 0
 			xt_admit_drop; XT_ADMIT_MEM=1
-			xt_others || { XT_ADMIT_WHY="мало свободной памяти ($DAEMON_RAM_WHY): ещё один xray уронил бы туннель — проверка не начата"; return 1; }
+			xt_others || {
+				case "$XT_ROOM_WHY" in
+					'мало свободной памяти'*) XT_ADMIT_WHY="$XT_ROOM_WHY: ещё один xray уронил бы туннель — проверка не начата" ;;
+					*) XT_ADMIT_WHY="$XT_ROOM_WHY — проверка не начата" ;;
+				esac
+				return 1
+			}
 		fi
 		# «Short of memory» (`mem`) only when memory WAS the reason: a run that never got the admission within the minute waited for
 		# other runs — the panel said «роутеру мало памяти» on a roomy router (review s.166 r2).
 		if [ "$_xai" -ge "$XT_ADMIT_MAX" ]; then
-			if [ "$XT_ADMIT_MEM" = 1 ]; then XT_ADMIT_WHY="мало свободной памяти ($DAEMON_RAM_WHY), идут другие проверки — повторите, когда они кончатся"
+			if [ "$XT_ADMIT_MEM" = 1 ]; then XT_ADMIT_WHY="$XT_ROOM_WHY, идут другие проверки — повторите, когда они кончатся"
 			else XT_ADMIT_WHY="идут другие проверки — повторите, когда они кончатся"; fi
 			return 1
 		fi
@@ -238,6 +261,7 @@ xt_admit() {
 xt_admit_drop() {
 	[ "$_adm" = 1 ] || return 0
 	_adm=0
+	command -v go_release >/dev/null 2>&1 && go_release
 	if command -v daemon_admit_drop >/dev/null 2>&1 && [ -n "$_adm_tok" ]; then
 		daemon_admit_drop "$XT_ADMIT" "$_adm_tok"
 	elif [ -z "$_adm_tok" ] || [ "$(cat "$XT_ADMIT/tok" 2>/dev/null)" = "$_adm_tok" ]; then
@@ -321,10 +345,11 @@ rm -f "$TSOURCE"
     { emit '{"ok":false,"busy":true,"msg":"не удалось подготовить лог проверки"}'; exit 0; }
 # The same Go heap ceiling as the working xray (owner net-tune.sh, form filtered next to the launch — its reader contract): up to
 # eight tests run side by side, and each took memory with no ceiling (26.10.2026).
-_tgc=$(sh "$ENODIA_DIR/net-tune.sh" memlimit-env 2>/dev/null | grep -E '^GOMEMLIMIT=[0-9]+MiB$')
 # `mem` — the refusal is about the router's MEMORY, not a busy port: the panel counts it apart, premium.sh stops waiting on it.
 # `queue` — not memory: other runs held the admission the whole minute; the panel checks such a server again, one at a time (s.166 r3).
 xt_admit || { _xm=',"queue":true'; [ "$XT_ADMIT_MEM" = 1 ] && _xm=',"mem":true'; emit "{\"ok\":false,\"busy\":true$_xm,\"msg\":\"$XT_ADMIT_WHY\"}"; exit 0; }
+# The cap of THIS test from the lease xt_admit reserved (the shared Go pool): asked after the admission, not before it.
+_tgc=$(sh "$ENODIA_DIR/net-tune.sh" memlimit-env xray test "$TPORT" 2>/dev/null | grep -E '^GOMEMLIMIT=[0-9]+MiB$')
 # A swap that started while this run waited for the admission has ended (it held the admission) — on the new build, or with none.
 [ -x "$XRAY" ] || { emit "$XT_NOBIN"; exit 0; }
 xt_road_prepare
@@ -335,7 +360,7 @@ case "$?" in
 	4) emit '{"ok":false,"busy":true,"msg":"для проверки через дорогу не найден IPv4-адрес сервера"}'; exit 0 ;;
 	5) emit '{"ok":false,"busy":true,"msg":"не удалось направить проверку через дорогу"}'; exit 0 ;;
 esac
-daemon_exec_nofile start-stop-daemon -S -b -m -p "$TPID" -x /bin/sh -- -c "${_xt_fp_level:+ulimit -f 128 || exit 1; }XRAY_LOCATION_ASSET='$(xp_asset_dir "$XRAY")' exec ${_tgc:+env $_tgc }'$XRAY' run -c '$TCONF' >>'$TLOG' 2>&1"
+go_launch start-stop-daemon -S -b -m -p "$TPID" -x /bin/sh -- -c "$(go_handoff_code)${_xt_fp_level:+ulimit -f 128 || exit 1; }XRAY_LOCATION_ASSET='$(xp_asset_dir "$XRAY")' exec ${_tgc:+env $_tgc }'$XRAY' run -c '$TCONF' >>'$TLOG' 2>&1" enodia-go "$ENODIA_DIR/daemon-lib.sh" "${GO_RANK:-}"
 
 # Ждём тестовый socks, ПОКА ЖИВ ПРОЦЕСС (daemon-lib.sh). Прежний фиксированный срок делал
 # ровно ту ошибку, ради которой библиотека и заведена: на накопителе бинарь читается дольше,

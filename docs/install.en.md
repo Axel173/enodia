@@ -47,20 +47,25 @@ Updates come to the panel: a new version is downloaded from GitHub as a **signed
 button. The router checks the signature itself — it will not install someone else's package.
 
 The update shows its progress by stages: the download, the checks, a snapshot for a rollback, the file swap, applying
-the settings. You can close the page — the update runs on the router. The new version puts the routing rules in
-itself; no router reboot is needed.
+the settings. You can close the page — the update runs on the router. The new version puts the routing rules in itself;
+no router reboot is needed, and restarting the panel no longer drops active home-network connections (when external
+access is off). If a reboot interrupts an update mid-swap, the router automatically restores the previous version on
+startup and reports it on «Router» → «Update».
 
 ## Removing
 
-Run the setup wizard again and choose «Remove from the router». There are two options:
+Open «Router» → «Removal» in the panel, or run the setup wizard again and choose «Remove from the router». There are
+two options:
 
-- **«Switch VPN off»** — removes the routing and the rules; the panel, settings and servers stay, and everything can be
+- **«Turn the VPN off»** (in the wizard — «Switch VPN off») — removes the routing and the rules; the panel, settings and servers stay, and everything can be
   switched back on;
-- **«Remove everything»** — the same plus the panel and every file: the router goes back to stock, the settings are
-  gone.
+- **«Delete everything»** (in the wizard — «Remove everything») — removes VPN rules and services first while keeping the panel reachable, and deletes the
+  panel and every file only after confirming the panel stopped: the router goes back to stock, and the settings are gone.
+  If removal fails before the panel stops, the panel stays working so you can retry.
 
-Before removing everything, back up the settings in the panel itself («Router» → «Settings backup») — the backup can
-be applied after a new installation.
+If the whole system lived on a drive that was lost or formatted, the setup wizard offers a separate confirmed step to
+clean up the leftovers on the router (the drive itself is untouched). Before removing everything, back up the settings
+in the panel itself («Router» → «Settings backup») — the backup can be applied after a new installation.
 
 ## If something went wrong
 

@@ -1892,6 +1892,7 @@ cmd_verify_json() {
 # повторите или откатитесь», «освободить место: …»), а не причина (ревью шага 6c, круг 1). Метку этапа снимаем — её экран не
 # показывает. Пусто — отказа в журнале нет (или журнал прежнего формата).
 upd_why() {
+    if [ -n "$_up_write_why" ]; then printf '%s\n' "$_up_write_why"; return 0; fi
     [ -f "$GH_UPD_LOG" ] || return 0
     grep -E '^\[(apply|rollback)\] (СТОП:|FAIL |на GitHub нет|на GitHub код|нет снимков|нет .*pkg-install\.sh|не открыть|не создать|снимок СТАРЕЕ|STOP:)' "$GH_UPD_LOG" 2>/dev/null \
         | head -n 1 | sed 's/^\[[a-z]*\] //'
@@ -1916,7 +1917,26 @@ cmd_status_json() {
         _snap_status=$_snap_status',"rb_reason":"tight_flash"'
     fi
     _st=$(cat "$GH_UPD_STATE" 2>/dev/null | tr -cd 'A-Z'); [ -n "$_st" ] || _st=IDLE
+    _up_write_why=
+        if command -v prog_gh_failure >/dev/null 2>&1 && _up_ram=$(prog_gh_failure "$_st"); then
+            _st=${_up_ram%% *}
+            case "${_up_ram#* }" in
+                log) _up_write_why="Не удалось открыть журнал операции для записи" ;;
+                state) _up_write_why="Не удалось записать итог операции на накопитель" ;;
+            esac
+        fi
     _run=false; upd_running && _run=true
+    _recf="${UPDATE_RECOVERY_FILE:-$ENODIA_STATE/.gh-update.recovery}"
+    _resf="${UPDATE_RESTORED_FILE:-$ENODIA_STATE/.gh-update.restored}"
+    _restored=
+    if [ "$_run:$_st" = false:RUNNING ] && [ ! -f "$_recf" ] &&
+        [ -f "$_resf" ] && [ ! -L "$_resf" ] && [ -f "$GH_UPD_LOG" ] && [ ! -L "$GH_UPD_LOG" ] && [ -s "$GH_UPD_LOG" ]; then
+        _rsh=$(cat "$_resf" 2>/dev/null)
+        case "$_rsh" in ''|*[!0-9a-f]*) _rsh= ;; esac
+        if [ "${#_rsh}" = 64 ] && [ "$_rsh" = "$(file_sha256 "$GH_UPD_LOG")" ]; then
+            _restored=',"boot_restored":true'
+        fi
+    fi
     _at=$(stat -c %Y "$GH_UPD_LOG" 2>/dev/null); case "$_at" in ''|*[!0-9]*) _at=0 ;; esac
     # СКОЛЬКО ФАЙЛОВ ОСТАЛОСЬ ЗАМЕНЁННЫМИ после прогона — от этого совет на экране: большинство отказов (нет сети, подпись,
     # даунгрейд, мало места) случаются ДО первой замены, сбой посреди замены установщик откатывает сам («итог: заменено 0»), и
@@ -1932,9 +1952,9 @@ cmd_status_json() {
         *:FAIL|*:RBFAIL)     _po=fail ;;
         *)                   _po=cut ;;
     esac
-    printf '{"name":"%s","code":%s,"repo":"%s","ref":"%s","snaps":[%s],"rb":%s%s,"prog":%s,"apply":{"state":"%s","running":%s,"at":%s,"now":%s,"replaced":%s,"why":"%s","log":[' \
+    printf '{"name":"%s","code":%s,"repo":"%s","ref":"%s","snaps":[%s],"rb":%s%s,"prog":%s,"apply":{"state":"%s","running":%s,"at":%s,"now":%s,"replaced":%s%s,"why":"%s","log":[' \
         "$(printf '%s' "$(local_name)" | jesc 60)" "$(local_code)" "$(printf '%s' "$REPO" | jesc 120)" "$(printf '%s' "$GH_REF" | jesc 60)" \
-        "$_sn" "$_rb" "$_snap_status" "$(prog_json "$_po")" "$_st" "$_run" "$_at" "$(date +%s)" "$_rp" "$(printf '%s' "$(upd_why)" | jesc 600)"
+        "$_sn" "$_rb" "$_snap_status" "$(prog_json "$_po")" "$_st" "$_run" "$_at" "$(date +%s)" "$_rp" "$_restored" "$(printf '%s' "$(upd_why)" | jesc 600)"
     # Потолок строки 600: причина 429 весит ~310–330 байт (разбор у packages.sh::cmd_op_json).
     [ -f "$GH_UPD_LOG" ] && tail -n 60 "$GH_UPD_LOG" 2>/dev/null | jlines 600
     printf ']}}\n'

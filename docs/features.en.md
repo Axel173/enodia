@@ -14,7 +14,8 @@ Only what you choose goes through the VPN, the rest goes direct. Rules are set:
 - **by domains** — one site or a list; subdomains fall under the rule by themselves;
 - **by subnets** — ready-made lists of blocked addresses update every night;
 - **by geo categories** — «YouTube», «Telegram», «China» and hundreds more: into the VPN, past the VPN, blocked or
-  through Zapret;
+  through Zapret; every active category in a catalog can be cleared in one pass with «Turn all off», and rule imports
+  can be rolled back with «Undo import» while keeping anything you edited by hand;
 - **by rule groups** — your own sets of sites and addresses, each group with its own direction and its own exit;
 - **by devices and Wi-Fi networks** — for example, the TV entirely through the VPN and the guest network direct.
 
@@ -77,7 +78,14 @@ For today, the week, the month and the year: through the tunnel and direct, by e
 - Russian and English, light and dark themes, comfortable on a phone.
 - Password login, optionally with a second factor (TOTP); from the internet the panel opens only over HTTPS and with
   the second factor.
+- **«Memory and processes»** and **«Firmware services»**: CPU load (by type and per core), RAM breakdown, a filterable
+  and sortable process table, and turning off unused stock Xiaomi services. The header indicators open the matching
+  screens with one click.
+- In «Network → Network settings»: tunnel memory cap (a shared priority pool), MTU, IPv6, TCP
+  acceleration for Xray, and toggling hardware packet segmentation (TSO) on wired ports (on models where TSO is
+  configurable).
 - Your own scheduled tasks: a script, a file or a command — on a cron schedule, at boot or by a button.
 - A backup of all settings and their restore.
-- Updates from GitHub as a signed package.
-- Protocols or the whole system on a USB stick or an SSD in an M.2 slot, if the router has one.
+- Updates from GitHub as a signed package (restarting the panel does not drop active home-network connections).
+- Protocols or the whole system on a USB stick, an SSD in an M.2 slot or the router's internal partition, if available;
+  if the drive switches to read-only, the panel warns you and does not fall back to the flash copy of the settings.

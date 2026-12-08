@@ -9,6 +9,9 @@ SS_CONFIG=/etc/config/xiaoqiang
 SS_INIT_LIMIT=12
 SS_INIT=/etc/init.d
 SS_TAB='|'
+SS_JOB_ID=
+SS_JOB_VERB=
+SS_JOB_PROGRESS=
 set -f
 SS_NL='
 '
@@ -18,6 +21,8 @@ if [ -f "$ENODIA_DIR/label-lib.sh" ]; then . "$ENODIA_DIR/label-lib.sh"; fi
 if [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi
 if [ -f "$ENODIA_DIR/json-lib.sh" ]; then . "$ENODIA_DIR/json-lib.sh"; fi
 if [ -f "$ENODIA_DIR/panel-job-lib.sh" ]; then . "$ENODIA_DIR/panel-job-lib.sh"; fi
+command -v pj_latest >/dev/null 2>&1 || pj_latest() { return 1; }
+command -v pj_set_latest >/dev/null 2>&1 || pj_set_latest() { return 0; }
 if [ -f "$ENODIA_DIR/clock-lib.sh" ]; then . "$ENODIA_DIR/clock-lib.sh"; fi
 command -v uptime_s >/dev/null 2>&1 || uptime_s() { _cl_u=$(awk '{print int($1)}' /proc/uptime 2>/dev/null); case "$_cl_u" in ''|*[!0-9]*) _cl_u=999999999 ;; esac; echo "$_cl_u"; }
 
@@ -60,6 +65,10 @@ ss_write() (
 )
 ss_save() {
     ss_write "$ss_id|$ss_method|$ss_prior|$ss_saved|$ss_stamp|$ss_phase|$ss_live${ss_error:+|$ss_error}"
+}
+# Intent phases can survive a failed operation. Only the live panel job owns this receipt.
+ss_job_phase() {
+    [ -z "$SS_JOB_PROGRESS" ] || pj_write "$SS_JOB_PROGRESS" printf '%s %s\n' "$ss_id" "$ss_phase"
 }
 ss_native() {
     [ "$ss_gate" = messaging ] || return 1
@@ -247,6 +256,7 @@ ss_stop() {
     [ "$ss_count" = 0 ] || ss_saved=$ss_rss
     case "$ss_phase:$ss_count:$ss_reg" in waiting:0:0|stopped:0:0) return 2 ;; esac
     ss_phase=stopping; ss_error=
+    ss_job_phase
     ss_save || return 1
     [ "$ss_method" != native ] || ss_set_flag value:MQ== "$ss_prior" || return 1
     ss_stop_live || return 1
@@ -258,6 +268,7 @@ ss_return() {
     [ -n "$ss_method" ] || return 2
     if [ "$ss_phase" = waiting ]; then ss_write; return $?; fi
     ss_phase=returning; ss_error=
+    ss_job_phase
     ss_save || return 1
     [ "$ss_method" != native ] || ss_set_flag "$ss_prior" value:MQ== || return 1
     ss_probe || return 1
@@ -304,6 +315,7 @@ ss_task() {
     [ -f "$ENODIA_DIR/tasks.sh" ] && sh "$ENODIA_DIR/tasks.sh" "$@"
 }
 ss_list() {
+    ss_job_json=$(ss_job_active_json) || ss_job_json=
     ss_scan_data=$(ss_scan) || return 1
     IFS="$SS_TAB" read -r ss_unused ss_total ss_available <<EOF
 $(printf '%s\n' "$ss_scan_data" | sed -n '1p')
@@ -349,6 +361,8 @@ EOF
     printf '],"safe":%s,"stopped":%s,"freed_kib":%s,"saving_kib":%s,"native":%s,"task":' "$ss_safe" "$ss_off" "$ss_free" "$ss_saving" "$ss_has_native"
     ss_json=$(ss_task get-json stock-svc)
     case "$ss_json" in '{"ok":true,'*) printf '%s' "$ss_json" ;; *) printf 'null' ;; esac
+    ss_job_after=$(ss_job_active_json) && ss_job_json=$ss_job_after
+    [ -z "$ss_job_json" ] || printf ',"job":%s' "$ss_job_json"
     printf '}\n'
 }
 
@@ -369,6 +383,10 @@ ss_mutate() {
     ss_lock || { printf '%s\n' busy; return 1; }
     if [ -f "$ENODIA_STATE/.vpn-deactivated" ]; then
         case "$1" in stop|stop-safe|apply|replay|import) printf '%s\n' inactive; return 1 ;; esac
+    fi
+    if [ -n "$SS_JOB_ID" ]; then
+        pj_write "$PJ_JOB/verb" printf '%s\n' "$SS_JOB_VERB"
+        pj_set_latest stock-svc "$SS_JOB_ID"
     fi
     ss_failed=0; ss_changed=0; ss_skipped=0
     case "$1" in
@@ -392,6 +410,7 @@ ss_mutate() {
             import) ss_stop "$ss_target" import; ss_rc=$? ;;
             *) ss_stop "$ss_target"; ss_rc=$? ;;
         esac
+        [ -z "$SS_JOB_PROGRESS" ] || rm -f "$SS_JOB_PROGRESS"
         case "$ss_rc" in
             0) ss_changed=$((ss_changed + 1)) ;;
             2) ss_skipped=$((ss_skipped + 1)) ;;
@@ -404,9 +423,41 @@ ss_mutate() {
     [ "$ss_failed" = 0 ]
 }
 
+ss_job_running() {
+    ! pj_regular "$PJ_JOB/result" || return 1
+    ss_worker=$(pj_read "$PJ_JOB/pid")
+    case "$ss_worker" in ''|*[!0-9]*) return 1 ;; esac
+    pid_runs "$ss_worker" 'stock-svc\.sh job ' && pj_fresh "$PJ_JOB/pid"
+}
+ss_job_read_progress() {
+    ss_job_id=; ss_job_phase=
+    ss_progress=$(pj_read "$PJ_JOB/progress") || return 1
+    read -r ss_job_id ss_job_phase <<EOF
+$ss_progress
+EOF
+    case "$ss_job_id" in ''|*[!a-z]*) return 1 ;; esac
+    case "$ss_job_phase" in stopping|returning) return 0 ;; esac
+    return 1
+}
+ss_job_active_json() {
+    pj_latest stock-svc && ss_job_running || return 1
+    ss_job_verb=$(pj_read "$PJ_JOB/verb")
+    case "$ss_job_verb" in stop|return|stop-safe|return-all) ;; *) ss_job_verb= ;; esac
+    ss_job_read_progress; _sjp=$?
+    ! pj_regular "$PJ_JOB/result" || return 1
+    printf '{"id":"%s"' "$PJ_ID"
+    [ -z "$ss_job_verb" ] || printf ',"verb":"%s"' "$ss_job_verb"
+    if [ "$_sjp" = 0 ]; then
+        printf ',"progress":{"id":"%s","phase":"%s"}' "$ss_job_id" "$ss_job_phase"
+    fi
+    printf '}'
+}
 ss_job() {
     pj_path stock-svc "$1" || return 1
     case "$2" in stop|return|stop-safe|return-all) ;; *) return 1 ;; esac
+    SS_JOB_ID=$1
+    SS_JOB_VERB=$2
+    SS_JOB_PROGRESS="$PJ_JOB/progress"
     ss_log=$(ss_mutate "$2" "$3" 2>/dev/null); ss_code=$?
     ss_result=$(printf '%s' "$ss_log" | jtxt 512)
     pj_write "$PJ_JOB/result" printf '{"ok":%s,"done":true,"detail":"%s"}\n' \
@@ -415,12 +466,16 @@ ss_job() {
 ss_job_status() {
     if pj_path stock-svc "$1"; then
         pj_result && return 0
-        ss_worker=$(pj_read "$PJ_JOB/pid")
-        case "$ss_worker" in ''|*[!0-9]*) ;; *)
-            if pid_runs "$ss_worker" 'stock-svc\.sh job ' && pj_fresh "$PJ_JOB/pid"; then
-                printf '{"ok":true,"done":false}\n'; return 0
-            fi ;;
-        esac
+        if ss_job_running; then
+            ss_job_read_progress; _sjp=$?
+            pj_result && return 0
+            if [ "$_sjp" = 0 ]; then
+                printf '{"ok":true,"done":false,"progress":{"id":"%s","phase":"%s"}}\n' "$ss_job_id" "$ss_job_phase"
+            else
+                printf '{"ok":true,"done":false}\n'
+            fi
+            return 0
+        fi
         pj_result && return 0
     fi
     printf '{"ok":false,"done":true,"detail":"job-unavailable"}\n'

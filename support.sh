@@ -78,6 +78,8 @@ CODEKEY=/tmp/.enodia-support-code-key     # приватный ключ, дос�
 PIDFILE=/tmp/enodia-support-tunnel.pid
 LOG=/tmp/enodia-support.log
 ACTIVE=/tmp/.enodia-support-active        # рантайм: "PORT EXPIRE_EPOCH RELAY_IP RELAY_PORT" (RAM)
+CLOSING=/tmp/.enodia-support-closing      # relay coordinates until shutdown and guard cleanup are verified
+SUPPORT_LOCK=/tmp/enodia-support.lock
 FWMARK=0x1
 TABLE=1000
 TTL_DEF=1800                              # 30 мин по умолчанию
@@ -115,19 +117,33 @@ load_relay() {
 # (класс бага endpoint-в-iplist). Выводим router-локальный поток к релею из mangle OUTPUT РАНЬШЕ
 # MARK (по образцу SMTP notify-guard в mark-core.sh), но ДИНАМИЧЕСКИ на IP:порт релея и БЕЗ персиста
 # (support транзиентен; НЕ через apply-bypass, тот пишет на /data). -j ACCEPT, НЕ RETURN (в mangle
-# RETURN не спасает от последующего MARK). Идемпотентно (delete-loop → -I 1). conntrack -D по потоку
+# RETURN не спасает от последующего MARK). conntrack -D по потоку
 # (NSS-offload держит старый путь). На down guard снимаем.
 guard_on() {
-    while iptables -t mangle -D OUTPUT -d "$RELAY_IP" -p tcp --dport "$RELAY_PORT" -j ACCEPT 2>/dev/null; do :; done
-    iptables -t mangle -I OUTPUT 1 -d "$RELAY_IP" -p tcp --dport "$RELAY_PORT" -j ACCEPT 2>/dev/null
+    guard_check "$RELAY_IP" "$RELAY_PORT"
+    case "$?" in 0) return 0 ;; 1) ;; *) return 1 ;; esac
+    iptables -t mangle -S OUTPUT >/dev/null 2>&1 || return 1
+    iptables -t mangle -I OUTPUT 1 -d "$RELAY_IP" -p tcp --dport "$RELAY_PORT" -j ACCEPT 2>/dev/null || return 1
+    guard_check "$RELAY_IP" "$RELAY_PORT" || return 1
     ct_flush_dst "$RELAY_IP" "$RELAY_PORT"
     log "guard: трафик к релею $RELAY_IP:$RELAY_PORT мимо VPN (прямой путь)"
 }
 guard_off() {
     _ip="$1"; _pt="$2"
     [ -n "$_ip" ] && [ -n "$_pt" ] || return 0
-    while iptables -t mangle -D OUTPUT -d "$_ip" -p tcp --dport "$_pt" -j ACCEPT 2>/dev/null; do :; done
-    ct_flush_dst "$_ip" "$_pt"
+    _go_had=0
+    _go_rc=0
+    while :; do
+        guard_check "$_ip" "$_pt"
+        case "$?" in 1) break ;; 0) ;; *) _go_rc=1; break ;; esac
+        iptables -t mangle -D OUTPUT -d "$_ip" -p tcp --dport "$_pt" -j ACCEPT 2>/dev/null || { _go_rc=1; break; }
+        _go_had=1
+    done
+    iptables -t mangle -S OUTPUT >/dev/null 2>&1 || _go_rc=1
+    # Flush only when a guard rule actually existed and was removed: without the conntrack tool
+    # (kernel 4.4 / AX3600), ct_flush_dst degrades to a global ECM defunct.
+    [ "$_go_had" = 1 ] && ct_flush_dst "$_ip" "$_pt"
+    return "$_go_rc"
 }
 # Гард НА МЕСТЕ? Отдельной проверкой, потому что зовёт её ТИК СТОРОЖА: `guard_on` идемпотентен,
 # но каждый раз пишет строку в лог и трогает conntrack — раз в две минуты это шум и работа впустую.
@@ -187,8 +203,9 @@ tunnel_spawn() {
         sleep 3
         if proc_alive "$PIDFILE"; then
             port="$pt"
-            printf '%s %s %s %s\n' "$port" "$_tse" "$RELAY_IP" "$RELAY_PORT" > "$ACTIVE"
-            return 0
+            printf '%s %s %s %s\n' "$port" "$_tse" "$RELAY_IP" "$RELAY_PORT" > "$ACTIVE.new" && mv -f "$ACTIVE.new" "$ACTIVE" && return 0
+            tunnel_stop
+            return 1
         fi
         log "попытка $_tsi: dbclient умер за 3с (порт занят / кред / сеть)"
         start-stop-daemon -K -p "$PIDFILE" >/dev/null 2>&1; rm -f "$PIDFILE" 2>/dev/null
@@ -196,14 +213,38 @@ tunnel_spawn() {
     return 1
 }
 
-# Тихо снести прошлый экземпляр (идемпотентный up): убить демон, снять guard по записи ACTIVE.
-teardown() {
-    start-stop-daemon -K -p "$PIDFILE" >/dev/null 2>&1
-    if [ -s "$ACTIVE" ]; then
-        read -r _p _e _gip _gpt _r < "$ACTIVE"
-        guard_off "$_gip" "$_gpt"
+tunnel_stop() {
+    _st_pid=$(cat "$PIDFILE" 2>/dev/null)
+    case "$_st_pid" in
+        ''|0|1|*[!0-9]*) ;;
+        *)
+            start-stop-daemon -K -p "$PIDFILE" >/dev/null 2>&1
+            daemon_wait_gone "$_st_pid" 5 || return 1 ;;
+    esac
+    rm -f "$PIDFILE"
+}
+
+support_close() {
+    _sc_ip=; _sc_port=
+    if [ -f "$CLOSING" ]; then
+        read -r _sc_ip _sc_port < "$CLOSING"
+    else
+        if [ -s "$ACTIVE" ]; then read -r _sc_unused _sc_unused _sc_ip _sc_port _sc_unused < "$ACTIVE"; fi
+        if [ -z "$_sc_ip" ]; then
+            # Loading fallback coordinates must not replace the target of an admitted up.
+            _sc_relay=$(load_relay && printf '%s %s' "$RELAY_IP" "$RELAY_PORT")
+            read -r _sc_ip _sc_port <<EOF
+$_sc_relay
+EOF
+        fi
+        printf '%s %s\n' "$_sc_ip" "$_sc_port" > "$CLOSING.new" && mv -f "$CLOSING.new" "$CLOSING" || return 1
     fi
-    rm -f "$PIDFILE" "$ACTIVE" 2>/dev/null
+    # Keep admission closed and retain the original relay across cleanup failures.
+    tunnel_stop || return 1
+    rm -f "$ACTIVE" || return 1
+    if [ "$1" != keep-key ]; then rm -f "$CODEKEY" || return 1; fi
+    guard_off "$_sc_ip" "$_sc_port" || return 1
+    rm -f "$CLOSING"
 }
 
 cmd_up() {
@@ -223,8 +264,16 @@ cmd_up() {
     wan_up || { log "WAN мёртв — туннелю некуда идти"; rm -f "$CODEKEY" 2>/dev/null; echo '{"active":0,"error":"wan-down"}'; return 1; }
 
     : > "$LOG" 2>/dev/null || true
-    teardown                          # снять прошлый экземпляр (идемпотентно)
-    guard_on                          # прямой путь к релею ДО подъёма туннеля
+    if [ -f "$CLOSING" ] || [ -s "$ACTIVE" ] || [ -f "$PIDFILE" ]; then
+        support_close keep-key || { echo '{"error":"close-pending"}'; return 1; }
+    fi
+    # Keep cleanup coordinates even when installing the guard or publishing
+    # ACTIVE fails partway through startup.
+    printf '%s %s\n' "$RELAY_IP" "$RELAY_PORT" > "$CLOSING" || return 1
+    if ! guard_on; then
+        support_close down
+        echo '{"active":0,"error":"guard-failed"}'; return 1
+    fi
 
     expire=$(( $(date +%s) + ttl ))
     # Ключ из кода ОСТАВЛЯЕМ в $CODEKEY на время сессии (RAM, 0600), а не стираем сразу после
@@ -234,13 +283,15 @@ cmd_up() {
     # открывали (замерено вживую 01.09.2026). Секрет живёт не дольше сессии: его сносит cmd_down
     # (в том числе по TTL из reap), а /tmp пуст после ребута.
     if ! tunnel_spawn "" "$expire" 3; then
-        guard_off "$RELAY_IP" "$RELAY_PORT"
+        support_close down
         # Сессии не случилось ⇒ ключу из кода жить незачем: держим его в RAM РОВНО пока есть что
         # переподнимать. Иначе неудачная попытка оставляла бы секрет лежать до самого ребута.
         rm -f "$CODEKEY" 2>/dev/null
         log "туннель не поднялся за 3 попытки — см. лог выше"
         echo '{"active":0,"error":"tunnel-failed"}'; return 1
     fi
+
+    rm -f "$CLOSING" || return 1
 
     log "ДОСТУП ОТКРЫТ: порт $port, истекает через ${ttl}с. Заходить: ssh -J $RELAY_USER@$RELAY_IP -p $port root@127.0.0.1"
     cmd_status
@@ -259,6 +310,7 @@ cmd_up() {
 # помнит только его). Три, как при открытии, тоже нельзя — тик сторожа не имеет права стоять
 # девять секунд. Первая попытка всегда на ПРЕЖНЕМ порту: по нему уже подключается человек.
 cmd_reup() {
+    if [ -f "$CLOSING" ]; then support_close down; return $?; fi
     [ -s "$ACTIVE" ] || return 0          # доступ не открыт — не наше дело (штатный no-op после ребута)
     read -r _rp _re _rip _rpt _rr < "$ACTIVE"
     case "$_re" in ''|*[!0-9]*) _re=0 ;; esac
@@ -273,12 +325,11 @@ cmd_reup() {
     if proc_alive "$PIDFILE"; then
         # Туннель жив — переподнимать нечего, но ГАРД мог унести mark-core (он пересобирает mangle
         # OUTPUT целиком). Ставим молча и только когда правила действительно нет.
-        guard_check "$RELAY_IP" "$RELAY_PORT" || { log "гард к релею пропал (пересборка mangle) — ставлю заново"; guard_on; }
-        return 0
+        guard_on; return $?
     fi
     wan_up || { log "reup: туннель мёртв, но и WAN мёртв — жду следующего тика"; return 1; }
     auth_opt || { log "reup: туннель мёртв, а ключа для переподъёма нет (сессия открыта старым кодом?) — закрываю"; return 1; }
-    guard_on
+    guard_on || return 1
     if tunnel_spawn "$_rp" "$_re" 2; then
         [ "$port" = "$_rp" ] && log "reup: доступ восстановлен на ТОМ ЖЕ порту $port" \
                              || log "reup: прежний порт $_rp занят — доступ восстановлен на порту $port (человеку нужен новый)"
@@ -289,12 +340,11 @@ cmd_reup() {
 }
 
 cmd_down() {
-    gip=""; gpt=""
-    [ -s "$ACTIVE" ] && { read -r _p _e gip gpt _r < "$ACTIVE"; }
-    [ -z "$gip" ] && load_relay >/dev/null 2>&1 && { gip="$RELAY_IP"; gpt="$RELAY_PORT"; }
-    start-stop-daemon -K -p "$PIDFILE" >/dev/null 2>&1
-    guard_off "$gip" "$gpt"
-    rm -f "$PIDFILE" "$ACTIVE" "$CODEKEY" 2>/dev/null
+    if ! support_close down; then
+        log "закрытие доступа не подтверждено — повторю очистку"
+        echo '{"error":"close-pending"}'
+        return 1
+    fi
     log "доступ закрыт (туннель снят, guard убран)"
     echo '{"active":0}'
 }
@@ -303,10 +353,17 @@ cmd_status() {
     # ИСТЁКШУЮ СЕССИЮ ЗАКРЫВАЕМ И ЗДЕСЬ, а не только тиком сторожа (`reap`): после «Отключить VPN» сторожа нет, и ключ релея из кода,
     # запись и правило-гард лежали бы до ребута, а каждый опрос статуса форкал бы нас вечно (ревью шага 6d, круг 2). `reap` на
     # истёкшей записи — тот же `down`, идемпотентен; при живом стороже это тот же шаг на минуту раньше.
-    if [ -s "$ACTIVE" ]; then
+    # A pending close retries without reading the session record: `up` writes CLOSING before ACTIVE exists and a failed close
+    # has already removed ACTIVE, so the read only printed «can't open» to stderr on every poll (the data CGI keeps stderr).
+    if [ -f "$CLOSING" ]; then
+        # Status can be polled while up runs. Only the cleanup takes admission.
+        sh "$0" reap >/dev/null 2>&1
+    elif [ -s "$ACTIVE" ]; then
         read -r _sp _se _sr < "$ACTIVE"
         case "$_se" in ''|*[!0-9]*) _se=0 ;; esac
-        if [ "$(date +%s)" -ge "$_se" ]; then cmd_reap >/dev/null 2>&1; fi
+        if [ "$(date +%s)" -ge "$_se" ]; then
+            sh "$0" reap >/dev/null 2>&1
+        fi
     fi
     # relay_set — настроен ли релей (панель гасит кнопку, если нет). need_cred — нужно ли поле
     # одноразового креда: есть стоячий ключ → 0 (просто кнопка), нет → 1 (per-session пароль).
@@ -316,7 +373,7 @@ cmd_status() {
         read -r port expire _gip _gpt _r < "$ACTIVE"
         now=$(date +%s); left=$(( expire - now )); [ "$left" -lt 0 ] && left=0
         printf '{"active":1,"port":%s,"expires_in":%s,"relay_set":%s,"need_cred":%s}\n' "$port" "$left" "$rset" "$ncred"
-    elif [ -s "$ACTIVE" ] && auth_opt; then
+    elif [ ! -f "$CLOSING" ] && [ -s "$ACTIVE" ] && auth_opt; then
         # СЕССИЯ ОТКРЫТА, А СОЕДИНЕНИЕ ОБОРВАНО — третье состояние, а не «выключено». Туннель рвёт любой сброс
         # conntrack (смена транспорта), и до ближайшего тика сторожа (`reap` → `reup`, ≤2 мин) демона нет, а запись
         # «доступ открыт до такого-то» жива. Отвечая `active:0`, панель показывала «выключен» с полем для кода —
@@ -339,6 +396,7 @@ cmd_status() {
 # Сборка мусора: экспайр по времени ИЛИ мёртвый демон при живой записи → закрыть. Зовёт watchdog
 # (cron */2 — DRY, не плодим демон). Плюс страховка на ребут: /tmp сброшен → ACTIVE нет → no-op.
 cmd_reap() {
+    if [ -f "$CLOSING" ]; then cmd_down >/dev/null; return $?; fi
     [ -s "$ACTIVE" ] || return 0
     read -r port expire _gip _gpt _r < "$ACTIVE"
     now=$(date +%s)
@@ -348,7 +406,7 @@ cmd_reap() {
     # не приговор доступу, а повод его переподнять (соединение рвёт любой ct_flush).
     if [ "$now" -ge "$expire" ]; then
         log "reap: TTL истёк (порт $port) — закрываю доступ"
-        cmd_down >/dev/null; return 0
+        cmd_down >/dev/null; return $?
     fi
     if ! proc_alive "$PIDFILE"; then
         # Переподъём. Не вышло — запись НЕ трогаем: впереди ещё тики, а закрыть по TTL мы всегда
@@ -408,6 +466,14 @@ EOF
     cmd_up "$ttl"
 }
 
+# Recovery reads ACTIVE only after admission. Holding the claim through spawn
+# and confirmed exit makes down the last writer even for an in-flight recovery.
+case "$1" in
+    up|down|reap|reup|set-relay|open-code)
+        _sl_wait=20
+        case "$1" in reap|reup) _sl_wait=0 ;; esac
+        daemon_command_claim "$SUPPORT_LOCK" "$_sl_wait" || { echo '{"error":"busy"}'; exit 1; } ;;
+esac
 case "$1" in
     up)        cmd_up "$2" ;;
     down)      cmd_down ;;

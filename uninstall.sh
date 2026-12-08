@@ -18,13 +18,22 @@
 # Бэкап настроек (`cgi-bin/backup ?secrets=0|1`) предлагает ВЫЗЫВАЮЩИЙ (панель/ПК) — здесь его
 # нет намеренно: сохранять секреты «на всякий случай» без спроса нельзя.
 #
-# ПОРЯДОК ШАГОВ — не косметика:
-#   правила → демоны → cron → dnsmasq → файлы → ПАНЕЛЬ ПОСЛЕДНЕЙ.
+# ПОРЯДОК ШАГОВ — не косметика. В `purge` он двухэтапный, с рубежом невозврата на остановке панели:
+#   1) Обратимый этап (панель HTTP/HTTPS, её cron-строка, 05-dhcp-static, conf-dir и зона fw3 ЖИВЫ):
+#      проба панели (читаемость /proc и снятие вторичных сирот) → фоновые задания → службы прошивки →
+#      правила → доборка (keep PANEL_WAN) → демоны (без panel-tls) → NFQUEUE → ipset'ы → cron (keep
+#      строки панели) → dnsmasq (keep 05-dhcp-static и conf-dir) → /etc/hosts → сверка VPN и границ
+#      монтирования/накопителя. Отказ на любом шаге (включая отказ остановки панели) оставляет панель
+#      на :8088 и :8443 живой, чтобы браузер прочитал FAIL, а cron панели и файлы — целыми для повтора.
+#   2) Точка невозврата (только после подтверждённого снятия uhttpd панели и заглушки):
+#      step_panel → wan-off/tls-off + доборка PANEL_WAN + panel-tls → снятие строки панели в cron →
+#      снятие 05-dhcp-static и conf-dir → зона fw3 → копия настроек прошивки → сверка purge →
+#      fwzone_reload → hotplug → повторный проход по фоновым заданиям → накопитель → RAM → rm -rf.
 #   * правила раньше демонов: снятая несущая с живыми правилами = чёрная дыра (default в
 #     table 1000 на мёртвый iface), а не «прямой режим»;
-#   * cron раньше файлов: иначе heal.sh успеет переиграть то, что мы только что сняли;
-#   * панель последней: она — единственный способ увидеть, чем кончилось, и из неё же нас
-#     обычно и запускают.
+#   * cron панели держится до подтверждённого снятия uhttpd (во время живого `uninstall.sh purge`
+#     пятиминутный `web-ui.sh start` сам отказывает по `panel_purge_active`), и снимается сразу за ним;
+#   * `fwzone_reload` — строго ПОСЛЕ `step_verify`: `fw3 reload` смывает iptables и сделал бы сверку слепой.
 #
 # ПЕРЕЖИВАЕТ СМЕРТЬ СВОЕГО uhttpd И СОБСТВЕННОГО ФАЙЛА: `purge` копирует себя в /tmp и
 # продолжает ОТТУДА (busybox sh дочитывает скрипт по ходу — снести файл из-под себя = оборвать
@@ -47,32 +56,47 @@ ENODIA_BOOT=${ENODIA_BOOT:-/data/usr/app/enodia-boot}
 HOTPLUG_HOOK=/etc/hotplug.d/block/99-enodia-usb
 ETC_LEFTOVERS="/etc/init.d/enodia-early /etc/rc.d/S20enodia-early /etc/enodia-persist"
 ENODIA_STATE=${ENODIA_STATE:-/data/usr/app/enodia-state}
+SELF=/tmp/enodia-uninstall.sh              # копия для purge (см. выше)
+if [ "$0" = "$SELF" ]; then
+    UN_HERE=${ENODIA_UN_HERE:-$ENODIA_DIR}
+else
+    UN_HERE=$(dirname "$0")
+fi
+unset ENODIA_UN_HERE
+UN_LOST_STORE=${ENODIA_LOST_STORE:-0}
+unset ENODIA_LOST_STORE
+
+un_source() {
+    if [ -f "$UN_HERE/$1" ]; then . "$UN_HERE/$1"
+    elif [ -f "$ENODIA_DIR/$1" ]; then . "$ENODIA_DIR/$1"; fi
+}
+
 # Сброс УЖЕ УСТАНОВЛЕННЫХ соединений — только через ct-lib.sh: на ядре 4.4 (AX3600/BE3600)
 # утилиты conntrack в прошивке НЕТ ВООБЩЕ, и прежний `conntrack -F || true` был тихим no-op —
 # правило стояло, а поток шёл по-старому через NSS/ECM. Шим = прежнее поведение (частичный
 # apply-scripts не должен падать), полноценный сброс живёт в самой библиотеке.
-if [ -f "$ENODIA_DIR/label-lib.sh" ]; then . "$ENODIA_DIR/label-lib.sh"; fi   # lbl_commit_out: a file replaced whole or not at all
+un_source label-lib.sh                    # lbl_commit_out: a file replaced whole or not at all
 command -v lbl_commit_out_as >/dev/null 2>&1 || { lbl_commit_out_as() { _lct=$1; _lcf=$2; shift 2; "$@" > "$_lct" && mv -f "$_lct" "$_lcf" && return 0; rm -f "$_lct"; return 1; }; lbl_commit_out() { _lcf=$1; shift; lbl_commit_out_as "$_lcf.$$.new" "$_lcf" "$@"; }; lbl_grep() { grep "$@" || [ "$?" -le 1 ]; }; lbl_without() { if [ -f "$1" ]; then lbl_grep -v -- "$2" "$1" || return 1; fi; [ -z "${3:-}" ] || printf '%s\n' "$3"; }; }   # write-blind: the shim of a missing library is the old line
-if [ -f "$ENODIA_DIR/ct-lib.sh" ]; then . "$ENODIA_DIR/ct-lib.sh"; fi
+un_source clock-lib.sh
+un_source daemon-lib.sh
 # Ожидание xtables-лока: ipt-lib.sh подменяет команду `iptables` и добавляет `-w`. Лок занят
 # чужим кроном ⇒ без ожидания правило МОЛЧА не встаёт. Нет файла — прежний путь байт-в-байт.
-if [ -f "$ENODIA_DIR/ipt-lib.sh" ]; then . "$ENODIA_DIR/ipt-lib.sh"; fi
+un_source ipt-lib.sh
+un_source ct-lib.sh
 # The standalone uninstaller also runs against older installations without this library verb.
 command -v ipt_device_queue_specs >/dev/null 2>&1 || ipt_device_queue_specs() { sed -nr '/^-A POSTROUTING -s [0-9.]+(\/32)? -p (tcp|udp) (-m (tcp|udp) )?--dport 443 -m connbytes (--connbytes 1:8 --connbytes-mode packets --connbytes-dir original|--connbytes-dir original --connbytes-mode packets --connbytes 1:8) -m mark ! --mark 0x40000000(\/0x40000000)? -j NFQUEUE --queue-num 212( --queue-bypass)?$/p'; }
 command -v ct_flush >/dev/null 2>&1 || ct_flush()      { conntrack -F >/dev/null 2>&1 || true; }
 # «Жив ли держатель и тот ли это процесс» — единственный ответ у daemon-lib.sh (план спрашивает, идёт ли снятие). Шим —
 # прежнее «жив» (частичный apply-scripts не должен ронять план).
-if [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi
-if [ -f "$ENODIA_DIR/panel-job-lib.sh" ]; then . "$ENODIA_DIR/panel-job-lib.sh"; fi
+un_source panel-job-lib.sh
 # One lock around the crontab with its other writers (cron-lib.sh: six of them read-modify-write the file, and the later write
 # dropped the earlier one's line); no library (a partial update) — no lock, as before.
-if [ -f "$ENODIA_DIR/cron-lib.sh" ]; then . "$ENODIA_DIR/cron-lib.sh"; fi
+un_source cron-lib.sh
 command -v cron_hold >/dev/null 2>&1 || { cron_hold() { :; }; cron_drop() { :; }; }
 command -v pid_runs >/dev/null 2>&1 || pid_runs() { [ -n "$1" ] && kill -0 "$1" 2>/dev/null; }
 command -v pkg_install_alive >/dev/null 2>&1 || pkg_install_alive() { return 1; }
 command -v uninstall_alive >/dev/null 2>&1 || uninstall_alive() {
     _ual=$(cat /tmp/enodia-uninstall.pid 2>/dev/null | tr -cd '0-9'); pid_runs "$_ual" 'uninstall\.sh (deactivate|purge)'; }
-SELF=/tmp/enodia-uninstall.sh              # копия для purge (см. выше)
 UN_PID=/tmp/enodia-uninstall.pid           # «идёт снятие» для установщика кода (daemon-lib.sh::uninstall_alive)
 # ОТЧЁТ — НА НАШЕМ ТОМЕ И ВНЕ ВСЕГО, ЧТО СНОСИТ purge. Три условия разом:
 #  * вне $ENODIA_DIR — purge стирает каталог вместе с логами;
@@ -91,9 +115,15 @@ STATE="$ENODIA_STATE/.uninstall.state"       # RUNNING|OK|FAIL — панель 
 # отдельной строкой. Шим (как у всех потребителей): старый роутер без библиотеки отвечает прежним
 # путём байт-в-байт. `bin_path` отсюда ушёл вместе с проверкой «стоит ли zapret» ПО ФАКТУ БИНАРЯ:
 # про десинк теперь отвечает его владелец (см. `zapret_live`).
-if [ -f "$ENODIA_DIR/store-lib.sh" ]; then . "$ENODIA_DIR/store-lib.sh"; fi
+un_source store-lib.sh
 command -v store_ready >/dev/null 2>&1 || store_ready() { return 1; }
 command -v store_root >/dev/null 2>&1 || store_root() { printf ''; }
+if ! command -v mount_tree_clear >/dev/null 2>&1; then
+    un_source mount-lib.sh
+    if ! command -v mount_tree_clear >/dev/null 2>&1 && [ -f "$ENODIA_BOOT/mount-lib.sh" ]; then
+        . "$ENODIA_BOOT/mount-lib.sh"
+    fi
+fi
 
 log() { printf '[%s] %s\n' "$(date '+%H:%M:%S')" "$*" >> "$REPORT"; echo "$*"; }
 # Итог — АТОМАРНО (рядом + `mv`): `>` сперва обрезает, и гард «удаление уже идёт» в CGI, попав в это окно, читал пусто и пускал
@@ -500,6 +530,7 @@ step_ram() {         # $1 = full → вместе с логами и снимк�
             # Receipts are cleared under the fence above. Its lock inode stays stable.
             case "$_rf" in "${PJ_ROOT:-}"|"${PJ_FENCE:-}") continue ;; esac
             [ "$_rf" = "$SELF" ] && continue     # мы ИЗ него сейчас и читаемся (busybox дочитывает по ходу)
+            case "$UN_HERE/" in "$_rf/"*) continue ;; esac   # The PC owns the package workspace and removes it after this command.
             rm -rf "$_rf" 2>/dev/null; _rn=$((_rn+1))
         done
     done
@@ -933,23 +964,208 @@ fwzone_ours() {
     uci show firewall 2>/dev/null | grep -qE "^firewall\.@forwarding\[[0-9]+\]\.(src|dest)='$FW_ZONE'\$"
 }
 
-# 5. Панель — ПОСЛЕДНЕЙ. Порядок внутри тоже важен: сперва закрыть вход снаружи и HTTPS
-#    (иначе останется правило на WAN к порту, за которым уже никого нет), потом сам uhttpd.
+un_panel_script_resolve() {
+    # A PC purge may be removing a version whose stop only knows the pidfile.
+    _un_panel_script="$UN_HERE/web-ui.sh"
+    [ -f "$_un_panel_script" ] || _un_panel_script="$ENODIA_DIR/web-ui.sh"
+}
+
+un_panel() {
+    ENODIA_DIR="$ENODIA_DIR" ENODIA_STATE="$ENODIA_STATE" ENODIA_BIN="$ENODIA_BIN" ENODIA_BOOT="$ENODIA_BOOT" \
+        sh "$_un_panel_script" "$@"
+}
+
+# Re-verify a single PID right before signaling so a recycled PID is never harmed.
+un_panel_match_pid() {   # $1 = pid ; $2 = docroot (default $ENODIA_DIR/web)
+    [ -r "/proc/$1/cmdline" ] || return 1
+    tr '\000' '\n' 2>/dev/null < "/proc/$1/cmdline" | awk -v root="${2:-$ENODIA_DIR/web}" '
+        NR == 1 { httpd = ($0 ~ /(^|\/)uhttpd$/); next }
+        httpd && previous == "-h" && $0 == root { found = 1; exit }
+        { previous = $0 }
+        END { exit !found }
+    '
+}
+
+# Stop verified panel/stub uhttpd PIDs directly (SIGTERM -> wait -> SIGKILL -> wait),
+# so stubborn processes and degraded/package-less purges against old web-ui.sh do not loop.
+un_panel_kill_pids() {   # $1 = space-separated pids ; $2 = docroot (default $ENODIA_DIR/web)
+    _un_kroot="${2:-$ENODIA_DIR/web}"
+    _un_ksent=""
+    for _un_kp in $1; do
+        un_panel_match_pid "$_un_kp" "$_un_kroot" || continue
+        kill "$_un_kp" 2>/dev/null
+        _un_ksent="$_un_ksent $_un_kp"
+    done
+    [ -n "$_un_ksent" ] || return 0
+    _un_kleft=""
+    for _un_kp in $_un_ksent; do
+        if command -v daemon_wait_gone >/dev/null 2>&1; then
+            daemon_wait_gone "$_un_kp" 2 || _un_kleft="$_un_kleft $_un_kp"
+        else
+            _un_kw=0
+            while [ -d "/proc/$_un_kp" ] && [ "$_un_kw" -lt 2 ]; do sleep 1; _un_kw=$((_un_kw + 1)); done
+            [ -d "/proc/$_un_kp" ] && _un_kleft="$_un_kleft $_un_kp"
+        fi
+    done
+    [ -n "$_un_kleft" ] || return 0
+    for _un_kp in $_un_kleft; do
+        un_panel_match_pid "$_un_kp" "$_un_kroot" && kill -9 "$_un_kp" 2>/dev/null
+    done
+    for _un_kp in $_un_kleft; do
+        if command -v daemon_wait_gone >/dev/null 2>&1; then
+            daemon_wait_gone "$_un_kp" 3 || :
+        else
+            _un_kw=0
+            while [ -d "/proc/$_un_kp" ] && [ "$_un_kw" -lt 3 ]; do sleep 1; _un_kw=$((_un_kw + 1)); done
+        fi
+    done
+    return 0
+}
+
+# Fall back to the process table for an unreadable answer. Include the tracked PID:
+# `orphans` excludes it, even if stop failed to clear the pidfile.
+un_panel_live() {   # $1 = optional docroot (default $ENODIA_DIR/web)
+    [ -r /proc/self/cmdline ] || return 1
+    _un_root="${1:-$ENODIA_DIR/web}"
+    for _un_pc in $(grep -l '[u]httpd' /proc/[0-9]*/cmdline 2>/dev/null); do  # argv0: prefilter by executable name; awk verifies argv0 and the exact docroot
+        if tr '\000' '\n' 2>/dev/null < "$_un_pc" | awk -v root="$_un_root" '
+            NR == 1 { httpd = ($0 ~ /(^|\/)uhttpd$/); next }
+            httpd && previous == "-h" && $0 == root { found = 1; exit }
+            { previous = $0 }
+            END { exit !found }
+        '; then
+            _un_pp=${_un_pc#/proc/}
+            printf '%s\n' "${_un_pp%/cmdline}"
+        fi
+    done
+    return 0
+}
+
+un_panel_parse_pids() {
+    awk '{
+        gsub(/[[:space:]]/, " ")
+        for (i = 1; i <= NF; i++) {
+            if ($i !~ /^[0-9]+$/ || $i !~ /[1-9]/) exit 1
+            printf "%s%s", (n++ ? " " : ""), $i
+        }
+    }'
+}
+
+un_panel_probe() {
+    if [ -f "$_un_panel_script" ]; then
+        if _un_answer=$(un_panel orphans 2>/dev/null) &&
+           _un_panel_pids=$(printf '%s\n' "$_un_answer" | un_panel_parse_pids); then
+            [ -z "$_un_panel_pids" ] || return 0
+        else
+            log "[!] Не удалось получить список осиротевших процессов панели из web-ui.sh. Проверяю процессы uhttpd."
+        fi
+    fi
+    if _un_answer=$(un_panel_live) &&
+       _un_panel_pids=$(printf '%s\n' "$_un_answer" | un_panel_parse_pids); then
+        return 0
+    fi
+    log "[!] Не удалось подтвердить остановку панели."
+    return 1
+}
+
+# Pre-panel readiness check BEFORE destructive purge steps (F3-R1):
+#  1) Confirm /proc verification works before wiping anything (else abort cleanly while :8088/:8443 stay up).
+#  2) When a tracked panel uhttpd is running, clear any secondary orphans FIRST (without touching tracked :8088
+#     or HTTPS :8443). If a secondary orphan refuses to die, fail cleanly with the panel still reachable.
+step_panel_preflight() {
+    un_panel_script_resolve
+    _un_live_all=$(un_panel_live) || {
+        log "[!] Не удалось подтвердить остановку панели."
+        return 1
+    }
+    _un_tpid=$(cat /tmp/enodia-uhttpd-web.pid 2>/dev/null | tr -cd '0-9')
+    [ -n "$_un_tpid" ] || return 0
+    _un_tracked_live=0
+    _un_sec=""
+    for _un_p in $_un_live_all; do
+        if [ "$_un_p" = "$_un_tpid" ]; then _un_tracked_live=1
+        else _un_sec="$_un_sec $_un_p"; fi
+    done
+    [ "$_un_tracked_live" = 1 ] && [ -n "$_un_sec" ] || return 0
+    log "Обнаружены осиротевшие процессы панели (pid $(echo $_un_sec)) — снимаю до остановки основной панели…"
+    un_panel_kill_pids "$_un_sec" "$ENODIA_DIR/web"
+    _un_live_all=$(un_panel_live) || {
+        log "[!] Не удалось подтвердить остановку панели."
+        return 1
+    }
+    _un_sec_left=""
+    for _un_p in $_un_live_all; do
+        [ "$_un_p" = "$_un_tpid" ] || _un_sec_left="$_un_sec_left $_un_p"
+    done
+    if [ -n "$_un_sec_left" ]; then
+        log "[!] панель не остановилась: жив сирота uhttpd с каталогом панели (pid $(echo $_un_sec_left))"
+        return 1
+    fi
+    return 0
+}
+
+# 5. Остановка uhttpd панели (и заглушки накопителя) — точка невозврата purge.
+#    Закрытие WAN-правил и HTTPS-терминатора (`step_panel_finish`) идёт ТОЛЬКО после подтверждённого
+#    снятия uhttpd: при отказе здесь HTTPS-вкладка :8443 остаётся живой и читает FAIL вместо ложного
+#    «Панель удалена».
 step_panel() {
     log "Снимаю панель…"
-    run web-ui.sh wan-off
-    run web-ui.sh tls-off
-    run web-ui.sh stop
+    un_panel_script_resolve
+    if [ -f "$_un_panel_script" ]; then
+        un_panel stop >> "$REPORT" 2>&1
+    fi
     # ЗАГЛУШКА — второй uhttpd на том же порту (её поднимает boot.sh, когда код на накопителе, а
-    # накопителя нет). `web-ui.sh stop` о ней не знает: у неё свой pidfile. Не сняв её, мы оставили
-    # бы порт 8088 занятым процессом без единого файла за спиной — ровно тот исход, ради которого
-    # RAM-след чистится ПОСЛЕ панели, а не до.
+    # накопителя нет). `web-ui.sh stop` о ней не знает: у неё свой pidfile. Снимаем и по pidfile, и
+    # сирот по docroot `$ENODIA_BOOT/stub` с ожиданием выхода и эскалацией SIGKILL.
     if [ -f /tmp/enodia-stub.pid ]; then
+        _un_sp=$(cat /tmp/enodia-stub.pid 2>/dev/null | tr -cd '0-9')
         start-stop-daemon -K -p /tmp/enodia-stub.pid -x /usr/sbin/uhttpd >/dev/null 2>&1
+        if [ -n "$_un_sp" ]; then
+            if command -v daemon_wait_gone >/dev/null 2>&1; then
+                daemon_wait_gone "$_un_sp" 2 || un_panel_kill_pids "$_un_sp" "$ENODIA_BOOT/stub"
+            else
+                un_panel_kill_pids "$_un_sp" "$ENODIA_BOOT/stub"
+            fi
+        fi
         rm -f /tmp/enodia-stub.pid 2>/dev/null
         log "Заглушка накопителя остановлена."
     fi
+    if _un_stub_raw=$(un_panel_live "$ENODIA_BOOT/stub") &&
+       _un_stub_pids=$(printf '%s\n' "$_un_stub_raw" | un_panel_parse_pids) &&
+       [ -n "$_un_stub_pids" ]; then
+        un_panel_kill_pids "$_un_stub_pids" "$ENODIA_BOOT/stub"
+        if ! _un_stub_raw=$(un_panel_live "$ENODIA_BOOT/stub") ||
+           ! _un_stub_pids=$(printf '%s\n' "$_un_stub_raw" | un_panel_parse_pids); then
+            log "[!] Не удалось подтвердить остановку заглушки панели."
+            return 1
+        fi
+        if [ -n "$_un_stub_pids" ]; then
+            log "[!] заглушка панели не остановилась: жив uhttpd (pid $_un_stub_pids)"
+            return 1
+        fi
+        log "Заглушка накопителя остановлена."
+    fi
+    un_panel_probe || return 1
+    if [ -n "$_un_panel_pids" ]; then
+        if [ -f "$_un_panel_script" ]; then
+            un_panel stop >> "$REPORT" 2>&1
+        fi
+        un_panel_kill_pids "$_un_panel_pids" "$ENODIA_DIR/web"
+        un_panel_probe || return 1
+    fi
+    if [ -n "$_un_panel_pids" ]; then
+        log "[!] панель не остановилась: жив uhttpd с каталогом панели (pid $_un_panel_pids)"
+        return 1
+    fi
     log "Панель остановлена."
+}
+
+step_panel_finish() {
+    un_panel_script_resolve
+    if [ -f "$_un_panel_script" ]; then
+        un_panel wan-off >> "$REPORT" 2>&1
+        un_panel tls-off >> "$REPORT" 2>&1
+    fi
 }
 
 # 5b. HOTPLUG-ХУК. Только на purge: при деактивации система остаётся стоять, и хук ей не мешает
@@ -992,9 +1208,11 @@ step_sets() {
 #    случилось с `awg-custom.conf`, пережившим `purge`. Флешку не форматируем: сносим ТОЛЬКО тот
 #    каталог, на который смотрит маркер, и только если он назван одним из ДВУХ наших имён.
 step_store() {
+    if [ "${UN_LOST_STORE:-0}" = 1 ]; then
+        log "Режим без накопителя: внешний накопитель не трогаю."
+        return 0
+    fi
     _sr=$(store_root)
-    if ! command -v mount_tree_clear >/dev/null 2>&1 &&
-        [ -f "$ENODIA_DIR/mount-lib.sh" ]; then . "$ENODIA_DIR/mount-lib.sh"; fi
     if [ -z "$_sr" ]; then
         # Admission can refuse a mounted store. Preserve the installation and
         # its marker in that case so a later purge can be retried.
@@ -1102,6 +1320,9 @@ step_verify() {      # $1 = дополнительные демоны (как у
     # marker only after that — a marker still here = the router left with a stock setting we changed. Not on deactivate (keep):
     # files and settings stay, the person's choice with them.
     [ "$2" = keep ] || { [ -f "$ENODIA_STATE/.stock-backup-off" ] && _left="$_left копия-настроек-прошивки"; }
+    # Wired LAN TSO (net-tune.sh wired-tso): purge restores each port's recorded original value (step_wiredtso) and removes both
+    # files only after readback matches — a leftover flag or record means at least one port was not returned to stock.
+    [ "$2" = keep ] || { if [ -f "$ENODIA_STATE/.wired-tso-off" ] || [ -f "$ENODIA_STATE/.wired-tso-orig" ]; then _left="$_left wired-tso"; fi; }
     # Сниппеты dnsmasq — самое дорогое из уцелевшего: наш 00-upstream.conf ЗАПИРАЕТ upstream в
     # туннель, которого больше нет, то есть «деактивация» оставила бы сеть вообще без DNS.
     _dso=$(dnsmasq_ours)
@@ -1257,7 +1478,47 @@ step_stocksvc() {
     return 1
 }
 
+# A preview can outlive an unplug/replug. Verify flash paths and reject a
+# mounted store before taking the uninstall lock or starting teardown.
+un_lost_store_missing() {
+    [ -f "$ENODIA_BOOT/boot.sh" ] && [ -f "$UN_HERE/boot.sh" ] &&
+        command -v fs_of_mount >/dev/null 2>&1 || return 1
+    [ -r "$MOUNTS" ] || return 1
+    _ulm_paths=$(sh "$UN_HERE/boot.sh" paths mounted 2>/dev/null)
+    for _ulm_line in mode=none "data_dir=$ENODIA_DIR" "data_state=$ENODIA_STATE" "data_bin=$ENODIA_BIN"; do
+        printf '%s\n' "$_ulm_paths" | grep -Fxq "$_ulm_line" || return 1
+    done
+    if [ -f "$STORE_MARK" ]; then
+        IFS= read -r _ulm_store < "$STORE_MARK" || [ -n "$_ulm_store" ] || return 1
+        case "$_ulm_store" in
+            /*/*) if fs_of_mount "${_ulm_store%/*}" >/dev/null; then return 1; fi ;;
+            *) return 1 ;;
+        esac
+    fi
+    return 0
+}
+
+step_wiredtso() {
+    if [ ! -f "$ENODIA_STATE/.wired-tso-off" ] && [ ! -f "$ENODIA_STATE/.wired-tso-orig" ]; then
+        return 0
+    fi
+    if [ -f "$ENODIA_DIR/net-tune.sh" ]; then
+        if sh "$ENODIA_DIR/net-tune.sh" wired-tso on >> "$REPORT" 2>&1; then
+            log "Проводные порты (TSO): прежние значения возвращены."
+        else
+            log "Проводные порты (TSO): вернуть прежние значения не удалось (подробности выше)."
+        fi
+    else
+        log "Проводные порты (TSO): владельца net-tune.sh нет — прежние значения портов не возвращены."
+    fi
+    return 0
+}
+
 cmd_purge() {
+    if [ "$UN_LOST_STORE" = 1 ] && ! un_lost_store_missing; then
+        echo "Не подтверждено, что накопитель отсутствует. Удаление не начато."
+        return 5
+    fi
     # Гард — и до прыжка в /tmp (копия не нужна, если снимать нельзя), и после: exec сохраняет pid, а пидфайл перепишется тем же.
     un_gate "полное удаление" || return 4
     # Перепрыгиваем в /tmp: дальше мы стираем каталог, в котором лежим (busybox sh дочитывает
@@ -1269,7 +1530,7 @@ cmd_purge() {
         # chmod отменял бы полное удаление при целой копии, и человек читал бы «не смог
         # скопировать» про файл, который на месте.
         [ -s "$SELF" ] || { log "не смог скопировать себя в $SELF — полное удаление отменено"; return 1; }
-        exec sh "$SELF" purge
+        ENODIA_UN_HERE=$UN_HERE ENODIA_LOST_STORE=$UN_LOST_STORE exec sh "$SELF" purge
     fi
     : > "$REPORT"
     set_state RUNNING
@@ -1277,17 +1538,11 @@ cmd_purge() {
     if [ -d "$ENODIA_STATE" ]; then
         : > "$ENODIA_STATE/.vpn-deactivated" || { set_state FAIL; return 1; }
     fi
+    # --- Stage 1: reversible teardown & pre-panel gates (HTTP :8088, HTTPS :8443, PANEL_WAN*,
+    #     panel cron line, 05-dhcp-static.conf, dnsmasq conf-dir and firewall zone stay intact) ---
+    step_panel_preflight || { set_state FAIL; return 1; }
     step_jobs || { set_state FAIL; return 1; }           # ПЕРВЫМ: иначе доживающая задача пересоздаёт сеты и сниппеты ПОСЛЕ нас
     step_stocksvc || return 1
-    step_rules
-    step_sweep          # то, что владелец не снял (его может не быть — ранние версии)
-    step_daemons "$DAEMONS_PURGE"
-    step_nfq_platform full || return 1
-    step_sets
-    step_cron
-    step_dnsmasq
-    step_fwzone         # ДО вердикта: он про uci-след спрашивает (и только purge — см. шаг 4b)
-    step_stockbak       # ДО вердикта и ДО сноса каталога настроек: метка «выключена вами» лежит там
     if [ -f "$ENODIA_STATE/.stocklogs-mode" ] || [ -f "$ENODIA_STATE/.stocklogs-original" ]; then
         if ! sh "$ENODIA_DIR/clean.sh" stocklogs-restore >> "$REPORT" 2>&1; then
             log "Не удалось вернуть правило системного лога. Повторите удаление."
@@ -1295,18 +1550,44 @@ cmd_purge() {
             return 1
         fi
     fi
+    step_rules
+    step_sweep keep     # PANEL_WAN* stays alive until step_panel succeeds (WAN HTTPS verdict)
+    step_daemons        # panel-tls stays alive until step_panel succeeds (HTTPS :8443 verdict)
+    step_nfq_platform full || return 1
+    step_sets
+    step_cron keep      # panel cron stays intact until step_panel succeeds (survives reboot on FAIL)
+    step_dnsmasq keep   # 05-dhcp-static and conf-dir stay intact until step_panel succeeds
     step_hosts          # ДО вердикта: RAM-след ниже идёт последним, а вердикт про hosts спрашивает
-    # Проверяем ДО стирания каталога: `set_state` пишет ВНУТРЬ $ENODIA_DIR, после rm писать будет
-    # некуда, а отметка «снялось не всё» нужна ровно тому, кто потом придёт разбираться.
     _vr=0
-    step_verify "$DAEMONS_PURGE" || { _vr=1; set_state FAIL; }
-    fwzone_reload       # ПОСЛЕ вердикта: reload смывает iptables и сделал бы его слепым
+    step_verify "" keep || { _vr=1; set_state FAIL; }
     if [ -n "$_tt_left" ]; then
         log "Интерфейсы TrustTunnel${_tt_left} остались в системе. Повторите удаление."
         set_state FAIL
         return 1
     fi
-    step_panel
+    for _od in "$ENODIA_STATE" "$ENODIA_BIN" "$ENODIA_BOOT" "$ENODIA_DIR"; do
+        [ -d "$_od" ] || continue
+        if ! mount_tree_clear "$_od" "$_od"; then
+            log "Не удалось подтвердить границы монтирования $_od. Полное удаление остановлено."
+            set_state FAIL; return 1
+        fi
+    done
+    # --- Stage 2: point of no return (panel shutdown -> purge-only cleanup -> file deletion) ---
+    # A live panel can still launch jobs. Preserve panel HTTP/HTTPS, panel cron, conf-dir,
+    # firewall zone and all files until panel shutdown is confirmed.
+    step_panel || { set_state FAIL; return 1; }
+    step_panel_finish
+    step_sweep
+    step_daemons "$DAEMONS_PURGE"
+    step_cron
+    step_dnsmasq
+    step_fwzone         # ДО вердикта: он про uci-след спрашивает (и только purge — см. шаг 4b)
+    step_stockbak       # ДО вердикта и ДО сноса каталога настроек: метка «выключена вами» лежит там
+    step_wiredtso       # ДО вердикта и ДО сноса каталога настроек: прежние значения TSO портов лежат там
+    # Проверяем ДО стирания каталога: `set_state` пишет ВНУТРЬ $ENODIA_DIR, после rm писать будет
+    # некуда, а отметка «снялось не всё» нужна ровно тому, кто потом придёт разбираться.
+    step_verify "$DAEMONS_PURGE" || { _vr=1; set_state FAIL; }
+    fwzone_reload       # ПОСЛЕ вердикта: reload смывает iptables и сделал бы его слепым
     step_hotplug
     # ВТОРОЙ проход по фоновым заданиям — и он не дубль. Первый бежит ДО снятия правил, но панель
     # живёт до `step_panel` выше, а снятие длится десятки секунд: человек, нажавший «Удалить», в
@@ -1314,8 +1595,6 @@ cmd_purge() {
     # ПОСЛЕ первой зачистки. Итог был бы ровно тот, что чинит этот шаг: задача переживает удаление
     # и пересоздаёт сеты и сниппеты. Здесь панель уже мертва — породить новое некому.
     step_jobs || { set_state FAIL; return 1; }
-    if [ -f "$ENODIA_DIR/mount-lib.sh" ]; then . "$ENODIA_DIR/mount-lib.sh"
-    elif [ -f "$ENODIA_BOOT/mount-lib.sh" ]; then . "$ENODIA_BOOT/mount-lib.sh"; fi
     for _od in "$ENODIA_STATE" "$ENODIA_BIN" "$ENODIA_BOOT" "$ENODIA_DIR"; do
         [ -d "$_od" ] || continue
         if ! mount_tree_clear "$_od" "$_od"; then

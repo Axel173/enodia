@@ -128,9 +128,10 @@ ext_disk_of() {
 INTERNAL_STORE_DEV=/dev/mapper/other_enc
 INTERNAL_STORE_MP=/data/other
 
-# Exact mountpoint of a supported writable device. Overmounted paths are ambiguous.
+# Exact mountpoint of a supported device ($2 = ro checks read-only remount; default rw). Overmounted paths are ambiguous.
 external_mount_device() {
     [ -n "$1" ] && [ "$1" != "$INTERNAL_STORE_MP" ] || return 1
+    _emd_want=${2:-rw}
     _emd_dev=
     while read -r _emd_d _emd_m _emd_t _emd_o _emd_rest; do
         case "$_emd_m" in *'\011'*|*'\012'*) continue ;; esac
@@ -139,7 +140,7 @@ external_mount_device() {
         [ -z "$_emd_dev" ] || return 1
         case "$_emd_d" in /dev/*) ;; *) return 1 ;; esac
         ext_is_part "${_emd_d#/dev/}" || ext_is_disk "${_emd_d#/dev/}" || return 1
-        case ",$_emd_o," in *,rw,*) ;; *) return 1 ;; esac
+        case ",$_emd_o," in *,"$_emd_want",*) ;; *) return 1 ;; esac
         _emd_dev=$_emd_d
     done < "$MOUNTS"
     [ -n "$_emd_dev" ] || return 1
@@ -148,6 +149,7 @@ external_mount_device() {
 
 # The stock firmware owns this mount. A mapper name alone never authorizes mounting or adoption.
 internal_store_mount() {
+    _ism_want=${2:-rw}
     _ism_fs=
     while read -r _ism_dev _ism_mp _ism_type _ism_opts _ism_rest; do
         unesc_mount "$_ism_mp"
@@ -158,7 +160,7 @@ internal_store_mount() {
         [ -z "$_ism_fs" ] || return 1
         [ "$_ism_dev" = "$INTERNAL_STORE_DEV" ] || return 1
         case "$_ism_type" in ext2|ext3|ext4) ;; *) return 1 ;; esac
-        case ",$_ism_opts," in *,rw,*) ;; *) return 1 ;; esac
+        case ",$_ism_opts," in *,"$_ism_want",*) ;; *) return 1 ;; esac
         _ism_fs=$_ism_type
     done < "$MOUNTS"
     [ -n "$_ism_fs" ] || return 1
@@ -172,21 +174,21 @@ internal_store_path() { [ "$1" = "$INTERNAL_STORE_MP/$STORE_SUB" ]; }
 
 # Refuse an underlying directory or a linked/bind-mounted tree at the internal store path.
 internal_store_safe() {
-    internal_store_mount "$1" >/dev/null &&
+    internal_store_mount "$1" "${2:-}" >/dev/null &&
         [ ! -L "$1" ] && [ ! -L "$1/bin" ] &&
         [ "$(fs_mount "$1")" = "$INTERNAL_STORE_MP" ] &&
         [ "$(fs_mount "$1/bin")" = "$INTERNAL_STORE_MP" ]
 }
 
-# One admission verdict for a recorded store, a new store, and boot.
+# One admission verdict for a recorded store, a new store, and boot ($2 = ro probes a read-only remount).
 store_device() {
     [ -n "$1" ] && [ ! -L "$1" ] && [ ! -L "$1/bin" ] || return 1
     if internal_store_path "$1"; then
-        internal_store_safe "$1" || return 1
+        internal_store_safe "$1" "${2:-}" || return 1
         printf '%s' "$INTERNAL_STORE_DEV"
     else
         mount_tree_clear "$1" "$1" || return 1
-        external_mount_device "$(store_mp "$1")"
+        external_mount_device "$(store_mp "$1")" "${2:-}"
     fi
 }
 
@@ -206,7 +208,7 @@ store_matches_layout() {
 # в большинстве загрузок — тогда своей точки не заводим вовсе.
 find_mounted_store() {
     _internal_store="$INTERNAL_STORE_MP/$STORE_SUB"
-    if [ "$2" != external ] && [ -z "$ENODIA_ONLY_DEV" ] && internal_store_safe "$_internal_store" &&
+    if [ "$2" != external ] && [ -z "$ENODIA_ONLY_DEV" ] && internal_store_safe "$_internal_store" "${4:-rw}" &&
         store_is_ours "$_internal_store" && store_matches_layout "$_internal_store" "$1" "$3"; then
         printf '%s' "$_internal_store"
         return 0
@@ -217,7 +219,7 @@ find_mounted_store() {
         case "$_m" in *'\011'*|*'\012'*) continue ;; esac
         unesc_mount "$_m"
         _s=$(store_of_mount "$MNT_UNESC")
-        if [ -n "$_s" ] && store_device "$_s" >/dev/null && store_matches_layout "$_s" "$1" "$3"; then
+        if [ -n "$_s" ] && store_device "$_s" "${4:-rw}" >/dev/null && store_matches_layout "$_s" "$1" "$3"; then
             printf '%s' "$_s"; return 0
         fi
     done < "$MOUNTS"

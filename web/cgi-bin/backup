@@ -75,7 +75,7 @@ SETTINGS="$SETTINGS .failover-mode .failover-escalate .transport-home .failover-
 SETTINGS="$SETTINGS .full-tunnel .bypass-ips .bypass-ifaces .bypass-guest"           # «мимо VPN»
 SETTINGS="$SETTINGS .fullvpn-ips .fullvpn-ifaces .fullvpn-guest"                     # «целиком в VPN»
 SETTINGS="$SETTINGS .bypass-dst .vpn-dst .port-rules .keep-vpn-ips .enodia-custom.conf" # правила: IP (оба направления!), порты, исключения из выреза, домены
-SETTINGS="$SETTINGS groups geo/actions.tsv"                                          # группы правил и гео-категории
+SETTINGS="$SETTINGS groups geo/actions.tsv .import-batches"                          # группы правил, гео-категории и журнал пачек импорта (без URL/секретов)
 SETTINGS="$SETTINGS .dhcp-static .dev-names"                                         # закреплённые за устройствами адреса (DHCP-резервации); свои имена устройств
 SETTINGS="$SETTINGS .stock-svc"                                                     # stock service intent and previous firmware flag
 SETTINGS="$SETTINGS .slots .byedpi-args .byedpi-args-s2 .byedpi-args-s3 .byedpi-args-s4 .byedpi-args-s5 .byedpi-args-s6 .byedpi-args-s7"  # доп-выходы и их стратегии десинка
@@ -95,7 +95,7 @@ SETTINGS="$SETTINGS .split-runet .notify-off .notify-mute"                      
 SETTINGS="$SETTINGS .doh-on .doh-proto .doh-resolver .doh-auto .doh-nextdns-id"      # шифрованный DNS
 SETTINGS="$SETTINGS .doh-custom-url .doh-custom-sni .doh-custom-ips .doh-custom-dot-port"   # ...и СВОЙ резолвер (адрес + якоря + порт DoT)
 SETTINGS="$SETTINGS .doh-odoh-target .doh-odoh-relay .doh-odoh-custom-target .doh-odoh-custom-relay .doh-odoh-ips"   # ...и ODoH (цель, ретранслятор, их якоря)
-SETTINGS="$SETTINGS .dns-hosts .ipv6-block .tun-mtu .go-memlimit"                    # DNS-hosts, IPv6-блок, MTU, потолок ОЗУ демона
+SETTINGS="$SETTINGS .dns-hosts .ipv6-block .tun-mtu .go-memlimit .wired-tso-off"    # DNS-hosts, IPv6-блок, MTU, потолок ОЗУ, TSO проводных портов
 SETTINGS="$SETTINGS iplist.conf iplist.custom lists"                                 # списки и их источники
 SETTINGS="$SETTINGS .gh-ref .gh-bin-tag .update-interval .subs-interval"  # обновления
 SETTINGS="$SETTINGS tasks"                                                           # «Задачи»: registry, scripts (cron lines are derived); variables — full backup only (export below)
@@ -114,6 +114,7 @@ SETTINGS="$SETTINGS .stocklogs-mode"                                            
 # EXCLUDE: .totp .totp-sessions .totp-pending .totp-recovery — бэкап не должен быть обходом второго фактора (.totp-recovery = коды восстановления, .totp-pending = секрет в процессе привязки)
 # EXCLUDE: .panel-pass — хэш пароля панели: тот же класс, что .totp* (бэкап ≠ обход входа), а хэш из архива вскрывают офлайн; пароль задают на месте
 # EXCLUDE: .panel-tls .panel-wan .panel-wan-ip — восстановление НЕ должно само открывать роутер в интернет (тот же класс, что server/.on)
+# EXCLUDE: .panel-wan-close — the pending close belongs to the router that owns the firewall rules and TLS sockets.
 # EXCLUDE: .support-key .support-relay — канал «режима поддержки»; импорт не должен его воскрешать
 # EXCLUDE: .tasks-off — the «off» form of THIS router's crontab (tasks.sh): it describes the plain lines written into this file,
 #          and carried to another router or back in time it would remove or disable what is not there (review s.106, round 3)
@@ -125,6 +126,7 @@ SETTINGS="$SETTINGS .stocklogs-mode"                                            
 # EXCLUDE: .slots-unapplied — outstanding rule publication on this router; restore replays the imported exit settings
 # EXCLUDE: .vpn-deactivated — full deactivation belongs to this router, like its suspended schedules
 # EXCLUDE: .xray-tcp-redirect — TCP ingress is enabled on each router after checking that firmware's firewall
+# EXCLUDE: .wired-tso-orig — per-router original wired LAN port TSO values recorded before switching off (restored on this router only)
 # EXCLUDE: .stock-backup-off — the stock settings backup turned off on THIS router (stock-backup.sh): a fact about this router's
 #          flash and its stock flag; carried to another router it would make heal turn off a copy nobody there chose to lose
 # EXCLUDE: .stocklogs-original — this firmware's exact rotation rule, retained locally for restore
@@ -569,6 +571,11 @@ if [ "$REQUEST_METHOD" = "POST" ]; then
 				|| rm -f "$ENODIA_STATE/.sub-client"
 		else rm -f "$ENODIA_STATE/.sub-client"; fi
 	fi
+	# .import-batches BELONGS TO geo/actions.tsv + groups. An older archive (before GEOCAT-2) that replaces geo or groups without
+	# bringing .import-batches would otherwise leave stale local batch records pointing at pre-restore rules: drop them consistently.
+	if { [ -e "$tmp/geo/actions.tsv" ] || [ -d "$tmp/groups" ]; } && [ ! -e "$tmp/.import-batches" ]; then
+		rm -f "$ENODIA_STATE/.import-batches" 2>/dev/null
+	fi
 	rm -rf "$tmp"
 	if [ "$restored" -eq 0 ] && [ -z "$_restore_stock" ]; then
 		# Отвергнутая пара — тоже причина: «не наш бэкап» про архив, где кроме неё ничего нет, звучал бы как «файл не тот».
@@ -582,7 +589,7 @@ if [ "$REQUEST_METHOD" = "POST" ]; then
 	for f in $SETTINGS $SECRETS; do
 		case "$f" in awg.conf|amnezia_for_awg.conf|awg0.conf) ;; *.conf) chmod 600 "$ENODIA_STATE/$f" 2>/dev/null ;; esac
 	done
-	chmod 600 "$ENODIA_STATE"/.subs "$ENODIA_STATE"/.sub-client 2>/dev/null   # links and HWIDs: `cp -p` took the archive's modes (review s.171 r2)
+	chmod 600 "$ENODIA_STATE"/.subs "$ENODIA_STATE"/.sub-client "$ENODIA_STATE"/.import-batches 2>/dev/null   # links, HWIDs and private import records: `cp -p` took the archive's modes (review s.171 r2)
 	# Ключи «доступа домой» (server/) — распакованы правами архива; выставляем свои.
 	# Флаг server/.on намеренно НЕ восстанавливается — исключение НАЗВАНО в цикле копирования выше
 	# (раньше оно держалось на побочке busybox-глоба, что то же самое ровно до первого нового

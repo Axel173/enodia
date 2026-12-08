@@ -250,8 +250,12 @@ data_flash_tight() {
 UPDATE_WS_RAM_B=8388608
 UPDATE_WS_OVERHEAD_B=65536
 UPDATE_WS_MAX_B=67108864
+# AX code staging needs about 10 MiB even with a saved prior archive. Leave
+# growth room while limiting overlap with a concurrent Go launch.
+UPDATE_WS_CODE_RAM_B=25165824
 UPDATE_WS_RAM=${UPDATE_WS_RAM_DIR:-/tmp}
 UPDATE_RECOVERY_FILE="$ENODIA_STATE/.gh-update.recovery"
+UPDATE_RESTORED_FILE="$ENODIA_STATE/.gh-update.restored"
 UPDATE_SWAP_MINFREE_KB=${PKG_MINFREE_KB:-1024}
 
 # The swap writes adjacent copies before unlinking any obsolete paths.
@@ -426,9 +430,17 @@ update_ws_room() {    # directory, RAM|data|store, remaining bytes, current RAM 
     case "$2" in
         RAM)
             UPDATE_WS_BOUND=ram_ceiling
-            [ "$((_uwr_need + _uwr_used + UPDATE_WS_OVERHEAD_B))" -le "$UPDATE_WS_RAM_B" ] || return 1
+            _uwr_peak=$((_uwr_need + _uwr_used + UPDATE_WS_OVERHEAD_B))
+            if [ "$_uwr_peak" -gt "$UPDATE_WS_RAM_B" ]; then
+                # Code can outgrow the baseline when its unpacked tree and rescue
+                # overlap. Keep the 128 MiB model budget and the component limit.
+                [ -n "${UPDATE_WS_CODE_KB:-}" ] && [ "$_uwr_peak" -le "$UPDATE_WS_CODE_RAM_B" ] &&
+                    awk '$1=="MemTotal:" && $2 ~ /^[0-9]+$/ && $2 > 131072 { large=1 }
+                         END { exit !large }' "${MEMINFO:-/proc/meminfo}" 2>/dev/null || return 1
+            fi
             UPDATE_WS_BOUND=tmpfs_free
             [ "$_uwr_free" -ge "$((_uwr_need + UPDATE_WS_OVERHEAD_B))" ] || return 1
+            # MemAvailable already reflects the bytes allocated by earlier phases.
             # AX list + watchdog measured up to ~8 MiB transient pressure.
             # A published test/import admission can still launch a Go child.
             _uwr_admit=24576
@@ -550,19 +562,22 @@ update_ws_rescue_markers() {   # marker (or clear), then path/id pairs for work 
         shift 2
     done
 }
-update_ws_mark_pending() {   # complete key=val body, work path/id
-    update_ws_rescue_markers .pending "$2" "$3" "${UPDATE_WS_DIR:-}" "${UPDATE_WS_ID:-}" || return 1
+update_ws_write_sync() {   # target path, body
     # store-lib.sh cannot source label-lib.sh (pulls label-lib globals into hot-path callers); printf+compare matches lbl_commit.
-    _uwmp_tmp="$UPDATE_RECOVERY_FILE.$$.new"
-    if printf '%s\n' "$1" > "$_uwmp_tmp" 2>/dev/null && [ "$(cat "$_uwmp_tmp" 2>/dev/null)" = "$1" ] &&
-        mv -f "$_uwmp_tmp" "$UPDATE_RECOVERY_FILE" 2>/dev/null; then
-        # Durable BEFORE the first rename: /data is not mounted sync, and a power cut (AX, `reboot -n -f` mid-swap, 01.12.2026)
+    _uww_tmp="$1.$$.new"
+    if printf '%s\n' "$2" > "$_uww_tmp" 2>/dev/null && [ "$(cat "$_uww_tmp" 2>/dev/null)" = "$2" ] &&
+        mv -f "$_uww_tmp" "$1" 2>/dev/null; then
+        # Durable BEFORE the next state step: /data is not mounted sync, and a power cut (AX, `reboot -n -f` mid-swap, 01.12.2026)
         # kept renamed code files but lost the unsynced journal — a mixed set with no recovery and no event.
         sync 2>/dev/null
         return 0
     fi
-    rm -f "$_uwmp_tmp" 2>/dev/null
+    rm -f "$_uww_tmp" 2>/dev/null
     return 1
+}
+update_ws_mark_pending() {   # complete key=val body, work path/id
+    update_ws_rescue_markers .pending "$2" "$3" "${UPDATE_WS_DIR:-}" "${UPDATE_WS_ID:-}" || return 1
+    update_ws_write_sync "$UPDATE_RECOVERY_FILE" "$1"
 }
 update_ws_clear_pending() {   # work path/id, staging path/id
     _uwcp_work=$(update_ws_journal_path work)
@@ -610,13 +625,32 @@ update_ws_restore_snaps() {   # $1 = snap_dir, $2 = work_dir
     sync 2>/dev/null
     return "$_uwrc_rc"
 }
+update_ws_verify_restore() (   # code dir, swap work dir
+    _uwvr_sums="$1/.pkg-sums"
+    [ -f "$_uwvr_sums" ] && [ ! -L "$_uwvr_sums" ] && [ -s "$_uwvr_sums" ] && [ -s "$2/new" ] && cd "$1" || return 1
+    # The full incoming list was synced with the journal. Appends to the unlink list might have been lost.
+    _uwvr_added=$(awk 'NR == FNR { old[$2] = 1; next } !($0 in old)' "$_uwvr_sums" "$2/new") || return 1
+    printf '%s\n' "$_uwvr_added" | while IFS= read -r _uwvr_p; do
+        [ -n "$_uwvr_p" ] || continue
+        update_ws_safe_rel "$_uwvr_p" && [ ! -e "$_uwvr_p" ] && [ ! -L "$_uwvr_p" ] || return 1
+    done || return 1
+    set --
+    while read -r _uwvr_h _uwvr_p || [ -n "$_uwvr_h" ]; do
+        [ "${#_uwvr_h}" = 64 ] && update_ws_safe_rel "$_uwvr_p" &&
+            [ -f "$_uwvr_p" ] && [ ! -L "$_uwvr_p" ] || return 1
+        set -- "$@" "./$_uwvr_p"
+    done < "$_uwvr_sums"
+    [ "$#" -gt 0 ] || return 1
+    _uwvr_actual=$(openssl dgst -sha256 -r "$@" 2>/dev/null) &&
+        [ "$_uwvr_actual" = "$(sed 's/  / *.\//' "$_uwvr_sums")" ]
+)
 update_ws_recover() {
     [ -f "$UPDATE_RECOVERY_FILE" ] && [ ! -L "$UPDATE_RECOVERY_FILE" ] || return 0
     _uwrv_stage=; _uwrv_boot=; _uwrv_work=; _uwrv_wid=; _uwrv_ws=; _uwrv_wsid=
     _uwrv_dir=; _uwrv_did=; _uwrv_state=; _uwrv_sid=; _uwrv_snap=
     _uwrv_mode=; _uwrv_fresh=0; _uwrv_ram=0; _uwrv_rot=0
     _uwrv_psnap=; _uwrv_tight=0; _uwrv_saved=0; _uwrv_psn=
-    _uwrv_pid=; _uwrv_pstart=; _uwrv_lockd=; _uwrv_swlock=
+    _uwrv_pid=; _uwrv_pstart=; _uwrv_lockd=; _uwrv_swlock=; _uwrv_plog=0
     while IFS='=' read -r _uwrv_k _uwrv_v || [ -n "$_uwrv_k" ]; do
         case "$_uwrv_k" in
             stage)         _uwrv_stage=$_uwrv_v ;;
@@ -642,10 +676,13 @@ update_ws_recover() {
             pid_start)     _uwrv_pstart=$_uwrv_v ;;
             lockd)         _uwrv_lockd=$_uwrv_v ;;
             swlock)        _uwrv_swlock=$_uwrv_v ;;
+            panel_log)     _uwrv_plog=$_uwrv_v ;;
         esac
     done < "$UPDATE_RECOVERY_FILE"
     _uwrv_cboot=$(update_ws_boot_id)
+    _uwrv_reboot=0
     if [ -n "$_uwrv_boot" ] && [ -n "$_uwrv_cboot" ] && [ "$_uwrv_boot" != "$_uwrv_cboot" ]; then
+        _uwrv_reboot=1
         _uwrv_lost=0
         case "$_uwrv_work" in "$UPDATE_WS_RAM"/*)
             if [ ! -e "$_uwrv_work" ]; then
@@ -688,6 +725,16 @@ update_ws_recover() {
                 _uwrv_keep; return 1
             fi
             if update_ws_restore_swap "$_uwrv_dir" "$_uwrv_snap" "$_uwrv_work" "$_uwrv_fresh"; then
+                _uwrv_log="$ENODIA_STATE/.gh-update.log"
+                if [ "${1:-}:$_uwrv_reboot:$_uwrv_fresh:$_uwrv_mode:$_uwrv_plog" = boot:1:0:install:1 ] &&
+                    [ -f "$_uwrv_log" ] && [ ! -L "$_uwrv_log" ] && [ -s "$_uwrv_log" ] &&
+                    update_ws_verify_restore "$_uwrv_dir" "$_uwrv_work"; then
+                    _uwrv_sum=$(openssl dgst -sha256 -r "$_uwrv_log" 2>/dev/null | awk '{print $1; exit}')
+                    if [ "${#_uwrv_sum}" = 64 ]; then
+                        # Make the restored bytes and receipt durable before retiring the journal.
+                        update_ws_write_sync "$UPDATE_RESTORED_FILE" "$_uwrv_sum"
+                    fi
+                fi
                 if [ "$_uwrv_fresh" != 1 ] && [ "$_uwrv_mode" = install ] && [ "$_uwrv_ram" = 0 ] && [ "$_uwrv_rot" = 0 ] && [ -n "$_uwrv_psn" ]; then
                     rm -f "$_uwrv_psn" 2>/dev/null
                 fi
@@ -780,6 +827,7 @@ store_is_ours() {
 # Only installations with a marker need the mount owner on this hot path.
 # An older store-only installation still resolves its existing external sentinel.
 STORE_DIR=
+STORE_RO_DIR=
 BIN_DIR="$ENODIA_BIN"
 if [ -f "$STORE_MARK" ]; then
     _store_root=
@@ -791,10 +839,16 @@ if [ -f "$STORE_MARK" ]; then
         [ "$ENODIA_STATE" = "$_sr_here/enodia-state" ] && [ "$ENODIA_BIN" = "$_sr_here/bin" ]; then
         _store_root=$_sr_here
     fi
-    if [ -f "$ENODIA_DIR/mount-lib.sh" ]; then . "$ENODIA_DIR/mount-lib.sh"; fi
+    # Removal from a package still uses the installed layout, but needs the package's mount checks.
+    if [ -n "${UN_HERE:-}" ] && [ -f "$UN_HERE/mount-lib.sh" ]; then . "$UN_HERE/mount-lib.sh"
+    elif [ -f "$ENODIA_DIR/mount-lib.sh" ]; then . "$ENODIA_DIR/mount-lib.sh"; fi
     if store_is_ours "$_store_root"; then
         if command -v store_device >/dev/null 2>&1; then
-            if store_device "$_store_root" >/dev/null; then STORE_DIR="$_store_root"; fi
+            if store_device "$_store_root" >/dev/null; then
+                STORE_DIR="$_store_root"
+            elif store_device "$_store_root" ro >/dev/null; then
+                STORE_RO_DIR="$_store_root"
+            fi
         elif [ "$_store_root" != /data/other/enodia-store ]; then
             STORE_DIR="$_store_root"
         fi
@@ -803,23 +857,26 @@ if [ -f "$STORE_MARK" ]; then
     unset _store_root _sr_here
 fi
 
-# store_ready — доступно ли внешнее хранилище ПРЯМО СЕЙЧАС (смонтировано и наше).
+# store_ready — доступно ли внешнее хранилище ПРЯМО СЕЙЧАС (смонтировано rw и наше).
 # Отвечает на вопрос «есть ли куда предлагать переезд»: панель и движок спрашивают ЭТО, а не
 # «воткнута ли флешка» — воткнутая, но не подготовленная нам не хранилище.
 store_ready() { [ -n "$STORE_DIR" ]; }
 
-# store_root — каталог-хранилище (пусто, если недоступно).
+# store_ro — активно, смонтировано и наше, но ядро перевело том в режим только чтения (ro).
+store_ro() { [ -n "$STORE_RO_DIR" ]; }
+
+# store_root — каталог-хранилище (пусто, если недоступно для записи); store_ro_root — если смонтировано ro.
 store_root() { printf '%s' "$STORE_DIR"; }
+store_ro_root() { printf '%s' "$STORE_RO_DIR"; }
 
 # store_state — ЕДИНСТВЕННЫЙ ответ «в каком состоянии внешнее хранилище»: `none` (не включали) ·
-# `ok` (включено и доступно) · `lost` (включено, а каталога нет — флешку вынули, не смонтировалась,
-# сменили разметку).
-# ТРЕТЬЕ СОСТОЯНИЕ — НЕ РАЗНОВИДНОСТЬ «НЕТ»: при нём тяжёлые бинари мертвы (bin_path честно
-# отдаёт резидентный путь, которого нет), то есть человеку надо СКАЗАТЬ, а не промолчать.
-# Композиция «маркер есть, а хранилища нет» до 10.09.2026 жила КОПИЯМИ — в json движка и во
-# фронте (siStoreFacts). Здесь она одна; спрашивающие берут готовое слово.
+# `ok` (включено и доступно для записи) · `ro` (включено и смонтировано только для чтения) ·
+# `lost` (включено, а каталога нет — флешку вынули, не смонтировалась, сменили разметку).
+# Композиция до 10.09.2026 жила КОПИЯМИ — в json движка и во фронте (siStoreFacts). Здесь она одна;
+# спрашивающие берут готовое слово.
 store_state() {
     if store_ready; then printf 'ok'
+    elif store_ro; then printf 'ro'
     elif [ -f "$STORE_MARK" ]; then printf 'lost'
     else printf 'none'; fi
 }

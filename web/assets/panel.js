@@ -256,24 +256,53 @@
     }
     if(text!=null) t(name, text);
   }
-  /* ИМЯ ГРУППЫ МЕР ДЛЯ ЧИТАЛКИ. Группа объявлена кнопкой (иначе с клавиатуры её нет вовсе), а
-     у роли `button` СОДЕРЖИМОЕ считается оформлением: все четыре числа для незрячего исчезают.
-     Поэтому имя собираем ИЗ САМИХ МЕР — из тех же подсказок, что видит мышь, — а не пишем одно
-     «Информация о роутере» и на этом успокаиваемся. Скрытая мера в имя не попадает. */
+  // Header resource pills & phone sheet rows: single navigation map (desktop pills + #phsheet rows + aria-labels).
+  var PILL_NAV={
+    cpu:   {go:'rr-ram/cpu', label:'Процессы по ЦП'},
+    ram:   {go:'rr-ram',     label:'Память и процессы'},
+    rom:   {go:'rr-disk',    label:'Место и накопитель'},
+    temp:  {go:'rr-info',    label:'О роутере'},
+    store: {go:'rr-disk',    label:'Место и накопитель'}
+  };
+  function pillKeyOf(el){
+    if(!el) return '';
+    var k=el.getAttribute && el.getAttribute('data-pill');
+    if(k) return k;
+    var g=el.querySelector && el.querySelector('.gauge[data-g]');
+    return g ? (g.getAttribute('data-g')||'') : '';
+  }
+  function pillLabelParts(ttl, key){
+    var nav=PILL_NAV[key], parts=[];
+    if(ttl) parts.push(ttl);
+    if(nav && nav.label) parts.push(nav.label);
+    return parts;
+  }
+  /* Accessible names for resource pills (desktop: one button per pill; phone: group opens #phsheet + row buttons inside).
+     Always built from our own `_tt` record (not the translated `title` attribute) so switching languages never mixes EN/RU. */
   function gaugesLabel(){
     var bd=document.querySelector('.badges'); if(!bd) return;
-    var list=bd.querySelectorAll('.gchip'), parts=[];
+    var list=bd.querySelectorAll('.gchip'), parts=[], isPhone=bd.hasAttribute('aria-expanded');
     for(var i=0;i<list.length;i++){
-      var c=list[i]; if(c.style.display==='none') continue;
-      // Из СВОЕЙ записи подсказки (`_tt`, разбор у gaugeSet), а не из атрибута: под английским в нём перевод, и имя группы
-      // после смены языка выходило наполовину английским до следующего опроса (ревью шага 6a, круг 3).
-      var ttl=(c._tt!=null) ? c._tt : c.getAttribute('title'); if(ttl) parts.push(ttl);
+      var c=list[i], key=pillKeyOf(c);
+      var ttl=(c._tt!=null) ? c._tt : c.getAttribute('title');
+      if(c.style.display!=='none' && ttl) parts.push(ttl);
+      var pParts=pillLabelParts(ttl, key), pKey=LANG+':'+pParts.join('. ');
+      if(!isPhone){
+        if(c._glabel!==pKey){ c._glabel=pKey; c.setAttribute('aria-label', pParts.map(trNow).join('. ')); }
+      }else if(c._glabel!=null || c.hasAttribute('aria-label')){
+        c._glabel=null; c.removeAttribute('aria-label');
+      }
+      var row=key ? document.getElementById('ph-'+key) : null;
+      if(row && row._glabel!==pKey){ row._glabel=pKey; row.setAttribute('aria-label', pParts.map(trNow).join('. ')); }
     }
-    var label=bd.hasAttribute('aria-expanded') ? 'Состояние роутера' : 'Информация о роутере';
-    parts.push(label);
-    var key=LANG+':'+parts.join('. ');
-    // Exact dictionary entries (such as the missing-drive explanation) need their own lookup.
-    if(bd._glabel!==key){ bd._glabel=key; bd.setAttribute('aria-label',parts.map(trNow).join('. ')); }
+    if(isPhone){
+      parts.push('Состояние роутера');
+      var key=LANG+':'+parts.join('. ');
+      // Exact dictionary entries (such as the missing-drive explanation) need their own lookup.
+      if(bd._glabel!==key){ bd._glabel=key; bd.setAttribute('aria-label',parts.map(trNow).join('. ')); }
+    }else if(bd._glabel!=null || bd.hasAttribute('aria-label')){
+      bd._glabel=null; bd.removeAttribute('aria-label');
+    }
   }
   /* ЖУРНАЛ ДЕЙСТВИЙ — ОДНА МОДЕЛЬ, МЕСТ ПОКАЗА ДВА: карточка «Обзора» и экран «Журнал действий» (`pn-log`, шаг 7b). Строка
      жила только в разметке карточки, и выключенная карточка (или экран, открытый позже) журнала не видела вовсе. Место показа —
@@ -497,13 +526,13 @@
   function vpnActionLabel(action){
     return Object.prototype.hasOwnProperty.call(vpnActionLabels, action) ? vpnActionLabels[action] : '';
   }
-  function vpnRequest(requestWithSignal){
+  function vpnRequest(requestWithSignal, timeoutMs){
     return new Promise(function(resolve, reject){
       var ac=typeof AbortController==='function' ? new AbortController() : null;
       var timer=setTimeout(function(){
         if(ac) ac.abort();
         reject(new Error('роутер не ответил'));
-      }, 10000);
+      }, timeoutMs || 10000);
       requestWithSignal(ac && ac.signal).then(function(d){ clearTimeout(timer); resolve(d); },
         function(e){ clearTimeout(timer); reject(e); });
     });
@@ -553,7 +582,8 @@
   // («Выключить доступ домой?» → «Отмена» → тумблер «выкл» при работающем сервере, и так до
   // ре-открытия экрана: ре-рендер зовёт только успешная ветка).
   // `onNet` — что делать, если до роутера НЕ ДОШЛИ (отказ сети, ответ не JSON): тумблеру — перечитать экран (разбор у swPost).
-  function postAction(action, confirmMsg, busyLabel, params, after, onNet){
+  // reconcile can recover a lost mutation reply before the common log/toast and unlock.
+  function postAction(action, confirmMsg, busyLabel, params, after, onNet, reconcile){
     if(busy) return false;
     if(confirmMsg && !askConfirm(confirmMsg)) return false;
     var np=navMark();   // где нажали (разбор у navLate)
@@ -584,7 +614,9 @@
       }, signal);
     }
     if(vpnAsync) vpnCompletion=null;
-    (vpnAsync ? vpnRequest(send) : send()).then(function(d){
+    var pending=(vpnAsync || reconcile) ? vpnRequest(send) : send();
+    if(reconcile) pending=pending.then(reconcile, function(){ return reconcile(); });
+    pending.then(function(d){
       if(vpnAsync){
         if(d.need_login || d.need2fa) return;
         if(d.pending===true && /^[A-Za-z0-9]{6}$/.test(d.job)){
@@ -595,7 +627,7 @@
           return;
         }
       }
-      complete(d);
+      if(d) complete(d);
     }).catch(function(e){
       // The admission reply can be lost after the router starts work.
       if(!vpnAsync){
@@ -851,7 +883,7 @@
     if(fitChanged) gct.style.display=tempDisplay;
     if(pht) pht.hidden=!temp.soc;
     if(temp.soc){
-      var tempDetail=temp.hi ? 'троттлинг с '+temp.hi+' °C' : '';
+      var tempDetail=temp.hi ? 'троттлинг с '+temp.hi+' °C' : '';
       var tempTitle='Температура кристалла — '+temp.soc+' °C'+(tempDetail ? ' ('+tempDetail+')' : '');
       gaugeSet('temp', temp.pos(temp.soc), String(temp.soc), tempTitle, false, tempDetail,temp.level);
     }
@@ -879,6 +911,12 @@
       var stPair=mbPair((d.store_total!=null&&d.store_free!=null)?d.store_total-d.store_free:null, d.store_total);
       gaugeSet('store', sp, (sp==null?'?':sp+'%'), 'Внешний накопитель — занято '+stPair, false, stPair==='?' ? '' : stPair.replace(/(\d)\.0\b/g,'$1'));
       t('rr-sub-store', stPair==='?' ? '' : stPair);
+    }else if(ss==='ro'){
+      var spro=(d.store_pct!=null && Number(d.store_total)>0)?Number(d.store_pct):null;
+      gaugeSet('store', spro, 'RO',
+               'Накопитель открыт только для чтения — настройки и обновления не сохраняются',
+               true, 'Только чтение');
+      t('rr-sub-store', 'только чтение');
     }else if(ss==='lost'){
       gaugeSet('store', null, 'нет',
                'Внешний накопитель включён, но не найден — тяжёлые протоколы с него не запустятся',
@@ -886,7 +924,7 @@
       t('rr-sub-store', 'не найден');
     }
     var dch=document.getElementById('card-disk-chip');
-    if(dch){ dch.textContent='накопитель не найден'; dch.style.display=(ss==='lost') ? '' : 'none'; }
+    if(dch){ dch.textContent=(ss==='ro') ? 'только чтение' : 'накопитель не найден'; dch.style.display=(ss==='lost' || ss==='ro') ? '' : 'none'; }
     var phm=document.getElementById('phsheet-meta');
     if(phm){
       var meta=(d.model||'').replace(/^Xiaomi\s+/, '')+(d.uptime!=null ? (d.model ? ' · ' : '')+fmtUptime(d.uptime) : '');
@@ -2275,7 +2313,7 @@
       return h+'<div class="lempty">Роутер не умеет считать разбивку памяти — обновите скрипты роутера.</div>';
     // Без данных карточку сюда не зовут (гард в ramPaint): её ведёт планировщик колоды — кость, затем
     // «роутер не ответил», одной строкой со всеми карточками. Экран «Память и процессы» называет отказ
-    // своими словами (ramBodyHtml). Возврат ниже — только страховка от исключения.
+    // своими словами (procsCpuHtml). Возврат ниже — только страховка от исключения.
     if(!ramData) return h;
     // СУММА — ПО ВСЕМ строкам, СПИСОК — по крупнейшим. На живом роутере строк вышло ВОСЕМЬ
     // (к трём демонам добавились CGI самой панели, её скрипты, uhttpd, файлы в /tmp и наборы
@@ -2497,6 +2535,8 @@
       case 'sched':   openSched();   break;   // «Расписания доступа» (the routing page's «Ещё здесь», the home card)
       case 'rr-pkg':  openPackages(); break;  // «Компоненты» — the schedules' «нужен компонент» notes (filter missing or dead)
       case 'rr-svc':  openStockServices(); break;
+      case 'rr-info': openSysinfo(); break;
+      case 'rr-diag': openDiag(); break;
       case 'schednew': schNew();     break;
       case 'ram':     openRam();  break;
       case 'disk':    openDisk(); break;
@@ -4400,22 +4440,16 @@
     return l.join(' · ');
   }
   // ---- «Что занимает память»: разбивка ОЗУ по процессам (движок ram-usage.sh) ---------------
-  // Тот же вопрос, что и «Что занимает место» у флеша, и отвечаем на него тем же виджетом
-  // (diskGroupRows/diskLegendRow/diskSumRow) — второй набор разметки под ту же задачу разъехался
-  // бы по отступам с первой правкой. Разница одна и она принципиальная: цифры НЕ СХОДЯТСЯ и не
-  // должны, причём в ОБЕ стороны — RSS засчитывает разделяемые страницы каждому процессу (сумма
-  // больше), а ядро, tmpfs и кэш в процессы не входят (сумма меньше). Как и с du/df на флеше,
-  // объяснять это обязан сам экран.
+  // Принципиальная граница: цифры НЕ СХОДЯТСЯ и не должны, причём в ОБЕ стороны — RSS засчитывает
+  // разделяемые страницы каждому процессу (сумма больше), а ядро, tmpfs и кэш в процессы не входят
+  // (сумма меньше). Как и с du/df на флеше, объяснять это обязан сам экран.
   var ramData=null, ramAt=0, ramBusy=false, ramErr=false, ramNet=false, ramP=null, ramFailAt=0;   // ramNet — последний отказ СЕТЕВОЙ (пометка `net` у fetchJson), а не «ответ не той формы»
+  var procsData=null, procsAt=0, procsBusy=false, procsErr=false, procsNet=false, procsP=null, procsFailAt=0, _procsGate=null, _procsTok=0, _procsBoost=false;
+  var _procSort='rss', _procDir=-1, _procOwn='all', _procAll=false, _procOpen='';
+  var PROC_SHOW=8;
   var RAM_TTL=15000;                 // не чаще раза в 15 с, хотя карточка обновляется каждые 5
-  // ЕДИНСТВЕННЫЙ ОТВЕТ «ЧТО СЧИТАЕТСЯ НАШЕЙ ПАМЯТЬЮ». Потребителей два — экран «Память и процессы»
-  // и карточка «Обзора», — и вопрос у них один, поэтому список строк собирается здесь, а не в
-  // каждом по разу. В нём ТРИ рода строк, и две последние — не процессы:
-  //   ФАЙЛЫ В /tmp: `/tmp` это tmpfs, каждый положенный туда байт занимает память, но ни в чей
-  //     RSS не входит — без этой строки «Проект» показывал единицы мегабайт в момент, когда одни
-  //     наши dnsmasq-конфиги весили десяток;
-  //   НАБОРЫ ipset: живут в памяти ЯДРА, и «сколько ест наш CIDR-пул» иначе не отвечал никто.
-  // Считает всё РОУТЕР (ram-usage.sh) — своей арифметики здесь нет, только состав.
+  // ЕДИНСТВЕННЫЙ ОТВЕТ «ЧТО СЧИТАЕТСЯ НАШЕЙ ПАМЯТЬЮ» (для карточки «Обзора» `ovcRamHtml`).
+  // В нём ТРИ рода строк: наши процессы, файлы в /tmp (tmpfs — это ОЗУ) и наборы ipset (память ядра).
   function ramOurRows(d){
     var out=[];
     (d.procs||[]).forEach(function(p){
@@ -4428,122 +4462,416 @@
     if(st) out.push({kind:'ipset', l:'наборы ipset', h:'списки адресов живут в памяти ядра — это не процесс и не файл', b:st});
     return out;
   }
-  // Тело экрана «Память и процессы» (`rr-ram`, шаг 6b): раньше — раскрывашка «Что занимает память» в «О роутере».
-  function ramBodyHtml(){
-    // Отказ — своей строкой ВМЕСТО данных, только когда данных ещё нет: прежние цифры, если были, остаются на экране.
-    if(ramErr && !ramData)
-      return '<div class="cline wr">'+(ramNet ? 'Роутер не ответил — разбивку памяти посчитать не удалось. Спрошу ещё раз через несколько секунд.'
-        : 'Разбивку памяти получить не удалось: роутер ответил не то. Спрошу ещё раз.')+'</div>';
-    if(!ramData)
-      return '<div class="cline">считаю…</div>';
-    if(ramData.engine===false)
-      return '<div class="cline">Роутер не умеет считать разбивку памяти — обновите скрипты роутера.</div>';
-    var rows=[], sum=0;
-    // Состав «нашей» памяти считает ОДИН владелец (ramOurRows выше) — ту же тройку строк берёт
-    // карточка «Обзора»; будь их две, два экрана назвали бы разные суммы для одного вопроса.
-    ramOurRows(ramData).forEach(function(r){ sum+=r.b; rows.push({g:'our', l:r.l, h:r.h, b:r.b}); });
-    (ramData.others||[]).forEach(function(p){
-      var b=Number(p.rss_b)||0; if(!b) return; sum+=b;
-      rows.push({g:'sys', l:p.name+((p.n>1)?('  ×'+p.n):''), h:'', b:b});
-    });
-    var restB=Number(ramData.rest_b)||0, restN=Number(ramData.rest_n)||0;
-    if(restB){ sum+=restB; rows.push({g:'sys', l:'ещё процессов: '+restN, h:'', b:restB}); }
-    // dnsmasq — СТОКОВЫЙ демон, и он честно в «остальном». Но растёт он от НАШИХ списков: домены
-    // гео/адблока мы отдаём ему конфигом, и он держит их в памяти. Молча оставить крупнейшего
-    // едока в графе «прошивка, не трогаем» — значит спрятать единственную ручку, которая у
-    // человека есть (отключить крупную категорию).
-    var dnsB=Number(ramData.dnsmasq_conf_b)||0;
-    (rows||[]).forEach(function(r){
-      if(r.g==='sys' && dnsB && r.l.indexOf('dnsmasq')===0)
-        r.h='растёт от наших списков доменов — мы отдали ему конфигов на '+humanBytes(dnsB);
-    });
-    if(!rows.length) return '<div class="cline">нечего показать</div>';
-    // Системное «занято» — ПЕРВЫМ и полосой, как у меры шапки: сумма строк ниже на этот вопрос НЕ отвечает (разделяемые
-    // страницы засчитаны каждому процессу, а ядро и /tmp — никому), и начинать экран с неё значило бы начинать с числа,
-    // которое не про «сколько занято».
-    var tot=Number(ramData.total_b)||0, avail=Number(ramData.avail_b)||0, used=tot-avail; if(used<0) used=0;
-    var pct=tot?Math.round(used*100/tot):0;
-    // Отказ при прежних данных — цифры остаются, но помечены: «сейчас» они уже не значат.
-    var h=ramErr ? '<div class="cline wr" style="margin-top:0">'+(ramNet ? 'Роутер не ответил — ниже цифры прошлого ответа. Спрошу ещё раз.'
-      : 'Свежую разбивку получить не удалось — ниже цифры прошлого ответа. Спрошу ещё раз.')+'</div>' : '';
-    if(tot) h+='<div class="kv"><div class="grow"><div class="k">Занято по системе</div><div class="v"><b>'+humanBytes(used)+'</b> <span>из</span> '+humanBytes(tot)
-      + ' · <span>доступно</span> '+humanBytes(avail)+'</div></div><span class="chip">'+pct+' %</span></div>'
-      + '<div class="meter" style="margin:4px 0 0"><i style="width:'+Math.min(100,Math.max(2,pct))+'%;background:'+meterColor(pct)+'"></i></div>'
-      + '<div class="cline" style="margin-top:6px">всего минус доступно; кэш система отдаёт по требованию и в «занято» не идёт</div>';
-    // Полоса ниже — уже НЕ «занято»: это доли строк между собой. Черта между ними, чтобы две полосы подряд не читались одной.
-    // Подзаголовок называет и ФАЙЛЫ: в группе теперь строка «файлы в /tmp», и «наши демоны и
-    // скрипты» стало бы неправдой ровно того же сорта, что чинили строкой сведения ниже.
-    h+='<div style="margin-top:13px">'+diskGroupRows(rows,'our','Проект','всё, что проект держит в памяти', true)
-      + diskGroupRows(rows,'sys','Остальное на роутере','прошивка, не трогаем', true)+'</div>';
-    // Сведение с «занято» наверху: две цифры, которые НЕ обязаны совпадать, — и НЕ В ОДНУ СТОРОНУ. Общие страницы засчитаны
-    // каждому процессу (сумма завышена), а память самого ядра — драйверы Wi-Fi и сетевого ускорителя, буферы, таблицы
-    // соединений — не принадлежит ни одному процессу, и строк у неё нет. Прежняя подпись «оценка сверху» верила только в
-    // первое, а на BE7000 сумма строк — 160 МБ при «занято» 472 (замер 22.09.2026): там перевешивает второе.
-    // Подпись — «по строкам выше», а не «по процессам»: в сумму входит и строка «файлы в /tmp», которая процессом не является.
-    h+=diskSumRow('Сумма по строкам выше', humanBytes(sum), 'с «Занято по системе» наверху не сходится в обе стороны: общие страницы засчитаны каждому процессу, а память ядра — драйверов Wi-Fi и сетевого ускорителя, буферов, таблиц соединений — не принадлежит ни одному процессу, и строк у неё нет');
-    return h;
-  }
-  // ОДИН НАБОР ДАННЫХ — ДВА ВИДА. Экран «Память и процессы» и карточка «Обзора» рисуются одним
-  // и тем же ответом роутера и перерисовываются вместе: две отрисовки от разных загрузок
-  // означали бы, что на соседних экранах числа за разные минуты.
-  // …НО КАРТОЧКЕ — ТОЛЬКО ДАННЫЕ. Отказ разбивка рисует своей строкой, а карточка колоды получала бы
-  // его через `ovcPaint` — как ДАННЫЕ: кэш высоты первого кадра запомнил бы короткую строку отказа
-  // вместо списка (и следующая кость вышла бы короткой), а планировщик решил бы, что данные у
-  // карточки есть, — и не спросил бы вернувшийся роутер раньше срока (найдено независимым ревью шага
-  // 2k). Без данных карточку ведёт планировщик: кость, потом «роутер не ответил», как у соседок.
-  function ramPaint(){ var box=document.getElementById('rm-body'); if(box) box.innerHTML=ramBodyHtml();
-                       if(ramData) ovcPaint('ram', ovcRamHtml()); }
+  function ramPaint(){ if(ramData) ovcPaint('ram', ovcRamHtml()); }
   // ВОЗВРАЩАЕТ ПРОМИС ВСЕГДА, в том числе на ранних выходах: планировщик карточек «Обзора»
   // ждёт завершения загрузки, чтобы поставить отметку времени, и `undefined` уронил бы тик.
-  // ЗАПРОС УЖЕ В ВОЗДУХЕ — ОТДАЁМ ЕГО ЖЕ промис (`ramP`), а не «готово» сразу: карточку без данных
-  // (экран «О роутере» открыли и закрыли, пока запрос шёл) планировщик иначе записал бы в «не удалось
-  // получить» с повтором через свой срок, а обрыв этого запроса так и не стал бы «не ответил» с быстрым
-  // повтором (независимое ревью, круг 5).
   function ramLoad(force){
     if(ramBusy) return ramP;
     if(!force && ramData && (Date.now()-ramAt)<RAM_TTL) return Promise.resolve();
     ramBusy=true;
     return ramP=fetchJson('/cgi-bin/data?section=ram').then(function(d){
       ramBusy=false; ramNet=false;
-      // ОТВЕТ НЕ ТОЙ ФОРМЫ — НЕ ДАННЫЕ. У гейта входа есть вырожденная ветка с кодом 200 и телом
-      // `{need_login:true}` («totp.sh старее формы входа»), и оба вида — экран памяти
-      // и карточка «Обзора» — показали бы по нему «0 Б из 0 Б» вместо отказа. Ответ движка,
-      // который считать не умеет, форму держит (`engine:false` + нули) и сюда не попадает.
-      if(!d || d.total_b==null){ ramErr=true; ramFailAt=Date.now(); ramPaint(); return; }   // без отметки опрос экрана повторял бы его каждые 5 с
+      if(!d || d.total_b==null){ ramErr=true; ramFailAt=Date.now(); ramPaint(); return; }
       ramErr=false; ramAt=Date.now(); ramData=d; ramPaint();
     }).catch(function(e){
-      // Сетевой — только отказ с пометкой `net` (разбор у fetchJson): HTTP 5xx и битый JSON через десять
-      // секунд будут теми же, и повтор на каждом тике молотил бы роутер по полсекунды ЦП.
-      ramBusy=false; ramErr=true; ramNet=!!(e && e.net); ramFailAt=Date.now(); ramPaint();   // прежние цифры, если были, остаются на экране
+      ramBusy=false; ramErr=true; ramNet=!!(e && e.net); ramFailAt=Date.now(); ramPaint();
     });
   }
-  /* ---- ЭКРАН «ПАМЯТЬ И ПРОЦЕССЫ» (`rr-ram`, шаг 6b) ----
-     Раньше — раскрывашка в «О роутере». Данные — у ОДНОГО загрузчика с карточкой «Обзора» (`ramLoad`): экран просит свежие
-     цифры на показе и дальше освежает их его же троттлом, пока экран виден — из вкладки в фоне роутер не спрашиваем (обход
-     /proc — полсекунды ЦП роутера). Карточка «Что можно сделать» — постоянная: у неё нет чисел, и опрос её не перерисовывает
-     (иначе фокус со строки уходил бы каждые 15 секунд). */
-  // ТИК ЧАЩЕ СРОКА СВЕЖЕСТИ. Свежесть загрузчик отсчитывает от ОТВЕТА, а таймер — от показа: с тиком, равным сроку, каждый
-  // второй попадал в «ещё свежо», и цифры жили 30 секунд вместо 15 (замер на живом роутере 23.09.2026). Тик дешёвый — он лишь
-  // сверяет срок; спрашивает роутер загрузчик, когда срок вышел.
+  // ---- ЕДИНЫЙ ЭКРАН «ПАМЯТЬ И ПРОЦЕССЫ» (`#rr-ram` / `#rr-ram/cpu`, макет 04.12) ---------------
+  // Одна страница вместо двух вкладок: сверху пополам (`.vwrap.c2` + `eq`) сводки ЦП и ОЗУ,
+  // ниже во всю строку плотная таблица ВСЕХ процессов (включая потоки ядра) с сортировкой по
+  // любому столбцу, фильтром по владельцу и раскрытием строки, и блок «Что можно сделать».
+  function procsWinText(s){
+    s=Math.max(1, Math.round(Number(s)||1));
+    var m=s%10, m100=s%100;
+    return 'за '+s+' '+(m===1 && m100!==11 ? 'секунду' : (m>=2 && m<=4 && (m100<12 || m100>14)) ? 'секунды' : 'секунд');
+  }
+  function procAgeShort(sec){
+    sec=Number(sec);
+    if(!isFinite(sec) || sec<0) return '—';
+    if(sec<60) return Math.floor(sec)+'\u00a0с';
+    if(sec<3600) return Math.floor(sec/60)+'\u00a0мин';
+    if(sec<86400) return Math.floor(sec/3600)+'\u00a0ч';
+    return Math.floor(sec/86400)+'\u00a0д';
+  }
+  function procStartedText(now, age){
+    now=Number(now)||0; age=Number(age);
+    if(!isFinite(age) || age<0) return '';
+    if(now>1700000000){
+      var d=new Date((now-age)*1000), cur=new Date(now*1000);
+      var hh=('0'+d.getHours()).slice(-2), mm=('0'+d.getMinutes()).slice(-2);
+      var sameDay=d.getFullYear()===cur.getFullYear() && d.getMonth()===cur.getMonth() && d.getDate()===cur.getDate();
+      var yest=new Date((now-86400)*1000);
+      var isYest=d.getFullYear()===yest.getFullYear() && d.getMonth()===yest.getMonth() && d.getDate()===yest.getDate();
+      if(sameDay) return 'запущен сегодня в '+hh+':'+mm;
+      if(isYest) return 'запущен вчера в '+hh+':'+mm;
+      return 'запущен '+('0'+d.getDate()).slice(-2)+'.'+('0'+(d.getMonth()+1)).slice(-2)+' в '+hh+':'+mm;
+    }
+    return 'работает '+procAgeShort(age);
+  }
+  function procBytes(b){ return humanBytes(b).replace(/ /g, '\u00a0'); }
+  function procCpuText(ticks, dt){
+    if(!(Number(dt)>0)) return '—';
+    ticks=Number(ticks)||0;
+    if(ticks<=0) return '0\u00a0%';
+    var p=Math.round(ticks*100/dt);
+    return p>0 ? Math.min(100,p)+'\u00a0%' : '<\u00a01\u00a0%';
+  }
+  function procGoMemText(g){
+    if(!g) return '';
+    var m=/^(\d+)MiB$/i.exec(String(g));
+    return 'лимит памяти Go '+(m ? (m[1]+'\u00a0МБ') : String(g));
+  }
+  function procGroupRows(d){
+    var map={}, out=[], dt=Number((d && d.cpu && d.cpu.dt)||0);
+    (d && d.list || []).forEach(function(p){
+      var own=(p.owner==='our' || p.owner==='kern') ? p.owner : 'fw';
+      var nm=String(p.name||''); if(!nm) return;
+      var k=own+'|'+nm, g=map[k];
+      if(!g){
+        g=map[k]={key:k, name:nm, owner:own, n:0, pids:[], cpu_t:0, rss_b:0, hwm_b:0, thr:0, nice:Number(p.nice)||0, age_s:-1, cmd:'', gomem:''};
+        out.push(g);
+      }
+      g.n++;
+      if(p.pid!=null && isFinite(Number(p.pid))) g.pids.push(Number(p.pid));
+      g.cpu_t+=Number(p.cpu_t)||0;
+      g.rss_b+=Number(p.rss_b)||0;
+      g.hwm_b+=Number(p.hwm_b)||0;
+      g.thr+=Math.max(1, Number(p.thr)||1);
+      var ag=Number(p.age_s);
+      if(isFinite(ag) && ag>=0 && (g.age_s<0 || ag>g.age_s)) g.age_s=ag;
+      if(p.gomem && !g.gomem) g.gomem=String(p.gomem);
+      if(p.cmd && !g.cmd) g.cmd=String(p.cmd);
+    });
+    out.forEach(function(g){
+      g.cpu_v=(dt>0 && g.cpu_t>0) ? (g.cpu_t*100/dt) : 0;
+    });
+    return out;
+  }
+  function procSortRows(rows){
+    var ord={our:0, fw:1, kern:2}, k=_procSort, dir=_procDir;
+    return rows.slice().sort(function(a, b){
+      var d=0;
+      if(k==='name') d=a.name.localeCompare(b.name);
+      else if(k==='owner') d=(ord[a.owner]-ord[b.owner]) || a.name.localeCompare(b.name);
+      else if(k==='cpu') d=a.cpu_v-b.cpu_v;
+      else if(k==='rss') d=a.rss_b-b.rss_b;
+      else if(k==='hwm') d=a.hwm_b-b.hwm_b;
+      else if(k==='age') d=a.age_s-b.age_s;
+      if(d!==0) return d*dir;
+      if(b.rss_b!==a.rss_b) return b.rss_b-a.rss_b;
+      if(b.cpu_v!==a.cpu_v) return b.cpu_v-a.cpu_v;
+      return a.name.localeCompare(b.name);
+    });
+  }
+  function procsCpuHtml(){
+    if(procsErr && !procsData)
+      return '<div class="cline wr">'+(procsNet ? 'Роутер не ответил — данные о ресурсах получить не удалось. Попробуйте обновить позже.'
+        : 'Данные о ресурсах получить не удалось: роутер ответил не то.')+'</div>';
+    if(!procsData)
+      return '<div class="cline">Измеряю нагрузку процессора…</div>';
+    if(procsData.engine===false)
+      return '<div class="cline">Роутер не умеет показывать сводку по процессам — обновите скрипты роутера.</div>';
+    var h=procsErr ? '<div class="cline wr" style="margin-top:0">'+(procsNet ? 'Роутер не ответил — ниже цифры прошлого замера.'
+      : 'Свежий замер получить не удалось — ниже цифры прошлого замера.')+'</div>' : '';
+    var c=procsData.cpu||{};
+    var busyPct=(c.busy_pct!=null && isFinite(Number(c.busy_pct))) ? Math.max(0, Math.min(100, Math.round(Number(c.busy_pct)))) : null;
+    var cores=Number(c.cores)||0, mhz=Number(c.mhz)||0;
+    h+='<div class="kv"><div class="grow"><div class="k">Загрузка ЦП</div><div class="v"><b>'+(busyPct!=null ? (busyPct+'\u00a0%') : '—')+'</b>'
+      + ' · <span>'+esc(procsWinText(c.window_s))+'</span>'
+      + (cores ? (' · <span>ядер:</span> '+cores) : '')
+      + (mhz ? (' · '+mhz+'\u00a0МГц') : '')+'</div></div><span class="chip">'+(busyPct!=null ? (busyPct+'\u00a0%') : '—')+'</span></div>';
+    if(busyPct===null){
+      h+='<div class="cline wr" style="margin-top:10px">Роутер не смог прочитать статистику ЦП — данные недоступны.</div>';
+      return h;
+    }
+    var u=Math.max(0, Math.min(100, Math.round(Number(c.user_pct)||0)));
+    var s=Math.max(0, Math.min(100, Math.round(Number(c.sys_pct)||0)));
+    var q=Math.max(0, Math.min(100, Math.round(Number(c.irq_pct)||0)));
+    var w=Math.max(0, Math.min(100, Math.round(Number(c.iowait_pct)||0)));
+    var segs=[{nm:'программы',p:u,c:'var(--s2)'},{nm:'ядро',p:s,c:'var(--s4)'},{nm:'сеть — прерывания',p:q,c:'var(--s1)'}];
+    var sum=u+s+q, sc=(sum>busyPct && sum>0) ? (busyPct/sum) : (sum>100 ? 100/sum : 1), bar='';
+    segs.forEach(function(o){ if(o.p>0) bar+='<i style="width:'+(o.p*sc).toFixed(1)+'%;background:'+o.c+'" title="'+esc(o.nm)+' · '+o.p+' %"></i>'; });
+    h+='<div class="tstack" aria-hidden="true">'+bar+'</div>';
+    h+='<div class="legend">'
+      + '<span class="lg"><i style="background:var(--s2)"></i>программы '+u+'\u00a0%</span>'
+      + '<span class="lg"><i style="background:var(--s4)"></i>ядро '+s+'\u00a0%</span>'
+      + '<span class="lg"><i style="background:var(--s1)"></i>сеть (прерывания) '+q+'\u00a0%</span>'
+      + '<span class="lg" title="ожидание диска — простой ЦП, в загрузку не входит"><i style="background:var(--soft2)"></i>ожидание диска '+w+'\u00a0% (вне загрузки)</span>'
+      + '</div>';
+    var pc=Array.isArray(c.per_core) ? c.per_core : [];
+    if(pc.length)
+      h+='<div class="kv"><div class="grow"><div class="k">По ядрам</div><div class="v">'+pc.map(function(x){ return Math.max(0, Math.min(100, Math.round(Number(x)||0)))+'\u00a0%'; }).join(' · ')+'</div></div></div>';
+    h+='<div class="tiny" style="margin-top:8px">на роутере загрузку почти всегда даёт сеть: пакеты разбирают прерывания ядра, у них нет своего процесса — в таблице это потоки ksoftirqd</div>';
+    return h;
+  }
+  function procsMemHtml(){
+    if(procsErr && !procsData)
+      return '<div class="cline wr">'+(procsNet ? 'Роутер не ответил — данные о памяти получить не удалось.'
+        : 'Данные о памяти получить не удалось: роутер ответил не то.')+'</div>';
+    if(!procsData)
+      return '<div class="cline">считаю…</div>';
+    if(procsData.engine===false)
+      return '<div class="cline">Роутер не умеет показывать сводку по процессам — обновите скрипты роутера.</div>';
+    var m=procsData.mem||{};
+    var tot=Number(m.total_b)||0, avail=Number(m.avail_b)||0, used=Math.max(0, tot-avail);
+    var pct=tot ? Math.round(used*100/tot) : 0;
+    var tmpB=Number(m.tmpfs_b)||0, ipB=Number(m.ipset_b)||0;
+    var projB=(Number(m.ours_b)||0)+tmpB+ipB, fwB=Number(m.fw_b)||0;
+    var kernB=Math.max(0, used-projB-fwB);
+    var h='';
+    if(tot){
+      h+='<div class="kv"><div class="grow"><div class="k">Занято по системе</div><div class="v"><b>'+procBytes(used)+'</b> <span>из</span> '+procBytes(tot)+' · <span>доступно</span> '+procBytes(avail)+'</div></div><span class="chip">'+pct+'\u00a0%</span></div>';
+      var usedP=used*100/tot, sumB=projB+fwB+kernB, barSc=(sumB>used && sumB>0) ? (used/sumB) : 1;
+      var msegs=[{nm:'проект',b:projB,c:'var(--s1)'},{nm:'прошивка',b:fwB,c:'var(--ink3)'},{nm:'ядро и драйверы',b:kernB,c:'var(--mute)'}];
+      var bar='';
+      msegs.forEach(function(o){
+        var w=tot ? (o.b*barSc*100/tot) : 0;
+        if(w>0) bar+='<i style="width:'+Math.min(usedP, w).toFixed(1)+'%;background:'+o.c+'" title="'+esc(o.nm)+' · '+humanBytes(o.b)+'"></i>';
+      });
+      h+='<div class="tstack" aria-hidden="true">'+bar+'</div>';
+      h+='<div class="legend">'
+        + '<span class="lg"><i style="background:var(--s1)"></i>проект '+procBytes(projB)+'</span>'
+        + '<span class="lg"><i style="background:var(--ink3)"></i>прошивка '+procBytes(fwB)+'</span>'
+        + '<span class="lg"><i style="background:var(--mute)"></i>ядро и драйверы '+procBytes(kernB)+'</span>'
+        + '</div>';
+    }
+    var np=[];
+    if(tmpB>0 || ipB===0) np.push('файлы в /tmp '+procBytes(tmpB)+' (это ОЗУ)');
+    if(ipB>0) np.push('наборы ipset '+procBytes(ipB)+' (память ядра)');
+    if(np.length) h+='<div class="kv"><div class="grow"><div class="k">Не процессы</div><div class="v">'+np.join(' · ')+'</div></div></div>';
+    h+='<div class="tiny" style="margin-top:6px">кэш система отдаёт по требованию и в «занято» не идёт; сумма по процессам с «занято» не сходится — общие страницы засчитаны каждому, а память ядра не принадлежит ни одному процессу</div>';
+    return h;
+  }
+  function procsTableHtml(){
+    if(!procsData || procsData.engine===false) return '';
+    var rows=procGroupRows(procsData);
+    var allN=rows.length;
+    if(_procOwn!=='all') rows=rows.filter(function(r){ return r.owner===_procOwn; });
+    rows=procSortRows(rows);
+    var totN=rows.length;
+    var shown=(!_procAll && rows.length>PROC_SHOW) ? rows.slice(0, PROC_SHOW) : rows;
+    if(!totN) return '<div class="cline" style="margin-top:11px">нечего показать</div>';
+    var dt=Number((procsData.cpu && procsData.cpu.dt)||0);
+    var dnsB=Number((procsData.mem && procsData.mem.dnsmasq_conf_b)||0);
+    var cols=[
+      {k:'name',  t:'Процесс',  c:0},
+      {k:'owner', t:'Чей',      c:1},
+      {k:'cpu',   t:'ЦП',       c:1},
+      {k:'rss',   t:'Память',   c:1},
+      {k:'hwm',   t:'Пик',      c:1},
+      {k:'age',   t:'Работает', c:1}
+    ];
+    var h='<div class="tbl"><table><thead><tr>';
+    cols.forEach(function(col){
+      var on=(_procSort===col.k), arr=on ? (_procDir<0 ? ' ↓' : ' ↑') : '';
+      h+='<th'+(col.c?' class="c"':'')+(on?(' aria-sort="'+(_procDir<0?'descending':'ascending')+'"'):'')+'>'
+        + '<button type="button" class="thb'+(on?' on':'')+'" data-psrt="'+col.k+'"><span>'+col.t+'</span>'+arr+'</button></th>';
+    });
+    h+='</tr></thead><tbody>';
+    shown.forEach(function(r){
+      var open=(_procOpen===r.key);
+      var ownTx=r.owner==='our' ? '<span class="pown-p">проект</span>' : r.owner==='kern' ? '<span class="pown-k">ядро</span>' : 'прошивка';
+      var ownLabel=(r.name==='скрипты проекта' || r.name==='запросы панели' || r.name==='uhttpd (панель)');
+      var nmHtml=ownLabel ? ('<span>'+esc(r.name)+'</span>') : ('<span translate="no">'+esc(r.name)+'</span>');
+      var disp=nmHtml+(r.n>1 ? (' ×'+r.n) : '');
+      var rssTx=r.rss_b ? procBytes(r.rss_b) : '—';
+      var hwmTx=r.hwm_b ? procBytes(r.hwm_b) : '—';
+      var ageTx=procAgeShort(r.age_s);
+      h+='<tr class="pr'+(open?' on':'')+'" tabindex="0" role="button" aria-expanded="'+(open?'true':'false')+'" data-pkey="'+esc(r.key)+'">'
+        + '<td'+(ownLabel ? '' : ' translate="no"')+' title="'+esc(r.name+(r.n>1 ? (' ×'+r.n) : ''))+'">'+disp+'</td>'
+        + '<td class="c">'+ownTx+'</td>'
+        + '<td class="c">'+esc(procCpuText(r.cpu_t, dt))+'</td>'
+        + '<td class="c">'+rssTx+'</td>'
+        + '<td class="c">'+hwmTx+'</td>'
+        + '<td class="c">'+ageTx+'</td></tr>';
+      if(open){
+        var det=[];
+        if(r.pids.length){
+          var pl=r.pids.slice(0, 6).join(', ')+(r.pids.length>6 ? (' +'+(r.pids.length-6)) : '');
+          det.push('PID '+esc(pl));
+        }
+        det.push('потоков '+r.thr);
+        det.push('приоритет '+r.nice);
+        var hasClock=Number(procsData.now)>1700000000;
+        var st=procStartedText(procsData.now, r.age_s);
+        if(st) det.push(st);
+        var phParts=[];
+        if(r.hwm_b) phParts.push('пик '+procBytes(r.hwm_b));
+        if(hasClock && r.age_s>=0) phParts.push('работает '+ageTx);
+        if(phParts.length) det[det.length-1]+='<span class="rm-ph-only"> · '+phParts.join(' · ')+'</span>';
+        if(r.gomem) det.push(esc(procGoMemText(r.gomem)));
+        if(dnsB && r.owner==='fw' && r.name==='dnsmasq') det.push('конфиги проекта '+procBytes(dnsB));
+        if(r.cmd) det.push('команда <span class="mono" translate="no">'+esc(r.cmd)+'</span>');
+        h+='<tr class="det"><td colspan="6">'+det.join(' · ')+'</td></tr>';
+      }
+    });
+    h+='</tbody></table></div>';
+    if(totN>PROC_SHOW){
+      h+='<div style="margin-top:10px"><button class="btn sm gh" type="button" id="rm-more">'
+        + (_procAll ? 'Свернуть' : ('Показать все '+totN))+'</button></div>';
+    }
+    return h;
+  }
+  function procsPaint(){
+    var cb=document.getElementById('rm-cpu-body'), mb=document.getElementById('rm-mem-body');
+    var pb=document.getElementById('rm-procs-body'), pn=document.getElementById('rm-procs-n');
+    var ae=document.activeElement, fKey=null;
+    if(pb && ae && pb.contains && pb.contains(ae)){
+      if(ae.getAttribute && ae.getAttribute('data-psrt')) fKey={a:'data-psrt', v:ae.getAttribute('data-psrt')};
+      else if(ae.getAttribute && ae.getAttribute('data-pkey')) fKey={a:'data-pkey', v:ae.getAttribute('data-pkey')};
+      else if(ae.id==='rm-more') fKey={id:'rm-more'};
+    }
+    if(cb) cb.innerHTML=procsCpuHtml();
+    if(mb) mb.innerHTML=procsMemHtml();
+    if(pn){
+      var cnt=(procsData && procsData.engine!==false) ? procGroupRows(procsData).length : 0;
+      pn.textContent=cnt ? (' · '+cnt) : '';
+    }
+    if(pb) pb.innerHTML=procsTableHtml();
+    if(pb && fKey){
+      var tgt=fKey.id ? document.getElementById(fKey.id) : null;
+      if(!tgt && fKey.a){
+        var list=pb.querySelectorAll('['+fKey.a+']');
+        for(var i=0;i<list.length;i++) if(list[i].getAttribute(fKey.a)===fKey.v){ tgt=list[i]; break; }
+      }
+      // Back to the same control WITHOUT scrolling: a plain focus() scrolls to it, and after «Показать все» the button sits
+      // under every row — the page jumped to the bottom (eye walk 08.12). The refresh tick redraws the same way.
+      if(tgt && tgt.focus){ try{ tgt.focus({preventScroll:true}); }catch(x){ tgt.focus(); } }
+    }
+    var ref=document.getElementById('rm-ref');
+    if(ref){
+      if(procsBusy){ ref.setAttribute('aria-disabled','true'); ref.setAttribute('aria-busy','true'); }
+      else{ ref.removeAttribute('aria-disabled'); ref.removeAttribute('aria-busy'); }
+      ref.textContent=procsBusy ? 'Обновляю…' : 'Обновить';
+    }
+  }
+  function procsLoad(force){
+    if(_panelGone) return Promise.resolve();
+    var ttl=_procsBoost ? 4500 : RAM_TTL;
+    if(!force && procsData && (procsData.engine===false || (Date.now()-procsAt)<ttl)) return Promise.resolve();
+    if(!_procsGate) _procsGate=flightGate(TR_CEIL);
+    var tok=_procsGate.take(force);
+    if(!tok) return procsP || Promise.resolve();
+    _procsTok=tok; procsBusy=true; procsPaint();
+    var ac=typeof AbortController==='function' ? new AbortController() : null;
+    var retry=function(){ if(!_panelGone && screenAlive(document.getElementById('rm-wrap'))) procsLoad(true); };
+    var timed=false, tmr=setTimeout(function(){
+      timed=true;
+      if(ac) try{ ac.abort(); }catch(x){}
+      var g=_procsGate.settle(tok, true, retry);
+      if(g<0) return;
+      if(tok===_procsTok) procsBusy=(g===1);
+      if(tok===_procsTok && (g===0 || g===1)){ procsErr=true; procsNet=true; procsFailAt=Date.now(); procsPaint(); }
+    }, TR_CEIL);
+    return procsP=fetchJson('/cgi-bin/data?section=procs', ac && ac.signal).then(function(d){
+      clearTimeout(tmr);
+      if(timed) return;
+      var g=_procsGate.settle(tok, false, retry);
+      if(g<0) return;
+      if(tok===_procsTok) procsBusy=(g===1);
+      procsNet=false;
+      if(d && d.error==='unknown section') d={engine:false};
+      if(!d || (d.engine!==false && (!d.cpu || !d.mem || !Array.isArray(d.list)))){
+        if(tok===_procsTok){ procsErr=true; procsFailAt=Date.now(); procsPaint(); }
+        return;
+      }
+      var wasEmpty=!procsData;
+      procsErr=false; procsAt=Date.now(); procsData=d;
+      _procsBoost=wasEmpty && d.engine!==false && !!(d.cpu && Number(d.cpu.window_s)<5);
+      procsPaint();
+    }).catch(function(e){
+      clearTimeout(tmr);
+      if(timed) return;
+      var g=_procsGate.settle(tok, true, retry);
+      if(g<0) return;
+      if(tok===_procsTok) procsBusy=(g===1);
+      if(tok===_procsTok && (g===0 || g===1)){ procsErr=true; procsNet=!!(e && e.net); procsFailAt=Date.now(); procsPaint(); }
+    });
+  }
+  /* ---- ЭКРАН «ПАМЯТЬ И ПРОЦЕССЫ» (`rr-ram`, макет 04.12) ----
+     Одна страница: ЦП | ОЗУ пополам (`.vwrap.c2` + `eq`), ниже «Процессы» и «Что можно сделать».
+     Маршрут `#rr-ram/cpu` (пилюля ЦП) открывает экран с сортировкой по ЦП; `#rr-ram` — по памяти. */
   var _rmTimer=null, RM_TICK=5000;
-  function openRam(){
-    openModal(null, {route:'rr-ram', deck:true});
+  function openRam(tab){
+    _procSort=(tab==='cpu') ? 'cpu' : 'rss';
+    _procDir=-1; _procOwn='all'; _procAll=false; _procOpen='';
+    openModal(null, {route:'rr-ram', arg:(tab==='cpu'?'cpu':''), deck:true});
     var body=document.getElementById('modal-body');
-    body.innerHTML='<div class="vwrap"><div class="card w2" id="rm-card"><div class="wt">Оперативная память</div><div id="rm-body">'+ramBodyHtml()+'</div></div>'
-      + '<div class="card w2" id="rm-acts"><div class="wt">Что можно сделать</div>'
-      + lrowGo('rr-svc')+'<div class="grow"><div class="nm">Освободить память: службы прошивки</div><div class="ds">остановить службы Xiaomi, которыми вы не пользуетесь</div></div>'+CHEV+'</div>'
-      + lrowGo('disk:clean')+'<div class="grow"><div class="nm">Наши логи в памяти</div><div class="ds">лежат в /tmp, а /tmp живёт в оперативной памяти: очистить — на экране «Место и накопитель», при перезагрузке они уходят сами</div></div>'+CHEV+'</div>'
-      + lrowGo('geo')+'<div class="grow"><div class="nm">Гео-списки</div><div class="ds">домены включённых категорий dnsmasq держит в памяти — крупная категория стоит мегабайты</div></div>'+CHEV+'</div>'
-      + lrowGo('block:ad')+'<div class="grow"><div class="nm">Блокировка рекламы</div><div class="ds">её списки доменов лежат там же, у dnsmasq</div></div>'+CHEV+'</div>'
-      + '</div></div>';
+    var acts='<div class="wt">Что можно сделать</div>'
+      + lrowGo('rr-svc')+'<div class="grow"><div class="nm">Освободить ресурсы: службы прошивки</div><div class="ds">остановить службы Xiaomi, которыми вы не пользуетесь</div></div>'+CHEV+'</div>'
+      + lrowGo('disk:clean')+'<div class="grow"><div class="nm">Наши логи в памяти</div><div class="ds">лежат в /tmp, а /tmp живёт в оперативной памяти: очистить — на экране «Место и накопитель»</div></div>'+CHEV+'</div>'
+      + lrowGo('geo')+'<div class="grow"><div class="nm">Гео-списки и блокировка рекламы</div><div class="ds">домены включённых категорий dnsmasq держит в памяти — крупная категория стоит мегабайты</div></div>'+CHEV+'</div>'
+      + lrowGo('rr-info')+'<div class="grow"><div class="nm">О роутере</div><div class="ds">частоты процессора, число ядер, температура</div></div>'+CHEV+'</div>';
+    body.innerHTML='<div class="vwrap c2" id="rm-wrap">'
+      + '<div class="card eq" id="rm-cpu"><div class="wt">Процессор</div><div id="rm-cpu-body"></div></div>'
+      + '<div class="card eq" id="rm-mem"><div class="wt">Оперативная память</div><div id="rm-mem-body"></div></div>'
+      + '<div class="card wfull" id="rm-procs">'
+      +   '<div class="wt"><span>Процессы</span><span id="rm-procs-n"></span><span class="sp"></span>'
+      +     '<button type="button" class="btn sm gh" id="rm-ref">Обновить</button></div>'
+      +   '<div class="tabs2" id="rm-own" role="group" aria-label="Владелец процесса">'
+      +     '<span class="seg on" data-own="all">Все</span>'
+      +     '<span class="seg" data-own="our">Проект</span>'
+      +     '<span class="seg" data-own="fw">Прошивка</span>'
+      +     '<span class="seg" data-own="kern">Ядро</span>'
+      +   '</div>'
+      +   '<div class="proc" id="rm-procs-body"></div>'
+      + '</div>'
+      + '<div class="card wfull" id="rm-acts">'+acts+'</div>'
+      + '</div>';
+    procsPaint();
     wireCacts(body);
+    var ref=document.getElementById('rm-ref');
+    if(ref) ref.addEventListener('click', function(){ if(!procsBusy) procsLoad(true); });
+    if(typeof wireSeg==='function') wireSeg(document.getElementById('rm-own'), 'data-own', function(v){
+      _procOwn=(v==='our' || v==='fw' || v==='kern') ? v : 'all';
+      _procAll=false;
+      procsPaint();
+    });
+    var pbox=document.getElementById('rm-procs-body');
+    function handleProcAct(t){
+      if(!t || !t.closest) return false;
+      var sb=t.closest('.thb[data-psrt]');
+      if(sb){
+        var k=sb.getAttribute('data-psrt');
+        if(k===_procSort) _procDir=-_procDir;
+        else{ _procSort=k; _procDir=(k==='name' || k==='owner') ? 1 : -1; }
+        if(typeof navReplace==='function') navReplace(_procSort==='cpu' ? 'rr-ram/cpu' : 'rr-ram', true);
+        procsPaint();
+        return true;
+      }
+      var mb=t.closest('#rm-more');
+      if(mb){
+        var wasAll=_procAll; _procAll=!_procAll; procsPaint();
+        // «Свернуть» pressed at the bottom of the long list: the short table leaves the button above the viewport.
+        var mb2=wasAll && document.getElementById('rm-more');
+        if(mb2 && mb2.scrollIntoView) mb2.scrollIntoView({block:'nearest'});
+        return true;
+      }
+      var tr=t.closest('tr.pr[data-pkey]');
+      if(tr){
+        var pk=tr.getAttribute('data-pkey');
+        _procOpen=(_procOpen===pk) ? '' : pk;
+        procsPaint();
+        return true;
+      }
+      return false;
+    }
+    if(pbox){
+      pbox.addEventListener('click', function(e){ handleProcAct(e.target); });
+      pbox.addEventListener('keydown', function(e){
+        if(e.key!=='Enter' && e.key!==' ' && e.key!=='Spacebar') return;
+        if(e.target && e.target.closest && e.target.closest('tr.pr[data-pkey]')){
+          e.preventDefault(); handleProcAct(e.target);
+        }
+      });
+    }
     setFocusApply(body);
-    ramLoad(true);
+    if(!procsBusy && (!procsData || procsErr || (procsData.engine!==false && (Date.now()-procsAt)>=5000))) procsLoad(true);
     if(_rmTimer) clearInterval(_rmTimer);
     _rmTimer=setInterval(function(){
       if(!screenAlive(body)){ clearInterval(_rmTimer); _rmTimer=null; return; }
-      // Отказ повторяем не чаще срока свежести: тик в 5 с молотил бы молчащий роутер обходом /proc (ревью шага 6b, круг 1).
-      if(!document.hidden && !(ramErr && Date.now()-ramFailAt<RAM_TTL)) ramLoad(false);
+      if(!document.hidden && !(procsData && procsData.engine===false) && !(procsErr && Date.now()-procsFailAt<RAM_TTL)) procsLoad(false);
     }, RM_TICK);
   }
   var SVC_NAMES={
@@ -4569,7 +4897,7 @@
     busy:['Другая операция со службами выполняется.','Another service operation is in progress.'],
     inactive:['Расписание Enodia отключено.','The Enodia schedule is disabled.']
   };
-  var svcBusy=false, svcOpenSeq=0, _svcFw='', _svcModel='';
+  var svcOperation=null, svcPaint=null, svcOpenSeq=0, _svcFw='', _svcModel='';
   function svcMb(kib){
     return (Number(kib)/1024).toLocaleString(tkL('ru-RU','en-US'), {maximumFractionDigits:1})+tkL(' МБ',' MB');
   }
@@ -4583,14 +4911,27 @@
     var r=SVC_REASONS[code];
     return r ? tkL(r[0],r[1]) : '';
   }
-  function svcRowHtml(s, d){
+  function svcPhaseLabel(phase){
+    if(phase==='stopping') return tkL('Останавливаю…','Stopping…');
+    if(phase==='returning') return tkL('Возвращаю…','Restoring…');
+    return '';
+  }
+  function svcProgress(p){
+    return p && typeof p==='object' && svcPhaseLabel(p.phase) ? {id:String(p.id||''), phase:p.phase} : null;
+  }
+  function svcRowHtml(s, d, operation){
     var labels=SVC_NAMES[s.id];
     if(!labels) return '';
     var nm=tkL(labels[0],labels[1]), live=s.count>0, dormant=!live && !!s.registered, status='', tone='wr';
     var returning=s.phase==='returning', intended=!!s.method;
-    var disabled=!s.present || (live && !!s.blocked) || (!live && !intended);
+    var progress=svcProgress(operation && operation.progress), phaseLabel=progress ? svcPhaseLabel(progress.phase) : '';
+    var pending=progress && progress.id===s.id ? phaseLabel : '';
+    var busy=!!(phaseLabel || (operation && operation.active));
+    var disabled=!s.present || (live && !!s.blocked) || (!live && !intended) || busy;
+    var lock=busy ? ' disabled' : '';
     var ds=s.present ? tkL(labels[2],labels[3]) : tkL('нет на этой прошивке','unavailable on this firmware');
-    if(returning) status=tkL('Запуск пока не подтверждён. Можно повторить запуск или перезагрузить роутер.',
+    if(pending) status=pending;
+    else if(returning) status=tkL('Запуск пока не подтверждён. Можно повторить запуск или перезагрузить роутер.',
                              'Start is unconfirmed. Retry the start or reboot the router.');
     else if(s.blocked) status=svcReason(s.blocked);
     else if(s.phase==='stopping') status=tkL('Остановка пока не подтверждена','Stop is unconfirmed');
@@ -4606,24 +4947,25 @@
         status=tkL('остановлена','stopped')+' · '+svcAge(d.now-s.stopped_at);
         if(s.method==='native' && s.native) status+=' · '+tkL('не запустится и после перезагрузки','stays off after reboot');
       }
-    } else if(s.id==='web' && s.present) status=tkL('перед остановкой спросим подтверждение','confirmation is required before stopping');
+    } else if(s.present && !live && !intended) status=tkL('прошивка её сейчас не запускает','the firmware does not run it now');
+    else if(s.id==='web' && s.present) status=tkL('перед остановкой спросим подтверждение','confirmation is required before stopping');
     else if(s.id==='wifi' && s.present) status=tkL('не трогайте, если интернет приходит по Wi-Fi, роутер работает репитером или в Mesh',
                                                    'leave it running if internet comes over Wi-Fi, or the router is a repeater or in Mesh');
-    if(s.error==='init-timeout') status=svcReason(s.error)+(status?' · '+status:'');
+    if(!pending && s.error==='init-timeout') status=svcReason(s.error)+(status?' · '+status:'');
     var saved=!!s.present && !live && !dormant && s.phase==='stopped' && s.last_kib>=0;
     var size=live ? svcMb(s.rss_kib) : saved ? '~'+svcMb(s.last_kib) : '—';
     var sizeNote=tkL('освобождено по последнему замеру','freed, from last measurement');
-    var action=returning ? '<button type="button" class="btn sm" id="svc-retry-'+esc(s.id)+'" data-svc-verb="return" data-svc-id="'+esc(s.id)+'">'
-      +tkL('Повторить запуск','Retry start')+'</button><button type="button" class="btn sm" data-svc-reboot>'+tkL('Перезагрузить','Reboot')+'</button>' :
-      dormant && s.present && !s.blocked ? '<button type="button" class="btn sm" id="svc-dormant-'+esc(s.id)+'" data-svc-verb="stop" data-svc-id="'+esc(s.id)+'">'
-      +tkL('Остановить','Stop')+'</button>' : '';
+    var action=returning ? '<button type="button" class="btn sm" id="svc-retry-'+esc(s.id)+'" data-svc-verb="return" data-svc-id="'+esc(s.id)+'"'+lock+'>'
+      +(pending||tkL('Повторить запуск','Retry start'))+'</button><button type="button" class="btn sm" data-svc-reboot'+lock+'>'+tkL('Перезагрузить','Reboot')+'</button>' :
+      dormant && s.present && !s.blocked ? '<button type="button" class="btn sm" id="svc-dormant-'+esc(s.id)+'" data-svc-verb="stop" data-svc-id="'+esc(s.id)+'"'+lock+'>'
+      +(pending||tkL('Остановить','Stop'))+'</button>' : '';
     return '<div class="lrow pk-row svc-row'+(s.present?'':' svc-absent')+'" data-svc-row="'+esc(s.id)+'"><div class="grow">'
       + '<div class="nm">'+esc(nm)+' <span class="pk-ver">'+esc(s.process)+'</span></div><div class="ds">'+esc(ds)+'</div>'
       + (status ? '<div class="ds"><span class="'+tone+'">'+esc(status)+'</span></div>' : '')
       + (action ? '<div class="acts svc-actions">'+action+'</div>' : '')
       + '</div><div class="pk-sz svc-size"'+(saved?' title="'+esc(sizeNote)+'"':'')+'>'
       + (saved ? tkL('освобождено ','freed ') : '')+'<span>'+esc(size)+'</span></div>'
-      + pnSw('svc-'+esc(s.id), esc(nm+' · '+tkL('работает','running')), live, disabled || returning)+'</div>';
+      + pnSw('svc-'+esc(s.id), esc(nm+' · '+(pending||tkL('работает','running'))), live, disabled || returning)+'</div>';
   }
   function svcLastText(task){
     if(!task || !task.runs || !task.runs.length) return tkL('запусков пока не было','no runs yet');
@@ -4632,7 +4974,7 @@
     if(line && +line[3]) result+=tkL(', ошибок '+line[3],', failed '+line[3]);
     return tkL('последний запуск ','last run ')+tkWhen(r.ts, task.now)+' — '+result;
   }
-  function svcHtml(d){
+  function svcHtml(d, operation){
     var task=d.task && d.task.ok ? d.task : null;
     var info=d.native ? tkL('Где прошивка поддерживает запрет запуска, он действует после перезагрузки. Остальные выбранные службы останавливает задача, пока она в расписании.',
                              'Firmware startup blocks stay in effect after reboot. The task stops the other selected services while scheduled.')
@@ -4642,13 +4984,24 @@
         return tkL('На этой прошивке'+(fw?' ('+fw+')':'')+' нет штатного запрета запуска. Роутер останавливает выбранные службы через 2 минуты после загрузки и раз в 3 часа. Между запусками прошивка может поднять службу снова. «Вернуть все» отменяет расписание и запускает службы.',
                    'This firmware'+(fw?' ('+fw+')':'')+' has no built-in startup block. The router stops the selected services 2 minutes after boot and every 3 hours. The firmware may restart a service between runs. «Restore all» cancels the schedule and starts the services.');
       })();
-    var actions='<button type="button" class="btn pri" id="svc-stop-safe" data-svc-verb="stop-safe"'+(!d.services.some(function(s){return s.class==='safe' && s.present && !s.blocked && s.phase!=='returning' && (s.count || s.registered);})?' disabled':'')+'>'
-      +tkL('Остановить безопасные','Stop safe services')+'</button><button type="button" class="btn" id="svc-return-all" data-svc-verb="return-all"'
-      +(!d.services.some(function(s){return !!s.method;})?' disabled':'')+'>'+tkL('Вернуть все','Restore all')+'</button>';
-    var rows=function(kind){ return d.services.filter(function(s){return s.class===kind;}).map(function(s){return svcRowHtml(s,d);}).join(''); };
+    var progress=svcProgress(operation && operation.progress), phaseLabel=progress ? svcPhaseLabel(progress.phase) : '';
+    var busy=!!(phaseLabel || (operation && operation.active));
+    var actions='<button type="button" class="btn pri" id="svc-stop-safe" data-svc-verb="stop-safe"'+(busy||!d.services.some(function(s){return s.class==='safe' && s.present && !s.blocked && s.phase!=='returning' && (s.count || s.registered);})?' disabled':'')+'>'
+      +(phaseLabel && operation.verb==='stop-safe' ? phaseLabel : tkL('Остановить безопасные','Stop safe services'))
+      +'</button><button type="button" class="btn" id="svc-return-all" data-svc-verb="return-all"'
+      +(busy||!d.services.some(function(s){return !!s.method;})?' disabled':'')+'>'
+      +(phaseLabel && operation.verb==='return-all' ? phaseLabel : tkL('Вернуть все','Restore all'))+'</button>';
+    var rows=function(kind){ return d.services.filter(function(s){return s.class===kind;}).map(function(s){return svcRowHtml(s,d,operation);}).join(''); };
     var taskRow=task ? lrowGo('task:stock-svc') : '<div class="lrow">';
-    var other=(d.other||[]).map(function(r){ return '<div class="lrow"><div class="grow nm">'+esc(r.name)+'</div><span class="pk-sz">'+esc(svcMb(r.rss_kib))+'</span></div>'; }).join('');
-    return '<div class="vwrap svc-view" translate="no"><div class="card wfull"><div class="wt">'+tkL('Память и службы Xiaomi','Memory and Xiaomi services')+'</div>'
+    // Read-only firmware list in the right column (mockup rr-svc, 04.12: a collapsed full-row strip left blank under the column):
+    // the four heaviest first — the router lists them by name — and «Показать все N» opens the rest in place (data-more survives redraws).
+    var otherAll=(d.other||[]).slice().sort(function(a,b){ return (b.rss_kib|0)-(a.rss_kib|0); });
+    var otherRow=function(r){ return '<div class="lrow"><div class="grow nm">'+esc(r.name)+'</div><span class="pk-sz">'+esc(svcMb(r.rss_kib))+'</span></div>'; };
+    var other=otherAll.length ? '<div class="card"><div class="wt"><span>'+tkL('Другие службы прошивки','Other firmware services')+'</span><span class="sp"></span><span class="wt-r">'+tkL('только просмотр','read only')+'</span></div>'
+      + otherAll.slice(0,4).map(otherRow).join('')
+      + (otherAll.length>4 ? '<details class="svc-more" data-more="svc-other"><summary class="btn sm gh" id="svc-other-toggle"><span class="sm-o">'+tkL('Показать все ','Show all ')+otherAll.length+'</span><span class="sm-c">'+tkL('Свернуть','Collapse')+'</span></summary>'
+        + otherAll.slice(4).map(otherRow).join('')+'</details>' : '')+'</div>' : '';
+    return '<div class="vwrap svc-view" translate="no"'+(operation?' aria-busy="true"':'')+'><div class="card wfull"><div class="wt">'+tkL('Память и службы Xiaomi','Memory and Xiaomi services')+'</div>'
       + '<div class="lrow"><div class="grow"><div class="nm">'+tkL('Можно освободить около ','About ')+esc(svcMb(d.saving_kib))+tkL('',' can be freed')+'</div>'
       + '<div class="ds">'+tkL('свободно сейчас ','available now ')+esc(svcMb(d.available_kib))+tkL(' из ',' of ')+esc(svcMb(d.total_kib))+' · '
       + tkL('остановлено '+d.stopped+' из '+d.safe+' безопасных','stopped '+d.stopped+' of '+d.safe+' safe services')+' · '
@@ -4662,66 +5015,110 @@
         tkL('Задача вне расписания','Task is outside the schedule'))+'</div><div class="ds">'+esc(svcLastText(task)) :
         tkL('появится, когда вы остановите службу','appears when you stop a service'))+'</div></div>'+(task?CHEV:'')+'</div>'
       + lrowGo('ram')+'<div class="grow"><div class="nm">'+tkL('Память и процессы','Memory and processes')+'</div><div class="ds">'
-      +tkL('кто сколько занимает сейчас','current memory use by process')+'</div></div>'+CHEV+'</div></div></div>'
-      + (other ? '<details class="card wfull" data-more="svc-other"><summary class="wt" id="svc-other-toggle">'+tkL('Другие службы прошивки','Other firmware services')+'</summary>'+other+'</details>' : '')+'</div>';
+      +tkL('кто сколько занимает сейчас','current memory use by process')+'</div></div>'+CHEV+'</div></div>'+other+'</div></div>';
   }
   function openStockServices(){
     openModal(null, {route:'rr-svc', deck:true});
-    var body=document.getElementById('modal-body'), seq=++svcOpenSeq;
-    var rep=navIfShown('rr-svc', openStockServices);
+    var body=document.getElementById('modal-body'), seq=++svcOpenSeq, loadSeq=0, data, deferredFocus;
     loading(body);
     function current(){ return seq===svcOpenSeq && screenAlive(body) && navShows('rr-svc'); }
+    function renderServices(initial){
+      var sig=focusOwn() && body.contains(document.activeElement) ? focusMark() : null, opened=riOpened(body);
+      var pending=!!(svcOperation && (svcProgress(svcOperation.progress) || svcOperation.active));
+      if(pending && sig) deferredFocus=sig;
+      body.innerHTML=svcHtml(data, svcOperation);
+      riReopen(body, opened);
+      wireCacts(body);
+      Array.prototype.forEach.call(body.querySelectorAll('[data-svc-verb]'), function(b){
+        b.onclick=function(){ svcChange(b.getAttribute('data-svc-verb'), b.getAttribute('data-svc-id')||''); };
+      });
+      Array.prototype.forEach.call(body.querySelectorAll('[data-svc-row] input'), function(el){
+        el.onchange=function(){
+          var id=el.id.slice(4), verb=el.checked?'return':'stop';
+          el.checked=!el.checked;
+          svcChange(verb,id);
+        };
+      });
+      Array.prototype.forEach.call(body.querySelectorAll('[data-svc-reboot]'), function(b){ b.onclick=rebootAsk; });
+      if(initial) setFocusApply(body);
+      else focusBack(body, sig || (!pending && !focusOwn() ? deferredFocus : null));
+      if(!pending) deferredFocus=null;
+    }
+    function svcDone(operation, r){
+      if(svcOperation!==operation) return;
+      svcOperation=null;
+      var v=current() ? body.querySelector('.svc-view') : null;
+      if(v) v.removeAttribute('aria-busy');
+      var reason=(r && String(r.detail||'').split(' ')[0])||'';
+      showToast(r && r.ok ? tkL('Состояние служб обновлено','Service status updated') :
+        (svcReason(reason)||tkL('Операция со службами не завершилась.','The service operation did not complete.')), !!(r&&r.ok));
+      svcPaint(true);
+    }
+    function svcPoll(operation){
+      if(svcOperation!==operation) return;
+      tkPost('stock_svc',{verb:'status',id:operation.id}).then(function(r){
+        if(svcOperation!==operation) return;
+        if(!r || r.done || r.ok!==true || Date.now()>operation.deadline){ svcDone(operation, r && r.done ? r : null); return; }
+        var nextProgress=svcProgress(r.progress);
+        if(nextProgress){
+          var progress=operation.progress;
+          if(!progress || progress.id!==nextProgress.id || progress.phase!==nextProgress.phase){
+            operation.progress=nextProgress;
+            svcPaint(false);
+          }
+        }
+        setTimeout(function(){ svcPoll(operation); }, (operation.progress || operation.active) ? 350 : 1000);
+      },function(){
+        if(svcOperation!==operation) return;
+        if(Date.now()>operation.deadline) svcDone(operation, null);
+        else setTimeout(function(){ svcPoll(operation); }, 1500);
+      });
+    }
+    function svcResume(job){
+      if(!job || typeof job!=='object' || !job.id) return;
+      var nextProgress=svcProgress(job.progress);
+      if(svcOperation && svcOperation.id===job.id){
+        svcOperation.active=true;
+        if(job.verb && !svcOperation.verb) svcOperation.verb=job.verb;
+        if(nextProgress) svcOperation.progress=nextProgress;
+        return;
+      }
+      var operation=svcOperation={id:job.id, verb:job.verb||'', active:true, progress:nextProgress, deadline:Date.now()+300000};
+      setTimeout(function(){ svcPoll(operation); }, 350);
+    }
     function loadServices(initial){
+      var read=++loadSeq;
       function failed(){
-        if(!current()) return;
+        if(!current() || read!==loadSeq) return;
         var msg=tkL('Не удалось прочитать службы прошивки.','Could not read firmware services.');
         if(initial) body.innerHTML=pnErrHtml('svc-error', trNow('Службы прошивки'), msg);
-        else showToast(msg, false);
+        else { renderServices(false); showToast(msg, false); }
       }
       fetchJson('/cgi-bin/data?section=stock_svc').then(function(d){
-        if(!current()) return;
+        if(!current() || read!==loadSeq) return;
         if(!d || !d.ok){ failed(); return; }
-        var sig=focusOwn() && body.contains(document.activeElement) ? focusMark() : null, opened=riOpened(body);
-        body.innerHTML=svcHtml(d);
-        riReopen(body, opened);
-        wireCacts(body);
-        Array.prototype.forEach.call(body.querySelectorAll('[data-svc-verb]'), function(b){
-          b.onclick=function(){ svcChange(b.getAttribute('data-svc-verb'), b.getAttribute('data-svc-id')||''); };
-        });
-        Array.prototype.forEach.call(body.querySelectorAll('[data-svc-row] input'), function(el){
-          el.onchange=function(){
-            var id=el.id.slice(4), verb=el.checked?'return':'stop';
-            el.checked=!el.checked;
-            svcChange(verb,id);
-          };
-        });
-        Array.prototype.forEach.call(body.querySelectorAll('[data-svc-reboot]'), function(b){ b.onclick=rebootAsk; });
-        if(initial) setFocusApply(body);
-        else focusBack(body, sig);
+        data=d;
+        svcResume(d.job);
+        renderServices(initial);
       }, failed);
     }
-      function svcChange(verb,id){
-        if(svcBusy) return;
-        if(verb==='stop' && id==='web' && !askConfirm('Остановить веб-панель Xiaomi? Enodia на :8088 останется доступна.')) return;
-        var view=body.querySelector('.svc-view');
-        svcBusy=true; view.setAttribute('aria-busy','true');
-        var deadline=Date.now()+300000;
-        function done(r){
-          svcBusy=false;
-          view.removeAttribute('aria-busy');
-          var reason=(r && String(r.detail||'').split(' ')[0])||'';
-          showToast(r && r.ok ? tkL('Состояние служб обновлено','Service status updated') :
-            (svcReason(reason)||tkL('Операция со службами не завершилась.','The service operation did not complete.')), !!(r&&r.ok));
-          if(current()) loadServices(false); else rep();
-        }
-        function poll(id){
-          tkPost('stock_svc',{verb:'status',id:id}).then(function(r){
-            if(!r || r.done || Date.now()>deadline) done(r && r.done ? r : null);
-            else setTimeout(function(){ poll(id); },1000);
-          },function(){ if(Date.now()>deadline) done(); else setTimeout(function(){ poll(id); },1500); });
-        }
-        tkPost('stock_svc',{verb:verb,id:id,confirmed:id==='web'?1:0}).then(function(r){ if(r && r.ok && r.job) poll(r.job); else done(r); },function(){ done(); });
-      }
+    svcPaint=function(refresh){
+      if(!current()) return;
+      if(refresh) loadServices(!data);
+      else if(data) renderServices(false);
+    };
+    function svcChange(verb,id){
+      if(svcOperation) return;
+      if(verb==='stop' && id==='web' && !askConfirm('Остановить веб-панель Xiaomi? Enodia на :8088 останется доступна.')) return;
+      var view=body.querySelector('.svc-view');
+      var operation=svcOperation={verb:verb, deadline:Date.now()+300000};
+      view.setAttribute('aria-busy','true');
+      tkPost('stock_svc',{verb:verb,id:id,confirmed:id==='web'?1:0}).then(function(r){
+        if(svcOperation!==operation) return;
+        if(r && r.ok && r.job){ operation.id=r.job; svcPoll(operation); }
+        else svcDone(operation, r);
+      },function(){ svcDone(operation, null); });
+    }
     loadServices(true);
   }
   var siTimer=null;
@@ -4739,6 +5136,7 @@
   // Принимает ФАКТЫ, а не сырой ответ: «накопителя не видно» уже вычислено в siStoreFacts, и
   // вторая копия этого условия здесь разошлась бы с первой при первой же правке.
   function siStoreMode(f){
+    if(f.ro) return 'только чтение';
     if(f.lost) return 'роутер его не видит';
     switch(f.s.mode){
       case 'full': return 'всё на накопителе';
@@ -4757,7 +5155,7 @@
     // опция, а не константа проекта: роутер без флешки не должен получать пустой раздел.
     if(!has && s.on!==true && !((s.cands||[]).length)) return null;
     var tot=Number(s.store_total_b)||0, free=Number(s.store_free_b)||0, ours=Number(s.store_used_b)||0;
-    return { s:s, has:has, lost:storeLost(s), tot:tot, free:free, ours:ours,
+    return { s:s, has:has, lost:storeLost(s), ro:storeRo(s), tot:tot, free:free, ours:ours,
              pct: tot?Math.round((tot-free)*100/tot):0 };
   }
   /* «НАКОПИТЕЛЬ ВКЛЮЧЁН, НО НЕ НАЙДЕН» — ОДИН ОТВЕТ НА ВСЮ ПАНЕЛЬ, и спрашиваем мы его у
@@ -4770,6 +5168,10 @@
     if(!s) return false;
     if(s.state) return s.state==='lost';
     return (s.on===true) && !(s.ready===true) && !(s.store||'');
+  }
+  function storeRo(s){
+    if(!s) return false;
+    return s.ro===true || s.state==='ro';
   }
   // Подсказки вынесены: они длинные, а нужны ДВУМ экранам (карточка и текстовый отчёт).
   var SI_STORE_TIP_MODE='Что лежит на накопителе. «Всё на накопителе» — там код, настройки и ключи, а на флеше роутера остаётся запускатель: вынете флешку — роутер продолжит раздавать интернет, но без VPN и без обхода блокировок. «Бинари протоколов» — на флешке только тяжёлые бинари, код и настройки на роутере.';
@@ -4795,6 +5197,7 @@
   function storeTitle(s){ return storeInternal(s) ? 'Внутренний раздел роутера' : 'Внешний накопитель'; }
   var INTERNAL_STORE_NOTE='Прошивка шифрует этот раздел. Если включён Docker прошивки, он использует тот же раздел. При сбросе к заводским настройкам данные на разделе стираются.';
   var INTERNAL_STORE_LOST='Прошивка не смонтировала внутренний раздел для записи. Протоколы на нём сейчас недоступны.';
+  var INTERNAL_STORE_RO='Внутренний раздел смонтирован только для чтения — настройки и обновления не сохраняются. Перезагрузите роутер; если состояние повторится, проверьте раздел по SSH.';
   function siStoreTipFs(s){ return storeInternal(s) ? 'Раздел сохраняет права доступа к файлам.' : fsRightsText(s && s.fs_perm, !!s && s.mode==='full'); }
   var SI_STORE_TIP_USED='Занято на накопителе ВСЕГО, вместе с чужими файлами — это ваша флешка, на ней может лежать что угодно. Сколько занимаем мы — строкой ниже.';
   // ЧЕСТНО ПРО РАСХОЖДЕНИЕ С ФЛЕШЕМ. На exFAT место выдаётся кластерами (у крупных флешек 128 КБ),
@@ -4817,11 +5220,12 @@
     var f=siStoreFacts(); if(!f) return '';
     var s=f.s, h='<div class="card" id="si-store"><div class="ct">'+storeTitle(s)+(f.has ? ' <span class="sub sens dotb">'+esc(s.store)+'</span>' : '')+'</div>';
     // «Не видит» ≠ «накопителя нет»: маркер раскладки на месте, а диска нет — это надо сказать словами, а не пустой карточкой.
-    if(storeInternal(s)) h+=noteBox(f.lost ? INTERNAL_STORE_LOST : INTERNAL_STORE_NOTE, f.lost ? 'warn' : 'info');
+    if(storeInternal(s)) h+=noteBox(f.ro ? INTERNAL_STORE_RO : f.lost ? INTERNAL_STORE_LOST : INTERNAL_STORE_NOTE, (f.ro || f.lost) ? 'warn' : 'info');
+    else if(f.ro) h+=noteBox('<b>Только чтение.</b> Накопитель смонтирован только для чтения — настройки, обновления и изменения протоколов не сохраняются.','warn');
     else if(f.lost) h+=noteBox('<b>Роутер его не видит.</b> Раскладка ждёт накопитель, а его нет: протоколы, которые на нём лежали, не запустятся, пока его не вернут.','warn');
     h+=siKv('Раскладка', esc(siStoreMode(f)), storeInternal(s)
       ? 'Код и настройки могут храниться на основном или внутреннем разделе. Запускатель остаётся на основном разделе.'
-      : SI_STORE_TIP_MODE, f.lost)
+      : SI_STORE_TIP_MODE, f.lost || f.ro)
       + (s.fs ? siKv('Файловая система', siMono(s.fs), siStoreTipFs(s)) : '');
     if(f.tot) h+=siKv('Занято', esc(humanBytes(f.tot-f.free)+' / '+humanBytes(f.tot)+' · '+f.pct+'%'), storeInternal(s) ? 'Занято на разделе' : SI_STORE_TIP_USED)
       + '<div class="meter"><i style="width:'+f.pct+'%;background:'+meterColor(f.pct)+'"></i></div>';
@@ -5172,28 +5576,52 @@
   function downloadText(name, text){
     downloadBlob(name||'report.txt', new Blob([text], {type:'text/plain;charset=utf-8'}));
   }
-  // Триггер попапа: клик по метрикам шапки (ЦП/ОЗУ/флеш/накопитель) и по названию модели.
-  // ИСКАТЬ БЕЗ `#topbar`: на телефоне placeChrome() переносит этот УЗЕЛ в `#phead`, и селектор
-  // с якорем на десктопную шапку переставал его находить — притухание на время опроса
-  // («обновление…») с телефона пропадало молча. Узел `.badges` в панели ровно один.
-  // Подсказку на самом узле НЕ ставим: у каждой меры она своя (сколько занято), а общая
-  // «Информация о роутере» перекрывала бы её — браузер показывает БЛИЖАЙШУЮ.
-  (function(){
-    gaugeInit();   // дуги строятся один раз; дальше опрос статуса правит только атрибуты
+  // Header resource pills (desktop: each pill opens its own screen; phone: whole block opens #phsheet,
+  // and each row inside #phsheet opens the same screen).
+  function wireBadges(){
     var bd=document.querySelector('.badges');
-    if(bd){ bd.classList.add('si-open');
-      /* Меры — единственная кнопка шапки без своей роли: `div` с обработчиком клавиатуре не
-         виден вовсе. Роль и tabindex ставим из JS, а не в разметке, — до panel.js группа
-         кликов не обрабатывает, и обещать доступность раньше нечестно. */
-      bd.setAttribute('role','button'); bd.setAttribute('tabindex','0');
-      bd.setAttribute('aria-label','Информация о роутере');
-      bd.addEventListener('click', function(){
-        if(_chromePhone) headerToggle(bd); else openSysinfo();
+    function chipOf(t){
+      while(t && t!==bd){
+        if(t.classList && t.classList.contains('gchip')) return t;
+        t=t.parentNode;
+      }
+      return null;
+    }
+    if(bd){
+      bd.addEventListener('click', function(e){
+        if(_chromePhone){ headerToggle(bd); return; }
+        var ch=chipOf(e.target), nav=PILL_NAV[pillKeyOf(ch)];
+        if(nav) navGo(nav.go);
       });
       bd.addEventListener('keydown', function(e){
-        if(e.key==='Enter' || e.key===' ' || e.key==='Spacebar'){ e.preventDefault(); bd.click(); }
+        if(e.key==='Enter' || e.key===' ' || e.key==='Spacebar'){
+          if(_chromePhone){
+            e.preventDefault(); headerToggle(bd);
+          }else{
+            var ch=chipOf(e.target), nav=PILL_NAV[pillKeyOf(ch)];
+            if(nav){ e.preventDefault(); navGo(nav.go); }
+          }
+        }
       });
     }
+    var sheet=document.getElementById('phsheet');
+    if(sheet){
+      sheet.addEventListener('click', function(e){
+        var t=e.target;
+        while(t && t!==sheet){
+          if(t.classList && t.classList.contains('rw') && t.getAttribute('data-pill')){
+            var nav=PILL_NAV[t.getAttribute('data-pill')];
+            if(nav){ headerClose(false); navGo(nav.go); }
+            return;
+          }
+          t=t.parentNode;
+        }
+      });
+    }
+  }
+  (function(){
+    gaugeInit();   // дуги строятся один раз; дальше опрос статуса правит только атрибуты
+    wireBadges();
     var md=document.getElementById('model');
     if(md){ md.style.cursor='pointer'; md.title='Информация о роутере'; md.addEventListener('click', openSysinfo); }
   })();
@@ -7193,7 +7621,7 @@
   // родителю-экрану, «назад» браузера), и closeModal там не зовётся: подбор стратегии применял бы
   // стратегии на выходе невидимо, без кнопки «Стоп» (ревью шага 3a, круг 1). Поэтому зовут двое — снятие
   // экрана и показ на НОВОМ адресе в `navShow`; перерисовку того же экрана и шаг без адреса поверх не трогает.
-  function screenStop(){ if(dsRun) dsAbort=true; if(testSweepRun) testSweepAbort=true; if(speedSweepRun) speedSweepAbort=true; if(siTimer){ clearInterval(siTimer); siTimer=null; } if(_rmTimer){ clearInterval(_rmTimer); _rmTimer=null; } if(updT){ clearTimeout(updT); updT=null; } if(supTimer){ clearInterval(supTimer); supTimer=null; } wpDevForget(); srvExpForget(); }
+  function screenStop(){ if(typeof _geoCatWait!=='undefined') _geoCatWait=null; if(dsRun) dsAbort=true; if(testSweepRun) testSweepAbort=true; if(speedSweepRun) speedSweepAbort=true; if(siTimer){ clearInterval(siTimer); siTimer=null; } if(_rmTimer){ clearInterval(_rmTimer); _rmTimer=null; } if(updT){ clearTimeout(updT); updT=null; } if(supTimer){ clearInterval(supTimer); supTimer=null; } wpDevForget(); srvExpForget(); }
   function closeModal(){ dwGen++; screenStop(); document.getElementById('modal').classList.remove('open'); setTimeout(ovKick, 0); }
   // `closeModal` — только СНЯТИЕ экрана (фоновые прогоны, класс `open`), без адреса. Зовёт его ровно
   // один владелец — `leaveScreen` при переходе в раздел (следит C103): закрой экран кто-то ещё мимо
@@ -7255,7 +7683,7 @@
   }
   // Числовое согласование (рус): plu(3521,['подсеть','подсети','подсетей'])→'подсеть', plu(1,…)→ед.
   function plu(n,a){ n=Math.abs(+n||0)%100; var d=n%10; if(n>10&&n<20)return a[2]; if(d>1&&d<5)return a[1]; if(d===1)return a[0]; return a[2]; }
-  var UNIT_FORMS={'подсетей':['подсеть','подсети','подсетей'],'правил':['правило','правила','правил'],'доменов':['домен','домена','доменов'],'записей':['запись','записи','записей'],'источника/-ов':['источник','источника','источников'],'адресов':['адрес','адреса','адресов'],'событий':['событие','события','событий'],'групп':['группа','группы','групп'],'устройств':['устройство','устройства','устройств'],'строк':['строка','строки','строк'],'пакетов':['пакет','пакета','пакетов'],'серверов':['сервер','сервера','серверов'],'дней':['день','дня','дней']};
+  var UNIT_FORMS={'подсетей':['подсеть','подсети','подсетей'],'правил':['правило','правила','правил'],'доменов':['домен','домена','доменов'],'записей':['запись','записи','записей'],'источника/-ов':['источник','источника','источников'],'адресов':['адрес','адреса','адресов'],'событий':['событие','события','событий'],'групп':['группа','группы','групп'],'категорий':['категория','категории','категорий'],'устройств':['устройство','устройства','устройств'],'строк':['строка','строки','строк'],'пакетов':['пакет','пакета','пакетов'],'серверов':['сервер','сервера','серверов'],'дней':['день','дня','дней']};
   function unitF(n,u){ var f=UNIT_FORMS[u]; return f?plu(n,f):u; }
   // base64 UTF-8-safe (для содержимого конфига при загрузке).
   function b64utf8(str){ return btoa(unescape(encodeURIComponent(str))); }
@@ -9141,7 +9569,11 @@
       "Reboot the router?\n\nInternet and VPN will drop for ~40-60 seconds, then come back on their own.",
     "всё на накопителе · не найден":"everything on the drive · not found",
     "протоколы на накопителе":"protocols on the drive","протоколы на накопителе · не найден":"protocols on the drive · not found",
+    "протоколы на накопителе · только чтение":"protocols on the drive · read-only",
+    "всё на накопителе · только чтение":"everything on the drive · read-only",
+    "накопитель · только чтение":"drive · read-only",
     "всё на флеше роутера":"everything on the router flash","накопитель используется":"drive in use","накопитель не найден":"drive not found",
+    "только чтение":"read-only","Только чтение":"Read-only","Только чтение.":"Read-only.",
     "идёт установка":"installing","ничего не установлено":"nothing installed",   // «установлен частично» — ключ экрана «Компоненты» ниже
     "Идёт установка или снятие компонентов":"Components are being installed or removed",
     "идёт перезапуск":"restarting","Идёт перезапуск компонентов":"Components are restarting",
@@ -9194,6 +9626,9 @@
     "Снимаю VPN…":"Removing the VPN…","Обычно это несколько секунд.":"This usually takes a few seconds.",
     "VPN снят — интернет идёт напрямую через провайдера.":"The VPN is off — traffic now goes straight through your ISP.",
     "Роутер не подтвердил полное отключение VPN.":"The router could not confirm that VPN deactivation completed.",
+    "Полное удаление не завершилось — панель и файлы оставлены на роутере.":"Full removal did not complete — the panel and files remain on the router.",
+    "Повторите удаление; не помогло — перезагрузите роутер.":"Retry the removal; if that doesn't help, reboot the router.",
+    "Повторите удаление.":"Retry the removal.",
     // — Гео-списки (geo.sh), экран `rt-geo` колодой (шаг 4c) — карточки, сегменты источника и отбора, строки каталога.
     //   Составные подсказки РАЗОРВАНЫ тегами <b> на отдельные текст-узлы ⇒ переводим КАЖДЫЙ фрагмент
     //   (частичный перевод дал бы ru/en-мешанину в одном абзаце — хуже, чем цельный русский).
@@ -9220,6 +9655,19 @@
     "— каталог сервисов,":"— the services catalog,",
     "— отдельный домен. Нашли домен — правило на него ставится прямо из выдачи.":"— a single domain. Found one — its rule is set right from the results.",
     "Обновить списки":"Update lists","ничего не выбрано":"nothing selected","обновляю списки…":"updating lists…",
+    "Выключить все":"Turn all off","включено:":"enabled:","ничего не включено":"none enabled","не скачано:":"not downloaded:","выключаю категории…":"turning categories off…",
+    "Отключено категорий:":"Categories turned off:","осталось записей:":"entries remaining:",
+    "Пересборка после отключения прервалась — проверьте состояние категорий.":"Rebuild after turning off was interrupted — check the categories' state.",
+    "Импорты":"Imports",
+    "Пока нет сохранённых импортов. Импорты до этой версии не отслеживаются.":"No saved imports yet. Imports made before this version are not tracked.",
+    "Импорты до этой версии не отслеживаются.":"Imports made before this version are not tracked.",
+    "отменяю импорт…":"undoing import…","Импорт отменён:":"Import undone:","Импорт отменён":"Import undone",
+    "категорий восстановлено:":"categories restored:","групп удалено:":"groups removed:","без изменений":"no changes",
+    "Оставлено (изменено после импорта):":"Kept (changed after import):",
+    "Пересборка после отмены импорта прервалась — проверьте состояние категорий.":"Rebuild after undoing import was interrupted — check the categories' state.",
+    "категории сняты в реестре, но пересборку запустить не удалось — нажмите «Обновить списки»":"categories removed in registry, but the rebuild failed to start — click «Update lists»",
+    "реестр откатался, но пересборку гео запустить не удалось — нажмите «Обновить списки»":"registry rolled back, but geo rebuild failed to start — click «Update lists»",
+    "не удалось отменить импорт":"failed to undo import","Импорт сохранён":"Import saved",
     "ничего не найдено":"nothing found","не удалось получить гео-категории":"failed to load geo categories",
     "обновляю гео-списки":"updating geo lists","применяю гео-правила":"applying geo rules",
     "Гео-категории недоступны — обновите систему на роутере («Роутер → Обновление»).":"Geo categories are unavailable — update the system on the router («Router → Update»).",
@@ -9286,8 +9734,8 @@
     "address 0.0.0.0 и ::":"address 0.0.0.0 and ::",
     ", обе семьи. Правило переигрывается на буте; «Выкл» снимает.":", both families. The rule is replayed on boot; «Off» removes it.",
     // — карточка «Каталоги»: обновление и честный прогресс сборки —
-    "«Обновить списки» загружает каталоги и данные выбранных категорий. Обновление по расписанию загружает только список страновых подсетей, если выбран один Китай и другим функциям каталоги не нужны.":
-      "“Update lists” downloads the catalogs and the selected category data. If only China is selected and no other feature needs the catalogs, the scheduled update downloads just the country’s subnet list.",
+    "«Выключить все» снимает активные категории каталога одним проходом. «Обновить списки» загружает каталоги и данные выбранных категорий. Обновление по расписанию загружает только список страновых подсетей, если выбран один Китай и другим функциям каталоги не нужны.":
+      "“Turn all off” turns off a catalog’s active categories in one pass. “Update lists” downloads the catalogs and the selected category data. If only China is selected and no other feature needs the catalogs, the scheduled update downloads just the country’s subnet list.",
     "разобрано файлов":"files parsed","в очереди":"queued",
     "по этому запросу ничего не найдено":"nothing found for this query",
     "в источнике и отборе вместе таких категорий нет":"there are no such categories in this source and filter together",
@@ -9327,6 +9775,8 @@
     "Внешний накопитель включён, но не найден — тяжёлые протоколы с него не запустятся":
       "The external drive is on but not found — the heavy protocols on it will not start",
     "Включён, но не найден":"Enabled but not found",
+    "Накопитель открыт только для чтения — настройки и обновления не сохраняются":
+      "The drive is mounted read-only — settings and updates cannot be saved",
     "События роутера":"Router events",
     // — «центр уведомлений» (модалка колокольчика): статичные строки. Сами события (title/text)
     //   формирует роутер на языке панельного pref lang (nf-i18n.sh), метки уровня/шапка — тут. —
@@ -9347,6 +9797,9 @@
     "Конфиг изменился. Обновите список серверов.":"The config changed. Reload the server list.",
     "Нет подписок для обновления.":"There are no subscriptions to refresh.",
     "Не удалось сохранить результат обновления подписок.":"Could not save the subscription refresh result.",
+    "Не удалось открыть журнал операции для записи":"Could not open the operation log for writing",
+    "Не удалось записать итог операции на накопитель":"Could not save the operation result to the drive",
+    "Накопитель доступен только для чтения":"The drive is read-only",
     "Идёт смена транспорта или сервера — повторите включение VPN.":"A transport or server change is in progress. Try turning VPN on again.",
     "колода ещё не собрана — перезагрузите страницу":"the deck is not assembled yet — reload the page",
     "Вернуть как было":"Restore defaults","Вернуть":"Bring back",
@@ -9530,6 +9983,25 @@
     "роутер ещё не поддерживает эту настройку (обновите скрипты)":"the router does not support this setting yet (update the scripts)",
     "не удалось включить ускорение TCP для Xray — повторите через пару секунд":"could not enable Xray TCP acceleration — try again in a few seconds",
     "не удалось выключить ускорение TCP для Xray — повторите через пару секунд":"could not disable Xray TCP acceleration — try again in a few seconds",
+    "Проводные порты":"Wired ports",
+    "Аппаратная нарезка пакетов (TSO)":"Hardware packet segmentation (TSO)",
+    "Выключаю…":"Turning off…",
+    "Возвращаю…":"Restoring…",
+    "Порт переподключается…":"Port reconnecting…",
+    "Если через VPN по кабелю скачивание очень медленное, а по Wi-Fi нормальное (так бывает на BE6500), выключите. Нарезать пакеты будет процессор роутера — нагрузка чуть выше, только для трафика туннеля. Включить обратно можно в любой момент: роутер вернёт прежние значения.":"If VPN downloads over Ethernet are very slow while Wi-Fi is fine (as on BE6500), turn this off. The router CPU will segment packets instead — slightly higher CPU load, only for tunnel traffic. You can turn it back on at any time: the router restores the original values.",
+    "На роутере нет утилиты ethtool — изменить TSO нельзя.":"ethtool is not installed on this router — TSO cannot be changed.",
+    "На роутере нет утилиты ethtool — изменить TSO нельзя":"ethtool is not installed on this router — TSO cannot be changed",
+    "Нет проводных портов с управляемой TSO":"No wired ports with configurable TSO",
+    "Флаг выключения задан, но управляемых портов на этом роутере нет.":"The off flag is set, but this router has no configurable wired ports.",
+    "Порты из записи не найдены:":"Recorded ports not found:",
+    "нет порта":"port missing",
+    "TSO выключена":"TSO turned off",
+    "TSO возвращена":"TSO restored",
+    "Флаг снят — прежних значений портов не было":"Flag cleared — no previous port values were recorded",
+    "Не удалось выключить TSO на проводных портах":"Could not turn off TSO on wired ports",
+    "Не удалось вернуть прежние значения TSO":"Could not restore previous TSO values",
+    "Роутер не ответил — проверьте соединение и обновите страницу.":"The router did not reply — check the connection and refresh the page.",
+    "Роутер не подтвердил изменение TSO — проверьте состояние и повторите.":"The router did not confirm the TSO change — check its state and try again.",
     "не работает":"not working","открытый · задан роутером":"open · set by the router",
     "DNS сейчас":"DNS right now","DNS — единая точка отказа.":"DNS is a single point of failure.",
     "Роутер не сообщает, чем резолвит: на нём нет слоя шифрованного DNS — обновите систему.":"The router does not report how it resolves: it has no encrypted DNS layer — update the system.",
@@ -10083,9 +10555,6 @@
     "Про накопитель ответа нет — не знаю, где лежит код проекта, на флеше или на накопителе, и разбивку не показываю: её подписи соврали бы.":"No answer about the drive — I do not know whether the project code lives on the flash or on the drive, so the breakdown is not shown: its labels would lie.",
     "Ответ роутера про накопитель получить не удалось — это не значит, что накопителя нет. Если вход в панель истёк — обновите страницу.":"Could not get the router's answer about the drive — that does not mean there is no drive. If the panel login has expired, reload the page.",
     "Что чистить, получить не удалось: роутер ответил не то. Если вход в панель истёк — обновите страницу.":"Could not get what to clean: the router sent something else. If the panel login has expired, reload the page.",
-    "Разбивку памяти получить не удалось: роутер ответил не то. Спрошу ещё раз.":"Could not get the memory breakdown: the router sent something else. I will ask again.",
-    "Роутер не ответил — ниже цифры прошлого ответа. Спрошу ещё раз.":"The router did not answer — the figures below are from the previous answer. I will ask again.",
-    "Свежую разбивку получить не удалось — ниже цифры прошлого ответа. Спрошу ещё раз.":"Could not get a fresh breakdown — the figures below are from the previous answer. I will ask again.",
     "Внешний накопитель включён, но роутер его не видит: протоколы, которые на нём жили, сейчас показаны неустановленными. Не ставьте их заново — воткните накопитель, и они подхватятся сами.":"The external drive is enabled but the router cannot see it: the protocols that lived on it are shown as not installed right now. Do not install them again — plug the drive back in and they are picked up by themselves.",
     "Запускатель":"Launcher","наше на флеше":"ours on the flash","наше, вне каталогов проекта — чистка его не трогает":"ours, outside the project folders — cleanup leaves it alone",
     "Код, настройки и протоколы проекта — на накопителе.":"The project's code, settings and protocols are on the drive.",
@@ -10100,6 +10569,12 @@
     "это ваши файлы, мы их не трогаем":"these are your files, we do not touch them",
     "Каждый файл переезжает с проверкой: копия, контрольная сумма и пробный запуск — и только потом удаление оригинала.":"Every file moves with checks: a copy, a checksum and a trial run — and only then is the original deleted.",
     "Раскладку не сменить, пока накопитель не найден: переезд в обе стороны требует живого накопителя.":"The layout cannot change while the drive is missing: a move in either direction needs a live drive.",
+    "Раскладку не сменить, пока накопитель открыт только для чтения: переезд требует записи.":"The layout cannot change while the drive is read-only: moving requires write access.",
+    "Перенос движков недоступен, пока накопитель открыт только для чтения.":"Moving engines is unavailable while the drive is read-only.",
+    "Накопитель смонтирован только для чтения — настройки, обновления и изменения протоколов не сохраняются. Обычно так бывает после сбоя питания или из-за ошибок файловой системы (особенно на FAT32/exFAT). Перезагрузите роутер или проверьте накопитель на компьютере; если ошибки повторяются, отформатируйте его в ext4.":"The drive is mounted read-only — settings, updates and protocol changes cannot be saved. This usually happens after a power cut or filesystem errors (especially on FAT32/exFAT). Reboot the router or check the drive on a computer; if the errors keep coming back, format it as ext4.",
+    "Внутренний раздел смонтирован только для чтения — настройки и обновления не сохраняются. Перезагрузите роутер; если состояние повторится, проверьте раздел по SSH.":"The internal partition is mounted read-only — settings and updates cannot be saved. Reboot the router; if this happens again, check the partition over SSH.",
+    "Накопитель открыт только для чтения — установить или удалить компоненты сейчас не получится. Перезагрузите роутер или проверьте накопитель на компьютере.":"The drive is read-only — components cannot be installed or removed right now. Reboot the router or check the drive on a computer.",
+    "Накопитель смонтирован только для чтения — настройки, обновления и изменения протоколов не сохраняются.":"The drive is mounted read-only — settings, updates and protocol changes cannot be saved.",
     "Только тяжёлые протоколы":"Heavy protocols only","Всё":"Everything",
     "Xray, Hysteria2 и десинк · код, настройки и ключи на флеше роутера":"Xray, Hysteria2 and desync · code, settings and keys on the router flash",
     "код, настройки, ключи и протоколы · на флеше роутера остаётся запускатель":"code, settings, keys and protocols · the launcher stays on the router flash",
@@ -10114,11 +10589,9 @@
     "Вернуть бинари протоколов на флеш роутера? Места на нём должно хватить.":"Move the protocol binaries back to the router flash? There must be enough room on it.",
     "Перенести тяжёлые бинари на накопитель? Каждый переезжает с проверкой копии и пробным запуском.":"Move the heavy binaries to the drive? Each one moves with a copy check and a trial run.",
     "Вернуть код, настройки и ключи на флеш роутера? Протоколы останутся на накопителе. Панель ненадолго исчезнет и поднимется уже с флеша.":"Move code, settings and keys back to the router flash? Protocols stay on the drive. The panel disappears briefly and comes back from the flash.",
-    "Роутер не ответил — разбивку памяти посчитать не удалось. Спрошу ещё раз через несколько секунд.":"The router did not answer — the memory breakdown could not be computed. I will ask again in a few seconds.",
     "Что можно сделать":"What you can do","Наши логи в памяти":"Our logs in memory",
-    "лежат в /tmp, а /tmp живёт в оперативной памяти: очистить — на экране «Место и накопитель», при перезагрузке они уходят сами":"they are in /tmp, and /tmp lives in RAM: clean them up on the «Space and drive» screen; a reboot clears them by itself",
     "домены включённых категорий dnsmasq держит в памяти — крупная категория стоит мегабайты":"dnsmasq keeps the domains of enabled categories in memory — a large category costs megabytes",
-    "Блокировка рекламы":"Ad blocking","её списки доменов лежат там же, у dnsmasq":"its domain lists sit in the same place, with dnsmasq",
+    "Блокировка рекламы":"Ad blocking",
     "Бинари протоколов":"Protocol binaries","Веб-панель":"Web panel","Скрипты":"Scripts",
     "Конфиги и подписки":"Configs and subscriptions","Списки и гео":"Lists and geo",
     "Состояние и прочее":"State and misc","Мусор":"Junk",
@@ -10335,6 +10808,7 @@
     "Часть файлов могла остаться прежней: повторите обновление или откатитесь к снимку в карточке «Откат».":"Some files may have stayed old: repeat the update or roll back to the snapshot in the «Rollback» card.",
     "Часть файлов могла остаться прежней. Повторите обновление.":"Some files may have stayed old. Repeat the update.",
     "Обновление оборвали на полпути — перезагрузкой роутера или нехваткой памяти.":"The update was cut off halfway — by a router reboot or a lack of memory.",
+    "Обновление прервалось из-за перезагрузки. При загрузке роутер целиком вернул прежнюю версию.":"A reboot interrupted the update. The router restored the entire previous version during startup.",
     "Файлы уже новой версии, но её установщик кончился ошибкой: повторите обновление или откатитесь к снимку в карточке «Откат».":"The files are already the new version, but its installer ended with an error: repeat the update or roll back to the snapshot in the «Rollback» card.",
     "Файлы уже новой версии, но её установщик кончился ошибкой. Повторите обновление.":"The files are already the new version, but its installer ended with an error. Repeat the update.",
     "Ни один файл не заменён — роутер работает на прежней версии. Повторите обновление, когда причина уйдёт; откатываться не нужно.":"No file was replaced — the router runs the previous version. Repeat the update once the cause is gone; there is no need to roll back.",
@@ -10506,16 +10980,32 @@
     // поэтому «показать»/«свернуть»/«считаю…» уже переведены выше — здесь только своё.
     "Что занимает память":"What takes up memory",
     "Роутер не умеет считать разбивку памяти — обновите скрипты роутера.":"This router can't break memory down yet — update the router scripts.",
-    "Проект":"This project","всё, что проект держит в памяти":"everything the project keeps in memory",
-    "Остальное на роутере":"Everything else on the router","прошивка, не трогаем":"the firmware, we don't touch it",
+    "Проект":"This project",
+    "Остальное на роутере":"Everything else on the router",
     "Службы прошивки":"Firmware services","освободить оперативную память":"free up RAM",
     "Остановить веб-панель Xiaomi? Enodia на :8088 останется доступна.":"Stop the Xiaomi web panel? Enodia will remain available on :8088.",
-    "Освободить память: службы прошивки":"Free up memory: firmware services",
     "остановить службы Xiaomi, которыми вы не пользуетесь":"stop Xiaomi services you do not use",
-    "Сумма по строкам выше":"Sum of the rows above",
-    "с «Занято по системе» наверху не сходится в обе стороны: общие страницы засчитаны каждому процессу, а память ядра — драйверов Wi-Fi и сетевого ускорителя, буферов, таблиц соединений — не принадлежит ни одному процессу, и строк у неё нет":"does not match «Used, as the system counts it» above, and not in one direction: shared pages are counted for every process, while kernel memory — Wi-Fi and network accelerator drivers, buffers, connection tables — belongs to no process and has no row",
     "Занято по системе":"Used, as the system counts it",
-    "всего минус доступно; кэш система отдаёт по требованию и в «занято» не идёт":"total minus available; the system hands the cache back on demand, so it isn't counted as used",
+    "Процессы по ЦП":"Processes by CPU",
+    "Процессы":"Processes","Ядро":"Kernel","Процесс":"Process","Чей":"Owner","Пик":"Peak","Работает":"Uptime",
+    "По ядрам":"Per core","Не процессы":"Not processes","Свернуть":"Collapse","Владелец процесса":"Process owner",
+    "проект":"project","прошивка":"firmware","ядро":"kernel",
+    "ожидание диска — простой ЦП, в загрузку не входит":"disk wait is CPU idle time and is not counted in CPU load",
+    "Измеряю нагрузку процессора…":"Sampling CPU load…",
+    "Роутер не умеет показывать сводку по процессам — обновите скрипты роутера.":"This router can't show the process summary yet — update the router scripts.",
+    "Роутер не смог прочитать статистику ЦП — данные недоступны.":"The router could not read CPU statistics — data is unavailable.",
+    "Роутер не ответил — данные о ресурсах получить не удалось. Попробуйте обновить позже.":"The router didn't respond — could not load resource data. Try refreshing later.",
+    "Данные о ресурсах получить не удалось: роутер ответил не то.":"Could not load resource data: unexpected router response.",
+    "Роутер не ответил — данные о памяти получить не удалось.":"The router didn't respond — could not load memory data.",
+    "Данные о памяти получить не удалось: роутер ответил не то.":"Could not load memory data: unexpected router response.",
+    "Роутер не ответил — ниже цифры прошлого замера.":"The router didn't respond — showing numbers from the previous sample below.",
+    "Свежий замер получить не удалось — ниже цифры прошлого замера.":"Could not get a fresh sample — showing numbers from the previous sample below.",
+    "на роутере загрузку почти всегда даёт сеть: пакеты разбирают прерывания ядра, у них нет своего процесса — в таблице это потоки ksoftirqd":"on a router, load is almost always network traffic: packets are handled by kernel interrupts, which have no process of their own — in the table they appear as ksoftirqd threads",
+    "кэш система отдаёт по требованию и в «занято» не идёт; сумма по процессам с «занято» не сходится — общие страницы засчитаны каждому, а память ядра не принадлежит ни одному процессу":"the system hands cache back on demand so it isn't counted as used; the sum of processes doesn't match “used” — shared pages are counted for every process, while kernel memory belongs to no process",
+    "Освободить ресурсы: службы прошивки":"Free up resources: firmware services",
+    "лежат в /tmp, а /tmp живёт в оперативной памяти: очистить — на экране «Место и накопитель»":"live in /tmp, which is in RAM: clear them on the «Space and drive» screen",
+    "Гео-списки и блокировка рекламы":"Geo lists and ad blocking",
+    "частоты процессора, число ядер, температура":"CPU frequencies, core count, temperature",
     "скрипты проекта":"project scripts","запросы панели":"panel requests","uhttpd (панель)":"uhttpd (panel)",
     "нечего показать":"nothing to show",
     "Флеш-память (/data)":"Flash memory (/data)","Сетевые адаптеры":"Network adapters",
@@ -10631,6 +11121,7 @@
     "привязка не начата":"pairing hasn't been started",
     "часы роутера не синхронизированы":"the router's clock isn't synced",
     "двухфакторный вход выключен; вход снаружи закрыт — без второго фактора панель наружу не открывается":"two-factor sign-in turned off; access from outside closed — without the second factor the panel isn't opened to the outside",
+    "двухфакторный вход выключен, но закрыть вход снаружи не удалось — панель может быть открыта наружу под одним паролем; закройте вход снаружи в «Доступе к панели»":"two-factor sign-in turned off, but access from outside couldn't be closed — the panel may be open to the outside under the password alone; close access from outside in Panel access",
     "второй фактор сняли в эту же минуту — вход снаружи не открыт":"the second factor was removed in the same minute — access from outside was not opened",
     "панель не поднята — HTTPS пропущен":"the panel isn't up — HTTPS skipped",
     "включён · сертификат самоподписанный ·":"on · self-signed certificate ·",
@@ -10840,6 +11331,7 @@
     "(роутер ответил не то — команда, возможно, выполнилась; прежде чем повторять, проверьте результат)":"(the router answered something unexpected — the command may have run; check the result before repeating it)",
     "VPN снят — интернет идёт напрямую через провайдера":"The VPN is off — traffic now goes straight through your ISP",
     "Отключение не подтверждено — подробности на экране «Удаление»":"Deactivation unconfirmed — see the “Removal” screen",
+    "Полное удаление не завершено — подробности на экране «Удаление»":"Full removal did not finish — see the “Removal” screen",
     "Снятие оборвалось — подробности на экране «Удаление»":"Taking down broke off — details on the “Removal” screen",
     "Роутер не сообщил, чем кончилось снятие":"The router didn't report how taking down ended",
     "Роутер не ответил, чем кончилось снятие":"The router didn't answer how taking down ended",
@@ -12942,9 +13434,21 @@
   // оригинал (не показываем ru/en-мешанину).
   var I18N_RULES=[
     [/^\[vpn-server\] у работающего сервера отсутствуют параметры AmneziaWG$/,"[vpn-server] The running server has no stored AmneziaWG parameters"],
+    [/^TSO выключена: ([^—]+) — выключена$/,"TSO turned off: $1 — off"],
+    [/^TSO возвращена: ([^—]+) — включена$/,"TSO restored: $1 — on"],
+    [/^TSO возвращена: /,"TSO restored: "],
+    [/^TSO выключена: /,"TSO turned off: "],
+    [/^Флаг снят \(пропущены пропавшие: ([^)]+)\)$/,"Flag cleared (missing ports skipped: $1)"],
+    [/ \(пропущены пропавшие: ([^)]+)\)$/," (missing ports skipped: $1)"],
+    [/^Не удалось изменить TSO на портах: (.+)$/,"Could not change TSO on ports: $1"],
+    [/^Не удалось вернуть TSO на портах: (.+)$/,"Could not restore TSO on ports: $1"],
+    [/ — включена(?=;| \(|$)/g," — on"],
+    [/ — выключена(?=;| \(|$)/g," — off"],
     [/^\[vpn-server\] Для версии 3\.1 обновите AmneziaWG в разделе «Компоненты»\.$/,"[vpn-server] To use version 3.1, update AmneziaWG in Components."],
     [/^\[vpn-server\] не удалось сохранить параметры AmneziaWG$/,"[vpn-server] Could not save AmneziaWG parameters"],
     [/^\[vpn-server\] сервер снят$/,"Home access is off"],
+    [/^\[vpn-server\] не удалось снять правила доступа домой — порт наружу может оставаться открытым$/,"[vpn-server] Could not remove the home access firewall rules — the outside port may still be open"],
+    [/^\[vpn-server\] сервер остановлен, но правила фаервола сняты не полностью — повторите выключение$/,"[vpn-server] The server is stopped, but its firewall rules were not fully removed — turn it off again"],
     [/^\[vpn-server\] не удалось сохранить выключение сервера$/,"[vpn-server] Could not save the shutdown setting"],
     [/^\[vpn-server\] не удалось снять интерфейс awgs0$/,"[vpn-server] Could not remove interface awgs0"],
     [/^\[vpn-server\] не удалось назначить адрес интерфейсу awgs0$/,"[vpn-server] Could not assign an address to awgs0"],
@@ -13123,6 +13627,7 @@
     [/^WARP получен: выход №([2-7]), (\S+) едет через него$/,"WARP received: exit #$1, $2 rides it"],
     [/^Проверить адреса в подсети ([0-9.]+\/24)\? Если найдётся подходящий адрес, роутер применит его к конфигу «(.+)» и при изменении перезапустит выход\.$/,"Check addresses in subnet $1? If an address works, the router will apply it to «\u0001$2» and restart the exit if it changes."],
     [/^«([^«»]*)»: выбран адрес ([0-9.:]+); выход ([№0-9, ]+) не поднялся — откройте его в «Дополнительных выходах»$/,"«\u0001$1»: selected endpoint $2; exit $3 did not come up — open it in «Additional exits»"],
+    ["Категории вернутся к прежнему действию, а созданные импортом группы будут удалены. То, что вы изменили после импорта, останется на месте и будет названо в итоге.","Categories will return to their previous action, and groups created by the import will be deleted. Anything you changed after the import will be kept and named in the verdict."],
     [/^«(.+)»: выбран адрес ([0-9.:]+)$/,"«$1»: selected endpoint $2"],
     [/^WARP получен: выход №([2-7])$/,"WARP received: exit #$1"],
     // THE TAIL IS ANOTHER OWNER'S REFUSAL (road.sh / slots.sh, said here without its «[road] » / «[slots] » prefix): a plain `$2`
@@ -13827,8 +14332,7 @@
     // Склейки с числом/датой в блоке 2FA — только правилами: exact-ключ на «…входом: 3» и
     // «…восстановления: 8» не совпадает никогда (это и держало обе строки русскими).
     ["Устройств с активным входом:","Devices currently signed in:"],
-    // «ещё процессов: 7» и «Проект (RSS) 12.3 МБ в 9 процессах» — склейки с числом.
-    ["ещё процессов:","more processes:"],
+    // «Проект (RSS) 12.3 МБ в 9 процессах» — склейка с числом.
     [/в (\d+) процессах/g,"across $1 processes"],
     ["Осталось кодов восстановления:","Recovery codes left:"],
     [/^вошли /,"signed in "],
@@ -14813,6 +15317,22 @@
     [/выкл(?=[\s.,;:·)\]]|$)/g,"off"],
     ["Активные · ","Active · "],["мимо: ","bypass: "],["блок: ","block: "],
     ["включено категорий:","categories enabled:"],
+    ["Выключить все активные категории каталога «","Turn off all active categories in catalog «"],
+    ["Их правила будут сняты, а данные удалены из памяти и снимка роутера.","Their rules will be removed and their data cleared from router RAM and snapshots."],
+    ["выключаю категории каталога ","turning off catalog categories "],
+    ["Выключаю категории каталога (","Turning off catalog categories ("],
+    [") — пересобираю списки (фоном)",") — rebuilding lists (in background)"],
+    ["В каталоге нет включённых категорий","No categories enabled in this catalog"],
+    ["Отключено категорий:","Categories turned off:"],
+    ["отключено категорий:","categories turned off:"],
+    ["осталось записей:","entries remaining:"],
+    ["Отменить импорт","Undo import"],
+    ["Отменяю импорт — пересобираю списки (фоном)","Undoing import — rebuilding lists (in background)"],
+    ["→ отменяю импорт ","→ undoing import "],
+    ["оставлено (изменено после импорта):","kept (changed after import):"],
+    ["категорий восстановлено:","categories restored:"],["групп удалено:","groups removed:"],
+    ["Импорт отменён","Import undone"],
+    [/ и ещё (\d+)/g," and $1 more"],
     ["стр. ","page "],["· найдено ","· found "],["апстрим ","upstream "],["адр.","addr."],
     // — токены/фразы модалок (составные строки: счётчики, титулы пинга, направления) —
     ["IP и подсети","IP & subnets"],["Группы правил","Rule groups"],
@@ -14837,7 +15357,8 @@
     [/(\d*[02-9]1)\s+домен(?![а-яё])/g,"$1 domains"],[/(\d*[02-9]1)\s+подсеть(?![а-яё])/g,"$1 subnets"],
     [/(\d*[02-9]1)\s+правило(?![а-яё])/g,"$1 rules"],[/(\d*[02-9]1)\s+группа(?![а-яё])/g,"$1 groups"],
     [/(\d*[02-9]1)\s+запись(?![а-яё])/g,"$1 entries"],[/(\d*[02-9]1)\s+источник(?![а-яё])/g,"$1 sources"],
-    [/(\d*[02-9]1)\s+адрес(?![а-яё])/g,"$1 addresses"],
+    [/(\d*[02-9]1)\s+адрес(?![а-яё])/g,"$1 addresses"],[/(\d*[02-9]1)\s+категория(?![а-яё])/g,"$1 categories"],
+    ["категорий","categories"],["категории","categories"],["категория","category"],
     ["Домены","Domains"],["доменов","domains"],["домена","domains"],["домены","domains"],["домен","domain"],
     ["адресов","addresses"],["адреса","addresses"],["адрес","address"],
     // — единицы sourceMgr (длинная форма ВЫШЕ короткой; согласование англ. мн.ч. по русской форме) —
@@ -14882,7 +15403,7 @@
     //   Имена наших процессов в разбивке памяти приезжают со СЧЁТЧИКОМ («запросы панели ×2»),
     //   и точный ключ на них не совпадал НИКОГДА — ни в карточке, ни на экране «О роутере»,
     //   где они живут с самого начала. Переводы совпадают с ключами словаря (за этим следит C89).
-    ["скрипты проекта","project scripts"],["запросы панели","panel requests"],
+    ["скрипты проекта","project scripts"],["запросы панели","panel requests"],["uhttpd (панель)","uhttpd (panel)"],
     // — автообновление подписок: составные строки (возраст прогона + сводка с роутера).
     //   Цельным ключом быть не могут: внутрь подставляются число, возраст и текст сводки. —
     ["последний прогон: ","last run: "],[" — со сбоем"," — with an error"],
@@ -14925,24 +15446,38 @@
     [/Наблюдать (\d+) с/g,"Watch for $1 s"],
     [/(\d+)\s*мин назад/g,"$1 min ago"],[/(\d+)\s*ч назад/g,"$1 h ago"],
     [/(\d+)\s*с назад/g,"$1 s ago"],[/(\d+)\s*дн(?:я|ей|ь)? назад/g,"$1 d ago"],
-    [/(\d[\d.,]*)\s*Гбит\/с/g,"$1 Gbps"],[/(\d[\d.,]*)\s*Мбит\/с/g,"$1 Mbps"],[/(\d[\d.,]*)\s*Кбит\/с/g,"$1 Kbps"],
-    [/(\d[\d.,]*)\s*бит\/с/g,"$1 bps"],[/(\d[\d.,]*)\s*Б\/с/g,"$1 B/s"],
-    [/(\d[\d.,]*)\s*ТБ/g,"$1 TB"],[/(\d[\d.,]*)\s*ГБ/g,"$1 GB"],[/(\d[\d.,]*)\s*МБ/g,"$1 MB"],[/(\d[\d.,]*)\s*КБ/g,"$1 KB"],
-    [/(\d[\d.,]*)\s*Б(?=[\s.,;:·)\]]|$)/g,"$1 B"],[/(\d+)\s*мс(?=[\s.,;:·)\]]|$)/g,"$1 ms"],["(через туннель)","(through the tunnel)"],
-    // — единицы 2-й волны (модалки «О роутере»/«Протоколы») —
-    // мВт СТРОГО перед Вт (иначе «1000 мВт» → «1000 мW»); «1 клиент» перед общим правилом —
-    // иначе единственное число дало бы «1 clients». «д/ч/мин/сек» — аптайм и таймауты.
     // Десятичная запятая — русская («2,4 ГГц»); по-английски дробь пишется точкой, иначе «2,4 GHz» читается как два числа.
-    [/(\d+),(\d+)\s*ГГц/g,"$1.$2 GHz"],
-    [/(\d[\d.,]*)\s*МГц/g,"$1 MHz"],[/(\d[\d.,]*)\s*ГГц/g,"$1 GHz"],
-    [/(\d[\d.,]*)\s*мВт/g,"$1 mW"],[/(\d[\d.,]*)\s*Вт/g,"$1 W"],
+    [/(\d+),(\d+)(\s*)ГГц/g,function(m,a,b,sp){ return a+'.'+b+(sp||' ')+'GHz'; }],
+    // Preserve the caller's number-to-unit separator (plain space vs NBSP U+00A0) in one place across all unit translations.
+    [/(\d[\d.,]*)(\s*)(?:(Гбит\/с|Мбит\/с|Кбит\/с|бит\/с|Б\/с|ТБ|ГБ|МБ|КБ|МГц|ГГц|мВт|Вт)|(Б|мс|мин|сек|д|ч|с)(?=[\s.,;:·)\]]|$))/g,
+      function(m,n,sp,u1,u2){ return n+(sp||' ')+{'Гбит/с':'Gbps','Мбит/с':'Mbps','Кбит/с':'Kbps','бит/с':'bps','Б/с':'B/s','ТБ':'TB','ГБ':'GB','МБ':'MB','КБ':'KB','МГц':'MHz','ГГц':'GHz','мВт':'mW','Вт':'W','Б':'B','мс':'ms','мин':'min','сек':'s','д':'d','ч':'h','с':'s'}[u1||u2]; }],
+    ["(через туннель)","(through the tunnel)"],
     // «1 клиент» тут стоит выше общего правила ИМЕННО ЗАТЕМ, чтобы единственное число не дало
     // «1 clients», — и не давало этого НИКОГДА: хвостовой `\b` после кириллицы не совпадает в
     // принципе (см. разбор у правил подписок; поймано 10.09.2026, живёт с самой строки). Следит C93.
     [/\b1\s*клиент(?![а-яё])/g,"1 client"],[/(\d+)\s*клиент(?:а|ов)?/g,"$1 clients"],
     ["-бит","-bit"],
-    [/(\d+)\s*д(?=[\s.,;:·)\]]|$)/g,"$1 d"],[/(\d+)\s*ч(?=[\s.,;:·)\]]|$)/g,"$1 h"],
-    [/(\d+)\s*мин(?=[\s.,;:·)\]]|$)/g,"$1 min"],[/(\d+)\s*сек(?=[\s.,;:·)\]]|$)/g,"$1 s"],
+    // — Единый экран «Память и процессы» (PILLS-2): динамические подписи окна, легенды, кнопки и раскрытия строки —
+    [/^за (\d+) секунд[уы]?$/,"over $1 s"],
+    [/^Показать все (\d+)$/,"Show all $1"],
+    [/^программы (\d+)\s*%$/,"programs $1\u00a0%"],[/^ядро (\d+)\s*%$/,"kernel $1\u00a0%"],
+    [/^сеть \(прерывания\) (\d+)\s*%$/,"network (interrupts) $1\u00a0%"],[/^ожидание диска (\d+)\s*% \(вне загрузки\)$/,"disk wait $1\u00a0% (not in load)"],
+    [/^программы · /,"programs · "],[/^ядро · /,"kernel · "],[/^сеть — прерывания · /,"network — interrupts · "],
+    [/^проект (\d[\d.,]*)\s*(TB|GB|MB|KB|B)$/,"project $1\u00a0$2"],
+    [/^прошивка (\d[\d.,]*)\s*(TB|GB|MB|KB|B)$/,"firmware $1\u00a0$2"],
+    [/^ядро и драйверы (\d[\d.,]*)\s*(TB|GB|MB|KB|B)$/,"kernel and drivers $1\u00a0$2"],
+    [/^проект · /,"project · "],[/^прошивка · /,"firmware · "],[/^ядро и драйверы · /,"kernel and drivers · "],
+    [/файлы в \/tmp (\d[\d.,]*)\s*(TB|GB|MB|KB|B) \(это RAM\)/g,"files in /tmp $1\u00a0$2 (RAM)"],
+    [/наборы ipset (\d[\d.,]*)\s*(TB|GB|MB|KB|B) \(память ядра\)/g,"ipset sets $1\u00a0$2 (kernel memory)"],
+    [/потоков (\d+)/g,"threads $1"],[/приоритет (-?\d+)/g,"priority $1"],
+    [/запущен сегодня в (\d\d:\d\d)/g,"started today at $1"],
+    [/запущен вчера в (\d\d:\d\d)/g,"started yesterday at $1"],
+    [/запущен (\d\d\.\d\d) в (\d\d:\d\d)/g,"started $1 at $2"],
+    [/работает (\d+\s*(?:d|h|min|s))/g,"running $1"],
+    [/пик (\d[\d.,]*\s*(?:TB|GB|MB|KB|B))/g,"peak $1"],
+    [/лимит памяти Go /g,"Go memory cap "],
+    [/конфиги проекта /g,"project configs "],
+    [/· команда(?=\s|$)/,"· command"],[/^команда(?=\s|$)/,"command"],
     // — КАРТОЧКА «КУДА ИДЁТ ТРАФИК» (шаг 2f): подпись строки склеена с ДОЛЕЙ («основной путь ·
     //   AmneziaWG · 42 %»), а подсказка — с ИМЕНЕМ ИНТЕРФЕЙСА, поэтому точным ключом их не взять.
     //   «дополнительный выход» стоит ЗДЕСЬ, а не выше: длинная фраза purge-alt (« оставлен: он
@@ -15115,8 +15650,11 @@
      1–2). Кириллицы в новом оригинале нет — переводить нечего, прежний оригинал забываем. */
   function _i18nEl(el){
     if(!el || el.nodeType!==1) return;
+    // Respect HTML `translate="no"` for tooltips (`title`, e.g. raw process names) just like
+    // `_i18nText` protects text nodes, while keeping UI `aria-label` on raw containers translatable.
+    var noTitle=!!(el.closest && el.closest('[translate="no"]'));
     for(var i=0;i<I18N_ATTRS.length;i++){
-      var a=I18N_ATTRS[i]; if(!el.hasAttribute(a)) continue;
+      var a=I18N_ATTRS[i]; if((a==='title' && noTitle) || !el.hasAttribute(a)) continue;
       var pk='_i18n_'+a, wk='_i18n_w_'+a, v=el.getAttribute(a);
       if(LANG==='en'){
         if(el[wk]!=null && v===el[wk]) continue;
@@ -16000,6 +16538,286 @@
   // ИТОГ — ПОСТРОЧНО И НА ЭКРАНЕ: у каждой группы, категории и источника свой исход и дверь к созданному. Раньше исход
   // каждой строки знал только журнал, а тост говорил «групп 2» — разбирать «почему не три» было нечем.
   // ============================================================================
+  // ── ИСТОРИЯ ИМПОРТОВ И ОДНОКЛИКОВАЯ ОТМЕНА (GEOCAT-2, ОБЩАЯ ДЛЯ `rt-import` И `#rt-geo`) ─────────────
+  var _impBatches=null, _impNow=0, _impWait=null, _impVerdict=null, geoPollT=null, _geoPollBody=null;
+  function impPad2(n){ return (n<10?'0':'')+n; }
+  function impFmtTime(ts){
+    ts=+ts||0; if(!isFinite(ts) || ts<=0) return '';
+    var d=new Date(ts*1000);
+    return impPad2(d.getDate())+'.'+impPad2(d.getMonth()+1)+' '+impPad2(d.getHours())+':'+impPad2(d.getMinutes());
+  }
+  function impCountsText(b){
+    var g=(b&&b.geo_n|0)||0, r=(b&&b.grp_n|0)||0, p=[];
+    if(g) p.push(g+' '+unitF(g,'категорий'));
+    if(r) p.push(r+' '+unitF(r,'групп'));
+    return p.join(', ');
+  }
+  function impRowTitle(b){
+    var t=impFmtTime(b&&b.ts), lb=String((b&&b.label)||'').trim();
+    var gen=/^(импорт|import)$/i.test(lb);
+    return '<span>Импорт</span>'+(t?(' '+esc(t)):'')+(lb && !gen ? (' · <span class="sens">'+esc(lb)+'</span>') : '');
+  }
+  function impConfirmText(b){
+    var t=impFmtTime(b&&b.ts), lb=String((b&&b.label)||'').trim(), gen=/^(импорт|import)$/i.test(lb);
+    var head='Отменить импорт'+(t?(' '+t):'')+(lb&&!gen?(' («'+lb+'»)'):'')+'?';
+    var list=[];
+    ((b&&b.geos)||[]).forEach(function(x){ list.push(x.label||x.key); });
+    ((b&&b.grps)||[]).forEach(function(x){ list.push('группа «'+(x.name||x.id)+'»'); });
+    var shown=list.length>8 ? list.slice(0,6).join(', ')+' и ещё '+(list.length-6) : list.join(', ');
+    return head + (shown ? ('\n\n'+shown) : '')
+      + '\n\nКатегории вернутся к прежнему действию, а созданные импортом группы будут удалены. То, что вы изменили после импорта, останется на месте и будет названо в итоге.';
+  }
+  function impKeptNames(v){
+    var a=[];
+    ((v&&v.keptGeo)||[]).forEach(function(x){ a.push(x.label||x.key||''); });
+    ((v&&v.keptGrp)||[]).forEach(function(x){ a.push('группа «'+(x.name||x.id||'')+'»'); });
+    return a.filter(Boolean);
+  }
+  function impVerdictToast(v){
+    if(!v.ok) return 'Пересборка после отмены импорта прервалась — проверьте состояние категорий.';
+    var p=[];
+    if(v.geoRestored|0) p.push('категорий восстановлено: '+(v.geoRestored|0));
+    if(v.grpRemoved|0) p.push('групп удалено: '+(v.grpRemoved|0));
+    var kept=impKeptNames(v);
+    var s='Импорт отменён'+(p.length?(': '+p.join(', ')):'');
+    if(v.hasEntries) s+=' · осталось записей: '+geoNumFmt(v.entries|0);
+    if(kept.length) s+=' · оставлено (изменено после импорта): '+kept.join(', ');
+    return s;
+  }
+  function impVerdictHtml(){
+    var v=_impVerdict; if(!v) return '';
+    if(!v.ok) return '<div class="cline wr imp-verdict" role="status"><span>Пересборка после отмены импорта прервалась — проверьте состояние категорий.</span></div>';
+    var p=[];
+    if(v.geoRestored|0) p.push('<span>категорий восстановлено:</span> <b>'+(v.geoRestored|0)+'</b>');
+    if(v.grpRemoved|0) p.push('<span>групп удалено:</span> <b>'+(v.grpRemoved|0)+'</b>');
+    if(!p.length) p.push('<span>без изменений</span>');
+    var entStr=geoNumFmt(v.entries|0);
+    var h='<div class="cline imp-verdict" role="status"><span>Импорт отменён:</span> '+p.join(', ')
+      + (v.hasEntries ? (' · <span>осталось записей:</span> <b>'+entStr+'</b>') : '')+'</div>';
+    var kg=(v.keptGeo||[]), kr=(v.keptGrp||[]);
+    if(kg.length || kr.length){
+      var ks=kg.map(function(x){ return esc(x.label||x.key||''); })
+        .concat(kr.map(function(x){ return '<span>группа</span> «<span class="sens">'+esc(x.name||x.id||'')+'</span>»'; }));
+      h+='<div class="cline wr imp-verdict-kept" role="status"><span>Оставлено (изменено после импорта):</span> '+ks.join(', ')+'</div>';
+    }
+    return h;
+  }
+  function impProgLine(d){
+    var done=(d&&d.upd_done|0)||0, q=(d&&d.upd_queue|0)||0;
+    if(done<0) done=0; if(q<0) q=0;
+    if(done<=0 && q<=0) return '';
+    return '<div class="tiny imp-prog-row"><span>разобрано файлов</span>: '+done+(q?(', <span>в очереди</span> '+q):'')+'</div>';
+  }
+  function impListHtml(opts){
+    var dis=!!((opts&&opts.dis) || _impWait || (typeof riBusy==='function' && riBusy()));
+    var list=_impBatches, h='';
+    if(list && list.length){
+      h+=list.map(function(b){
+        return '<div class="kv imp-row" data-impid="'+esc(b.id)+'"><div class="grow"><div class="k">'+impRowTitle(b)+'</div>'
+          + '<div class="v tiny">'+esc(impCountsText(b))+'</div></div>'
+          + '<button type="button" class="btn sm gh imp-undo" data-impundo="'+esc(b.id)+'"'+(dis?' disabled':'')+'>Отменить</button></div>';
+      }).join('');
+    } else if(list){
+      h+='<div class="cline"><span>Пока нет сохранённых импортов. Импорты до этой версии не отслеживаются.</span></div>';
+    } else {
+      h+='<div class="cline"><span>Импорты до этой версии не отслеживаются.</span></div>';
+    }
+    if(_impWait){
+      var st=_impWait.posting ? 'отменяю импорт…' : (typeof geoRunMsg==='function' ? geoRunMsg(_impWait.prog) : 'обновляю списки…');
+      h+='<div class="tiny imp-state" role="status">'+esc(st)+'</div>' + (_impWait.posting ? '' : impProgLine(_impWait.prog));
+    }
+    h+=impVerdictHtml();
+    if(list && list.length) h+='<div class="tiny imp-note"><span>Импорты до этой версии не отслеживаются.</span></div>';
+    return h;
+  }
+  function impWireGeo(el){
+    if(!el) return;
+    Array.prototype.forEach.call(el.querySelectorAll('.imp-undo'), function(b){
+      b.addEventListener('click', function(){ impUndo(b.getAttribute('data-impundo'), document.getElementById('modal-body'), 'geo'); });
+    });
+  }
+  function geoCatWaiting(){
+    if(typeof _geoCatWait==='undefined' || !_geoCatWait) return false;
+    if(_geoCatWait.body && !screenAlive(_geoCatWait.body)){ _geoCatWait=null; return false; }
+    return true;
+  }
+  function geoCatBtnsSet(dis){
+    var catEl=document.getElementById('geo-cat');
+    if(!catEl || !screenAlive(catEl)) return;
+    Array.prototype.forEach.call(catEl.querySelectorAll('.geo-cat-off,.geo-refresh,.imp-undo'), function(b){ b.disabled=!!dis; });
+  }
+  function impRepaint(){
+    var rb=document.getElementById('ri-batches');
+    if(rb && screenAlive(rb)) rpPut(rb, '<div class="wt"><span>Импорты</span></div>'+impListHtml({}));
+    var gi=document.getElementById('geo-imp');
+    if(gi && screenAlive(gi)){
+      var gRun=!!(typeof _geoD!=='undefined' && _geoD && _geoD.update_state==='RUNNING') || geoCatWaiting();
+      rpPut(gi, '<div class="wt"><span>Импорты</span></div>'+impListHtml({dis:gRun}), function(){ impWireGeo(gi); });
+      geoCatBtnsSet(gRun || !!_impWait);
+    }
+  }
+  function impLoadBatches(){
+    return fetchJson('/cgi-bin/data?section=import_batches').then(function(d){
+      if(d && !d.__fail && !rpBadResp(d) && Array.isArray(d.batches)){
+        _impBatches=d.batches; _impNow=(d.now|0)||0;
+      } else if(_impBatches===null){
+        _impBatches=[];
+      }
+      impRepaint();
+    }).catch(function(){ if(_impBatches===null) _impBatches=[]; impRepaint(); });
+  }
+  function impUndoFinish(okv, d, body, host){
+    var w=_impWait; _impWait=null;
+    if(!w) return;
+    var hasEnt=!!(d && Array.isArray(d.items) && typeof geoTotalEntries==='function');
+    var ent=hasEnt ? geoTotalEntries(d.items) : 0;
+    _impVerdict={ok:okv, geoRestored:w.geoRestored, grpRemoved:w.grpRemoved, keptGeo:w.keptGeo, keptGrp:w.keptGrp, entries:ent, hasEntries:hasEnt && (w.geoRestored>0 || !!w.ranBuild)};
+    var tm=impVerdictToast(_impVerdict);
+    logLine(tm, okv); showToast(tm, okv);
+    if(typeof ovcInvalidate==='function') ovcInvalidate();
+    if(typeof openGroups==='function') navIfShown('rt-groups', openGroups)();
+    if(typeof rpReload==='function') rpReload('all');
+    impLoadBatches();
+    if(host==='geo' && typeof geoAlive==='function' && geoAlive(body)){
+      if(d && d.items) geoRender(body, d); else geoLoad(body);
+    } else {
+      impRepaint();
+    }
+  }
+  var GEO_PRE_RUN_MAX=6;   // ~15 с при опросе раз в 2,5 с: умерший до RUNNING воркер не опрашивается вечно
+  // Разряды — НЕРАЗРЫВНЫМ пробелом: в узкой карточке «Каталоги» обычный рвал число и отрывал единицу («5 517 / записей»).
+  function geoNumFmt(n){ return String(n|0).replace(/\B(?=(\d{3})+(?!\d))/g, '\u00a0'); }
+  function geoBadResp(d){ return !d || !!d.error || !Array.isArray(d.items); }
+  function geoWaitStep(w, d){
+    if(geoBadResp(d)) return {done:true, ok:false};
+    w.netErr=0;
+    if(d.update_state==='RUNNING'){ w.sawRunning=true; w.preTicks=0; return {done:false, ok:true}; }
+    var genAdv=(w.beforeGen!==null && d.upd_gen!==undefined) ? ((d.upd_gen|0) > w.beforeGen) : null;
+    var badSt=(d.update_state==='ABORTED' || d.update_state==='FAILED');
+    if(genAdv===null || genAdv) return {done:true, ok:!badSt};
+    if(w.sawRunning && badSt) return {done:true, ok:false};
+    w.preTicks=(w.preTicks|0)+1;
+    if(w.preTicks>=GEO_PRE_RUN_MAX) return {done:true, ok:false};
+    return {done:false, ok:true};
+  }
+  function geoPollStop(){
+    if(geoPollT){ clearInterval(geoPollT); geoPollT=null; }
+    _geoPollBody=null;
+  }
+  // ONE poller for both `#rt-geo` (geo_update / geo_cat_off) and `#rt-import` / `#rt-geo` (import_undo).
+  // Switching screens mid-operation updates `_geoPollBody` without spawning a second timer.
+  function geoPoll(body){
+    if(body && screenAlive(body)) _geoPollBody=body;
+    if(geoPollT) return;
+    geoPollT=setInterval(function(){
+      var b=(_geoPollBody && screenAlive(_geoPollBody)) ? _geoPollBody : null;
+      if(!b) _geoPollBody=null;
+      var cw=(geoCatWaiting() && !_geoCatWait.posting) ? _geoCatWait : null;
+      if(cw && !b){ _geoCatWait=null; cw=null; }
+      var iw=(_impWait && !_impWait.posting) ? _impWait : null;
+      if(!b && !iw){ geoPollStop(); return; }
+      fetchJson('/cgi-bin/data?section=geo').then(function(d){
+        var b2=(_geoPollBody && screenAlive(_geoPollBody)) ? _geoPollBody : null;
+        if(!b2) _geoPollBody=null;
+        var cw2=(geoCatWaiting() && !_geoCatWait.posting) ? _geoCatWait : null;
+        if(cw2 && !b2){ _geoCatWait=null; cw2=null; }
+        var iw2=(_impWait && !_impWait.posting) ? _impWait : null;
+        if(!b2 && !iw2){ geoPollStop(); return; }
+        var w=cw2 || iw2;
+        var st=w ? geoWaitStep(w, d) : {done:(geoBadResp(d) || d.update_state!=='RUNNING'), ok:(!geoBadResp(d) && d.update_state!=='ABORTED' && d.update_state!=='FAILED')};
+        if(st.done){
+          geoPollStop();
+          var okv=st.ok;
+          if(cw2){
+            var ent=(okv && typeof geoTotalEntries==='function') ? geoTotalEntries((d&&d.items)||[]) : 0;
+            _geoVerdict={ok:okv, off:cw2.off, entries:ent};
+            _geoCatWait=null;
+            if(okv) showToast('Отключено категорий: '+_geoVerdict.off+' · осталось записей: '+geoNumFmt(ent), true);
+            else showToast('Пересборка после отключения прервалась — проверьте состояние категорий.', false);
+          }
+          if(iw2){
+            impUndoFinish(okv, okv ? d : null, b2, b2 ? 'geo' : 'import');
+            return;
+          }
+          if(b2 && typeof geoRender==='function') geoRender(b2, d);
+        } else {
+          if(b2){
+            var stEl=b2.querySelector('.geo-state'); if(stEl && typeof geoRunMsg==='function') stEl.textContent=geoRunMsg(d);
+            var pr=b2.querySelector('.geo-prog'); if(pr && typeof geoProgHtml==='function') pr.innerHTML=geoProgHtml(d);
+          }
+          if(iw2){ iw2.prog=d; impRepaint(); }
+        }
+      }).catch(function(){
+        var b2=(_geoPollBody && screenAlive(_geoPollBody)) ? _geoPollBody : null;
+        if(!b2) _geoPollBody=null;
+        var cw2=(geoCatWaiting() && !_geoCatWait.posting) ? _geoCatWait : null;
+        if(cw2 && !b2){ _geoCatWait=null; cw2=null; }
+        var iw2=(_impWait && !_impWait.posting) ? _impWait : null;
+        if(!b2 && !iw2){ geoPollStop(); return; }
+        var w=cw2 || iw2;
+        if(w && (++w.netErr)>=GEO_PRE_RUN_MAX){
+          geoPollStop();
+          if(cw2){
+            _geoVerdict={ok:false, off:cw2.off, entries:0};
+            _geoCatWait=null;
+            showToast('Пересборка после отключения прервалась — проверьте состояние категорий.', false);
+            if(b2 && typeof _geoD!=='undefined' && _geoD && typeof geoRender==='function') geoRender(b2, _geoD);
+          }
+          if(iw2) impUndoFinish(false, null, b2, b2 ? 'geo' : 'import');
+        }
+      });
+    }, 2500);
+  }
+  function impUndo(id, body, host){
+    if(busy || _impWait || geoCatWaiting() || (typeof riBusy==='function' && riBusy())){
+      if(typeof dvBusy==='function') dvBusy(); else showToast('панель занята — дождитесь конца', false);
+      return;
+    }
+    var list=_impBatches||[], b=null;
+    for(var i=0;i<list.length;i++) if(list[i] && list[i].id===id){ b=list[i]; break; }
+    if(!b) return;
+    if(!askConfirm(impConfirmText(b))) return;
+    _impVerdict=null;
+    // ОДИН итог на экране: прежний итог «Выключить все» говорит число записей ДО этой отмены — рядом с новым он врал
+    // (глаз пользователя 04.12: «осталось 18 761» висело под «Импорт отменён … 5 517»).
+    if(typeof geoVerdictDrop==='function') geoVerdictDrop();
+    _impWait={id:id, host:host, posting:true, beforeGen:null, sawRunning:false, preTicks:0, netErr:0, geoRestored:0, grpRemoved:0, keptGeo:[], keptGrp:[], prog:null};
+    impRepaint();
+    logLine('→ отменяю импорт «'+(b.label||id)+'»', null);
+    subPost({action:'import_undo', id:id}).then(function(ans){
+      if(!ans || !ans.ok){
+        var em=(ans && ans.msg) || 'не удалось отменить импорт';
+        _impWait=null;
+        logLine(em, false); showToast(em, false);
+        impRepaint();
+        impLoadBatches();
+        if(host==='geo' && typeof geoAlive==='function' && geoAlive(body)) geoLoad(body);
+        return;
+      }
+      _impWait.posting=false;
+      _impWait.geoRestored=ans.geo_restored|0;
+      _impWait.grpRemoved=ans.grp_removed|0;
+      _impWait.keptGeo=Array.isArray(ans.kept_geo) ? ans.kept_geo : [];
+      _impWait.keptGrp=Array.isArray(ans.kept_grp) ? ans.kept_grp : [];
+      _impWait.beforeGen=(ans.before_gen!=null) ? (ans.before_gen|0) : null;
+      _impWait.ranBuild=(ans.running===true);
+      if(ans.running===false || (ans.running!==true && _impWait.geoRestored===0)){
+        impUndoFinish(true, null, body, host);
+        return;
+      }
+      impRepaint();
+      geoPoll(host==='geo' && typeof geoAlive==='function' && geoAlive(body) ? body : null);
+    }, function(){
+      _impWait=null;
+      logLine('роутер не ответил', false); showToast('роутер не ответил', false);
+      impRepaint();
+      impLoadBatches();
+      if(host==='geo' && typeof geoAlive==='function' && geoAlive(body)) geoLoad(body);
+    });
+  }
+  function riBatchesCard(){
+    return '<div class="card wfull" id="ri-batches"><div class="wt"><span>Импорты</span></div>'+impListHtml({})+'</div>';
+  }
   var RI_SRC=[['text','Текст или файл','i-list','xray, sing-box, Clash, RoutingA'],
               ['sub','Подписка','i-dl','роутер скачает её сам']];
   // Куда ложится «заблокировать»: у одиночного домена блок есть (`domain_block`), но пачка из сотни доменов — это сотня
@@ -16334,9 +17152,9 @@
     h+='<div class="sr-only" id="ri-live" aria-live="polite"></div>';
     // Идёт или закончен импорт — показываем ЕГО, а раскладку прячем: выбор по тегам уже отправлен, и живые `select` рядом с
     // итогом читались бы как «можно поменять и оно поменяется».
-    if(_riRun) return h+riOutCard()+'</div>';
+    if(_riRun) return h+riOutCard()+riBatchesCard()+'</div>';
     if(r && r.res){ if(r.res.tags.length) h+=riMapCard(r); h+=riOutCard(); }
-    return h+'</div>';
+    return h+riBatchesCard()+'</div>';
   }
   // Раскрытые спойлеры («Показать все», «Пропущено», исходник) ПЕРЕЖИВАЮТ перерисовку: её зовут смена выбора и тик статуса, и
   // человек, читавший исходные правила, иначе терял их на каждом движении.
@@ -16397,28 +17215,34 @@
   }
   // ОТПРАВКА — ПОСЛЕДОВАТЕЛЬНО, ПО ОДНОМУ ЗАПРОСУ В ВОЗДУХЕ: каждая группа на роутере — пересборка наборов и перезапуск
   // dnsmasq, и залп из десятка положил бы DNS всей сети. Тяжёлую пересборку гео (`geo_apply`) зовём РОВНО один раз в конце.
-  function riSend(it){
+  function riBatchLabel(f, r){
+    if(f.src==='sub'){ var s=riSubOf(f.sub); return (s && s.label) || f.sub || 'Подписка'; }
+    if(r && r.file) return r.file;
+    return (r && r.res && r.res.fmt) || riTextFrom();
+  }
+  function riSend(it, batch){
     function soft(p){ return p.then(function(d){ return d; }, function(){ return {__net:1}; }); }
     function st(d){
       if(d && d.__net) return {ok:false, msg:'роутер не ответил'};
       return (d && d.ok) ? {ok:true} : {ok:false, msg:(d && d.msg) || 'роутер ответил не то'};
     }
+    function withB(o){ if(batch) o.batch=batch; return o; }
     if(it.k==='grp')
-      return soft(subPost({action:'grp_new', dir:it.act, slot:String(it.slot), name:it.name, content:b64utf8(it.doms.concat(it.cidrs).join('\n'))})).then(function(d){
+      return soft(subPost(withB({action:'grp_new', dir:it.act, slot:String(it.slot), name:it.name, content:b64utf8(it.doms.concat(it.cidrs).join('\n'))}))).then(function(d){
         // Ответ МАШИННЫЙ ({ok,id,n}). Пустая группа — НЕ созданное правило, как бы ни выглядел ответ (разбор у `rnSend`).
         if(d && d.ok && /^g[0-9]+$/.test(String(d.id||'')) && (d.n|0)>0) return {ok:true, id:String(d.id), n:d.n|0};
         return (d && d.ok) ? {ok:false, msg:'роутер не принял ни одного значения — проверьте домены и адреса'} : st(d);
       });
     if(it.k==='src')
       return soft(subPost({action:'src_add_blob', cat:it.cat, btype:'text', format:RI_CAT[it.cat][1], label:it.name, content:b64utf8(it.vals.join('\n'))})).then(st);
-    return soft(subPost({action:'geo_set', key:it.key, act:it.act})).then(function(d){
+    return soft(subPost(withB({action:'geo_set', key:it.key, act:it.act}))).then(function(d){
       var s=st(d);
       if(!s.ok) return s;
       s.geo=true;
       if(it.act!=='vpn') return s;
       // Выход пишем ВСЕГДА, в том числе «основной» (0): у geo.sh выход переживает смену действия, пока оно «в VPN», — без
       // этой записи категория, ехавшая через выход №3, осталась бы на нём при выборе «в VPN — основной».
-      return soft(subPost({action:'geo_slot', key:it.key, slot:String(it.slot)})).then(function(d2){
+      return soft(subPost(withB({action:'geo_slot', key:it.key, slot:String(it.slot)}))).then(function(d2){
         return st(d2).ok ? s : {ok:false, geo:true, msg:'категория включена, а выход не записан — назначьте его на экране «Гео-списки»'};
       });
     });
@@ -16434,7 +17258,8 @@
     var items=P.items.map(function(it){ var c={}; for(var k in it) c[k]=it[k]; if(!riSendable(it)) c.st={skip:true}; return c; });
     if(items.some(function(it){ return !it.st && riBlocks(it); })
        && !askConfirm('Импорт включит блокировку: заблокированное перестанет открываться на всех устройствах сети. Продолжить?')) return;
-    var run=_riRun={items:items, done:false, geo:'', src:f.src, tag:f.sub}, i=0, geoT=false, nSend=items.filter(function(it){ return !it.st; }).length, nDone=0;
+    var btok='s'+Math.floor(Date.now()/1000)+'_'+Math.floor(Math.random()*1e9).toString(36);
+    var run=_riRun={items:items, done:false, geo:'', src:f.src, tag:f.sub, batch:btok, label:riBatchLabel(f, r)}, i=0, geoT=false, nSend=items.filter(function(it){ return !it.st; }).length, nDone=0;
     // В ЖУРНАЛ — как у `postAction`: его читают, когда разбирают «нажал, а не сработало».
     logLine('→ импорт правил маршрутизации ('+nSend+')', null);
     setBusy(true, 'импортирую правила…');
@@ -16444,15 +17269,19 @@
       if(i>=items.length){ finish(); return; }
       var it=items[i++];
       it.st='wait'; riOutPaint();
-      riSend(it).then(function(s){
+      riSend(it, run.batch).then(function(s){
         it.st=s; if(s.geo) geoT=true;
         logLine(riLogName(it)+(s.ok ? (it.k==='grp' ? (': записей '+s.n+' ('+s.id+')') : ': готово') : (': '+s.msg)), s.ok);
         riOutPaint(); riSay(trNow('Импортирую…')+' '+(++nDone)+'/'+nSend); step();
       });
     })();
     function finish(){
+      var hasBatch=items.some(function(it){ return (it.k==='grp' || it.k==='geo') && it.st && !it.st.skip && (it.st.ok || it.st.geo); });
       (geoT ? subPost({action:'geo_apply'}) : Promise.resolve(null)).then(function(d){ if(geoT) run.geo=(d && d.ok) ? 'ok' : 'fail'; },
                                                                           function(){ run.geo='fail'; }).then(function(){
+        if(!hasBatch) return null;
+        return subPost({action:'import_commit', batch:run.batch, label:run.label}).catch(function(){ return null; });
+      }).then(function(){
         run.done=true; setBusy(false);
         var okN=0, badN=0;
         items.forEach(function(it){ if(it.st && !it.st.skip){ if(it.st.ok) okN++; else badN++; } });
@@ -16460,6 +17289,7 @@
         var msg='импортировано: '+okN+(badN ? (', не вышло: '+badN) : '')+(run.geo==='fail' ? ' — пересборку гео запустить не удалось' : '');
         logLine(msg, !badN && run.geo!=='fail'); showToast(msg, !badN && run.geo!=='fail');
         if(okN) ovcInvalidate();
+        if(hasBatch) impLoadBatches();
         // Счётчики групп у выходов и списки правил изменились — перерисовываем тех, кого видно (страницу раздела — даже скрытую).
         navIfShown('cn-exits', openExits)(); navIfShown('cn-exit', exitScrOpen)(); navIfShown('rt-groups', openGroups)(); rpReload('all');
         if(!navShows('rt-import')) return;
@@ -16470,6 +17300,7 @@
   function riReset(){ _riF=null; _riRun=null; }
   function riHit(el){
     var a;
+    if((a=el.getAttribute('data-impundo'))){ impUndo(a, document.getElementById('modal-body'), 'import'); return; }
     if((a=el.getAttribute('data-ris'))){ if(riHold()) return; var f=riForm(); f.src=a; if(a==='sub' && !f.sub && !f.lostSub && _riD && _riD.subs && _riD.subs.length) f.sub=_riD.subs[0].tag; riPaint(); return; }
     if((a=el.getAttribute('data-rix'))){
       var e=RT_EX[parseInt(a,10)|0], ta=document.getElementById('ri-raw');
@@ -16496,7 +17327,7 @@
       openRuleImport({focus: src==='sub' ? '[data-ric="fetch"]' : '#ri-raw'});
     }
   }
-  function riAttr(el){ return el.getAttribute('data-ris') || el.getAttribute('data-rix') || el.getAttribute('data-ric'); }
+  function riAttr(el){ return el.getAttribute('data-ris') || el.getAttribute('data-rix') || el.getAttribute('data-ric') || el.getAttribute('data-impundo'); }
   function riWire(body){
     body.addEventListener('click', function(e){
       var el=e.target;
@@ -16570,6 +17401,8 @@
     var body=document.getElementById('modal-body');
     loading(body);
     var g=++_riGen;
+    _impVerdict=null;
+    impLoadBatches();
     function soft(p){ return p.then(function(d){ return d; }, function(e){ return {__fail:(e && e.net) ? 'net' : 'bad'}; }); }
     Promise.all([soft(fetchJson('/cgi-bin/data?section=subs')), soft(rpSlots()), soft(rtLoadGeoKeys()),
                  soft(fetchJson('/cgi-bin/data?section=geo_active')), soft(fetchJson('/cgi-bin/data?section=groups')),
@@ -25200,7 +26033,7 @@
                   blocked:'заблокированное в РФ — подсети (geoip) и домены (geosite)',
                   country:'весь пул адресов страны (geoip)'};
   var GEO_TABS=[['active','Активные'],['all','Все'],['vpn','В VPN'],['bypass','Мимо'],['block','Блок'],['desync','В десинк']];
-  var geoTab='all', geoSrc='all', geoQuery='', geoPollT=null, geoApplyT=null, geoNow=0, geoPage=0;
+  var geoTab='all', geoSrc='all', geoQuery='', geoApplyT=null, geoNow=0, geoPage=0;
   var geoUpstream='', geoUpstreamRf='', geoUpstreamIpd='', geoFreshTried=false;   // даты свежести v2fly/runetfreedom/ipdeny + разовая подкачка
   var geoZapret=false;   // умеет ли роутер десинк вообще (бинарь nfqws + NFQUEUE в ядре)
   // …а ЭТО — «работает ли действие „в десинк" ПРЯМО СЕЙЧАС»: правила гео-десинка ставит только
@@ -25212,7 +26045,7 @@
   var geoRam=null;
   // ПОСЛЕДНИЙ ОТВЕТ РОУТЕРА — для перерисовки ФАКТОВ опросом статуса (`geoCurPaint`): чипы строк, строка помехи и числа
   // «Что выбрано» зависят от cur.*, а каталог переспрашивать ради них нельзя (1,5 с и 305 КБ).
-  var _geoLast=null, _geoD=null, _geoCurKey='';
+  var _geoLast=null, _geoD=null, _geoCurKey='', _geoCatWait=null, _geoVerdict=null;
   // Байты ОЗУ, которых будет стоить категория. Только по ТОЧНОМУ счётчику (`ts>0`): до закачки
   // у сервисов v2fly в каталоге стоит «—», и выдумывать за них число нельзя. 0 = не показываем.
   function geoRamB(it){
@@ -25241,14 +26074,15 @@
   function openGeo(){
     openModal(null, {route:'rt-geo', deck:true});
     var body=document.getElementById('modal-body'); loading(body);
-    geoFreshTried=false; geoQuery=''; geoPage=0;
+    geoFreshTried=false; geoQuery=''; geoPage=0; _geoCatWait=null; _geoVerdict=null; _impVerdict=null;
     // Поллинг сборки держал ССЫЛКУ НА ПРЕЖНЕЕ ТЕЛО: открыли экран заново во время сборки — старый тик гасил сам себя
     // (тело мертво) и обнулял `geoPollT`, а новому телу поллинг уже не заводился, потому что на момент `geoRender`
     // таймер ещё существовал. Снимаем его при входе: владелец поллинга — показанный экран.
-    if(geoPollT){ clearInterval(geoPollT); geoPollT=null; }
+    if(_impWait) _geoPollBody=null; else geoPollStop();
     // Список включённых доп-выходов — для чипа факта и селектора «через» у vpn-категорий — и правила
     // одиночных доменов для карточки найденного домена. Оба не падают (catch внутри) — рендер
     // не блокируется, в худшем случае карточка домена просто не подсветит текущее состояние.
+    impLoadBatches();
     Promise.all([rpSlots(), geoLoadDomRules()]).then(function(){ geoLoad(body); });
   }
   function geoLoadDomRules(){
@@ -25274,17 +26108,6 @@
     var done=(d&&d.upd_done|0)||0, q=(d&&d.upd_queue|0)||0;
     if(!done && !q) return 'обновляю списки…';
     return 'обновляю списки… разобрано файлов: '+done+(q?(', в очереди '+q):'');
-  }
-  function geoPoll(body){
-    if(geoPollT) return;
-    geoPollT=setInterval(function(){
-      if(!geoAlive(body)){ clearInterval(geoPollT); geoPollT=null; return; }
-      fetchJson('/cgi-bin/data?section=geo').then(function(d){
-        if(!geoAlive(body)){ clearInterval(geoPollT); geoPollT=null; return; }
-        if(!d || d.update_state!=='RUNNING'){ clearInterval(geoPollT); geoPollT=null; geoRender(body,d); }
-        else { var st=body.querySelector('.geo-state'); if(st) st.textContent=geoRunMsg(d); var pr=body.querySelector('.geo-prog'); if(pr) pr.innerHTML=geoProgHtml(d); }
-      }).catch(function(){});
-    }, 2500);
   }
   // После смены действия — отложенная сборка сетов (одна на пачку кликов; docs: сбор из кэша,
   // недостающие ключи geo.sh докачает сам). Ждём, пока отпустит busy предыдущего geo_set.
@@ -25616,22 +26439,119 @@
     return '<div class="prow"><div class="grow tiny"><span>разобрано файлов</span>: '+done+(q?(', <span>в очереди</span> '+q):'')+'</div></div>'
       + '<div class="cline">У некоторых категорий список собран из сотни вложенных файлов, и сборка занимает минуты: числа идут по текущей категории.</div>';
   }
+  function geoCatStats(items){
+    var st={service:{on:0,known:0,entries:0,items:[]}, blocked:{on:0,known:0,entries:0,items:[]}, country:{on:0,known:0,entries:0,items:[]}};
+    (items||[]).forEach(function(it){
+      var a=it && it.action; if(!a || a==='off') return;
+      var b=st[it.type]; if(!b) return;
+      b.on++; b.items.push(it);
+      if((it.ts|0)>0){ b.known++; b.entries+=(it.count|0); }
+    });
+    return st;
+  }
+  function geoTotalEntries(items){
+    var t=0;
+    (items||[]).forEach(function(it){ if(it && it.action && it.action!=='off' && (it.ts|0)>0) t+=(it.count|0); });
+    return t;
+  }
+  function geoItemName(it, list){
+    var lb=it.label||it.key||'';
+    var dup=(list||[]).filter(function(x){ return (x.label||x.key||'')===lb; }).length>1;
+    if(!dup) return lb;
+    var k=String(it.key||'');
+    if(/^rfip-/.test(k)) return lb+' (geoip)';
+    if(/^rfgs-/.test(k)) return lb+' (geosite)';
+    return lb+' ('+(it.kind==='domain'?'geosite':'geoip')+')';
+  }
+  function geoCatConfirm(type, list){
+    var names=list.map(function(it){ return geoItemName(it, list); });
+    var shown=names.length>8 ? names.slice(0,6).join(', ')+' и ещё '+(names.length-6) : names.join(', ');
+    return 'Выключить все активные категории каталога «'+(GEO_SRC_NM[type]||type)+'» ('+list.length+')?\n\n'
+      + shown + '\n\nИх правила будут сняты, а данные удалены из памяти и снимка роутера.';
+  }
+  // Начало «Выключить все» или отмены импорта снимает ОБА прежних итога — и в памяти, и с экрана: каждый говорит «осталось
+  // записей» на свой момент, и два числа рядом читались как противоречие (глаз пользователя 04.12).
+  function geoVerdictDrop(){
+    _geoVerdict=null; _impVerdict=null;
+    var q=document.querySelectorAll('.geo-verdict, .imp-verdict, .imp-verdict-kept');
+    for(var i=0;i<q.length;i++) if(q[i].parentNode) q[i].parentNode.removeChild(q[i]);
+  }
+  function geoVerdictHtml(){
+    var v=_geoVerdict; if(!v) return '';
+    if(!v.ok) return '<div class="cline wr geo-verdict" role="status"><span>Пересборка после отключения прервалась — проверьте состояние категорий.</span></div>';
+    return '<div class="cline geo-verdict" role="status"><span>Отключено категорий:</span> <b>'+(v.off|0)+'</b> · <span>осталось записей:</span> <b>'+geoNumFmt(v.entries|0)+'</b></div>';
+  }
   function geoCatHtml(d, running, items){
-    var c=geoCounts(items||[]);
+    var c=geoCounts(items||[]), cs=geoCatStats(items||[]), isRun=running;
+    running=!!(running || geoCatWaiting() || _impWait);
     var rows=[['service',geoUpstream],['blocked',geoUpstreamRf],['country',geoUpstreamIpd]].map(function(r){
-      return '<div class="kv"><div class="grow"><div class="k">'+esc(GEO_SRC_NM[r[0]])+'</div><div class="v">'+esc(GEO_SRC_DS[r[0]])+'</div></div>'
-        + (r[1] ? '<span class="tiny"><span>апстрим</span> '+esc(geoFreshLabel(r[1]))+'</span>' : '<span class="chip">дата неизвестна</span>')+'</div>';
+      var st=cs[r[0]];
+      var fr=r[1] ? ('<span>апстрим</span> '+esc(geoFreshLabel(r[1]))) : '<span class="chip">дата неизвестна</span>';
+      var pend=st.on-st.known;
+      var cnt=st.on
+        ? ('<span>включено:</span> <b>'+st.on+'</b>'
+          + (st.known ? (' · <b>'+geoNumFmt(st.entries)+'\u00a0'+unitF(st.entries,'записей')+'</b>') : '')
+          + (pend ? (st.known ? (' · <span>не скачано:</span> <b>'+pend+'</b>') : ' · <span>ещё не скачано</span>') : ''))
+        : '<span>ничего не включено</span>';
+      var btn=st.on
+        ? '<button type="button" class="btn sm gh geo-cat-off" data-gcoff="'+r[0]+'" data-gact="coff:'+r[0]+'"'+(running?' disabled':'')+'>Выключить все</button>'
+        : '';
+      return '<div class="kv geo-cat-row" data-gcat="'+r[0]+'"><div class="grow"><div class="k">'+esc(GEO_SRC_NM[r[0]])+'</div><div class="v">'+esc(GEO_SRC_DS[r[0]])+'</div>'
+        + '<div class="tiny geo-cat-meta">'+fr+'</div><div class="tiny geo-cat-cnt">'+cnt+'</div></div>'+btn+'</div>';
     }).join('');
+    var stTxt=(_geoCatWait && _geoCatWait.posting) ? 'выключаю категории…'
+      : (running ? geoRunMsg(d) : (c.on?('включено категорий: '+c.on):'ничего не выбрано'));
     return '<div class="wt">Каталоги</div>'+rows
-      + '<div class="cline">«Обновить списки» загружает каталоги и данные выбранных категорий. Обновление по расписанию загружает только список страновых подсетей, если выбран один Китай и другим функциям каталоги не нужны.</div>'
+      + '<div class="cline">«Выключить все» снимает активные категории каталога одним проходом. «Обновить списки» загружает каталоги и данные выбранных категорий. Обновление по расписанию загружает только список страновых подсетей, если выбран один Китай и другим функциям каталоги не нужны.</div>'
       + '<div class="acts"><button type="button" class="btn geo-refresh" data-gact="upd"'+(running?' disabled':'')+'>Обновить списки</button>'
       // Вход в мастер импорта ИЗ ЭТОГО экрана. Раньше мастер жил только в ⋮ подписки — то есть
       // человек, переносящий правила из v2rayA/Clash, находил его случайно или не находил вовсе,
       // хотя половина чужого конфига (geosite/geoip) ложится ровно сюда, в гео-категории.
       + '<button type="button" class="btn gh geo-import" data-gact="imp">Импорт правил…</button>'
-      + '<span class="grow"></span><span class="tiny geo-state">'+esc(running ? geoRunMsg(d) : (c.on?('включено категорий: '+c.on):'ничего не выбрано'))+'</span></div>'
-      + '<div class="geo-prog">'+(running?geoProgHtml(d):'')+'</div>'
+      + '<span class="grow"></span><span class="tiny geo-state">'+esc(stTxt)+'</span></div>'
+      + '<div class="geo-prog">'+(isRun?geoProgHtml(d):'')+'</div>'
+      + geoVerdictHtml()
+      + '<div class="geo-imp sep" id="geo-imp"><div class="wt"><span>Импорты</span></div>'+impListHtml({dis:running})+'</div>'
       + noteBox('Всё тяжёлое — закачки, кэш, дедупликация — идёт в оперативной памяти, на флеш ложится только результат. Сами списки живут в памяти ЯДРА, а не файлом: поэтому цена категории в ОЗУ стоит прямо в её строке.','info');
+  }
+  function geoCatOff(body, items, type){
+    if(busy || geoCatWaiting() || _impWait){ dvBusy(); return; }
+    var list=(geoCatStats(items)[type]||{}).items||[];
+    if(!list.length) return;
+    if(!askConfirm(geoCatConfirm(type, list))) return;
+    geoVerdictDrop();
+    var w={type:type, off:list.length, body:body, beforeGen:(_geoD&&_geoD.upd_gen!=null)?(_geoD.upd_gen|0):null, posting:true};
+    _geoCatWait=w;
+    geoCatBtnsSet(true);
+    var catEl=document.getElementById('geo-cat');
+    if(catEl && screenAlive(catEl)){
+      var st=catEl.querySelector('.geo-state'); if(st) st.textContent='выключаю категории…';
+    }
+    var onNet=function(){
+      if(_geoCatWait===w) _geoCatWait=null;
+      if(geoAlive(body)) geoLoad(body);
+    };
+    if(!postAction('geo_cat_off', null, 'выключаю категории каталога '+(GEO_SRC_NM[type]||type), {type:type}, function(ans){
+      if(!geoAlive(body)){ if(_geoCatWait===w) _geoCatWait=null; return; }
+      if(!ans || !ans.ok){
+        if(_geoCatWait===w) _geoCatWait=null;
+        if(_geoD) geoRender(body, _geoD); else geoCatBtnsSet(false);
+        return;
+      }
+      var offN=(ans.off!=null) ? (ans.off|0) : list.length;
+      if(ans.running===false || offN===0){
+        if(_geoCatWait===w) _geoCatWait=null;
+        _geoVerdict={ok:true, off:offN, entries:geoTotalEntries(items)};
+        geoLoad(body);
+        return;
+      }
+      _geoCatWait={type:type, off:offN, body:body, beforeGen:(ans.before_gen!=null)?(ans.before_gen|0):null, posting:false, sawRunning:false, preTicks:0, netErr:0};
+      var st2=body.querySelector('.geo-state'); if(st2) st2.textContent=geoRunMsg(_geoD);
+      geoPoll(body);
+    }, onNet)){
+      if(_geoCatWait===w) _geoCatWait=null;
+      if(geoAlive(body) && _geoD) geoRender(body, _geoD); else geoCatBtnsSet(false);
+    }
   }
   function geoRender(body,d){
     if(!d || d.error){ oops(body,'нет данных'); return; }
@@ -25670,7 +26590,7 @@
       + '<div class="card" id="geo-cat">'+geoCatHtml(d, running, items)+'</div></div></div>';
     geoWire(body,items);
     focusBack(body, fsig);
-    if(running) geoPoll(body);
+    if(running || (_impWait && !_impWait.posting) || (_geoCatWait && !_geoCatWait.posting)) geoPoll(body);
     // Разово подтянуть дату апстрим-коммита v2fly (GitHub API), если кэш пуст — фоном (silent), затем перерисовать.
     if(!geoFreshTried && !geoUpstream){
       geoFreshTried=true;
@@ -25711,9 +26631,22 @@
     if(s) s.addEventListener('input', function(){ geoQuery=s.value||''; geoPage=0; geoTabsPaint(items); geoPaint(body,items); });
     geoBindActs(body,items);
     var rf=body.querySelector('.geo-refresh');
-    if(rf) rf.addEventListener('click', function(){ postAction('geo_update',null,'обновляю гео-списки',{}, function(){ setTimeout(function(){ if(geoAlive(body)){ geoLoad(body); geoPoll(body); } }, 600); }); });
+    if(rf) rf.addEventListener('click', function(){
+      if(busy || geoCatWaiting() || _impWait){ dvBusy(); return; }
+      geoCatBtnsSet(true);
+      var st=body.querySelector('.geo-state'); if(st) st.textContent='обновляю списки…';
+      if(!postAction('geo_update', null, 'обновляю гео-списки', {},
+        function(){ setTimeout(function(){ if(geoAlive(body)){ geoLoad(body); geoPoll(body); } }, 600); },
+        function(){ if(geoAlive(body)) geoLoad(body); })){
+        geoCatBtnsSet(false);
+      }
+    });
     var gi=body.querySelector('.geo-import');
     if(gi) gi.addEventListener('click', function(){ openRuleImport({src:'text'}); });
+    Array.prototype.forEach.call(body.querySelectorAll('.geo-cat-off'), function(b){
+      b.addEventListener('click', function(){ geoCatOff(body, items, b.getAttribute('data-gcoff')); });
+    });
+    impWireGeo(document.getElementById('geo-imp'));
   }
   function geoBindActs(body,items){
     var pv=body.querySelector('.geo-prev'), nx=body.querySelector('.geo-next');
@@ -29727,14 +30660,16 @@
   function dohPollStart(){ dohIP.start(); }
 
   // ---- ЭКРАН «ПАРАМЕТРЫ СЕТИ» (`nw-tune`) ----
-  // Три тумблера роутера, у каждого своя карточка: IPv6 клиентам, MTU туннеля, потолок памяти туннеля. Чипы ленты MTU и IPv6
+  // Настройки роутера, у каждой своя карточка: IPv6 клиентам, TSO проводных портов, ускорение TCP для Xray, MTU туннеля, потолок
+  // памяти туннеля (раскладка — в ntScrHtml). Чипы ленты MTU и IPv6
   // доводят взгляд до своей карточки (`openAt`). Намерение человека — из `prefs`, факт MTU из ядра — из опроса ленты.
   function openNetTune(){
     var fsig=focusMark();
     openModal(null, {route:'nw-tune', deck:true});
     var body=document.getElementById('modal-body'), t0=Date.now(), rep=navIfShown('nw-tune', openNetTune); loading(body);
-    loadPrefs().then(function(){
-      if(!screenAlive(body)) return;
+    Promise.all([loadPrefs(), ntWtRead()]).then(function(result){
+      if(!screenAlive(body) || !navShows('nw-tune')) return;
+      _ntWtState.status=result[1]; _ntWtState.verdict=null;
       // Настройки не пришли — экрана нет: тумблеры по прошлому ответу показали бы состояние, которого на роутере может не быть.
       if(_prefsAt<t0){ setFocusApply(null); oops(body,'не удалось получить параметры сети'); return; }
       body.innerHTML=ntScrHtml();
@@ -29804,6 +30739,86 @@
       if(c.checked!==x.req) c.checked=x.req;
     }, function(){ _ntXrdBusy=false; });
   }
+  var _ntWtState={status:null, label:'', verdict:null};
+  function ntWtVisible(wt){
+    return !!(wt && (wt.off || (wt.available && wt.eligible.length)));
+  }
+  function ntWtView(wt){
+    if(_ntWtState.label) return {cls:' wr', html:esc(_ntWtState.label)};
+    var d=_ntWtState.verdict;
+    if(d) return {cls:d.ok?'':' er', html:esc(d.msg)};
+    if(!wt.available) return {cls:' wr', html:'На роутере нет утилиты ethtool — изменить TSO нельзя.'};
+    var ons=[], offs=[], parts=[];
+    wt.ports.forEach(function(p){ (p.tso==='on'?ons:offs).push(p['if']); });
+    if(ons.length) parts.push('<span class="mono" translate="no">'+esc(ons.join(', '))+'</span> — <span>включена</span>');
+    if(offs.length) parts.push('<span class="mono" translate="no">'+esc(offs.join(', '))+'</span> — <span>выключена</span>');
+    if(wt.missing.length) parts.push('<span>Порты из записи не найдены:</span> <span class="mono" translate="no">'+esc(wt.missing.join(', '))+'</span>');
+    return {cls:'', html:parts.join('; ') || 'Флаг выключения задан, но управляемых портов на этом роутере нет.'};
+  }
+  function ntWtRead(){
+    return vpnRequest(function(signal){ return fetchJson('/cgi-bin/data?section=wired_tso', signal); }, 2000).then(function(d){
+      if(d && d.supported===true && typeof d.off==='boolean' && Array.isArray(d.eligible)
+          && Array.isArray(d.ports) && Array.isArray(d.missing)) return d;
+      return null;
+    }, function(){ return null; });
+  }
+  // Ряд коротких тумблеров (IPv6 · TSO · Xray) должен быть ПОЛНЫМ: есть карточка TSO — Xray третий, а в двух колонках во всю
+  // строку (`fill2`); нет — Xray на две колонки (`w2`). Класс идёт за видимостью карточки TSO, не за первым показом экрана.
+  function ntXrdCls(tso){ return tso ? 'fill2' : 'w2'; }
+  function ntXrdSpan(tso){
+    var x=document.getElementById('nt-xrd');
+    if(x){ x.classList.remove(ntXrdCls(!tso)); x.classList.add(ntXrdCls(tso)); }
+  }
+  function ntWtPaintRow(){
+    var row=document.getElementById('nt-tso-row'), wt=_ntWtState.status;
+    if(!row || !screenAlive(row) || !navShows('nw-tune')) return;
+    var card=document.getElementById('nt-tso'), visible=ntWtVisible(wt);
+    card.style.display=visible?'':'none';
+    ntXrdSpan(visible);
+    if(!visible) return;
+    var v=row.querySelector('.v'), view=ntWtView(wt);
+    v.className='v'+view.cls; v.innerHTML=view.html;
+    if(!_ntWtState.label) document.getElementById('nt-tso-on').checked=!wt.off;
+  }
+  function ntWtPoll(wantOff, left){
+    return new Promise(function(resolve){ setTimeout(resolve, 1500); }).then(function(){
+      if(!navShows('nw-tune')) return null;
+      return ntWtRead().then(function(wt){
+        if(wt) _ntWtState.status=wt;
+        if(wt && wt.off===wantOff && wt.ready===true){
+          return {ok:true, msg:wantOff?'TSO выключена':'TSO возвращена'};
+        }
+        if(left>1) return ntWtPoll(wantOff, left-1);
+        return {ok:false, msg:wt?'Роутер не подтвердил изменение TSO — проверьте состояние и повторите.'
+          :'Роутер не ответил — проверьте соединение и обновите страницу.'};
+      });
+    });
+  }
+  function ntWtToggle(cb){
+    var wantOff=!cb.checked, label=wantOff?'Выключаю…':'Возвращаю…', state=_ntWtState;
+    // Успех — во всплывашке (postAction), а строка карточки возвращается к обычной подписи «порты — состояние», как только
+    // состояние портов СВЕЖЕЕ (глаз пользователя 04.12: «TSO выключена: … — выключена» висела в строке до перезагрузки). До
+    // свежего чтения строка держит ответ роутера: прежние порты в памяти ещё «включена». Отказ остаётся в строке.
+    function finish(d, fresh){
+      state.label=''; state.verdict=(d && d.ok && fresh) ? null : d;
+      ntWtPaintRow();
+      return d;
+    }
+    if(!postAction(wantOff?'wired_tso_off':'wired_tso_on', null, label, {}, null, null, function(d){
+      if(!d){
+        state.label='Порт переподключается…';
+        setBusy(true, state.label); ntWtPaintRow();
+        return ntWtPoll(wantOff, 20).then(function(v){ return finish(v, true); });
+      }
+      if(state.status && typeof d.off==='boolean') state.status=Object.assign({}, state.status, {off:d.off});
+      finish(d);
+      return ntWtRead().then(function(wt){
+        if(wt){ state.status=wt; if(d.ok) state.verdict=null; ntWtPaintRow(); }
+        return d;
+      });
+    })){ cb.checked=!cb.checked; return; }
+    state.label=label; state.verdict=null; ntWtPaintRow();
+  }
   function ntScrHtml(){
     var i6=!!PREFS.ipv6_block, up=!!PREFS.ipv6_uplink, tm=ntMtuCur();
     var gm=PREFS.go_memlimit||{}, gmM=gm.mode||'auto', gmV=(gm.value|0), gmT=(gm.total|0);
@@ -29811,16 +30826,35 @@
     var h='<div class="vwrap">';
     // IPv6 — подпись по ДЕТЕКТУ провайдерского IPv6 (net-tune.sh detect): немой тумблер становится осмысленным, когда рядом
     // написано, что происходит именно на этом роутере. Утечка мимо сплита — янтарным.
-    h+='<div class="card" id="nt-ip"><div class="wt">IPv6</div>'
+    h+='<div class="card eq" id="nt-ip"><div class="wt">IPv6</div>'
       + '<div class="kv swrow"><div class="grow"><div class="k">IPv6-интернет клиентам</div><div class="v'+((up && !i6)?' wr':'')+'">'
       + ((up && !i6) ? 'Обнаружен провайдерский IPv6. Заблокированные сайты по нему идут мимо VPN (сплит работает по IPv4) — рекомендуем выключить IPv6-интернет клиентам.'
         : up ? 'Провайдерский IPv6 обнаружен и закрыт клиентам — весь трафик идёт по IPv4 через сплит.'
         : 'Провайдерского IPv6 не обнаружено — на этом роутере настройка ни на что не влияет.')+'</div></div>'
       + '<label class="sw"><input type="checkbox" id="nt-v6" aria-label="IPv6-интернет клиентам"'+(!i6?' checked':'')+'><i></i></label></div>'
       + '<div class="cline">Сплит-туннель работает по IPv4: IPv6-трафик клиентов шёл бы мимо него напрямую. Локальный IPv6 внутри домашней сети не трогается.</div></div>';
+    // ПРОВОДНЫЕ ПОРТЫ (TSO, net-tune.sh wired-tso): показываем только если на роутере есть хотя бы один
+    // управляемый порт или задан флаг выключения (чтобы возврат прежних значений всегда был доступен).
+    var wt=_ntWtState.status;
+    if(ntWtVisible(wt)){
+      var wv=ntWtView(wt);
+      h+='<div class="card eq" id="nt-tso"><div class="wt">Проводные порты</div>'
+        + '<div class="kv swrow" id="nt-tso-row"><div class="grow"><div class="k">Аппаратная нарезка пакетов (TSO)</div><div class="v'+wv.cls+'">'+wv.html+'</div></div>'
+        + '<label class="sw"><input type="checkbox" id="nt-tso-on" data-busy="1" aria-label="Аппаратная нарезка пакетов (TSO)"'+(!wt.off?' checked':'')+(busy?' disabled':'')+'><i></i></label></div>'
+        + '<div class="cline">Если через VPN по кабелю скачивание очень медленное, а по Wi-Fi нормальное (так бывает на BE6500), выключите. Нарезать пакеты будет процессор роутера — нагрузка чуть выше, только для трафика туннеля. Включить обратно можно в любой момент: роутер вернёт прежние значения.</div></div>';
+    }
+    // РАСКЛАДКА: ряд коротких тумблеров (IPv6 · TSO · Xray), потом пара высоких (MTU + потолок памяти); все `eq` —
+    // высоты в ряду равны. Прежде MTU стоял в ряду с короткими — дыра под ними на широком экране (глаз пользователя, 04.12).
+    // УСКОРЕНИЕ TCP ДЛЯ XRAY (.xray-tcp-redirect): прямой REDIRECT клиентского TCP в dokodemo-door минуя hev tun2socks.
+    // Честный статус берём у роутера (net-tune.sh xray-tcp status): «включено» ≠ «работает прямо сейчас».
+    var xv=ntXrdView();
+    h+='<div class="card eq '+ntXrdCls(ntWtVisible(wt))+'" id="nt-xrd"><div class="wt">Ускорение TCP для Xray</div>'
+      + '<div class="kv swrow" id="nt-xrd-row"><div class="grow"><div class="k">Прямой перехват TCP (REDIRECT)</div><div class="v'+xv.cls+'">'+xv.msg+'</div></div>'
+      + '<label class="sw"><input type="checkbox" id="nt-xrd-on" aria-label="Прямой перехват TCP (REDIRECT)"'+(xv.req?' checked':'')+'><i></i></label></div>'
+      + '<div class="cline">Убирает лишний слой tun2socks на клиентском TCP-трафике и повышает скорость Xray. Если Xray уже запущен с поддержкой перехвата, срабатывает сразу; иначе — со следующего запуска Xray. При выключении сразу переводит новые соединения на tun2socks. Настройка не переносится в резервной копии: она проверяет фаервол конкретного роутера.</div></div>';
     // MTU — два разных числа, и путать их нельзя: в ядре (у ЛЮБОЙ несущей, факт) и значение для AmneziaWG (настройка). Настройка
     // действует ТОЛЬКО на awg0 (net-tune.sh apply_mtu): у доп-выходов awgN и «доступа домой» awgs0 своё значение.
-    h+='<div class="card" id="nt-mtu"><div class="wt">MTU туннеля</div>'
+    h+='<div class="card eq" id="nt-mtu"><div class="wt">MTU туннеля</div>'
       + '<div class="kv" id="nt-mtu-now">'+ntMtuNowHtml()+'</div>'
       + '<div class="kv"><div class="grow"><div class="k">Значение для AmneziaWG</div><div class="v">'
         + (PREFS.tun_mtu_set===false ? '<span>не задано</span>' : '<b>'+esc(tm)+'</b>')
@@ -29836,7 +30870,7 @@
     // «Не ограничивать»: the warning stands at ANY memory (BE7000 with 800 MB lost awg0 to the OOM killer, 22.10.2026); «reboots on
     // its own» only below 256 MB. «Вручную» пишет значение сразу (текущее
     // или 64): режим без значения на роутере не существует, и плитка не имеет права показывать его выбранным до ответа.
-    h+='<div class="card w2" id="nt-mem"><div class="wt">Потолок памяти туннеля</div><div class="opt c3">'
+    h+='<div class="card w2 eq" id="nt-mem"><div class="wt">Потолок памяти туннеля</div><div class="opt c3">'
       + optTile('data-ntm', 'auto', gmM==='auto', 'i-shield', 'Авто', 'считает роутер по своей памяти')
       + optTile('data-ntm', 'manual', gmM==='manual', 'i-sliders', 'Вручную', 'своё значение в мегабайтах')
       + optTile('data-ntm', 'off', gmM==='off', 'i-ban', 'Не ограничивать', 'демоны туннеля растут без предела — VPN может пропадать')+'</div>';
@@ -29854,13 +30888,6 @@
         : 'Туннель со следующего запуска будет без потолка: со временем его демоны займут сотни мегабайт, и ядро начнёт их убивать — VPN будет пропадать на пару минут. Рекомендуем «Авто».')+'</div>';
     h+='<div class="cline">Действует на демоны туннеля: AmneziaWG (основной туннель, его дополнительные выходы и «доступ домой»), Xray и Hysteria — и на проверку скорости Xray. Понижать вручную ниже 48 МиБ не стоит: памяти освободится немного, а процессор нагрузится заметно.</div>'
       + '<div style="margin-top:11px">'+noteBox('Демону туннеля память нужна тем больше, чем больше через него прошло, и сам он её не возвращает. Потолок заставляет его прибираться. Новое значение вступит в силу при следующем подъёме туннеля, а не сразу.','info')+'</div></div>';
-    // УСКОРЕНИЕ TCP ДЛЯ XRAY (.xray-tcp-redirect): прямой REDIRECT клиентского TCP в dokodemo-door минуя hev tun2socks.
-    // Честный статус берём у роутера (net-tune.sh xray-tcp status): «включено» ≠ «работает прямо сейчас».
-    var xv=ntXrdView();
-    h+='<div class="card w2" id="nt-xrd"><div class="wt">Ускорение TCP для Xray</div>'
-      + '<div class="kv swrow" id="nt-xrd-row"><div class="grow"><div class="k">Прямой перехват TCP (REDIRECT)</div><div class="v'+xv.cls+'">'+xv.msg+'</div></div>'
-      + '<label class="sw"><input type="checkbox" id="nt-xrd-on" aria-label="Прямой перехват TCP (REDIRECT)"'+(xv.req?' checked':'')+'><i></i></label></div>'
-      + '<div class="cline">Убирает лишний слой tun2socks на клиентском TCP-трафике и повышает скорость Xray. Если Xray уже запущен с поддержкой перехвата, срабатывает сразу; иначе — со следующего запуска Xray. При выключении сразу переводит новые соединения на tun2socks. Настройка не переносится в резервной копии: она проверяет фаервол конкретного роутера.</div></div>';
     return h+'</div>';
   }
   function ntWire(body, rep){
@@ -29870,6 +30897,8 @@
     var v6=document.getElementById('nt-v6');
     // Вкл = разрешить IPv6 (снять блок), Выкл = заблокировать.
     if(v6) v6.addEventListener('change', function(){ swPost(v6, v6.checked?'ipv6_block_off':'ipv6_block_on', null, v6.checked?'разрешаю IPv6…':'блокирую IPv6…', {}, rep); });
+    var wt=document.getElementById('nt-tso-on');
+    if(wt) wt.addEventListener('change', function(){ ntWtToggle(wt); });
     var xr=document.getElementById('nt-xrd-on');
     if(xr) xr.addEventListener('change', function(){ loadPrefs._xg=(loadPrefs._xg|0)+1; swPost(xr, xr.checked?'xray_tcp_on':'xray_tcp_off', null, xr.checked?'включаю ускорение TCP для Xray…':'выключаю ускорение TCP для Xray…', {}, rep); });
     function pick(v){
@@ -30446,7 +31475,9 @@
       +dkLine('Если на GitHub та же версия, нажмите «Проверить обновления», затем «Повторить установку».'));
     else if(st==='RBRUN') h+=dkLine('Откат оборвали на полпути — перезагрузкой роутера или нехваткой памяти. Часть файлов могла вернуться, часть — нет.', true)
       +(canRollback ? dkLine('Повторите откат.') : '');
-    else if(st==='RUNNING') h+=dkLine('Обновление оборвали на полпути — перезагрузкой роутера или нехваткой памяти.', true)+dkLine(updMixWords({}, canRollback));
+    else if(st==='RUNNING') h+=a.boot_restored===true
+      ? dkLine('Обновление прервалось из-за перезагрузки. При загрузке роутер целиком вернул прежнюю версию.', true)
+      : dkLine('Обновление оборвали на полпути — перезагрузкой роутера или нехваткой памяти.', true)+dkLine(updMixWords({}, canRollback));
     else h+=dkLine('Чем кончилось, этот апдейтер не записывал — смотрите журнал.');
     // ЭТАПЫ — свёрнутыми; раскрыты, когда действие кончилось на глазах или что-то не так (отказ, обрыв, не встал шаг настроек).
     var bad=!!p && p.stages.some(function(s){ return s.st==='bad' || s.st==='cut'; });
@@ -30803,8 +31834,22 @@
     var st=storeData||{}, dk=diskData||{};
     // Порядок в разметке = порядок Tab: сетка ставит узкую «Где лежит каждый движок» рядом с «Внешним накопителем», выше
     // широкой раскладки, — и фокус обязан идти так же, а не прыгать вверх (ревью шага 6b, круг 1).
+    // Накопителя нет вовсе — строка про него полосой ПОСЛЕ «Место» + «Что можно освободить» (раскладка — dkLay).
+    if(dkLay(st)==='bare') return '<div class="vwrap">'+dkPlaceHtml(st, dk)+dkCleanHtml(st, dk)+dkStoreHtml(st)+'</div>';
     return '<div class="vwrap">'+dkPlaceHtml(st, dk)+dkStoreHtml(st)+dkBinsHtml(st)+dkModeHtml(st)+dkCleanHtml(st, dk)+'</div>';
   }
+  // РАСКЛАДКА ЭКРАНА (глаз пользователя на живом AX, 04.12: «пустоты»; макет rr-disk). Классы карточек решает СОСТОЯНИЕ:
+  //  · 'vol'  — живой том (используется · только чтение · внутренний раздел): «Место» во всю строку, тома РЯДОМ (флеш |
+  //    накопитель), ниже «Накопитель» + «Где лежит каждый движок» (две колонки) одной высоты;
+  //  · 'bare' — накопителя нет и роутер не видит кандидатов: карточка накопителя — одна строка, и рядом с высоким «Местом» под
+  //    ней зияло 300+ px ⇒ «Место» + «Что можно освободить» (две колонки) рядом, строка про накопитель — полосой ниже;
+  //  · ''     — кандидат, «не найден», нет ответа: как было («Место» w2 r2, справа накопитель, высоты близки).
+  function dkLay(st){
+    if(!dkStoreOk(st) || st.engine===false || storeLost(st)) return '';
+    if(st.on===true) return 'vol';
+    return (!storeRo(st) && !storeCands().length) ? 'bare' : '';
+  }
+  function dkBinList(st){ return (st.bins||[]).filter(function(x){ return x.where==='store'||x.where==='router'; }); }
   function dkLine(tx, wr){ return '<div class="cline'+(wr?' wr':'')+'">'+tx+'</div>'; }
   var DK_SEP='<div style="border-top:1px solid var(--border-t);margin-top:10px;padding-top:6px"></div>';
   // ---- карточка «Место»: две полосы (флеш роутера и накопитель) и разбивка каждого тома ----
@@ -30816,25 +31861,28 @@
   }
   function dkPlaceHtml(st, dk){
     var v=dkVol(st), sok=dkStoreOk(st) && st.engine!==false, dok=!dk.__err && dk.engine!==false;
-    var h='<div class="card w2 r2" id="dk-place"><div class="wt">Место</div>';
+    var lay=dkLay(st), fl='', dv='';
+    var h='<div class="card '+(lay==='vol' ? 'wfull' : lay==='bare' ? 'eq fill2' : 'w2 r2')+'" id="dk-place"><div class="wt">Место</div>';
     // Флеш роутера. Код на флеше — том тот же, что у разбивки (clean.sh), и числа берём у неё: «весят» и «занято» обязаны
     // быть про одно измерение. Код на накопителе — флеш меряет usb-offload (`data_*`).
     var ft=0, ff=0;
     if(v==='flash' && dok){ ft=Number(dk.total_b)||0; ff=Number(dk.free_b)||0; }
     else if(sok && Number(st.data_total_b)>0){ ft=Number(st.data_total_b); ff=Number(st.data_free_b)||0; }
-    if(ft) h+=storageBarHtml('Флеш роутера', ft, ff);
-    if(dk.__err) h+=dkLine(dk.__err==='net' ? 'Разбивка занятого не пришла: роутер не ответил. Откройте экран ещё раз.'
+    if(ft) fl+=storageBarHtml('Флеш роутера', ft, ff);
+    if(dk.__err) fl+=dkLine(dk.__err==='net' ? 'Разбивка занятого не пришла: роутер не ответил. Откройте экран ещё раз.'
       : 'Разбивку занятого получить не удалось: роутер ответил не то. Если вход в панель истёк — обновите страницу.', true);
-    else if(dk.engine===false) h+=dkLine('Считать разбивку занятого роутер не умеет — обновите скрипты роутера.');
-    else if(!v) h+=dkLine('Про накопитель ответа нет — не знаю, где лежит код проекта, на флеше или на накопителе, и разбивку не показываю: её подписи соврали бы.', true);
-    else h+=dkFlashRows(dk, v, ft, ff);
+    else if(dk.engine===false) fl+=dkLine('Считать разбивку занятого роутер не умеет — обновите скрипты роутера.');
+    else if(!v) fl+=dkLine('Про накопитель ответа нет — не знаю, где лежит код проекта, на флеше или на накопителе, и разбивку не показываю: её подписи соврали бы.', true);
+    else fl+=dkFlashRows(dk, v, ft, ff);
     // Накопитель — только живой: «включён, но не найден» говорит своя карточка, а полосы у пропавшего тома нет.
     if(sok && st.on===true && !storeLost(st)){
       var stot=Number(st.store_total_b)||0, sfree=Number(st.store_free_b)||0, ours=dkOurs(st, dk, v);
-      if(stot) h+='<div style="margin-top:14px">'+storageBarHtml(storeInternal(st) ? storeTitle(st) : 'Накопитель', stot, sfree)+'</div>';
-      h+=dkStoreRows(st, dk, v);
+      if(stot) dv+=(lay==='vol' ? '<div>' : '<div style="margin-top:14px">')+storageBarHtml(storeInternal(st) ? storeTitle(st) : 'Накопитель', stot, sfree)+'</div>';
+      dv+=dkStoreRows(st, dk, v);
     }
-    return h+'</div>';
+    // Два тома — рядом (`.f2`: колонки по ширине КАРТОЧКИ, в узкой — друг под другом).
+    if(lay==='vol') return h+'<div class="f2" style="gap:11px 28px"><div>'+fl+'</div><div>'+dv+'</div></div></div>';
+    return h+fl+dv+'</div>';
   }
   // Разбивка флеша: наши категории (если код на флеше) и стоковое роутера, подытоги и сведение «весят / занято / свободно».
   // Нормируем на СУММУ строк (du), а НЕ на занятое по df: UBIFS сжимает, и расхождение на живом роутере доходит до 5 МБ —
@@ -30937,7 +31985,8 @@
   function dkStoreHtml(st){
     var internal=storeInternal(st), cands=storeCands();
     var title=internal ? storeTitle(st) : cands.some(storeInternal) ? 'Хранилище' : storeTitle(st);
-    var h='<div class="card" id="dk-store"><div class="wt">'+title+'</div>';
+    var lay=dkLay(st), cls=lay==='bare' ? ' wfull' : lay==='vol' ? (dkBinList(st).length ? ' eq' : ' wfull') : '';
+    var h='<div class="card'+cls+'" id="dk-store"><div class="wt">'+title+'</div>';
     if(!dkStoreOk(st)) return h+dkLine(st.__err==='net' ? 'Роутер не ответил про накопитель. Это не значит, что накопителя нет: откройте экран ещё раз.'
       : 'Ответ роутера про накопитель получить не удалось — это не значит, что накопителя нет. Если вход в панель истёк — обновите страницу.', true)+'</div>';
     if(st.engine===false) return h+dkLine('Работать с накопителем роутер не умеет — обновите скрипты роутера.')+'</div>';
@@ -30947,6 +31996,17 @@
     // строку рисовала только ветка «накопителя нет»). Отсюда две двери, обе с ЦЕНОЙ в вопросе: другой накопитель, который роутер
     // видит (тот же `enable <dev>` — прежний забывается тем же движением), и «Забыть накопитель» (`forget`). Макет рисует эту ветку
     // без кнопок — решение записано в заметках разработки «редизайн-перенос», «Смена накопителя».
+    if(storeRo(st)){
+      var rotot=Number(st.store_total_b)||0, rofree=Number(st.store_free_b)||0;
+      h+='<div class="lrow"><span class="dot warn"></span><div class="grow"><div class="nm">только чтение</div>'
+        + (st.store ? '<div class="ds mono">'+esc(String(st.store).replace(/\/[^/]+$/, ''))+'</div>' : '')
+        + (rotot ? '<div class="ds"><span>свободно</span> '+humanBytes(rofree)+' <span>из</span> '+humanBytes(rotot)+'</div>' : '')+'</div>'
+        + '<span class="chip wr">только чтение</span>'
+        + (dkFsKnown(st.fs) ? '<span class="chip">'+esc(st.fs)+'</span>' : '')+'</div>'
+        + '<div style="margin-top:8px">'+noteBox(internal ? INTERNAL_STORE_RO
+          : 'Накопитель смонтирован только для чтения — настройки, обновления и изменения протоколов не сохраняются. Обычно так бывает после сбоя питания или из-за ошибок файловой системы (особенно на FAT32/exFAT). Перезагрузите роутер или проверьте накопитель на компьютере; если ошибки повторяются, отформатируйте его в ext4.','warn')+'</div></div>';
+      return h;
+    }
     if(storeLost(st)){
       var was=dkSeen(st), cs=cands;
       h+='<div class="lrow"><span class="dot warn"></span><div class="grow"><div class="nm">не найден</div>'
@@ -30987,6 +32047,7 @@
   function dkModeHtml(st){
     if(!dkStoreOk(st) || st.engine===false || st.on!==true) return '';
     var h='<div class="card wfull" id="dk-mode"><div class="wt">Что держать на накопителе</div>';
+    if(storeRo(st)) return h+dkLine('Раскладку не сменить, пока накопитель открыт только для чтения: переезд требует записи.')+'</div>';
     if(storeLost(st)) return h+dkLine('Раскладку не сменить, пока накопитель не найден: переезд в обе стороны требует живого накопителя.')+'</div>';
     // Режим приезжает от БУТСТРАПА; пусто — его на роутере нет (установка старее фичи), и менять раскладку нечем.
     if(st.ready!==true || (st.mode!=='bins' && st.mode!=='full')) return '';
@@ -31011,25 +32072,26 @@
   // обе стороны переезда это один каталог, а перенос «в самого себя» движок отвергает (за него уже платили тремя бинарями).
   function dkBinsHtml(st){
     if(!dkStoreOk(st) || st.engine===false || st.on!==true) return '';
-    var bins=(st.bins||[]).filter(function(x){ return x.where==='store'||x.where==='router'; });
+    var bins=dkBinList(st);
     if(!bins.length) return '';
-    var whole=(st.mode==='full'), lost=storeLost(st), at={}, old=dkOld(st);
+    var whole=(st.mode==='full'), lost=storeLost(st), ro=storeRo(st), at={}, old=dkOld(st);
     bins.forEach(function(x){ at[x.name]=x.where; });
-    var h='<div class="card" id="dk-bins"><div class="wt">Где лежит каждый движок</div>';
+    var h='<div class="card'+(dkLay(st)==='vol' ? ' w2 eq' : '')+'" id="dk-bins"><div class="wt">Где лежит каждый движок</div>';
     // ПРОПАВШИЙ НАКОПИТЕЛЬ: что на нём лежало, роутер не видит — store-lib откатывает каталог бинарей на флеш, и такой движок
     // приходит с пустым `where`, как неустановленный (замер ревью: `usb-offload.sh json` при мёртвом маркере). Отличить «лежал
     // на накопителе» от «не ставили» некому, поэтому строк ему не рисуем и говорим это прямо (ревью шага 6b, круг 3).
-    if(lost && !storeInternal(st)) h+=dkLine('Что лежало на накопителе, роутер сейчас не видит — здесь только то, что на флеше роутера. Воткните накопитель, и его движки вернутся в список.');
-    if(whole) h+=dkLine('Сейчас на накопителе вся система — держать отдельные протоколы на роутере нельзя. Верните код и настройки на роутер, чтобы выбирать поимённо.');
+    if(ro) h+=dkLine('Перенос движков недоступен, пока накопитель открыт только для чтения.');
+    else if(lost && !storeInternal(st)) h+=dkLine('Что лежало на накопителе, роутер сейчас не видит — здесь только то, что на флеше роутера. Воткните накопитель, и его движки вернутся в список.');
+    if(whole && !ro) h+=dkLine('Сейчас на накопителе вся система — держать отдельные протоколы на роутере нельзя. Верните код и настройки на роутер, чтобы выбирать поимённо.');
     bins.forEach(function(x){
       var atStore=(x.where==='store'), onStore=binOnStore(x), noRoom=(atStore && x.fits_router===false);
       // Где лежит зависимость — СМОТРИМ в том же срезе: в вопросе «закрепить вместе с hev» упоминать hev осмысленно, только
       // если он ещё на накопителе.
       var dp=(x.deps||'').split(' ').filter(function(d){ return d && at[d]==='store'; }).join(', ');
-      // Кнопки нет в «всё» (обе стороны переезда — один каталог), у пропавшего накопителя (переезд требует живого) и пока
+      // Кнопки нет в «всё» (обе стороны переезда — один каталог), у пропавшего/ro накопителя (переезд требует записи) и пока
       // идёт смена раскладки (движок занят ею). Перенос строки под действие (`lr-act`) — только у строк С кнопкой: без
       // неё плашка встала бы на отдельную строку зря, и карточка выходила вдвое выше (ревью шага 6b, круг 3).
-      var btn=!(whole || lost || st.switching===true), dsp=[humanBytes(Number(x.size_b)||0)];
+      var btn=!(whole || lost || ro || st.switching===true), dsp=[humanBytes(Number(x.size_b)||0)];
       if(x.pinned===true) dsp.push('<span>закреплён</span>');
       h+='<div class="lrow'+(btn?' lr-act':'')+'"><div class="grow"><div class="nm">'+esc(x.name)+'</div><div class="ds">'+dsp.join(' · ')+'</div>'
         // Отказ объясняем ЗДЕСЬ, а не тултипом на погашенной кнопке: его часть браузеров не показывает вовсе.
@@ -31055,7 +32117,7 @@
     {id:'stocklogs', l:'Системный лог роутера',  k:'stocklogs_b', h:'не наш: стоковый лог на флеше. Единственная история, переживающая перезагрузку, — она же уезжает в «Скачать логи». Флеш его сжимает, поэтому освободится примерно втрое меньше, чем весит'}
   ];
   function dkCleanHtml(st, dk){
-    var h='<div class="card wfull" id="dk-clean"><div class="wt">Что можно освободить</div>';
+    var h='<div class="card '+(dkLay(st)==='bare' ? 'w2 eq fill2' : 'wfull')+'" id="dk-clean"><div class="wt">Что можно освободить</div>';
     if(dk.__err) return h+dkLine(dk.__err==='net' ? 'Роутер не ответил — что чистить, неизвестно. Откройте экран ещё раз.'
       : 'Что чистить, получить не удалось: роутер ответил не то. Если вход в панель истёк — обновите страницу.', true)+'</div>';
     if(dk.engine===false) return h+dkLine('Чистить роутер не умеет — обновите скрипты роутера.')+'</div>';
@@ -31250,7 +32312,7 @@
       if(b){ var any=dkGain(dk).any; b.textContent=dkCleanLabel(dk); if(any) b.removeAttribute('data-na'); else b.setAttribute('data-na','1'); b.disabled=(busy || !any); }
     });
   }
-  // ---- Кирпичи разбивки: общие у флеша, накопителя и памяти (ramBodyHtml) ----
+  // ---- Кирпичи разбивки: общие у флеша и накопителя ----
   // Порядок категорий и цвета — одни на флеш и накопитель: в раскладке «всё» наши категории переезжают на накопитель,
   // и одна и та же строка не должна менять цвет от того, на каком томе её считали.
   var DISK_CATS=[
@@ -31308,29 +32370,29 @@
     if(oth) rows.push({g:'sys', l:'Прочее', h:'', b:oth});
     return rows;
   }
-  // РАЗБИВКА МЕСТА И ПАМЯТИ — ВИД МАКЕТА (сверка 26.09.2026): группа — строкой списка с итогом ЧИПОМ справа, у места её состав —
-  // одной строкой в описании («бинари протоколов 1,1 МБ · веб-панель 3,5 МБ …»), у памяти — строками-процессами под ней; полоса —
-  // ОДНА и одним цветом (сколько занято от всего, `storageBarHtml`), сведение — «ключ над значением». Прежде было дерево-легенда:
-  // вторая многоцветная полоса долей, цветной квадрат у каждой статьи, числа текстом справа. Общие на флеш, накопитель, память и
-  // план «Компонентов» — почти одинаковые разметки разъехались бы с первой же правкой.
-  // Группа строк. `list` — строки-статьи под заголовком группы (память: процессы — главное, что там ищут); без него — одна строка
-  // с составом в описании (место: статей восемь, и столбик из них прятал бы то, ради чего экран, — итоги групп). Пояснение статьи
-  // в составе одной строкой не помещается — оно в подсказке у её имени.
-  function diskGroupRows(rows, g, title, note, list){
-    var sum=0, i, parts=[], h='';
+  // РАЗБИВКА МЕСТА — ВИД МАКЕТА (сверка 26.09.2026): группа — строкой списка с итогом ЧИПОМ справа, её состав —
+  // одной строкой в описании («бинари протоколов 1,1 МБ · веб-панель 3,5 МБ …»); полоса — ОДНА и одним цветом
+  // (сколько занято от всего, `storageBarHtml`), сведение — «ключ над значением». Пояснение статьи в составе одной
+  // строкой не помещается — оно в подсказке у её имени.
+  function groupHeadHtml(title, note, rightHtml, dsHtml){
+    return '<div class="lrow lr-fit"><div class="grow"><div class="nm"><span>'+esc(title)+'</span>'
+      + (note ? ' <span class="sub">· <span>'+esc(note)+'</span></span>' : '')
+      + '</div>'+(dsHtml ? '<div class="ds">'+dsHtml+'</div>' : '')+'</div>'+rightHtml+'</div>';
+  }
+  function diskGroupRows(rows, g, title, note){
+    var sum=0, i, parts=[];
     for(i=0;i<rows.length;i++) if(rows[i].g===g) sum+=rows[i].b;
     if(!sum) return '';
-    for(i=0;i<rows.length;i++) if(rows[i].g===g && rows[i].b && !list)
-      parts.push('<span'+(rows[i].h ? ' title="'+esc(rows[i].h)+'"' : '')+'><span>'+esc(rows[i].l)+'</span> '+humanBytes(rows[i].b)+'</span>');
-    h+='<div class="lrow lr-fit"><div class="grow"><div class="nm"><span>'+esc(title)+'</span>'+(note ? ' <span class="sub">· <span>'+esc(note)+'</span></span>' : '')+'</div>'
-      + (parts.length ? '<div class="ds">'+parts.join(' · ')+'</div>' : '')+'</div><span class="chip">'+humanBytes(sum)+'</span></div>';
-    if(list) for(i=0;i<rows.length;i++) if(rows[i].g===g && rows[i].b) h+=diskLegendRow(rows[i]);
-    return h;
+    for(i=0;i<rows.length;i++) if(rows[i].g===g && rows[i].b)
+      // Label, number and unit joined by no-break spaces: the line wraps, and «Запускатель | 100.0 | КБ» split across
+      // lines (eye walk 07.12).
+      parts.push('<span'+(rows[i].h ? ' title="'+esc(rows[i].h)+'"' : '')+'><span>'+esc(rows[i].l)+'</span>\u00a0'+esc(procBytes(rows[i].b))+'</span>');
+    return groupHeadHtml(title, note, '<span class="chip">'+esc(procBytes(sum))+'</span>', parts.join(' · '));
   }
   // Статья строкой: имя (+ пояснение), итог — чипом.
   function diskLegendRow(r){
     return '<div class="lrow lr-fit"><div class="grow"><div class="nm"><span>'+esc(r.l)+'</span></div>'+(r.h ? '<div class="ds">'+esc(r.h)+'</div>' : '')+'</div>'
-      + '<span class="chip">'+humanBytes(r.b)+'</span></div>';
+      + '<span class="chip">'+esc(humanBytes(r.b))+'</span></div>';
   }
   // Строка сведения — «ключ над значением» (макет `KV`): число, а за ним — почему оно такое. Пояснение НЕ в тултипе: весь смысл
   // блока — чтобы разницу du/df было видно, не наводя мышь (и с телефона).
@@ -31450,6 +32512,7 @@
     if(ub){ var on=pkgIsUpd(p); ub.textContent=on ? 'Отменить обновление' : 'Поставить обновление'; ub.setAttribute('aria-pressed', on ? 'true' : 'false'); ub.disabled=pkgRunning || !pkgSel[id]; }
   }
   function pkgLostHtml(){
+    if(_rrStore==='ro') return '<div style="margin-top:10px">'+noteBox('Накопитель открыт только для чтения — установить или удалить компоненты сейчас не получится. Перезагрузите роутер или проверьте накопитель на компьютере.','warn')+'</div>';
     return (_rrStore==='lost') ? '<div style="margin-top:10px">'+noteBox('Внешний накопитель включён, но роутер его не видит: протоколы, которые на нём жили, сейчас показаны неустановленными. Не ставьте их заново — воткните накопитель, и они подхватятся сами.','warn')+'</div>' : '';
   }
   // ---- карточка «Идёт установка» (только пока идёт) ----
@@ -31957,7 +33020,7 @@
       unPlan=d;
       // Итог, которого вкладка не дождалась («не ответил», «не сообщил»), — вердиктом роутера, раз он теперь есть: экран вечно
       // показывал «не ответил» рядом с роутером, сказавшим OK (ревью шага 6d, круг 2; на «Бэкапе» то же закрыто в круге 1).
-      var lost=!!(unRun && (unRun.st==='net' || unRun.st==='late'));
+      var lost=!!(unRun && (unRun.st==='net' || unRun.st==='late' || unRun.st==='purge-late'));
       if(lost && d.running!==true){
         if(d.state==='OK' || d.state==='FAIL'){ unRun.st=d.state; unRun.at=Date.now(); if(d.state==='OK') load(true); }   // свежий статус решит, правда ли ещё «снят»
         else if(d.state==='RUNNING' && d.running===false) unRun.st='cut';
@@ -32066,11 +33129,15 @@
       : row('', 'Снято — интернет идёт напрямую через провайдера.', 'Файлы, настройки и панель на месте. Протокол не выбран — туннеля и не было, но то, что работало без него (блокировка, свои имена, «доступ домой»), снято вместе с расписанием.')
         + '<div class="acts"><div class="grow cline" style="margin:0">Вернуть всё, что было включено, — одной кнопкой.</div>'
         + '<button type="button" class="btn pri" data-una="on" data-busy="1"'+(busy ? ' disabled' : '')+'>Включить обратно</button></div>';
-    else if(r.st==='FAIL') h+=row(' bad', 'Роутер не подтвердил полное отключение VPN.', '<span>Подробности проверки — в отчёте на роутере:</span> '+UN_LOG+' <span>Повторите отключение; не помогло — перезагрузите роутер.</span>')
+    else if(r.st==='FAIL') h+=p
+      ? row(' bad', 'Полное удаление не завершилось — панель и файлы оставлены на роутере.', '<span>Подробности проверки — в отчёте на роутере:</span> '+UN_LOG+' <span>Повторите удаление; не помогло — перезагрузите роутер.</span>')
+        + '<div class="acts"><div class="grow"></div><button type="button" class="btn" data-una="again">Повторить</button></div>'
+      : row(' bad', 'Роутер не подтвердил полное отключение VPN.', '<span>Подробности проверки — в отчёте на роутере:</span> '+UN_LOG+' <span>Повторите отключение; не помогло — перезагрузите роутер.</span>')
+        + '<div class="acts"><div class="grow"></div><button type="button" class="btn" data-una="again">Повторить</button></div>';
+    else if(r.st==='cut') h+=row(' bad', 'Снятие оборвалось на полпути.', '<span>Роутер перезагрузился или не хватило памяти. Что успело сняться — в отчёте на роутере:</span> '+UN_LOG+' <span>'+(p ? 'Повторите удаление.' : 'Повторите отключение.')+'</span>')
       + '<div class="acts"><div class="grow"></div><button type="button" class="btn" data-una="again">Повторить</button></div>';
-    else if(r.st==='cut') h+=row(' bad', 'Снятие оборвалось на полпути.', '<span>Роутер перезагрузился или не хватило памяти. Что успело сняться — в отчёте на роутере:</span> '+UN_LOG+' <span>Повторите отключение.</span>')
+    else if(r.st==='purge-late') h+=row(' warn', 'Удаление затянулось: панель всё ещё отвечает.', '<span>Проверьте отчёт на роутере:</span> '+UN_LOG+' <span>Не помогло — перезагрузите роутер.</span>')
       + '<div class="acts"><div class="grow"></div><button type="button" class="btn" data-una="again">Повторить</button></div>';
-    else if(r.st==='purge-late') h+=row(' warn', 'Удаление затянулось: панель всё ещё отвечает.', '<span>Проверьте отчёт на роутере:</span> '+UN_LOG+' <span>Не помогло — перезагрузите роутер.</span>');
     else h+=row(' warn', r.st==='net' ? 'Роутер не ответил на вопрос, чем кончилось снятие.' : 'Роутер не сообщил, чем кончилось снятие.', '<span>Проверьте отчёт на роутере:</span> '+UN_LOG)
       + '<div class="acts"><div class="grow"></div><button type="button" class="btn" data-una="again">К выбору</button></div>';
     return h+'</div>';
@@ -32116,21 +33183,43 @@
     }
     setTimeout(poll, 1000);
   }
-  // purge гасит НАШ ЖЕ uhttpd, а каталог со всем персистом (в т.ч. .uninstall.state) стирает — вердикта, как у deactivate, не
-  // будет НИКОГДА. Единственный честный сигнал успеха — сервер перестал отвечать: ждём именно его и заменяем ВЕСЬ интерфейс
-  // терминальным экраном (прежде модалка висела вечно поверх живой на вид панели — браузер, 2026-08-29).
+  // purge гасит НАШ ЖЕ uhttpd и стирает каталог (вместе с .uninstall.state) — но если удаление
+  // прервалось до/на остановке панели, панель остаётся живой (HTTP и HTTPS) и отдаёт вердикт FAIL
+  // через /cgi-bin/data?section=uninstall. Спрашиваем именно его: два сетевых промаха подряд =
+  // панель действительно снята (`panelGone`), а живой ответ FAIL/cut сразу показывает честный отказ.
   function unPurgeWatch(){
     var tries=0, miss=0; unPolling=true;
+    function pDone(st){
+      unPolling=false;
+      if(!unRun) return;
+      unRun.st=st; unRun.at=Date.now();
+      unRepaint('#un-now');
+      if(st==='FAIL' && unRun.mode==='purge') showToast('Полное удаление не завершено — подробности на экране «Удаление»', false);
+      else { var t=UN_TOAST[st]; if(t) showToast(t[0], t[1]); }
+      load(true);
+    }
     function probe(){
       if(_panelGone) return;
       tries++;
-      // /cgi-bin/token — самый лёгкий эндпоинт и всегда открыт (мимо 2FA). Свой короткий таймаут:
-      // мёртвый uhttpd не закрывает сокет мгновенно, без него промах мог бы висеть до дефолта fetch.
       var ac=('AbortController' in window)?new AbortController():null;
       var to=ac?setTimeout(function(){ try{ac.abort();}catch(e){} }, 4000):null;
-      fetch('/cgi-bin/token',{cache:'no-store',signal:ac?ac.signal:undefined})
-        .then(function(r){ if(to) clearTimeout(to); miss=0;
-          if(tries>30){ unPolling=false; unRun.st='purge-late'; unRepaint('#un-now'); showToast('Удаление затянулось: панель всё ещё отвечает', false); return; }
+      fetch('/cgi-bin/data?section=uninstall',{cache:'no-store',signal:ac?ac.signal:undefined})
+        .then(function(r){
+          if(to) clearTimeout(to);
+          if(r && typeof r.json==='function') return r.json().catch(function(){ return null; });
+          return null;
+        })
+        .then(function(d){
+          miss=0;
+          if(d && typeof d==='object'){
+            if(d.size_b!=null) unPlan=d;
+            var st=d.state||'';
+            if(st==='FAIL' && d.running!==true){ pDone('FAIL'); return; }
+            if(st==='OK' && unRun && unRun.mode==='' && d.running!==true){ pDone('OK'); return; }
+            if(st==='RUNNING' && d.running===false){ pDone('cut'); return; }
+          }
+          var cap=(d && d.running===true) ? UN_TRIES_RUN : 30;
+          if(tries>cap){ unPolling=false; if(unRun){ unRun.st='purge-late'; unRun.at=Date.now(); } unRepaint('#un-now'); showToast('Удаление затянулось: панель всё ещё отвечает', false); return; }
           setTimeout(probe, 1500);
         })
         .catch(function(){ if(to) clearTimeout(to); miss++;
@@ -34093,11 +35182,11 @@
      «найден ли накопитель» — из статуса. Роутер старше поля режима не называет: тогда судим по одному статусу и не
      выдумываем, ЧТО именно на накопителе. */
   function rrLayWords(st, mode){
-    var lost=(st==='lost');
-    if(mode==='full' || mode==='none') return 'всё на накопителе'+((lost || mode==='none') ? ' · не найден' : '');
-    if(mode==='bins') return 'протоколы на накопителе'+(lost ? ' · не найден' : '');
+    var lost=(st==='lost'), ro=(st==='ro');
+    if(mode==='full' || mode==='none') return 'всё на накопителе'+(ro ? ' · только чтение' : (lost || mode==='none') ? ' · не найден' : '');
+    if(mode==='bins') return 'протоколы на накопителе'+(ro ? ' · только чтение' : lost ? ' · не найден' : '');
     if(mode==='data') return 'всё на флеше роутера';
-    return st==='ok' ? 'накопитель используется' : lost ? 'накопитель не найден' : 'всё на флеше роутера';
+    return st==='ok' ? 'накопитель используется' : ro ? 'накопитель · только чтение' : lost ? 'накопитель не найден' : 'всё на флеше роутера';
   }
   function rrLayPaint(){
     var e=document.getElementById('rr-lay'); if(!e) return;
@@ -34105,7 +35194,7 @@
     // Ни режима от роутера, ни статуса ещё нет — судить не о чем: «…», а вопрос о режиме провалился — прочерк.
     if(!mode && _rrStore==null){ e.textContent=_rrLiteFail ? '—' : '…'; e.classList.remove('wr'); return; }
     e.textContent=rrLayWords(_rrStore||'', mode);
-    e.classList.toggle('wr', _rrStore==='lost' || mode==='none');
+    e.classList.toggle('wr', _rrStore==='lost' || _rrStore==='ro' || mode==='none');
   }
   /* ЧИП ДВЕРИ «КОМПОНЕНТЫ» — идёт ли установка (секция update: движок подтверждает живого держателя) либо что стоит — по
      ответу ВЛАДЕЛЬЦА, `packages.sh list-json`. Своего списка протоколов и своего «установлен» здесь нет: у update «Xray
@@ -34350,7 +35439,7 @@
     'nw-tune':     {back:'nw', t:'Параметры сети',                open:function(){ openNetTune(); }},
     'rr-pkg':      {back:'rr', t:'Компоненты',                    open:function(){ openPackages(); }},
     'rr-disk':     {back:'rr', t:'Место и накопитель',            open:function(){ openDisk(); }},
-    'rr-ram':      {back:'rr', t:'Память и процессы',             open:function(){ openRam(); }},
+    'rr-ram':      {back:'rr', t:'Память и процессы', arg:function(a){ return a==='' || a==='cpu'; }, open:function(a){ openRam(a); }},
     'rr-svc':      {back:'rr', t:'Службы прошивки',              open:function(){ openStockServices(); }},
     'rr-update':   {back:'rr', t:'Обновление',                    open:function(){ openUpdate(); }},
     'rr-info':     {back:'rr', t:'О роутере',                     open:function(){ openSysinfo(); }},
@@ -34437,8 +35526,14 @@
     try{ history.pushState({k:k},'','#'+k); }catch(e){}
   }
   // Замена без записи: адрес, который открыть нельзя, исправляем на месте — иначе «назад» вёл бы
-  // обратно на него, и панель снова поднималась бы к родителю.
-  function navReplace(k){
+  // обратно на него, и панель снова поднималась бы к родителю. `sync`: экран УЖЕ показан и сменил
+  // свой под-адрес на месте (вкладка без openModal) — двигаем `_navKey` вместе с хешем.
+  function navReplace(k, sync){
+    if(sync){
+      var prev=_navKey;
+      _navKey=k; _curSec=navSec(k);
+      if(_navT[prev]!=null && _navT[k]==null){ _navT[k]=_navT[prev]; _navSens[k]=!!_navSens[prev]; }
+    }
     if('#'+k===location.hash) return;
     try{ history.replaceState({k:k},'','#'+k); }catch(e){}
   }
@@ -34757,14 +35852,27 @@
          телефоне кольца уходят во вторую строку (pheadFit), их опускает `order` в CSS, а не переезд узла. */
       if(bd){
         host.appendChild(bd);
+        var chips=bd.querySelectorAll('.gchip');
         if(phone){
+          bd.classList.add('si-open');
+          bd.setAttribute('role','button'); bd.setAttribute('tabindex','0');
           bd.setAttribute('aria-controls','phsheet');
           bd.setAttribute('aria-haspopup','dialog');
           bd.setAttribute('aria-expanded','false');
+          for(var i=0;i<chips.length;i++){
+            var c=chips[i];
+            c.removeAttribute('role'); c.removeAttribute('tabindex');
+          }
         }else{
+          bd.classList.remove('si-open');
+          bd.removeAttribute('role'); bd.removeAttribute('tabindex');
           bd.removeAttribute('aria-controls');
           bd.removeAttribute('aria-haspopup');
           bd.removeAttribute('aria-expanded');
+          for(var i=0;i<chips.length;i++){
+            var c=chips[i];
+            c.setAttribute('role','button'); c.setAttribute('tabindex','0');
+          }
         }
         gaugesLabel();
       }

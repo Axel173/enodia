@@ -55,6 +55,7 @@ command -v bin_path   >/dev/null 2>&1 || bin_path()   { printf '%s' "$ENODIA_BIN
 command -v bin_dest   >/dev/null 2>&1 || bin_dest()   { printf '%s' "$ENODIA_BIN/$1"; }
 command -v bin_prune  >/dev/null 2>&1 || bin_prune()  { return 0; }
 command -v store_ready >/dev/null 2>&1 || store_ready() { return 1; }
+command -v store_ro >/dev/null 2>&1 || store_ro() { return 1; }
 command -v store_root  >/dev/null 2>&1 || store_root()  { printf ''; }
 # fs_* — «сколько места на томе, которому принадлежит путь». Шим повторяет библиотечную форму
 # ОДИН В ОДИН, включая гард на пустой ответ df (нет пути, чужой формат): без него `%s` в
@@ -1092,6 +1093,10 @@ plan_calc() {       # $1 = ставим, $2 = снимаем
         P_ERR="$P_ERR Неизвестен размер файлов для этого роутера. Обновите систему."
         P_OK=0
     fi
+    if store_ro; then
+        P_ERR="Накопитель доступен только для чтения"
+        P_OK=0
+    fi
 }
 
 pkg_workspace_plan() {
@@ -1515,6 +1520,7 @@ case "$1" in
     # идущей установки. proto-install.sh это уже держит (батч 10), а панельный путь — единственный
     # экран установки — ходит СЮДА. Идиома общая: чужой лок не трогаем, свой снимаем trap'ом.
     apply|install|remove|restart)
+               if store_ro; then echo "Накопитель доступен только для чтения" >&2; exit 1; fi
                if ! mkdir "$LOCK" 2>/dev/null; then
                    # ЛОК МОЖЕТ БЫТЬ ПРОТУХШИМ, и признать это обязаны МЫ. Держатель снимает его trap'ом, но
                    # `kill -9` (OOM на 176-МБ модели) трапов не знает, а `ram-lib.sh` мог принести сюда лок,

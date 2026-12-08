@@ -38,10 +38,16 @@ ENODIA_BOOT=${ENODIA_BOOT:-/data/usr/app/enodia-boot}
 if { [ "$ENODIA_DIR" != /data/usr/app/enodia ] || [ ! -d "$ENODIA_STATE" ]; } \
    && [ -f "$ENODIA_BOOT/boot.sh" ]; then
     _cgp=$(sh "$ENODIA_BOOT/boot.sh" paths 2>/dev/null)
+    _cgmode=$(printf '%s\n' "$_cgp" | sed -n 's/^mode=//p')
+    if [ "$_cgmode" = none ] && [ "$ENODIA_DIR" != /data/usr/app/enodia ]; then
+        printf 'Status: 503 Service Unavailable\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n\r\n{"ok":false,"msg":"Накопитель системы недоступен"}\n'
+        exit 0
+    fi
+    if printf '%s\n' "$_cgp" | grep -Fxq store_ro=1; then CGI_STORE_RO=1; fi
     _cgs=$(printf '%s\n' "$_cgp" | sed -n 's/^state=//p' | tail -1)
     _cgb=$(printf '%s\n' "$_cgp" | sed -n 's/^bin=//p' | tail -1)
     case "$_cgs" in /*) ENODIA_STATE="$_cgs" ;; esac
     case "$_cgb" in /*) ENODIA_BIN="$_cgb" ;; esac
-    unset _cgp _cgs _cgb
+    unset _cgp _cgmode _cgs _cgb
 fi
 export ENODIA_DIR ENODIA_STATE ENODIA_BIN ENODIA_BOOT

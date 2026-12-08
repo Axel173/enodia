@@ -84,9 +84,15 @@ totp_now() { date +%s 2>/dev/null; }
 # Часы «настоящие»? Тот же порог, что у выписки сертификата в web-ui.sh: до синхронизации на
 # роутере 1970 год, и любое время-зависимое решение в этот момент — ложь. Порог — у владельца
 # (clock-lib.sh::clock_sane, следит C82); шим той же строки — на случай payload без библиотеки.
-if [ -f "$ENODIA_DIR/label-lib.sh" ]; then . "$ENODIA_DIR/label-lib.sh"; fi   # lbl_commit_out: a file replaced whole or not at all
+if ! command -v lbl_commit_out_as >/dev/null 2>&1; then
+	if [ -n "${WUI_HERE:-}" ] && [ -f "$WUI_HERE/label-lib.sh" ]; then . "$WUI_HERE/label-lib.sh"
+	elif [ -f "$ENODIA_DIR/label-lib.sh" ]; then . "$ENODIA_DIR/label-lib.sh"; fi   # lbl_commit_out: a file replaced whole or not at all
+fi
 command -v lbl_commit_out_as >/dev/null 2>&1 || { lbl_commit_out_as() { _lct=$1; _lcf=$2; shift 2; "$@" > "$_lct" && mv -f "$_lct" "$_lcf" && return 0; rm -f "$_lct"; return 1; }; lbl_commit_out() { _lcf=$1; shift; lbl_commit_out_as "$_lcf.$$.new" "$_lcf" "$@"; }; lbl_grep() { grep "$@" || [ "$?" -le 1 ]; }; lbl_without() { if [ -f "$1" ]; then lbl_grep -v -- "$2" "$1" || return 1; fi; [ -z "${3:-}" ] || printf '%s\n' "$3"; }; }   # write-blind: the shim of a missing library is the old line
-if [ -f "$ENODIA_DIR/clock-lib.sh" ]; then . "$ENODIA_DIR/clock-lib.sh"; fi
+if ! command -v clock_sane >/dev/null 2>&1 || ! command -v uptime_s >/dev/null 2>&1; then
+	if [ -n "${WUI_HERE:-}" ] && [ -f "$WUI_HERE/clock-lib.sh" ]; then . "$WUI_HERE/clock-lib.sh"
+	elif [ -f "$ENODIA_DIR/clock-lib.sh" ]; then . "$ENODIA_DIR/clock-lib.sh"; fi
+fi
 # …и аптайм оттуда же (uptime_s, следит C83). Шим ОБЯЗАТЕЛЕН: без него на payload без библиотеки
 # `uptime_s` это «command not found», totp_clock_base возвращает 1 — и сдвиг сессий после скачка
 # часов не делается ВООБЩЕ, то есть человек, вошедший сразу после ребута, выпадает на форму входа

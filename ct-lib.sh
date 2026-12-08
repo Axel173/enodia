@@ -73,7 +73,9 @@ ct_flush() {
 CT_MARK_MASK=0xff
 # The rule goes in through ipt-lib.sh's wait for the xtables lock (ENODIA_DIR is the includer's, as for doh-lib/slot-tun-lib): a
 # lock held by a stock cron would otherwise refuse it silently — and every scoped flush would fall back to the global one.
-if [ -f "$ENODIA_DIR/ipt-lib.sh" ]; then . "$ENODIA_DIR/ipt-lib.sh"; fi
+if ! command -v _ipt_wait_probe >/dev/null 2>&1 && [ -f "$ENODIA_DIR/ipt-lib.sh" ]; then
+    . "$ENODIA_DIR/ipt-lib.sh"
+fi
 CT_SAVE_CHAIN=POSTROUTING
 CT_SAVE_SPEC="-m conntrack --ctdir ORIGINAL -m comment --comment enodia-ctmark -j CONNMARK --save-mark --nfmask $CT_MARK_MASK --ctmask $CT_MARK_MASK"
 

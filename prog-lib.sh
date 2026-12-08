@@ -83,6 +83,24 @@ prog_begin() {
     _PRG_SAFE=0; _prog_safe || return 1
     lbl_commit_out "$PROG_FILE" printf 'mode %s\nt0 %s\n' "$1" "$(uptime_s)" 2>/dev/null
 }
+# The update can outlive write access to its store. Keep the failed terminal
+# verdict with this run's progress in RAM, until the next prog_begin or boot.
+prog_gh_finish() {
+    if [ -z "$4" ] && lbl_commit_out "$1" printf '%s\n' "$2" 2>/dev/null; then return 0; fi
+    if _prog_safe && lbl_commit_out "$PROG_DIR/result" printf '%s %s\n' "$3" "${4:-state}" 2>/dev/null; then return 0; fi
+    lbl_commit_out "$1" printf '%s\n' "$3" 2>/dev/null
+}
+
+prog_gh_failure() {
+    _prog_safe || return 1
+    IFS= read -r _pgf < "$PROG_DIR/result" 2>/dev/null || return 1
+    case "$1:$_pgf" in
+        RUNNING:'FAIL log'|RUNNING:'FAIL state'|RBRUN:'RBFAIL log'|RBRUN:'RBFAIL state')
+            printf '%s\n' "$_pgf" ;;
+        *) return 1 ;;
+    esac
+}
+
 # prog_stage <key> — start a stage; the running one is done. Starting the stage that already runs changes nothing: the checks begin
 # in gh-update.sh and go on in pkg-install.sh, and the time counts from the first.
 prog_stage() {
