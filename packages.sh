@@ -46,7 +46,7 @@ if [ -f "$ENODIA_DIR/json-lib.sh" ]; then . "$ENODIA_DIR/json-lib.sh"; fi
 if [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi
 command -v pid_runs >/dev/null 2>&1 || pid_runs() { [ -n "$1" ] && [ -d "/proc/$1" ]; }
 # Old library: the restart takes the lock only when it is free — no waiting for the watchdog (the behaviour before switch_hold).
-command -v switch_hold >/dev/null 2>&1 || switch_hold() { ( set -C; echo $$ > "$1" ) 2>/dev/null; }
+command -v switch_hold >/dev/null 2>&1 || switch_hold() { ( set -C; echo $$ > "$1" ) 2>/dev/null && { ENODIA_SWITCH_HOLDER=$$; export ENODIA_SWITCH_HOLDER; }; }
 # Does the main carrier carry right now (cmd_restart) — the owner's answer, ip-lib.sh::carrier_iface (C81).
 if [ -f "$ENODIA_DIR/ip-lib.sh" ]; then . "$ENODIA_DIR/ip-lib.sh"; fi
 command -v carrier_iface >/dev/null 2>&1 || carrier_iface() { ip route show table "100${1:-0}" 2>/dev/null | awk '/^default/{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}'; }
@@ -359,7 +359,7 @@ cmd_restart() {   # $1 = связки через запятую («-» = все)
             log "Роутер сейчас сам ведёт туннель (проверка сторожа, восстановление или другая смена) — ничего не перезапускал, повторите через пару минут"
             return 1
         fi
-        SWMINE=1
+        SWMINE=1; SWHELD=1
         RSS_DONE=0; rst_scan $_rp   # the world may have changed while we waited
     fi
     if [ -z "$RST_UNITS" ]; then
@@ -867,14 +867,14 @@ inpl_admit() {   # → 0 the tests' admission is ours (a live test holds it whil
 # the same checked path (fetch-bin: the manifest's sum, ELF), the units back. A power loss inside the window leaves the component
 # absent: the watchdog keeps the house direct, «Компоненты» puts it back.
 inpl_swap() {   # $1 = bin name, $2 = its place on the flash → 0 the new build in place
-    # Apply's lock is an EMPTY file taken without waiting for a tick or heal — trade it for ours, with our pid, after them.
-    if [ "$SWMINE" = 1 ] && [ -z "$(cat "$SWLOCK" 2>/dev/null | tr -d ' \r\n')" ]; then rm -f "$SWLOCK" 2>/dev/null; SWMINE=0; fi
+    # Apply's lock was taken without waiting for a tick or heal — trade it for switch_hold's waited lock.
+    if [ "$SWMINE" = 1 ] && [ "${SWHELD:-0}" != 1 ]; then rm -f "$SWLOCK" 2>/dev/null; SWMINE=0; fi
     if [ "$SWMINE" != 1 ]; then
         SWITCH_LOCK=$SWLOCK
         if ! switch_hold "$SWLOCK" "$RST_HOLD_WAIT" "$RST_HOLD_GAP"; then
             I_WHY="роутер сейчас сам ведёт туннель — $1 не заменил, повторите через пару минут"; log "$I_WHY"; return 1
         fi
-        SWMINE=1
+        SWMINE=1; SWHELD=1
     fi
     if ! inpl_admit "$1"; then
         I_WHY="$1 сейчас запускает проверка сервера — повторите через минуту"; log "$I_WHY"; return 1
@@ -1553,9 +1553,9 @@ case "$1" in
                        exit 1
                    fi
                fi
-               SWLOCK=/tmp/enodia-switching.lock; SWMINE=0
+               SWLOCK=/tmp/enodia-switching.lock; SWMINE=0; SWHELD=0
                # `restart` takes it itself — with its pid, after waiting for the watchdog and heal (cmd_restart, switch_hold).
-               [ "$1" = restart ] || [ -e "$SWLOCK" ] || { : > "$SWLOCK" 2>/dev/null && SWMINE=1; }
+               [ "$1" = restart ] || [ -e "$SWLOCK" ] || { ( set -C; printf '%s\n' "$$" > "$SWLOCK" ) 2>/dev/null && { SWMINE=1; ENODIA_SWITCH_HOLDER=$$; export ENODIA_SWITCH_HOLDER; }; }
                # Уборка — ОДНА, на выходе, при ЛЮБОМ исходе: скачанное заранее из ОЗУ (иначе мегабайты лежали бы в /tmp до ребута) —
                # ДО снятия лока, иначе следующая операция успела бы начать свою закачку в тот же каталог. СИГНАЛ — это ВЫХОД (ревью
                # порции «закачка заранее», находка 5): ловушка INT/TERM/HUP/PIPE без `exit` убирала лок и ОЗУ, а шелл шёл ДАЛЬШЕ — к

@@ -113,7 +113,7 @@ command -v bin_install >/dev/null 2>&1 || bin_install() { chmod 755 "$1" && [ -x
 # The switching lock for step 5b — its owner's way of taking it (daemon-lib.sh::switch_hold: waits for a live watchdog tick or heal
 # run, which drive the carrier WITHOUT the lock, and reaps a dead holder's lock). Shim: the lock only when free (packages.sh does it so).
 if [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi
-command -v switch_hold >/dev/null 2>&1 || switch_hold() { ( set -C; echo $$ > "$1" ) 2>/dev/null; }
+command -v switch_hold >/dev/null 2>&1 || switch_hold() { ( set -C; echo $$ > "$1" ) 2>/dev/null && { ENODIA_SWITCH_HOLDER=$$; export ENODIA_SWITCH_HOLDER; }; }
 # The update's progress for the «Обновление» screen: this installer is its last stage («Применить настройки заново»), and it says
 # which step runs now (prog-lib.sh owns the file; outside a run the panel started every writer is a no-op).
 if [ -f "$ENODIA_DIR/prog-lib.sh" ]; then . "$ENODIA_DIR/prog-lib.sh"; fi
@@ -1540,3 +1540,8 @@ echo ""
 echo "Если что-то не работает — смотрите /tmp/enodia-startup.log после ребута."
 echo "========================================================================"
 fi   # /PANEL_ONLY (конец секции 8: финальный отчёт)
+
+# Kick off one bounded background check for ISP plain-DNS:53 interception when encrypted DNS is off (no-op if DoH/tunnel).
+if [ -f "$ENODIA_DIR/dns-intercept.sh" ]; then
+    sh "$ENODIA_DIR/dns-intercept.sh" on-dns-change >/dev/null 2>&1 || true
+fi

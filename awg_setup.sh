@@ -77,6 +77,7 @@ if [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi
 command -v daemon_exec_nofile >/dev/null 2>&1 || daemon_exec_nofile() { "$@"; }
 command -v go_quiet >/dev/null 2>&1 || go_quiet() { "$@"; }   # the shim of a missing library: the launch as it was, with the banner
 command -v carrier_barred >/dev/null 2>&1 || carrier_barred() { return 1; }
+command -v awg_daemon_pids >/dev/null 2>&1 || awg_daemon_pids() { [ -n "$1" ] || return 0; for _adp_f in $(grep -El '[a]mneziawg-go|[a]mnezia-wg|[w]ireguard-go' /proc/[0-9]*/cmdline 2>/dev/null); do case " $(tr '\0' ' ' 2>/dev/null < "$_adp_f") " in *"/amneziawg-go $1 "*|*" amneziawg-go $1 "*|*"/amnezia-wg $1 "*|*" amnezia-wg $1 "*|*"/wireguard-go $1 "*|*" wireguard-go $1 "*) _adp_p=${_adp_f#/proc/}; echo "${_adp_p%/cmdline}" ;; esac; done; }   # argv0: prefilter; awg-pid-shim: fallback without daemon-lib.sh
 if [ -f "$ENODIA_DIR/label-lib.sh" ]; then . "$ENODIA_DIR/label-lib.sh"; fi   # lbl_commit_out: a file replaced whole or not at all
 command -v lbl_commit_out_as >/dev/null 2>&1 || { lbl_commit_out_as() { _lct=$1; _lcf=$2; shift 2; "$@" > "$_lct" && mv -f "$_lct" "$_lcf" && return 0; rm -f "$_lct"; return 1; }; lbl_commit_out() { _lcf=$1; shift; lbl_commit_out_as "$_lcf.$$.new" "$_lcf" "$@"; }; lbl_grep() { grep "$@" || [ "$?" -le 1 ]; }; lbl_without() { if [ -f "$1" ]; then lbl_grep -v -- "$2" "$1" || return 1; fi; [ -z "${3:-}" ] || printf '%s\n' "$3"; }; }   # write-blind: the shim of a missing library is the old line
 command -v lbl_conf_mtu >/dev/null 2>&1 || lbl_conf_mtu() { [ -f "$1" ] || return 0; _lcm=$(grep -E '^[[:space:]]*MTU[[:space:]]*=' "$1" 2>/dev/null | head -n 1 | tr -d '\r' | sed 's/^[^=]*=[[:space:]]*//; s/#.*//; s/[[:space:]]*$//'); case "$_lcm" in ''|0*|*[!0-9]*) return 0 ;; esac; printf '%s\n' "$_lcm" | cut -c1-5; }
@@ -253,26 +254,14 @@ echo "AmneziaWG binaries exist, setting up awg0 interface"
 # На чистом буте — no-op (демона/сокета ещё нет). Идемпотентно и живую несущую не роняет:
 # awg_setup.sh зовётся только когда awg0 пересоздаётся с нуля (вызыватели делают link del).
 #
-# ГРАБЛЯ (поймано на железе): матчить демон ИМЕНЕМ БИНАРЯ нельзя. Инстансов amneziawg-go у нас
-# теперь несколько — awg0 (основная несущая), awgN (awg-выходы слотов) и awgs0 (VPN-сервер
-# «доступ домой»), — а `pidof`/`killall amneziawg-go` бьют по ВСЕМ сразу. Любой failover звал
-# switch-vpn.sh → этот скрипт и молча гасил сервер со слотами: правила фаервола оставались,
-# несущей не было, «доступ домой» отваливался до следующего ребута. Матчим РОВНО awg0 по
-# /proc/*/cmdline — зеркало awg_kill_daemon (transport-awg.sh) и srv_kill_daemon (vpn-server.sh).
-awg0_daemon_pids() {
-    # Prefilter /proc/[0-9]*/cmdline with one grep (C115) instead of forking `tr` per process; exact iface match follows after tr.
-    for _adp_f in $(grep -l '[a]mneziawg-go' /proc/[0-9]*/cmdline 2>/dev/null); do   # argv0: prefilter by binary name, exact iface match follows after tr (C115)
-        case "$(tr '\0' ' ' 2>/dev/null < "$_adp_f") " in
-            *"amneziawg-go awg0 "*) _adp_p=${_adp_f#/proc/}; echo "${_adp_p%/cmdline}" ;;
-        esac
-    done
-}
-if [ -n "$(awg0_daemon_pids)" ]; then
-    for p in $(awg0_daemon_pids); do kill "$p" 2>/dev/null; done
+# Multiple amneziawg-go instances coexist (awg0, awgN exits, awgs0 home server), so never killall/pidof —
+# match exactly awg0 via daemon-lib.sh::awg_daemon_pids.
+if [ -n "$(awg_daemon_pids awg0)" ]; then
+    for p in $(awg_daemon_pids awg0); do kill "$p" 2>/dev/null; done
     i=0
-    while [ -n "$(awg0_daemon_pids)" ] && [ "$i" -lt 10 ]; do
+    while [ -n "$(awg_daemon_pids awg0)" ] && [ "$i" -lt 10 ]; do
         if [ "$i" = 3 ]; then
-            for p in $(awg0_daemon_pids); do kill -9 "$p" 2>/dev/null; done
+            for p in $(awg_daemon_pids awg0); do kill -9 "$p" 2>/dev/null; done
         fi
         sleep 1; i=$((i + 1))
     done
@@ -319,7 +308,7 @@ ip l set up awg0
 # Выключили, пока поднимали, — отпускаем СВОЙ демон (матч по cmdline, другие инстансы не трогаем) и не доходим до firewall reload.
 if carrier_barred; then
     echo "VPN выключили вручную, пока поднимался awg0, — снимаю его"
-    for p in $(awg0_daemon_pids); do kill "$p" 2>/dev/null; done
+    for p in $(awg_daemon_pids awg0); do kill "$p" 2>/dev/null; done
     ip link del awg0 2>/dev/null
     exit 1
 fi

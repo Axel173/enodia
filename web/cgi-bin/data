@@ -923,8 +923,11 @@ EOF
 	# Прогресс фоновой до/переустановки или удаления nfqws (zapret.sh install/remove) — для polling.
 	ist=$(cat "$DS/.zapret-install.state" 2>/dev/null | tr -d ' \r\n'); [ -n "$ist" ] || ist=IDLE
 	imsg=$(tail -n 1 "$DS/.zapret-install.log" 2>/dev/null | jesc 300)
-	printf '{"on":%s,"live":%s,"installed":%s,"bin":%s,"nfq":%s,"back":"%s","args":"%s","default":"%s","isdefault":%s,"cats":"%s","categories":[%s],"presets":[%s],"install_state":"%s","install_msg":"%s"}\n' \
-		"$on" "$live" "$inst" "$zbin" "$nfq" "$back" "$aj" "$dj" "$isdef" "$scj" "$cj" "$pj" "$ist" "$imsg"
+	# Router-side fact: all desync pools are empty (owner zapret.sh; rc=2 on older script stays false).
+	zempty=false
+	sh "$D/zapret.sh" pools-empty >/dev/null 2>&1 && zempty=true
+	printf '{"on":%s,"live":%s,"empty":%s,"installed":%s,"bin":%s,"nfq":%s,"back":"%s","args":"%s","default":"%s","isdefault":%s,"cats":"%s","categories":[%s],"presets":[%s],"install_state":"%s","install_msg":"%s"}\n' \
+		"$on" "$live" "$zempty" "$inst" "$zbin" "$nfq" "$back" "$aj" "$dj" "$isdef" "$scj" "$cj" "$pj" "$ist" "$imsg"
 }
 
 # read_subs_last — отметка последнего прогона подписок (.subs-last = «ts⇥ok|fail⇥сводка⇥geo») в
@@ -1349,8 +1352,32 @@ emit_doh() {
 		ldns=$(sh "$D/lan-dns.sh" json 8 2>/dev/null)
 		case "$ldns" in '{'*'}') ;; *) ldns=null ;; esac
 	fi
-	printf '{"on":%s,"auto":%s,"auto_active":%s,"installed":%s,"dot_installed":%s,"proto":"%s","proto_now":"%s","running":%s,"installing":%s,"pkg_busy":%s,"install_msg":"%s","resolver":"%s","nextdns_id":"%s","custom_url":"%s","custom_ips":"%s","cur_src":"%s","cur_dns":"%s","cur_via":"%s","untun":%s,"untun_age":%s,"retun_in":%s,"cool":%s,"miss":%s,"miss_max":%s,"dotfb":%s,"dotfb_age":%s,"dotfb_retry":%s,"bail_in":%s,"split_conflict":%s,"split_on":%s,"doh_bin":%s,"resolvers":[%s],"catalog":[%s],"odoh_capable":%s,"odoh_target":"%s","odoh_relay":"%s","odoh_relay_now":"%s","odoh_custom_target":"%s","odoh_custom_relay":"%s","odoh_ips":"%s","odohfb":%s,"odohfb_age":%s,"odohfb_retry":%s,"odoh_targets":[%s],"odoh_relays":[%s],"odoh_sig":"%s","quic_installed":%s,"quicfb":%s,"quicfb_age":%s,"quicfb_retry":%s,"quicfb_to":"%s","lan_dns":%s}\n' \
-		"$on" "$auto" "$auto_active" "$installed" "$dot_inst" "$proto" "$proto_now" "$running" "$installing" "$pkg_busy" "$imsg" "$res" "$nid" "$cust" "$custips" "$cur_src" "$cur_dns" "$cur_via" "$h_untun" "$h_uage" "$h_retun" "$h_cool" "$h_miss" "$h_mmax" "$h_dfb" "$h_dfba" "$h_dfbr" "$h_bail" "$split_conflict" "$split_on" "$doh_bin" "$arr" "$cat_json" "$o_cap" "$o_t" "$o_r" "$o_now" "$o_ct" "$o_cr" "$o_ips" "$h_ofb" "$h_ofba" "$h_ofbr" "$o_tj" "$o_rj" "$o_sig" "$q_inst" "$h_qfb" "$h_qfba" "$h_qfbr" "$h_qfbt" "$ldns"
+	# Plain-DNS:53 interception check on direct upstream path (dns-intercept.sh, cache-only — never probes inside CGI).
+	# Skip DoH/tunnel without forking; read fresh cache and idle lan=0 polls in-process (lib-only mode, like emit_tech).
+	# Only fork dns-intercept.sh on a full-load cache miss (kick detached probe) or lan=0 with an active/kicked worker.
+	dint=null
+	if [ -f "$D/dns-intercept.sh" ]; then
+		_di_lan0=0; [ "$(qv lan)" = 0 ] && _di_lan0=1
+		if [ "$cur_src" = doh ] || { command -v doh_upstream_set >/dev/null 2>&1 && doh_upstream_set; }; then
+			dint='{"state":"skipped","forged":false,"reason":"encrypted","kind":"","name":"","plain":"","doh":"","upstream":"","age":0}'
+		elif [ "$cur_via" = tunnel ]; then
+			dint='{"state":"skipped","forged":false,"reason":"tunnel","kind":"","name":"","plain":"","doh":"","upstream":"","age":0}'
+		else
+			DNS_INT_LIB_ONLY=1
+			. "$D/dns-intercept.sh"
+			unset DNS_INT_LIB_ONLY
+			if command -v di_doh_cache_json >/dev/null 2>&1 && di_doh_cache_json "$cur_src" "$cur_via" "$cur_dns" "$_di_lan0"; then
+				dint=$DI_JSON
+			elif [ "$_di_lan0" = 1 ]; then
+				dint=$(sh "$D/dns-intercept.sh" status 2>/dev/null)
+			else
+				dint=$(sh "$D/dns-intercept.sh" json 2>/dev/null)
+			fi
+		fi
+		case "$dint" in '{'*'}') ;; *) dint=null ;; esac
+	fi
+	printf '{"on":%s,"auto":%s,"auto_active":%s,"installed":%s,"dot_installed":%s,"proto":"%s","proto_now":"%s","running":%s,"installing":%s,"pkg_busy":%s,"install_msg":"%s","resolver":"%s","nextdns_id":"%s","custom_url":"%s","custom_ips":"%s","cur_src":"%s","cur_dns":"%s","cur_via":"%s","untun":%s,"untun_age":%s,"retun_in":%s,"cool":%s,"miss":%s,"miss_max":%s,"dotfb":%s,"dotfb_age":%s,"dotfb_retry":%s,"bail_in":%s,"split_conflict":%s,"split_on":%s,"doh_bin":%s,"resolvers":[%s],"catalog":[%s],"odoh_capable":%s,"odoh_target":"%s","odoh_relay":"%s","odoh_relay_now":"%s","odoh_custom_target":"%s","odoh_custom_relay":"%s","odoh_ips":"%s","odohfb":%s,"odohfb_age":%s,"odohfb_retry":%s,"odoh_targets":[%s],"odoh_relays":[%s],"odoh_sig":"%s","quic_installed":%s,"quicfb":%s,"quicfb_age":%s,"quicfb_retry":%s,"quicfb_to":"%s","lan_dns":%s,"dns_intercept":%s}\n' \
+		"$on" "$auto" "$auto_active" "$installed" "$dot_inst" "$proto" "$proto_now" "$running" "$installing" "$pkg_busy" "$imsg" "$res" "$nid" "$cust" "$custips" "$cur_src" "$cur_dns" "$cur_via" "$h_untun" "$h_uage" "$h_retun" "$h_cool" "$h_miss" "$h_mmax" "$h_dfb" "$h_dfba" "$h_dfbr" "$h_bail" "$split_conflict" "$split_on" "$doh_bin" "$arr" "$cat_json" "$o_cap" "$o_t" "$o_r" "$o_now" "$o_ct" "$o_cr" "$o_ips" "$h_ofb" "$h_ofba" "$h_ofbr" "$o_tj" "$o_rj" "$o_sig" "$q_inst" "$h_qfb" "$h_qfba" "$h_qfbr" "$h_qfbt" "$ldns" "$dint"
 }
 
 # --- ЛЕНТА ТЕХНИЧЕСКОГО СОСТОЯНИЯ «Обзора» (техбар): факты, которые меняются САМИ, без участия
@@ -1433,8 +1460,17 @@ EOF
 			fi
 		fi
 	fi
-	printf '{"dns_src":"%s","dns_addr":"%s","dns_via":"%s","dns_proto":"%s","dns_resolver":"%s","dns_relay":"%s","dns_proxy":%s,"dns_bin":"%s","dns_split":%s,"mtu":%s,"mtu_if":"%s","dns_odoh_sig":"%s","mtu_src":"%s","mtu_road":"%s"}\n' \
-		"$dsrc" "$dadr" "$dvia" "$dpro" "$dres" "$drel" "$dprx" "$dbin" "$dspl" "$mtu" "$mif" "$dsig" "$msrc" "$mroad"
+	# Cache-only read of ISP plain-DNS interception verdict: zero forks and zero library loads on emit_tech.
+	# Only enters on direct plain DNS, reading the cached verdict in-process via dns-intercept.sh::di_tech_forged.
+	dfrg=0
+	if [ "$dsrc" != doh ] && [ "$dvia" = direct ] && [ -f "$D/dns-intercept.sh" ]; then
+		DNS_INT_LIB_ONLY=1
+		. "$D/dns-intercept.sh"
+		unset DNS_INT_LIB_ONLY
+		command -v di_tech_forged >/dev/null 2>&1 && di_tech_forged "$dsrc" "$dvia" "$dadr" && dfrg=1
+	fi
+	printf '{"dns_src":"%s","dns_addr":"%s","dns_via":"%s","dns_proto":"%s","dns_resolver":"%s","dns_relay":"%s","dns_proxy":%s,"dns_bin":"%s","dns_split":%s,"mtu":%s,"mtu_if":"%s","dns_odoh_sig":"%s","mtu_src":"%s","mtu_road":"%s","dns_forged":%s}\n' \
+		"$dsrc" "$dadr" "$dvia" "$dpro" "$dres" "$drel" "$dprx" "$dbin" "$dspl" "$mtu" "$mif" "$dsig" "$msrc" "$mroad" "$dfrg"
 }
 
 # A verdict exists only after the router measured these config bytes.

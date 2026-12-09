@@ -1916,6 +1916,10 @@ cmd_status_json() {
     if [ "$_rb" = null ] && [ -f "$SNAP_DIR/.tight-flash" ]; then
         _snap_status=$_snap_status',"rb_reason":"tight_flash"'
     fi
+    # The holder FIRST, the state AFTER: the background wrapper writes OK/FAIL and only then exits. Read the other way round, a
+    # poll landing between its two steps saw RUNNING (old read) with no live holder — «cut», «the update was cut off halfway, roll
+    # back» on a finished update, and the screen stopped polling on it (BE7000 1.6.1 trial).
+    _run=false; upd_running && _run=true
     _st=$(cat "$GH_UPD_STATE" 2>/dev/null | tr -cd 'A-Z'); [ -n "$_st" ] || _st=IDLE
     _up_write_why=
         if command -v prog_gh_failure >/dev/null 2>&1 && _up_ram=$(prog_gh_failure "$_st"); then
@@ -1925,7 +1929,6 @@ cmd_status_json() {
                 state) _up_write_why="Не удалось записать итог операции на накопитель" ;;
             esac
         fi
-    _run=false; upd_running && _run=true
     _recf="${UPDATE_RECOVERY_FILE:-$ENODIA_STATE/.gh-update.recovery}"
     _resf="${UPDATE_RESTORED_FILE:-$ENODIA_STATE/.gh-update.restored}"
     _restored=

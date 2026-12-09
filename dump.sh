@@ -1005,7 +1005,7 @@ for l in enodia-heal.lock enodia-heal.reason enodia-heal.skipped enodia-heal-kic
          enodia-failover-episode enodia-awg0.seen enodia-awg0.firstup \
          enodia-domwarm.stamp enodia-proto-install.lock enodia-byedpi-sweep.lock enodia-zapret-daemon.lock \
          enodia-subs-update.lock enodia-gh-update.lock enodia-pkg-install.lock enodia-uninstall.mode \
-         enodia-wanout.valve enodia-wanout.event enodia-wanout.sweep enodia-dns-reload enodia-pkg-inplace enodia-xray-test.admit \
+         enodia-wanout.valve enodia-wanout.event enodia-wanout.sweep enodia-dns-reload enodia-dns-intercept enodia-pkg-inplace enodia-xray-test.admit \
          .enodia-carrier-up.stamp .enodia-support-active; do
     if [ -e "/tmp/$l" ]; then
         # mkdir-ЛОК — КАТАЛОГ, и `cat` по нему пуст: держатель лежит внутри, в `<lock>/pid`

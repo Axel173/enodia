@@ -229,7 +229,9 @@ zt_any_slot_enabled() {
 # устройств — apply-bypass.sh, и читать его файл отсюда значило бы завести второго владельца.
 zt_any_src_wired() {
     # Unknown ownership keeps an existing daemon, but cannot authorize starting one.
-    if _zw_rules=$(iptables -t mangle -S POSTROUTING 2>/dev/null) &&
+    # When _zt_post_use=1 (folded t-wired empty poll), reuse the POSTROUTING dump just taken by zt_transport_wired.
+    if { [ "${_zt_post_use:-0}" = 1 ] && _zw_rules=${_zt_post_rules:-} ||
+         _zw_rules=$(iptables -t mangle -S POSTROUTING 2>/dev/null); } &&
        _zw_owned=$(printf '%s\n' "$_zw_rules" | ipt_device_queue_specs); then
         [ -n "$_zw_owned" ]
     else
@@ -259,11 +261,44 @@ cmd_wired() { zt_desync_live || [ -f "$ON_FLAG" ] || proc_alive "$NFQ_PID"; }
 # в шапке «Zapret активен» (тестер, 18.08.2026). Отличаем по СЕТУ — пулы транспорта перечислены
 # в ZAPRET_SETS, у выхода наборы свои (grp_vpn_sN/geo_vpn_sN), у устройства правило по источнику.
 zt_transport_wired() {
-    _tw=$(iptables -t mangle -S POSTROUTING 2>/dev/null | grep -E -- "-j NFQUEUE --queue-num $QNUM( |$)")
+    _zt_post_rules=$(iptables -t mangle -S POSTROUTING 2>/dev/null) || { _zt_post_rules=""; return 1; }
+    _tw=$(printf '%s\n' "$_zt_post_rules" | grep -E -- "-j NFQUEUE --queue-num $QNUM( |$)")
     for _tws in $ZAPRET_SETS; do
         case "$_tw" in *"--match-set $_tws dst"*) return 0 ;; esac
     done
     return 1
+}
+# Folded status-poll verb: `t-wired` checks main transport wiring (0/1); `t-wired empty` also
+# prints `empty` when wired and all desync pools are empty, reusing the POSTROUTING dump above.
+cmd_t_wired() {
+    zt_transport_wired || return 1
+    if [ "${1:-}" = empty ]; then
+        _zt_post_use=1
+        zt_pools_empty && echo empty
+        _zt_post_use=0
+    fi
+    return 0
+}
+# Are ALL desync targets empty? (0 = empty, nfqws matches nothing; 1 = at least one target exists).
+# Single owner of all four consumers so the panel never duplicates router-side pool knowledge:
+# enabled zapret-cidr/zapret-dom list pools, geo desync rows (actions.tsv directly — no heavy
+# geo.sh desync-list fork or /tmp temp file), admitted zapret slots (daemon-lib slot_admitted),
+# and live device-desync mangle rules (zt_any_src_wired, never raw .desync-ips). Cheap facts first.
+zt_pools_empty() {
+    [ ! -f "$ENODIA_STATE/lists/zapret-cidr/.enabled" ] || return 1
+    [ ! -f "$ENODIA_STATE/lists/zapret-dom/.enabled" ] || return 1
+    if [ -s "$ENODIA_STATE/geo/actions.tsv" ] &&
+       awk -F'\t' '$1!="" && $1 !~ /^#/ && $2=="desync"{f=1; exit} END{exit !f}' "$ENODIA_STATE/geo/actions.tsv" 2>/dev/null; then
+        return 1 # geo-desync-hit
+    fi
+    if command -v slot_admitted >/dev/null 2>&1; then
+        slot_admitted "" zapret && return 1
+    fi
+    zt_any_src_wired && return 1
+    if ! command -v slot_admitted >/dev/null 2>&1; then
+        zt_any_slot_enabled && return 1
+    fi
+    return 0
 }
 
 # ---- «что десинкать» — гео-реестр, вшитых категорий БОЛЬШЕ НЕТ ----------------
@@ -1199,6 +1234,10 @@ cmd_src_wire() {   # <ip>
     # ports_conntrack в apply-bypass). Без сброса NSS/ECM держал бы старый путь до таймаута.
     [ "$_src_changed" = 0 ] || ct_flush_src "$_sip"
     log "устройство $_sip: десинк по источнику ВКЛ (стратегия: $(desync_args))"
+    # Direct console calls only touch iptables and vanish on reboot. Persisted per-device desync belongs to apply-bypass.sh (.desync-ips).
+    if [ "${ENODIA_BYPASS_DESYNC:-0}" != 1 ]; then
+        log "внимание: привязка не сохранена и пропадёт после перезагрузки — используйте десинк устройства в панели или apply-bypass.sh desync-add-ip $_sip"
+    fi
     return 0
 }
 cmd_src_unwire() {   # <ip>
@@ -1341,6 +1380,7 @@ cmd_status() {
     on=ВЫКЛ; [ -f "$ON_FLAG" ] && on=ВКЛ
     echo "=== zapret (десинк-direct): $on ==="
     echo "--- в десинк по гео ---"; cmd_categories | sed 's/^/  /' | grep . || echo "  (не выбрано)"
+    zt_pools_empty && echo "--- цели десинка: пусто (nfqws ничего не перехватывает) ---"
     echo "--- стратегия ---"; desync_args
     echo "--- бинарь ---"; [ -x "$NFQWS" ] && echo "$NFQWS есть" || echo "НЕТ $NFQWS"
     # Kernel capability and installation are separate: an exact firmware may have an available
@@ -1358,8 +1398,36 @@ cmd_status() {
         zn=$(ipset list "$_zs" 2>/dev/null | grep -c '^[0-9]'); echo "--- ipset $_zs (IP): ${zn:-0} ---"
     done
     echo "--- устройства целиком в десинк (по источнику) ---"
-    iptables -t mangle -S POSTROUTING 2>/dev/null | sed -n 's/^-A POSTROUTING -s \([0-9.]*\)\/32 .*--queue-num '"$QNUM"'.*/  \1/p' | sort -u | grep . \
-        || echo "  (нет)"
+    if ! _zsw_live=$(cmd_src_list 2>/dev/null); then
+        _zsw_live=$(iptables -t mangle -S POSTROUTING 2>/dev/null | sed -n 's/^-A POSTROUTING -s \([0-9.]*\)\(\/32\)\{0,1\} .*--queue-num '"$QNUM"'.*/\1/p' | sort -u)
+    fi
+    _zsw_saved=""
+    if [ -s "$ENODIA_STATE/.desync-ips" ]; then
+        _zsw_saved=$(tr -d '\r' < "$ENODIA_STATE/.desync-ips" 2>/dev/null | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$' | sort -u)
+    fi
+    _zsw_live_sp=" $(printf '%s' "$_zsw_live" | tr '\n' ' ') "
+    _zsw_saved_sp=" $(printf '%s' "$_zsw_saved" | tr '\n' ' ') "
+    if [ -n "$_zsw_live" ]; then
+        for _zsw_ip in $_zsw_live; do
+            case "$_zsw_saved_sp" in
+                *" $_zsw_ip "*) echo "  $_zsw_ip" ;;
+                *) echo "  $_zsw_ip  (проводнено, но не сохранено — пропадёт после перезагрузки)" ;;
+            esac
+        done
+    else
+        echo "  (нет)"
+    fi
+    echo "--- сохранено в .desync-ips ---"
+    if [ -n "$_zsw_saved" ]; then
+        for _zsw_ip in $_zsw_saved; do
+            case "$_zsw_live_sp" in
+                *" $_zsw_ip "*) echo "  $_zsw_ip" ;;
+                *) echo "  $_zsw_ip  (сохранено, но не проводнено)" ;;
+            esac
+        done
+    else
+        echo "  (нет)"
+    fi
     echo "--- правила mangle ---"
     # Цепочка пулов + её место в PREROUTING (позицию держит apply-bypass; строка легаси-формы,
     # если она ещё осталась в RAM у обновлённой установки, тоже видна этим грепом).
@@ -1572,7 +1640,8 @@ case "$1" in
     rewire)    cmd_rewire ;;   # досборка правил под пулы источников (зовут lists-update.sh zapret-*)
     status)    cmd_status ;;
     wired)     cmd_wired ;;   # машинно: есть ли ЖИВОЙ десинк (0 да · 1 нет · 2 = старая копия не знает верба)
-    t-wired)   zt_transport_wired ;;   # машинно: проводка ГЛАВНОГО транспорта (не выхода, не устройства)
+    t-wired)   cmd_t_wired "$2" ;;     # машинно: проводка ГЛАВНОГО транспорта (+ опц. `empty` одним форком для status)
+    pools-empty) zt_pools_empty ;;     # machine verdict: 0 = all desync pools empty, 1 = at least one target exists
     reload)    cmd_reload ;;
     import)    cmd_import ;;   # STDIN = десктопный конфиг → stdout: флаги nfqws, stderr: отчёт
     presets)   cmd_presets ;;

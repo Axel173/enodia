@@ -450,7 +450,7 @@ take_switch_lock() {
               ! switch_work_alive "$_sw_seen"; then switch_lock_reap "$_sw_seen" || return 1; fi ;;
     esac
     case "$1" in
-        cmd_reserve_awg) return 1 ;; # The watchdog must already hold the switch lock.
+        cmd_reserve_awg|sel_edit_untracked) return 1 ;; # Caller must already hold the switch lock.
         selection_admit|selection_worker)
             _sw_wait=0; [ "$1" != selection_worker ] || _sw_wait=5
             switch_hold "$SWITCH_LOCK" "$_sw_wait" 0 || return 1 ;;
@@ -532,6 +532,10 @@ cmd_switch() {
         set -- verify
     fi
     cur=$(implied)
+    # Remember whether no transport was active before this switch: a backup restored on a
+    # panel-only install skips apply-bypass until the first carrier comes up, so that first
+    # switch must replay subsystems through heal.sh replay (which owns apply-bypass + order).
+    _first_up=0; [ -z "$(active)" ] && _first_up=1
     _csh_prepare=0; _csh_tried=0; _fr_started=''
     if [ "$_csh_return" = 1 ]; then
         [ "$cur" = awg ] && [ "$(go_carrier_cfg "$new")" ] &&
@@ -608,8 +612,10 @@ cmd_switch() {
                 [ "$(cat "$ENODIA_STATE/.transport-home")" = "$new" ]
         }; then
             cmd_prune_awg
-            [ "$_redeact" = 1 ] || geo_first_up
-            redeact_replay
+            [ "$_redeact" = 1 ] || { [ "$_first_up" = 1 ] && [ -f "$ENODIA_DIR/heal.sh" ]; } || geo_first_up
+            redeact_replay "$_first_up"
+            # Post-switch settled hook: clear stale forged verdict on tunnel/DoH, or kick one check on direct plain DNS.
+            [ -f "$ENODIA_DIR/dns-intercept.sh" ] && sh "$ENODIA_DIR/dns-intercept.sh" on-dns-change >/dev/null 2>&1 || :
             return 0
         fi
         _restore_pick=1
@@ -651,17 +657,21 @@ cmd_switch() {
 
 # ПОСЛЕ ДЕАКТИВАЦИИ выбор протокола — «включить обратно», а деактивация снимала и НАБОРЫ, и сниппеты dnsmasq, и выходы, и «доступ
 # домой»: без переигрыша они вернулись бы только ребутом (heal сидит на бутовом локе) при зелёной шапке — ровно тот класс «из 13
-# наборов осталось 2», что `vpn-toggle on` лечит `heal.sh replay` (ревью шага 6d, круг 2). Переигрыш ждёт лок смены транспорта:
-# СВОЙ лок отдаём до него (несущая уже поднята), а ЧУЖОЙ держит наш же вызыватель (CGI `hold_switch`, proto-install, packages) —
-# тогда `replay held`, иначе он ждал бы самого себя и отказывал кодом 3 на КАЖДОМ выборе протокола из панели (круг 3).
+# наборов осталось 2», что `vpn-toggle on` лечит `heal.sh replay` (ревью шага 6d, круг 2). Лок смены транспорта держим до конца
+# переигрыша (как свой `SWITCH_LOCK_MINE=1`, так и переданный вызывателем CGI `hold_switch`/proto-install/packages) и зовём
+# `replay held`: ранний сброс лока перед 10–30 с replay пускал бы сторож вклиниться; свой лок снимет `drop_switch_lock` на EXIT.
 redeact_replay() {
-    [ "$_redeact" = 1 ] && [ -f "$ENODIA_DIR/heal.sh" ] || return 0
-    _rph=held
-    if [ "$SWITCH_LOCK_MINE" = 1 ]; then rm -f "$SWITCH_LOCK" 2>/dev/null; SWITCH_LOCK_MINE=0; _rph=""; fi
+    { [ "$_redeact" = 1 ] || [ "${1:-0}" = 1 ]; } && [ -f "$ENODIA_DIR/heal.sh" ] || return 0
     # Отказ переигрыша говорим словами: иначе «выбрал протокол — всё вернулось» было бы обещанием, которого никто не выполнил. «Починить
     # правила» тут не поможет (repair наборы не переигрывает) — помогают выключить и включить VPN или перезагрузка.
-    sh "$ENODIA_DIR/heal.sh" replay $_rph >/dev/null 2>&1; _rpc=$?
-    [ "$_rpc" = 0 ] || echo "[transport] ВНИМАНИЕ: подсистемы после деактивации НЕ переиграны (код $_rpc) — группы, гео, списки и «доступ домой» вернутся, если выключить и включить VPN или перезагрузить роутер"
+    sh "$ENODIA_DIR/heal.sh" replay held >/dev/null 2>&1; _rpc=$?
+    if [ "$_rpc" != 0 ]; then
+        if [ "$_redeact" = 1 ]; then
+            echo "[transport] ВНИМАНИЕ: подсистемы после деактивации НЕ переиграны (код $_rpc) — группы, гео, списки и «доступ домой» вернутся, если выключить и включить VPN или перезагрузить роутер"
+        else
+            echo "[transport] ВНИМАНИЕ: правила после первого запуска НЕ переиграны (код $_rpc) — вырезы и правила вернутся через «Починить правила» или перезагрузку"
+        fi
+    fi
     _redeact=0
 }
 
@@ -1093,7 +1103,19 @@ _slot_dispatch_locked() {
         *)
             slot_admitted "$sid" "$st" || return 4 ;;
     esac
-    case "$sverb:$st" in slot-up:trusttunnel) road_before_alt "$st" "$scfg" "$sid" ;; esac
+    case "$sverb:$st" in
+        slot-up:trusttunnel) road_before_alt "$st" "$scfg" "$sid" ;;
+        slot-up:awg)
+            # Lift legacy WARP configs (Jc < WARP_JC_MIN) BEFORE the AWG plugin raises the exit — single point shared by
+            # main_road_before_up / road_before_alt (boot 5.6, switch, failback, trusttunnel), slots-up (heal 5.13b, repair,
+            # vpn-toggle on), cmd_slot_up and cmd_slot_rebind. FILE ONLY: a down exit gets its single cold raise with
+            # Jc >= WARP_JC_MIN below; a LIVE exit keeps its daemon (warm path) and takes Jc at its next natural raise. Tearing a
+            # live exit down to apply Jc lost a working exit on AX3600: the cold re-raise was refused by the Go memory admission.
+            if [ "${ENODIA_WARP_LIFT:-}" != 1 ] && [ -f "$ENODIA_DIR/warp.sh" ] && [ -n "$scfg" ] && [ "$scfg" != '-' ]; then
+                ENODIA_WARP_LIFT=1 sh "$ENODIA_DIR/warp.sh" lift-jc "$scfg" norestart 3>&-
+                [ "$?" != 1 ] || return 1
+            fi ;;
+    esac
     sp=$(plugin_for "$st")
     if [ ! -f "$sp" ]; then
         echo "[transport] нет плагина для '$st'"
@@ -1266,6 +1288,7 @@ case "$1" in
     select-admit) shift; selection_locked selection_admit "$@" ;;
     select-awg) shift; selection_locked selection_awg "$@" ;;
     select-edit) shift; selection_locked sel_edit "$@" ;;
+    select-edit-road) shift; selection_locked sel_edit_untracked "$@" ;;
     select-rename-case) shift; SEL_RENAME=1 selection_locked sel_edit "$@" ;;
     select-config) shift; selection_locked selection_config "$@" ;;
     select-try) shift; selection_locked selection_try "$@" ;;

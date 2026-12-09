@@ -286,6 +286,10 @@ cmd_off() {
         echo "Выключение сохранено, но часть правил пока не снята. Доводчик повторит попытку."
         return 1
     fi
+    # Notify plain-DNS interception detector once off has settled DNS to direct (same post-commit contract as transport.sh).
+    if [ "$_offt" != none ] && [ -f "$ENODIA_DIR/dns-intercept.sh" ]; then
+        sh "$ENODIA_DIR/dns-intercept.sh" on-dns-change >/dev/null 2>&1 || :
+    fi
     if [ -z "$_offkept" ]; then echo "VPN глобально ВЫКЛЮЧЕН. Трафик идёт через провайдера (включая доп-выходы)."
     elif sh "$ENODIA_DIR/slots.sh" state 2>/dev/null | grep -q "$(printf '\tup\tself$')"; then
         echo "VPN глобально ВЫКЛЮЧЕН. Выбранные доп-выходы продолжают работать."
@@ -644,7 +648,7 @@ on_admit() (
     if command -v switch_hold >/dev/null 2>&1; then
         switch_hold "$SWITCH_LOCK" 5 0
     else
-        ( set -C; echo $$ > "$SWITCH_LOCK" ) 2>/dev/null
+        ( set -C; echo $$ > "$SWITCH_LOCK" ) 2>/dev/null && { ENODIA_SWITCH_HOLDER=$$; export ENODIA_SWITCH_HOLDER; }
     fi || { echo "Идёт смена транспорта или сервера — повторите включение VPN."; return 1; }
     if [ -f "$ENODIA_DIR/transport.sh" ]; then
         if [ -f "$ENODIA_DIR/selection-journal.sh" ]; then

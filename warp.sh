@@ -47,12 +47,16 @@
 #                                  I1, 0 — none: the ISP may cut it after the handshake) — the ONLY answer «is this config WARP»
 #   warp.sh colo <exit id>       — where Cloudflare took exit <id>'s connection: its trace through the exit's live interface →
 #                                  {"colo":"HEL","warp":true} | {"colo":"","why":"…"} (DME = Moscow, filtered since spring 2026)
+#   warp.sh lift-jc [<config> [norestart]] — lift Jc < WARP_JC_MIN on existing WARP configs (WARP_PUB, skipping .active)
+#                                  via transport.sh select-edit; default re-raises live exits (manual use), `norestart` is file-only
+#                                  (every automatic caller: a working exit is never taken down to apply Jc)
 ENODIA_DIR=${ENODIA_DIR:-/data/usr/app/enodia}
 ENODIA_STATE=${ENODIA_STATE:-/data/usr/app/enodia-state}
 ENODIA_BIN=${ENODIA_BIN:-/data/usr/app/enodia-bin}
 API=https://api.cloudflareclient.com/v0a2158
 UA="okhttp/3.12.1"; CV="a-6.10-2158"                  # what the Android app sends; the API refuses other clients
 WARP_PUB='bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo='   # one server key for everyone — a config with it IS WARP (road/panel badge)
+WARP_JC_MIN=8                                          # ISP DPI drops UDP flows whose Handshake Initiation lands in packets 1..7 (1.6.1)
 NAME=WARP                                              # the first config and its exit; the next ones — WARP-2 … WARP-9 (next_name)
 PORTS="891 500 1701 4500 854 878 894 908 2408"          # the measured one first, WARP's standard one last (cut here)
 TRACE=https://1.1.1.1/cdn-cgi/trace                     # answers `warp=on` + `colo=XXX` only through WARP
@@ -85,6 +89,7 @@ command -v uptime_s >/dev/null 2>&1 || uptime_s() { _cl_u=$(awk '{print int($1)}
 command -v clock_sane >/dev/null 2>&1 || clock_sane() { _csn=${1:-$(date +%s 2>/dev/null)}; case "$_csn" in ''|*[!0-9]*) return 1 ;; esac; [ "$_csn" -gt 1700000000 ] 2>/dev/null && [ "$_csn" -lt 4102444800 ] 2>/dev/null; }
 if [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi   # pid_runs: alive AND ours
 command -v pid_runs >/dev/null 2>&1 || pid_runs() { [ -n "$1" ] && [ -d "/proc/$1" ]; }
+command -v slot_admitted >/dev/null 2>&1 || slot_admitted() { [ ! -f "$ENODIA_STATE/.vpn-off" ] && [ ! -f "$ENODIA_STATE/.vpn-deactivated" ]; }
 if [ -f "$ENODIA_DIR/label-lib.sh" ]; then . "$ENODIA_DIR/label-lib.sh"; fi     # lbl_lock_take/_drop: a lock directory, stale by /proc
 command -v lbl_lock_take >/dev/null 2>&1 || { lbl_lock_take() { mkdir "$1" 2>/dev/null; }; lbl_lock_drop() { rm -rf "$1" 2>/dev/null; }; }
 command -v lbl_commit >/dev/null 2>&1 || lbl_commit() { if [ -z "$2" ]; then rm -f "$1"; return $?; fi; if printf '%s\n' "$2" > "$1.$$" 2>/dev/null && [ "$(cat "$1.$$" 2>/dev/null)" = "$2" ]; then mv "$1.$$" "$1" && return 0; fi; rm -f "$1.$$"; return 1; }
@@ -168,7 +173,19 @@ is_gen_i1() {
 # reads a line by its beginning): a tab knows its own job among the ones it merely sees running — «I started something» is not
 # that knowledge (a tab took another tab's device config, review s.122). A work started by hand has no id and is nobody's.
 JOB=$(printf '%s' "${ENODIA_WARP_JOB:-}" | tr -cd 'a-f0-9' | cut -c1-32)
+# A SIGKILLed job (OOM or kill -9) leaves its step_run pipeline reader alive until try-each finishes: without this guard the
+# orphaned subshell keeps reading `#N` lines after work_dir wiped its directory and overwrites $ST with "running", turning a
+# newer finished job into "error" on the next status poll. Inside the subshell $$ is still the killed parent job's PID.
+step_owner_alive() {
+    [ -d "$W/c$_wys" ] && [ -d "/proc/$$" ] || return 1
+    if [ -n "${_wjst:-}" ] && command -v proc_ref_alive >/dev/null 2>&1; then
+        proc_ref_alive "$$" "$_wjst"
+    else
+        pid_runs "$$" 'warp\.sh'
+    fi
+}
 put() {
+    [ "${_wsub:-0}" != 1 ] || step_owner_alive || return 1
     _wpj=$1; [ -z "$JOB" ] || _wpj="${1%\}},\"job\":\"$JOB\"}"
     _wpt=$(mktemp "$ST.XXXXXX" 2>/dev/null) || return 1; printf '%s\n' "$_wpj" > "$_wpt" && mv "$_wpt" "$ST"   # mktemp: O_EXCL, no planted name
 }
@@ -176,27 +193,50 @@ put() {
 # variables), the probe and the saved file one text; masking $3, else `_wi1` (reget keeps the person's own), else the router's.
 wconf() {
     printf '[Interface]\nPrivateKey = %s\nAddress = %s/32%s\nMTU = 1280\n' "$_wpriv" "$_wv4" "${_wv6:+, $_wv6/128}"
-    printf 'S1 = 0\nS2 = 0\nJc = 4\nJmin = 40\nJmax = 70\nH1 = 1\nH2 = 2\nH3 = 3\nH4 = 4\nI1 = %s\n' "${3:-${_wi1:-$(gen_i1)}}"
+    printf 'S1 = 0\nS2 = 0\nJc = %s\nJmin = 40\nJmax = 70\nH1 = 1\nH2 = 2\nH3 = 3\nH4 = 4\nI1 = %s\n' "$WARP_JC_MIN" "${3:-${_wi1:-$(gen_i1)}}"
     printf '\n[Peer]\nPublicKey = %s\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = %s:%s\nPersistentKeepalive = 25\n' "$WARP_PUB" "$1" "$2"
 }
 # …the same for ANOTHER device: a phone has no resolver of its own inside the tunnel — Cloudflare's.
 dconf() { wconf "$@" | awk '{ print } /^MTU = 1280$/ { print "DNS = 1.1.1.1, 1.0.0.1" }'; }
 # The text of config $1 with: the key and address of ANOTHER registration ($2, $3; empty — its own), the Endpoint $4 — `host:port`
-# whole, or a bare port for the host it has — and the masking $5 (empty — its own; a config that had none gets the line before
-# [Peer]). One awk for the probe's copy and the saved file.
+# whole, or a bare port for the host it has — the masking $5 (empty — its own; a config that had none gets the line before [Peer]),
+# and optional Jc $6 (empty — its own; when set, replaces Jc or adds Jc/Jmin/Jmax before [Peer]). One awk for probe and saved file.
 conf_as() {
-    awk -v pk="$2" -v ad="$3" -v pt="$4" -v i1="$5" '
+    awk -v pk="$2" -v ad="$3" -v pt="$4" -v i1="$5" -v jc="$6" '
         { sub(/\r$/, "") }
-        /^[ \t]*PrivateKey[ \t]*=/ { if (pk != "") { print "PrivateKey = " pk; next } }
-        /^[ \t]*Address[ \t]*=/    { if (ad != "") { print "Address = " ad; next } }
-        /^[ \t]*Endpoint[ \t]*=/   { if (pt ~ /:/) { print "Endpoint = " pt; next }
-                                     if (pt != "") { v = $0; sub(/:[0-9]+[ \t]*$/, "", v); print v ":" pt; next } }
-        /^[ \t]*I1[ \t]*=/         { seen = 1; if (i1 != "") { print "I1 = " i1; next } }
-        /^[ \t]*\[Peer\]/          { if (i1 != "" && !seen) { print "I1 = " i1; seen = 1 } }
-        { print }' "$1"
+        /^[ \t]*PrivateKey[ \t]*=/ { if (pk != "") { ln[++n] = "PrivateKey = " pk; next } }
+        /^[ \t]*Address[ \t]*=/    { if (ad != "") { ln[++n] = "Address = " ad; next } }
+        /^[ \t]*Endpoint[ \t]*=/   { if (pt ~ /:/) { ln[++n] = "Endpoint = " pt; next }
+                                     if (pt != "") { v = $0; sub(/:[0-9]+[ \t]*$/, "", v); ln[++n] = v ":" pt; next } }
+        /^[ \t]*Jc[ \t]*=/         { seen_jc = 1; if (jc != "") { ln[++n] = "Jc = " jc; next } }
+        /^[ \t]*Jmin[ \t]*=/       { jmin_i = ++n; ln[n] = $0; v = $0; sub(/^[^=]*=[ \t]*/, "", v); sub(/[ \t]*$/, "", v); jmin_v = (v ~ /^[0-9]+$/) ? v + 0 : 0; next }
+        /^[ \t]*Jmax[ \t]*=/       { jmax_i = ++n; ln[n] = $0; v = $0; sub(/^[^=]*=[ \t]*/, "", v); sub(/[ \t]*$/, "", v); jmax_v = (v ~ /^[0-9]+$/) ? v + 0 : 0; next }
+        /^[ \t]*I1[ \t]*=/         { seen = 1; if (i1 != "") { ln[++n] = "I1 = " i1; next } }
+        /^[ \t]*\[Peer\]/          { if (!peer_i) peer_i = n + 1 }
+        { ln[++n] = $0 }
+        END {
+            if (jc != "") {
+                if (jmin_v < 1) jmin_v = (jmax_v >= 1 && jmax_v < 40) ? jmax_v : 40
+                if (jmax_v < 1) jmax_v = 70
+                if (jmin_v > jmax_v) jmax_v = jmin_v
+                if (jmin_i) ln[jmin_i] = "Jmin = " jmin_v
+                if (jmax_i) ln[jmax_i] = "Jmax = " jmax_v
+            }
+            for (i = 1; i <= n; i++) {
+                if (i == peer_i) {
+                    if (jc != "") {
+                        if (!seen_jc) print "Jc = " jc
+                        if (!jmin_i)  print "Jmin = " jmin_v
+                        if (!jmax_i)  print "Jmax = " jmax_v
+                    }
+                    if (i1 != "" && !seen) { print "I1 = " i1; seen = 1 }
+                }
+                print ln[i]
+            }
+        }' "$1"
 }
-xconf() { conf_as "$_wsrc" "$_wpriv" "$_wv4/32${_wv6:+, $_wv6/128}" "$1:$2" "${3:-$_wi1}"; }
-oconf() { conf_as "$_wsrc" "" "" "$1:$2" "$3"; }   # …and the config AS IT IS but for the server: its own key, address and masking
+xconf() { conf_as "$_wsrc" "$_wpriv" "$_wv4/32${_wv6:+, $_wv6/128}" "$1:$2" "${3:-$_wi1}" "$_wjc"; }
+oconf() { conf_as "$_wsrc" "" "" "$1:$2" "$3" "$_wjc"; }   # …and the config AS IT IS but for the server: its own key, address and masking
 say() { put "{\"state\":\"running\",\"op\":\"$OP\",\"name\":\"$_wnm\",\"msg\":\"$1\"}"; }
 # A registration this run made and NO SAVED CONFIG OWNS YET (_wgid, _wgtok — set by reg_new): the throwaway of a probe, a new one
 # before its config is written. Every refusal goes through `fail`, so it is given back there — no branch has to remember (the
@@ -538,7 +578,8 @@ step_run() {
     _wyhf=1; [ "$_wyst" = port ] && [ -n "$_wycur" ] && _wyhf=2
     [ "$1" != current ] || _wyhf=2
     { TRY_BUDGET=$_wyb TRY_HS_FIRST=$_wyhf sh "$ENODIA_DIR/transport-awg.sh" try-each "$TRACE" "$TRY_SECS" "$STOP_ERE" "$W/c$_wys/list" 2>/dev/null </dev/null
-      echo "!rc $?"; } | while IFS= read -r _wyl; do
+      echo "!rc $?"; } | { _wsub=1; while IFS= read -r _wyl; do
+        step_owner_alive || exit 0
         case "$_wyl" in
             '#'*) _wyi=${_wyl#\#}
                   _wyx=$(awk -F"$TAB" -v i="$_wyi" '($1 "") == (i "") { print $2 "\t" $3 "\t" $4; exit }' "$W/c$_wys/meta")
@@ -548,10 +589,10 @@ step_run() {
                       port) say "ищу порт, который провайдер не режет: $_wyp ($_wyi из $_wya)" ;;
                       mask) say "пробую другую маскировку ($(mk_word "$(printf '%s' "$_wyx" | cut -f3)")): порт $_wyp ($_wyi из $_wya)" ;;
                       *)    say "ищу другой адрес WARP: $(printf '%s' "$_wyx" | cut -f1):$_wyp ($_wyi из $_wya)" ;;
-                  esac; fi ;;
+                  esac; fi || { step_owner_alive || exit 0; } ;;
             *) printf '%s\n' "$_wyl" >> "$W/c$_wys/res" ;;
         esac
-    done
+    done; }
     sed -n 's/^=//p' "$W/c$_wys/res" 2>/dev/null > "$W/c$_wys/eq"
     while IFS="$TAB" read -r _wyi _wyh _wyr; do
         _wyx=$(awk -F"$TAB" -v i="$_wyi" '($1 "") == (i "") { print $2 "\t" $3 "\t" $4; exit }' "$W/c$_wys/meta")
@@ -723,9 +764,11 @@ pick_from_conf() {
     # THE ROUTER'S OLD MASKING (≤ 1.3.4) is what the ISP cut (§29.1), and a port that still passes with it today flips within minutes
     # (§29.2) — the pick starts with the current one, so every config made before gets it on its next pick (review s.173 r1)
     [ "$_wrot" = 1 ] && [ "$_wyc1" = "$I1_OLD" ] && { _wmk0=quic; _wmku=1; }
+    # Legacy WARP configs with Jc < WARP_JC_MIN (or absent) are lifted during probe and commit so they survive the 1..7 pkt filter.
+    _wjc=""; jc_low "$_wsrc" && _wjc=$WARP_JC_MIN
     return 0
 }
-same_conf() { [ "$_wport" = "$_wcur" ] && [ "$_wepn" = "$_wep0" ] && [ "$_wmkn" = own ]; }   # the pick kept the config as it is
+same_conf() { [ "$_wport" = "$_wcur" ] && [ "$_wepn" = "$_wep0" ] && [ "$_wmkn" = own ] && [ -z "$_wjc" ]; }   # the pick kept the config as it is
 moved_msg() {   # what the pick changed in config $_wnm, in words
     if [ -n "$_wpool" ] && [ "$_wepn" != "$_wep0" ]; then
         printf '«%s»: выбран адрес %s:%s' "$_wnm" "$_wepn" "$_wport"
@@ -735,6 +778,7 @@ moved_msg() {   # what the pick changed in config $_wnm, in words
         else printf '«%s»: адрес %s не подошёл — теперь %s:%s' "$_wnm" "$_wep0" "$_wepn" "$_wport"; fi   # silent or cut — both happen
     elif [ "$_wmku" = 1 ] && [ "$_wmkn" = quic ]; then printf '«%s»: прежняя маскировка роутера заменена новой (QUIC), порт %s' "$_wnm" "$_wport"
     elif [ "$_wmkn" != own ]; then printf '«%s»: маскировку провайдер режет — роутер собрал новую (%s), порт %s' "$_wnm" "$(mk_word "$_wmkn")" "$_wport"
+    elif [ "$_wport" = "$_wcur" ] && [ -n "$_wjc" ]; then printf '«%s»: обновлён параметр маскировки (Jc = %s), порт %s' "$_wnm" "$_wjc" "$_wport"
     elif awk -F"$TAB" -v a="$_wep0" -v p="$_wcur" '($1 "") == (a "") && ($2 "") == (p "") && $4 == "pass" { f = 1 } END { exit !f }' "$W/v" 2>/dev/null; then
         printf '«%s»: порт %s шёл через московский узел Cloudflare — теперь %s' "$_wnm" "$_wcur" "$_wport"
     else printf '«%s»: порт %s провайдер режет — теперь %s' "$_wnm" "$_wcur" "$_wport"; fi
@@ -860,6 +904,7 @@ conf_save() {
 # (and a masking copy whose job never started) is a killed job's leftover: nobody else would ever remove it.
 work_dir() {
     W=/tmp/enodia-warp.work.$$
+    _wjst=""; if command -v proc_start_id >/dev/null 2>&1; then _wjst=$(proc_start_id "$$"); fi
     rm -rf /tmp/enodia-warp.work.* /tmp/enodia-warp-mask.* /tmp/enodia-warp-del.* "$HOLDF" 2>/dev/null
     ( umask 077; mkdir "$W" ) || fail "нет места для работы"
     trap 'rm -rf "$W" "$PIDF"' EXIT
@@ -1040,7 +1085,7 @@ cmd_run_repick_own() {
         own_back
         put "{\"state\":\"done\",\"op\":\"repick\",\"ep\":\"$_wepn\",\"name\":\"$_wnm\",\"port\":\"$_wport\",\"colo\":\"$_wcolo\",\"msg\":\"порт $_wport по-прежнему проходит — конфиг «$_wnm» не менялся$(reup_note)\"}"; exit 0
     fi
-    conf_new "$_wsrc" "" "" "$_wepn:$_wport" "$_wi1n"
+    conf_new "$_wsrc" "" "" "$_wepn:$_wport" "$_wi1n" "$_wjc"
     conf_write "$@"
     say "перезапускаю выход"
     # AN EXIT THAT IS UP RIGHT NOW (raised a moment before the hold stood; the hold could not be written; an exit moved to this
@@ -1087,7 +1132,7 @@ cmd_run_repick() {
         conf_record "$@"
         put "{\"state\":\"done\",\"op\":\"repick\",\"ep\":\"$_wepn\",\"name\":\"$_wnm\",\"port\":\"$_wport\",\"colo\":\"$_wcolo\",\"msg\":\"порт $_wport по-прежнему проходит — конфиг «$_wnm» не менялся\"}"; exit 0
     fi
-    conf_new "$_wsrc" "" "" "$_wepn:$_wport" "$_wi1n"
+    conf_new "$_wsrc" "" "" "$_wepn:$_wport" "$_wi1n" "$_wjc"
     conf_save "$@"
     put "{\"state\":\"done\",\"op\":\"repick\",\"ep\":\"$_wepn\",\"name\":\"$_wnm\",\"port\":\"$_wport\",\"colo\":\"$_wcolo\",\"msg\":\"$(moved_msg)$(reup_note)\"}"
     exit 0
@@ -1183,7 +1228,7 @@ cmd_run_mask() {
     give_back
     [ "$_wwhy" != skip ] || fail "$(why_own) — конфиг «$_wnm» не изменён"
     [ -n "$_wport" ] || fail "с этой маскировкой WARP не ответил (порт $_wcur) — конфиг «$_wnm» не изменён"
-    conf_new "$_wsrc" "" "" "" "$_wi1"
+    conf_new "$_wsrc" "" "" "" "$_wi1" "$_wjc"
     _wo=$(printf '%s' "$_wold" | cut -f2)
     conf_save "$_wopub" "${_wo:-0}" "$(printf '%s' "$_wold" | cut -f3)" "$(printf '%s' "$_wold" | cut -f4)" "$(printf '%s' "$_wold" | cut -f5)" \
         "$_wport" "$(printf '%s' "$_wold" | cut -f7)" "$_wcolo" "$_wkind" "$(printf '%s' "$_wold" | cut -f10)"
@@ -1306,6 +1351,105 @@ cmd_colo() {
     printf '{"colo":"%s","warp":%s}\n' "$_wcl" "$(printf '%s\n' "$_wtr" | grep -qx 'warp=on' && echo true || echo false)"
 }
 
+# Automatic floor for existing WARP configs (1.6.1): an ISP DPI that drops UDP flows whose Handshake Initiation lands in packets
+# 1..7 killed every Jc = 4 config after reboot. Lift only configs carrying Cloudflare's WARP server key (never a user's own AWG
+# server), idempotently (Jc >= WARP_JC_MIN untouched). Automatic callers lift the FILE only (`norestart`): a live exit keeps its
+# daemon until its next natural raise — a forced down+up lost a working exit to the Go memory admission (AX3600, 1.6.1 trial).
+jc_low() {   # $1 = config file → 0 when Jc is absent, non-numeric, or < WARP_JC_MIN
+    _wjc_v=$(cfg_val "$1" Jc | sed 's/#.*//' | tr -d ' \t')
+    case "$_wjc_v" in ''|*[!0-9]*) return 0 ;; esac
+    [ "$_wjc_v" -lt "$WARP_JC_MIN" ]
+}
+warp_jc_lift() (   # $1 = config name → 0 lifted, 1 untouched/not-WARP, 2 write error, 3 active main, 4 lock/selection busy
+    _wjl_f="$ENODIA_STATE/configs/$1.conf"
+    [ -f "$_wjl_f" ] || return 1
+    [ "$(cfg_val "$_wjl_f" PublicKey | tr -d ' \t')" = "$WARP_PUB" ] || return 1
+    jc_low "$_wjl_f" || return 1
+    # Active main AWG server owns awg.conf/amnezia_for_awg.conf/awg0; select-edit is cold/stage-only and cannot switch awg0 safely.
+    [ "$(cat "$ENODIA_STATE/.active" 2>/dev/null | tr -d ' \r\n')" != "$1" ] || return 3
+    _wjl_mine=0; _wjl_stage=""
+    trap '[ -z "$_wjl_stage" ] || rm -f "$_wjl_stage"; [ "$_wjl_mine" != 1 ] || rm -f "$WARP_SWITCH_LOCK"' EXIT
+    trap 'exit 1' INT TERM HUP PIPE
+    # Hold the switch lock across recover, re-check and select-edit (re-entrant under ENODIA_SWITCH_HOLDER) without carrier_busy
+    # blocking heal/watchdog callers; a live foreign holder refuses instead of racing delete/selection.
+    _wjl_seen=$(cat "$WARP_SWITCH_LOCK" 2>/dev/null | tr -d ' \r\n')
+    case "$_wjl_seen" in
+        ''|*[!0-9]*|0) ;;
+        *) if [ "$_wjl_seen" != "${ENODIA_SWITCH_HOLDER:-}" ]; then
+               if [ ! -d "/proc/$_wjl_seen" ] && command -v switch_lock_reap >/dev/null 2>&1 &&
+                  ! switch_work_alive "$_wjl_seen"; then
+                   SWITCH_LOCK="$WARP_SWITCH_LOCK" switch_lock_reap "$_wjl_seen" || return 4
+               else
+                   return 4
+               fi
+           fi ;;
+    esac
+    if [ -z "${ENODIA_SWITCH_HOLDER:-}" ] || [ "$_wjl_seen" != "$ENODIA_SWITCH_HOLDER" ]; then
+        ( set -C; printf '%s\n' "$$" > "$WARP_SWITCH_LOCK" ) 2>/dev/null || return 4
+        ENODIA_SWITCH_HOLDER=$$; export ENODIA_SWITCH_HOLDER
+        _wjl_mine=1
+    fi
+    if [ "${ENODIA_SELECTION_CONTEXT:-0}" != 1 ]; then
+        sh "$ENODIA_DIR/transport.sh" select-recover >/dev/null 2>&1 || return 4
+    fi
+    [ -f "$_wjl_f" ] || return 1
+    [ "$(cat "$ENODIA_STATE/.active" 2>/dev/null | tr -d ' \r\n')" != "$1" ] || return 3
+    [ "$(cfg_val "$_wjl_f" PublicKey | tr -d ' \t')" = "$WARP_PUB" ] || return 1
+    jc_low "$_wjl_f" || return 1
+    _wjl_t=$(conf_as "$_wjl_f" "" "" "" "" "$WARP_JC_MIN") && [ -n "$_wjl_t" ] || return 2
+    _wjl_stage=$(umask 077; mktemp /tmp/enodia-warp-jc.XXXXXX 2>/dev/null) || return 2
+    printf '%s\n' "$_wjl_t" > "$_wjl_stage" && [ "$(cat "$_wjl_stage" 2>/dev/null)" = "$_wjl_t" ] || return 2
+    if [ "${ENODIA_SELECTION_CONTEXT:-0}" = 1 ]; then
+        sh "$ENODIA_DIR/transport.sh" select-edit-road "configs/$1.conf" "$_wjl_stage" >/dev/null 2>&1
+    else
+        sh "$ENODIA_DIR/transport.sh" select-edit "configs/$1.conf" "$_wjl_stage" >/dev/null 2>&1
+    fi
+    _wjl_er=$?
+    [ "$_wjl_er" = 0 ] && return 0
+    [ "$_wjl_er" = 4 ] && return 4
+    return 2
+)
+warp_jc_reup() {   # $1 = config name: manual re-raise (down + up) of its live enabled exits
+    for _wjr_x in $(exits_of "$1"); do
+        _wjr_if=$(sh "$ENODIA_DIR/transport.sh" slot-iface "$_wjr_x" 2>/dev/null | head -n 1 | tr -d ' \t\r')
+        [ -n "$_wjr_if" ] && [ -e "/sys/class/net/$_wjr_if" ] || continue
+        sh "$ENODIA_DIR/transport.sh" slot-down "$_wjr_x" >/dev/null 2>&1
+        slot_admitted "$_wjr_x" awg || continue
+        sh "$ENODIA_DIR/transport.sh" slot-up "$_wjr_x" >/dev/null 2>&1 || :
+    done
+}
+cmd_lift_jc() {   # [$1 = config name or ""/-] [$2 = norestart]; $1 omitted/- → every WARP config in configs/
+    # Only the manual re-raise (no mode) and `norestart`, checked on the RAW argument: a stale `down` (or a spelled-out internal
+    # `reup`) from an old caller must not fall into the down + up branch.
+    case "${2:-}" in ''|norestart) ;; *) echo "[warp] lift-jc: неизвестный режим «$2» (norestart или без режима)"; return 2 ;; esac
+    _wjl_mode=${2:-reup}
+    if [ -n "$1" ] && [ "$1" != - ]; then
+        printf '%s' "$1" | grep -qE '^[A-Za-z0-9_.-]+$' || return 0
+        _wjl_list=$1
+    else
+        _wjl_list=$(cmd_list | cut -f1)
+    fi
+    _wjl_rc=0
+    for _wjl_n in $_wjl_list; do
+        [ -n "$_wjl_n" ] || continue
+        cmd_holds "$_wjl_n" && continue
+        if busy && [ "$(cmd_running 2>/dev/null)" = "$_wjl_n" ]; then continue; fi
+        warp_jc_lift "$_wjl_n"
+        case "$?" in
+            0) echo "[warp] «$_wjl_n»: поднят Jc до $WARP_JC_MIN"
+               case "$_wjl_mode" in
+                   norestart) ;;
+                   *)    ENODIA_WARP_LIFT=1 warp_jc_reup "$_wjl_n" ;;
+               esac ;;
+            1) ;;
+            3) echo "[warp] «$_wjl_n»: выбран основным сервером AmneziaWG — Jc не меняю" ;;
+            4) echo "[warp] «$_wjl_n»: идёт смена транспорта или сервера — Jc не меняю"; _wjl_rc=1 ;;
+            *) echo "[warp] «$_wjl_n»: не удалось обновить Jc"; _wjl_rc=1 ;;
+        esac
+    done
+    return "$_wjl_rc"
+}
+
 # Only the two interactive jobs accept a subnet. The watchdog's own-key pick stays automatic.
 _wpool=''
 case "$1" in
@@ -1338,5 +1482,6 @@ case "$1" in
     i1)          gen_i1 "$2" || exit 1; echo ;;
     list)        cmd_list ;;
     colo)        cmd_colo "$2" ;;
-    *)           echo "usage: $0 get [<конфиг>] | repick|reget <конфиг> | mask <конфиг> gen|<файл> | device | device-take | status | info | prune | import <файл> | i1 | list | colo <id>"; exit 2 ;;
+    lift-jc)     cmd_lift_jc "$2" "${3:-}" ;;
+    *)           echo "usage: $0 get [<конфиг>] | repick|reget <конфиг> | mask <конфиг> gen|<файл> | device | device-take | status | info | prune | import <файл> | i1 | list | colo <id> | lift-jc [<конфиг> [norestart]]"; exit 2 ;;
 esac

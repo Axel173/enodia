@@ -398,7 +398,7 @@ _sub_hdr_is_redir() {
 # admitted GET (rc 60/77 fails during TLS handshake before any HTTP bytes are sent)
 # so providers that drop/reset HEAD / still work and the shared CA cache stays clean.
 sub_get_hop() {
-	local url="$1" out="$2" iface="$3" ca="" tried="" tried_def=0 cached="" cand="" t loc rc
+	local url="$1" out="$2" iface="$3" ca="" tried="" tried_def=0 cached="" cand="" ciph="" tried_ciph=0 t loc rc
 	shift 3
 	SUB_HOP_LOC=""
 	[ -z "$iface" ] || set -- "$@" --interface "$iface"
@@ -412,11 +412,24 @@ sub_get_hop() {
 		rc=0
 		loc=$(
 			umask 077
+			[ -z "$ciph" ] || set -- "$@" --ciphers "$ciph"
 			[ -z "$ca" ] || set -- "$@" --cacert "$ca"
 			curl -q -s -g --max-time "$t" --max-filesize "$SUB_MAXSIZE" -A "$SUB_UA_DEFAULT" \
 				"$@" -D "$out.hdr" -o "$out" -w '%{redirect_url}' "$url" 2>/dev/null
 		) || rc=$?
 		case "$rc" in
+			35)
+				# Stock OpenSSL 1.1.1l (no-tls1_3) with curl 8.4.0 omits ECDHE-ECDSA-AES256-SHA
+				# from its default cipher list; retry once with OpenSSL's DEFAULT list on HTTPS.
+				[ -z "${_sub_cjar:-}" ] || rm -f "$_sub_cjar.next" 2>/dev/null
+				rm -f "$out" "$out.hdr" 2>/dev/null
+				case "$url" in [Hh][Tt][Tt][Pp][Ss]://*) ;; *) return "$rc" ;; esac
+				if [ "$tried_ciph" = 0 ]; then
+					tried_ciph=1
+					ciph=DEFAULT
+					continue
+				fi
+				return "$rc" ;;
 			60|77)
 				# A handshake failure can still write a jar. Retry with the last completed hop's cookies.
 				[ -z "${_sub_cjar:-}" ] || rm -f "$_sub_cjar.next" 2>/dev/null
@@ -450,6 +463,16 @@ sub_get_hop() {
 				fi
 				[ -n "$ca" ] || return "$rc" ;;
 			*)
+				# If a non-OpenSSL curl build rejects --ciphers (e.g. rc=2/48/59), keep
+				# the original TLS handshake failure (35) instead of turning it into a new error.
+				if [ -n "$ciph" ] && [ "$rc" != 0 ] && [ ! -s "$out.hdr" ] && [ ! -s "$out" ]; then
+					case "$rc" in
+						2|48|59)
+							[ -z "${_sub_cjar:-}" ] || rm -f "$_sub_cjar.next" 2>/dev/null
+							rm -f "$out" "$out.hdr" 2>/dev/null
+							return 35 ;;
+					esac
+				fi
 				if [ -n "${_sub_cjar:-}" ]; then
 					if [ "$rc" = 0 ] && [ -s "$out.hdr" ]; then
 						# Older curl omits its output jar when the last cookie expires.

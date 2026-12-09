@@ -255,6 +255,12 @@ dns_rewire_hold() {
 	[ "$SWITCH_LOCK_MINE" = 1 ] || fail "Роутер занят другой операцией — попробуйте через минуту"
 }
 
+# Post-commit hook for ISP plain-DNS:53 interception cache: clear on encrypted DNS, or kick one detached check on direct plain DNS.
+dns_int_notify() {
+	[ -f "$ENODIA_DIR/dns-intercept.sh" ] || return 0
+	sh "$ENODIA_DIR/dns-intercept.sh" "${1:-on-dns-change}" >/dev/null 2>&1 || :
+}
+
 # The live proxy can open a new connection as soon as its OUTPUT rule goes.
 # Keep the old routing in place until both the recorded process and its listener are gone.
 doh_edit_unwire() {
@@ -1012,6 +1018,7 @@ doh_edit() {
 			fi
 		fi
 		doh_lv_drop
+		dns_int_notify on-dns-change
 		printf '{"ok":true,"code":0,"msg":"Резолвер шифрованного DNS: %s%s"}\n' "$r" "$(dot_fb_tail)"; exit 0 ;;
 
 	# --- Протокол шифрованного DNS: doh (HTTPS/:443) | dot (TLS/:853, наш dot-proxy). Зеркало
@@ -1056,6 +1063,7 @@ doh_edit() {
 					fi
 				fi ;;
 			esac
+			dns_int_notify on-dns-change
 			printf '{"ok":true,"code":0,"msg":"Протокол шифрованного DNS: %s%s"}\n' "$v" "$(dot_fb_tail)"; exit 0
 		fi
 		# DoQ/DoH3 — their own component (the QUIC program); the own resolver needs a NAME. Both said BEFORE the switch: else doh_start
@@ -1124,6 +1132,7 @@ doh_edit() {
 				fail "протокол $v не заработал ($_pwhy) — возвращён $prev"
 			fi
 		fi
+		dns_int_notify on-dns-change
 		printf '{"ok":true,"code":0,"msg":"Протокол шифрованного DNS: %s%s"}\n' "$v" "$(dot_fb_tail)"; exit 0 ;;
 
 	# --- ODoH: цель и ретранслятор (doh-lib.sh, блок «OBLIVIOUS DoH»). Зеркало set_doh_resolver: разбор и якоря своих имён — ДО
@@ -1188,6 +1197,7 @@ doh_edit() {
 				fail "ODoH через эту пару не отвечает — возвращена прежняя"
 			fi
 		fi
+		dns_int_notify on-dns-change
 		printf '{"ok":true,"code":0,"msg":"ODoH: цель %s, ретранслятор %s%s"}\n' "$t" "$r" "$(dot_fb_tail)"; exit 0 ;;
 	esac
 }
@@ -1341,6 +1351,21 @@ action_check_form
 		case "$si" in ''|*[!a-f0-9]*) fail "неверный ID проверки" ;; esac
 		[ "${#si}" = 16 ] || fail "неверный ID проверки"
 		sh "$ENODIA_DIR/dns-scan.sh" cancel "$si"; exit 0 ;;
+	dns_intercept_check)
+		[ -f "$ENODIA_DIR/dns-intercept.sh" ] || fail "Проверка подмены DNS не установлена (обновите скрипты)"
+		_di_res=$(sh "$ENODIA_DIR/dns-intercept.sh" kick 2>/dev/null)
+		case "$_di_res" in '{'*'}') ;; *) fail "Не удалось запустить проверку подмены DNS" ;; esac
+		case "$_di_res" in
+			*'"reason":"launch_failed"'*)
+				fail "Не удалось запустить проверку подмены DNS" ;;
+			*'"state":"skipped"'*'"reason":"encrypted"'*)
+				printf '{"ok":true,"code":0,"msg":"Проверка не требуется: включён шифрованный DNS","dns_intercept":%s}\n' "$_di_res"; exit 0 ;;
+			*'"state":"skipped"'*'"reason":"tunnel"'*)
+				printf '{"ok":true,"code":0,"msg":"Проверка не требуется: DNS идёт через туннель","dns_intercept":%s}\n' "$_di_res"; exit 0 ;;
+			*'"state":"skipped"'*)
+				printf '{"ok":true,"code":0,"msg":"Проверка подмены DNS пропущена для текущего режима DNS","dns_intercept":%s}\n' "$_di_res"; exit 0 ;;
+		esac
+		printf '{"ok":true,"code":0,"msg":"Проверка подмены DNS запущена","dns_intercept":%s}\n' "$_di_res"; exit 0 ;;
 	ping)        printf '{"ok":true,"code":0,"msg":"pong"}\n'; exit 0 ;;
 	vpn_on|vpn_off|repair|switch_awg|switch_xray|switch_hy2|switch_trusttunnel|switch_byedpi|switch_zapret|zapret_off)
 		# The legacy panel treats ok:true as completion. Async is opt-in.
@@ -1819,6 +1844,7 @@ action_check_form
 			fail "Шифрованный DNS не заработал: резолвер не ответил. Вернул прежний DNS, тумблер снят."
 		fi
 		if doh_installed; then
+			dns_int_notify clear
 			printf '{"ok":true,"code":0,"msg":"Шифрованный DNS включён (резолвер: %s)%s"}\n' "$(doh_named)" "$(dot_fb_tail)"; exit 0
 		fi
 		# Installed but too old for the chosen ODoH (a backup import does this) is not «not installed»: the cure is an update.
@@ -1843,6 +1869,7 @@ action_check_form
 		doh_auto_rollback
 		# Restore automatic encryption after disabling the manual setting, if this path offers it.
 		if doh_direct_regime && doh_auto; then sh "$ENODIA_DIR/transport.sh" dns >/dev/null 2>&1; fi
+		dns_int_notify on-dns-change
 		# В прямом режиме (zapret/byedpi/fail-open) reapply мог тут же поднять DoH ЗАНОВО по авто-режиму —
 		# честно об этом сказать, иначе «выключил, а он работает» выглядит багом.
 		if command -v doh_auto_active >/dev/null 2>&1 && doh_auto_active; then
@@ -1894,6 +1921,7 @@ action_check_form
 			[ -f "$DOH_BAIL_STAMP" ] && fail "Резолвер снова не ответил — DNS остался на прежнем пути. Роутер попробует сам через $((DOH_BAIL_BACKOFF / 60)) мин."
 			fail "Резолвер снова не ответил — DNS остался на прежнем пути. Роутер попробует сам на ближайшей проверке сторожа."
 		fi
+		dns_int_notify clear
 		printf '{"ok":true,"code":0,"msg":"Шифрованный DNS снова работает (резолвер: %s)%s"}\n' "$(doh_named)" "$(dot_fb_tail)"; exit 0 ;;
 	# Авто-режим: включать DoH САМ, когда туннеля нет (zapret/byedpi/fail-open) — там dnsmasq иначе
 	# форвардит плейн UDP:53 и ISP может травить DNS. Дефолт вкл; функциональная проба в doh_apply_dns
@@ -1908,11 +1936,13 @@ action_check_form
 			lbl_commit_out "$ENODIA_STATE/.doh-auto" printf '%s\n' off || fail "не удалось записать настройку DNS"
 			doh_auto_active && doh_auto_rollback   # авто держит DNS прямо сейчас → снять до reapply
 			sh "$ENODIA_DIR/transport.sh" dns >/dev/null 2>&1
+			dns_int_notify on-dns-change
 			printf '{"ok":true,"code":0,"msg":"Авто-DNS в прямых режимах выключен"}\n'; exit 0
 		fi
 		rm -f "$ENODIA_STATE/.doh-auto" 2>/dev/null || fail "не удалось записать настройку DNS"          # отсутствие файла = разрешено (дефолт)
 		# DoQ/DoH3 chosen: whether QUIC answers is asked by doh_apply_dns's direct path — exactly where the auto mode takes DNS.
 		sh "$ENODIA_DIR/transport.sh" dns >/dev/null 2>&1
+		dns_int_notify on-dns-change
 		printf '{"ok":true,"code":0,"msg":"Авто-DNS в прямых режимах включён"}\n'; exit 0 ;;
 	set_doh_resolver|set_doh_proto|set_odoh) owner_relay doh_edit ;;
 

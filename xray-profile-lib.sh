@@ -928,6 +928,7 @@ XP_ADMIT_DIR=${XP_ADMIT_DIR:-/tmp/enodia-xray-test.admit}
 XP_ADMIT_HOLDERS=${XP_ADMIT_HOLDERS:-'xray-test|packages\.sh|subs-import|subs-update|cgi-bin/action'}
 XP_ADMIT_WAIT=${XP_ADMIT_WAIT:-15}
 XP_TEST_TIMEOUT=${XP_TEST_TIMEOUT:-15}
+XP_DRAIN_SECS=${XP_DRAIN_SECS:-5}
 XP_VERIFIED_DIR=${XP_VERIFIED_DIR:-/tmp/enodia-xray-verified.d}
 XP_VERIFIED_CACHE=${XP_VERIFIED_CACHE:-$XP_VERIFIED_DIR/cache}
 _XP_ADMIT_MINE=0
@@ -1262,14 +1263,19 @@ _xp_run_engine() {   # <bin> [args...] -> sets _XPR_RC, _XPR_OOM (separate FD 3;
                         _ss=''
                         trap '[ -z "$_ss" ] || kill "$_ss" 2>/dev/null' EXIT
                         trap 'exit 0' TERM INT
-                        _sw=0
-                        while [ "$_sw" -lt $(( _xpr_lim + 2 )) ]; do
+                        _sw=0; _sd=0
+                        while [ "$_sw" -lt $(( _xpr_lim + 2 + XP_DRAIN_SECS )) ]; do
                             sleep 1 &
                             _ss=$!
                             wait "$_ss" 2>/dev/null || exit 0
                             _ss=''
                             _sw=$((_sw+1))
-                            if [ -n "$_xpr_done" ] && [ -f "$_xpr_done" ]; then break; fi
+                            # The engine is gone: its output is already in the pipe, and the scanner ends by itself at EOF. Only a
+                            # descendant that kept stderr open holds it, so give the scanner time to DRAIN before the kill: one tick
+                            # is too short on a loaded machine and turned an OOM into «Xray rejected the config» (1.6.1 release run).
+                            if [ -n "$_xpr_done" ] && [ -f "$_xpr_done" ]; then
+                                _sd=$((_sd+1)); [ "$_sd" -le "$XP_DRAIN_SECS" ] || break
+                            fi
                         done
                         if command -v proc_tree_kill >/dev/null 2>&1; then
                             proc_tree_kill "$_xpr_spid" 1

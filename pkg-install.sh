@@ -1037,6 +1037,8 @@ cmd_install() {
         pi_unlock
         return 1
     fi
+    # Free space now reflects the installed tree. Keep the code-workspace RAM ceiling for the log.
+    UPDATE_WS_CODE_KB=0
     # Sweep the resident stores under the switch lock with the new manifest.
     # Replay must run even after a read error. install.sh guards staging itself.
     if [ -f "$ENODIA_DIR/gh-update.sh" ]; then

@@ -372,7 +372,7 @@ case "$1" in
         # демоны на общем socks 10808 и table 1000, смотрящая в чужой xtun. Идиома switch-vpn:
         # ЧУЖОЙ лок не трогаем (его снимет владелец), свой снимаем trap'ом.
         SWLOCK=/tmp/enodia-switching.lock; SWMINE=0
-        [ -e "$SWLOCK" ] || { : > "$SWLOCK" 2>/dev/null && SWMINE=1; }
+        [ -e "$SWLOCK" ] || { ( set -C; printf '%s\n' "$$" > "$SWLOCK" ) 2>/dev/null && { SWMINE=1; ENODIA_SWITCH_HOLDER=$$; export ENODIA_SWITCH_HOLDER; }; }
         # Сигнал — ВЫХОД (C121). HUP и PIPE глушим, как pkg-install.sh: между снятием несущей и подъёмом новой — минуты закачек,
         # и обрыв SSH у ручного запуска не должен бросать роутер без транспорта посреди смены.
         trap 'rm -rf "$LOCK" 2>/dev/null; [ "$SWMINE" = 1 ] && rm -f "$SWLOCK" 2>/dev/null' EXIT

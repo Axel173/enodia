@@ -270,3 +270,5 @@ web/assets/inter-latin.woff2
 web/assets/inter-cyrillic.woff2
 dns-scan.sh
 dns-probe-lib.sh
+# Detects ISP forging/interception of plain DNS:53 on direct upstream path (read-only, RAM-cached; no DNS setter).
+dns-intercept.sh

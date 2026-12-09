@@ -116,6 +116,19 @@ daemon_where_ru() {   # $1 = имя бинаря
 # иначе `busy` пускал бы кнопку, а движок отказывал бы «уже выполняется» (круг 3). Без библиотеки у потребителей шим — прежнее «жив».
 pid_runs() { [ -n "$1" ] && [ -r "/proc/$1/cmdline" ] && tr '\000' ' ' 2>/dev/null < "/proc/$1/cmdline" | grep -qE "$2"; }
 
+# PIDs of the amneziawg-go daemon serving exactly interface $1 (awg0 | awgN | awgs0).
+# Multiple instances run side by side, so killall/pidof is forbidden; C115: busybox grep reads each NUL-separated arg as
+# its own line, so prefilter by binary name first and verify the exact "<bin> <iface> " boundary after tr '\0' ' '.
+awg_daemon_pids() {   # $1 = iface
+    [ -n "$1" ] || return 0
+    for _adp_f in $(grep -El '[a]mneziawg-go|[a]mnezia-wg|[w]ireguard-go' /proc/[0-9]*/cmdline 2>/dev/null); do   # argv0: prefilter by binary name, exact iface match follows after tr (C115)
+        case " $(tr '\0' ' ' 2>/dev/null < "$_adp_f") " in
+            *"/amneziawg-go $1 "*|*" amneziawg-go $1 "*|*"/amnezia-wg $1 "*|*" amnezia-wg $1 "*|*"/wireguard-go $1 "*|*" wireguard-go $1 "*)
+                _adp_p=${_adp_f#/proc/}; echo "${_adp_p%/cmdline}" ;;
+        esac
+    done
+}
+
 # Preserve the caller's candidate order after the favourites recorded by the router.
 server_candidates() {
     _dsc_kind=$1; shift
@@ -619,7 +632,13 @@ GO_LEASE_DIR=${ENODIA_GO_LEASE_DIR:-/tmp/enodia-go-lease.d}
 GO_PROC=${GO_PROC:-/proc}            # the daemons' side of /proc (a stand plants its own); owners' liveness is always /proc
 GO_PIDDIR=${GO_PIDDIR:-/tmp}         # where the owners' enodia-*.pid live
 GO_GROWTH_KB=${GO_GROWTH_KB:-16384}  # a loaded Go carrier over its idle RSS: ~15 MB (RAM-PROFILE: two AmneziaWG 25.3 → 55.9 MB)
-GO_AWG_NEED_KB=${GO_AWG_NEED_KB:-24576}   # amneziawg-go at its start: ~23 MB idle (AX3600); xray/hysteria — DAEMON_GO_NEED_KB
+GO_AWG_NEED_KB=${GO_AWG_NEED_KB:-24576}   # awg0's roles (main, warm, return probe) at start: idle awg0 13–23 MB (BE / AX3600)
+# A SECONDARY amneziawg-go (an exit, home access) carries only its own traffic: idle 5.5–12 MB measured (AX awg4 5.5 and
+# 6.5, BE awg3/awg6/awg7/awgs0 5.6–12.0; RAM-PROFILE 30.11, AX 09.12). Asking it awg0's 24 MB left a WARP exit on a 400-MB AX3600
+# deferred for good (MemAvailable ~90 MB vs 88 asked) after any take-down; its load growth is GO_GROWTH_KB like every carrier's.
+# A config probe (`test`, awgt0) keeps awg0's class: the failback return probe is judged `return` but its lease records `test`, so
+# a pending probe charged 12 would under-ask a concurrent start by 12 MiB; probes are short-lived and rank last.
+GO_AWG_EXIT_NEED_KB=${GO_AWG_EXIT_NEED_KB:-12288}
 GO_LEASE=''; GO_CAP=''; GO_WHY=''; GO_RANK=''; GO_LAUNCHING=0
 _GO_SEQ=0
 go_implied_transport() {
@@ -746,6 +765,14 @@ go_intent_rows() {
     slot_rows admitted | awk -F '\t' '$2 == "awg" || $2 == "xray" || $2 == "hy2" { print $2, "exit", $1 }'
     [ ! -f "$ENODIA_STATE/server/.on" ] || echo 'awg home -'
 }
+# What a Go daemon of this family and role needs at its start (KiB) — the ONE table; go_judge's pending-lease loan mirrors it in awk.
+go_need_kb() {   # family role
+    case "$1:$2" in
+        awg:exit|awg:home) echo "$GO_AWG_EXIT_NEED_KB" ;;
+        awg:*) echo "$GO_AWG_NEED_KB" ;;
+        *) echo "$DAEMON_GO_NEED_KB" ;;
+    esac
+}
 # The verdict without a reservation: GO_CAP / GO_RANK, GO_WHY. 0 — start, 1 — deferred, 2 — no accounting here (old net-tune.sh).
 go_judge() {   # family role [id [exclude_key]]
     GO_CAP=''; GO_WHY=''; GO_RANK=''
@@ -776,11 +803,12 @@ go_judge() {   # family role [id [exclude_key]]
     [ "$GO_RANK" != 0 ] || return 0
     # The RSS loan: what live daemons may still take (to their cap, at most a loaded carrier's growth; uncapped — that growth),
     # pending starts their whole need, and this start's own need — asked of MemAvailable, which already lacks their resident RSS.
-    _gj_need=$DAEMON_GO_NEED_KB; [ "$1" = awg ] && _gj_need=$GO_AWG_NEED_KB
+    _gj_need=$(go_need_kb "$1" "$_gj_role")
     _gj_need=$((_gj_need - _gj_ex_rss)); [ "$_gj_need" -ge 0 ] || _gj_need=0
-    _gj_loan=$(printf '%s\n' "$_gj_rows" | awk -v g="$GO_GROWTH_KB" -v na="$GO_AWG_NEED_KB" -v nx="$DAEMON_GO_NEED_KB" '
+    _gj_loan=$(printf '%s\n' "$_gj_rows" | awk -v g="$GO_GROWTH_KB" -v na="$GO_AWG_NEED_KB" -v ne="$GO_AWG_EXIT_NEED_KB" \
+        -v nx="$DAEMON_GO_NEED_KB" '
         NF < 6 { next }
-        $5 == "pending" { s += ($1 == "awg") ? na : nx; next }
+        $5 == "pending" { s += ($1 != "awg") ? nx : ($2 == "exit" || $2 == "home") ? ne : na; next }
         { h = g; if ($4 ~ /^[0-9]+$/) { h = $4 * 1024 - $6; if (h < 0) h = 0; if (h > g) h = g }; s += h }
         END { print s + 0 }')
     daemon_ram_room "$((_gj_need + _gj_loan))" && return 0
@@ -816,7 +844,14 @@ go_admit() {
     go_release   # one reservation per launcher at a time: a previous one not handed back is over
     GO_CAP=''; GO_WHY=''; GO_RANK=''
     _ga_st=$(proc_start_id "$$")
-    if [ -z "$_ga_st" ] || [ ! -f "$ENODIA_DIR/net-tune.sh" ]; then go_admit_unreserved "$@"; return $?; fi
+    if [ -z "$_ga_st" ]; then
+        GO_WHY="не удалось зарезервировать память для Go-демона (нет метки процесса)"
+        go_admit_unreserved "$@"; return $?
+    fi
+    if [ ! -f "$ENODIA_DIR/net-tune.sh" ]; then
+        GO_WHY="не удалось зарезервировать память для Go-демона (нет net-tune.sh)"
+        go_admit_unreserved "$@"; return $?
+    fi
     _ga_tok="$$.$_ga_st"
     if ! go_lock_take "$_ga_tok"; then
         GO_WHY="учёт памяти Go-демонов занят"
@@ -824,13 +859,21 @@ go_admit() {
     fi
     _go_leases prune
     _ga_rc=0; go_judge "$@" || _ga_rc=$?
-    if [ "$_ga_rc" = 0 ] && _daemon_priv_dir "$GO_LEASE_DIR"; then
-        _GO_SEQ=$((_GO_SEQ + 1))
-        _ga_file="$GO_LEASE_DIR/$_ga_tok.$_GO_SEQ"
-        _ga_tick=$(proc_start_id self)
-        if [ -n "$_ga_tick" ] && (set -C; printf '%s %s %s %s %s\n' "$1" "$2" "${3:--}" "${GO_CAP:--}" "$_ga_tick" > "$_ga_file") 2>/dev/null; then
-            GO_LEASE=$_ga_file
+    if [ "$_ga_rc" = 0 ]; then
+        if _daemon_priv_dir "$GO_LEASE_DIR"; then
+            _GO_SEQ=$((_GO_SEQ + 1))
+            _ga_file="$GO_LEASE_DIR/$_ga_tok.$_GO_SEQ"
+            _ga_tick=$(proc_start_id self)
+            if [ -n "$_ga_tick" ] && (set -C; printf '%s %s %s %s %s\n' "$1" "$2" "${3:--}" "${GO_CAP:--}" "$_ga_tick" > "$_ga_file") 2>/dev/null; then
+                GO_LEASE=$_ga_file
+            else
+                GO_WHY="не удалось зарезервировать память для Go-демона (запись аренды не удалась)"
+            fi
+        else
+            GO_WHY="не удалось зарезервировать память для Go-демона (каталог учёта не наш)"
         fi
+    elif [ "$_ga_rc" != 1 ]; then
+        GO_WHY="не удалось зарезервировать память для Go-демона (нет вердикта net-tune.sh)"
     fi
     daemon_admit_drop "$GO_ADMIT_LOCK" "$_ga_tok"
     # The launch line's `net-tune.sh memlimit-env <family> <role> [id]` reads the cap from the lease it is handed in the environment

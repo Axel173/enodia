@@ -331,6 +331,18 @@ sel_prepare_edit() (
     sel_prepared
 )
 sel_edit() { sel_prepare_edit files stage "$@" && sel_worker -; }
+# Update a non-participating saved AWG config (e.g. a WARP road exit's Jc lift)
+# while an outer selection transaction is running sel_apply under the same lock.
+# Never opens a second journal and refuses any member or bound input of $SEL_J.
+sel_edit_untracked() (
+    [ "${ENODIA_SELECTION_CONTEXT:-0}" = 1 ] && [ "$#" = 2 ] && [ "$2" != - ] &&
+        sel_file "$2" && sel_switch_owned && sel_load || return 1
+    case "$SEL_PHASE" in intent|reverse) ;; *) return 1 ;; esac
+    case "$1" in configs/*.conf) sel_edit_path "$1" ;; *) return 1 ;; esac || return 1
+    case " $SEL_FILES $SEL_INPUTS " in *" $1 "*) return 1 ;; esac
+    [ ! -L "$ENODIA_STATE/${1%/*}" ] && sel_file "$ENODIA_STATE/$1" || return 1
+    sel_write "$ENODIA_STATE/$1" cat "$2" && sel_flush
+)
 sel_recover_pairs() (
     for _slr_kind in xray hy2; do
         sel_paths "$_slr_kind" || return 1

@@ -1097,6 +1097,12 @@ slot_awg_return() {   # $1=id $2=cfg $3=fallback $4=транспорт выхо�
     slot_boot_window && return 0    # на буте выходы поднимает heal: проба гонялась бы с его slot-up за один и тот же awgN
     slot_retry_wait "$1" "$4" && return 0
     go_defer_wait "slot$1" && return 0
+    # Lift legacy WARP configs (Jc < WARP_JC_MIN) before probing without re-raising: the probe below IS the raise and owns go_defer/backoff.
+    # If lift-jc refuses (rc 1: switch lock busy or write failure), skip this tick without arming SLOT_RETRY instead of probing Jc = 4.
+    if [ -f "$ENODIA_DIR/warp.sh" ]; then
+        sh "$ENODIA_DIR/warp.sh" lift-jc "$2" norestart >>"$LOG" 2>&1
+        [ "$?" != 1 ] || return 0
+    fi
     _sr_out=$(sh "$TRANSPORT_SH" slot-probe "$1" 2>&1); _srr=$?
     if [ "$_srr" = 7 ]; then
         [ -f "$GO_DEFER.slot$1" ] || log "slot-health: awg-выход №$1 ($2) отложен — ${_sr_out:-недостаточно памяти}"

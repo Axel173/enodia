@@ -98,6 +98,8 @@ command -v carrier_run >/dev/null 2>&1 || carrier_run() { [ "$1" != -s ] || shif
 # The config probe's lock (cmd_try) — label-lib.sh's shared lock directory (the holder is judged by daemon-lib.sh's pid_runs). No
 # library — the probe refuses in words, everything else works as before.
 command -v pid_runs >/dev/null 2>&1 || pid_runs() { [ -n "$1" ] && [ -r "/proc/$1/cmdline" ] && tr '\000' ' ' 2>/dev/null < "/proc/$1/cmdline" | grep -qE "$2"; }
+# Owner of AWG daemon PID lookup is daemon-lib.sh::awg_daemon_pids; shim covers missing/older daemon-lib.sh (manifest line 25 < 56).
+command -v awg_daemon_pids >/dev/null 2>&1 || awg_daemon_pids() { [ -n "$1" ] || return 0; for _adp_f in $(grep -El '[a]mneziawg-go|[a]mnezia-wg|[w]ireguard-go' /proc/[0-9]*/cmdline 2>/dev/null); do case " $(tr '\0' ' ' 2>/dev/null < "$_adp_f") " in *"/amneziawg-go $1 "*|*" amneziawg-go $1 "*|*"/amnezia-wg $1 "*|*" amnezia-wg $1 "*|*"/wireguard-go $1 "*|*" wireguard-go $1 "*) _adp_p=${_adp_f#/proc/}; echo "${_adp_p%/cmdline}" ;; esac; done; }   # argv0: prefilter; awg-pid-shim: fallback without daemon-lib.sh
 if [ -f "$ENODIA_DIR/label-lib.sh" ]; then . "$ENODIA_DIR/label-lib.sh"; fi
 command -v lbl_conf_mtu >/dev/null 2>&1 || lbl_conf_mtu() { [ -f "$1" ] || return 0; _lcm=$(grep -E '^[[:space:]]*MTU[[:space:]]*=' "$1" 2>/dev/null | head -n 1 | tr -d '\r' | sed 's/^[^=]*=[[:space:]]*//; s/#.*//; s/[[:space:]]*$//'); case "$_lcm" in ''|0*|*[!0-9]*) return 0 ;; esac; printf '%s\n' "$_lcm" | cut -c1-5; }
 # Смерть демона ждём по процессу с шагом 0.1 с (daemon-lib.sh). Нет библиотеки — прежний секундный шаг.
@@ -330,21 +332,8 @@ slot_table()   { echo "100$1"; }               # id 2 -> 1002 ...
 slot_srcconf() { echo "$ENODIA_STATE/configs/$1.conf"; }   # исходный конфиг страны/сервера
 slot_ifconf()  { echo "$ENODIA_BIN/awg$1.conf"; }        # сгенерированный stripped conf для setconf
 
-# pid'ы демона amneziawg-go ИМЕННО этого iface (по /proc/*/cmdline: busybox ps ненадёжен с флагами,
-# а демон зовётся с полным путём + iface-аргументом — матчим по нему, соседей не заденем).
-# `killall` ЗАПРЕЩЁН: инстансов несколько — awg0 (несущая), awgN (доп-выходы), awgs0 («доступ
-# домой»). Копий этого перебора в проекте ЧЕТЫРЕ и они объявлены зеркалами (switch-vpn.sh,
-# vpn-server.sh, awg_setup.sh) — правя одну, держи их ОДИНАКОВЫМИ либо своди к одному владельцу.
-awg_daemon_pids() {   # $1 = iface (awg0 | awgN)
-    # Prefilter /proc/[0-9]*/cmdline with one grep (C115: busybox grep sees each NUL-separated arg as a line)
-    # instead of forking `tr` for every process on the system; the exact "amneziawg-go <iface> " match stays after tr.
-    for _adp_f in $(grep -l '[a]mneziawg-go' /proc/[0-9]*/cmdline 2>/dev/null); do   # argv0: prefilter by binary name, exact iface match follows after tr (C115)
-        case "$(tr '\0' ' ' 2>/dev/null < "$_adp_f") " in
-            *"amneziawg-go $1 "*) _adp_p=${_adp_f#/proc/}; echo "${_adp_p%/cmdline}" ;;
-        esac
-    done
-}
-# Погасить демон ЭТОГО iface (TERM -> добить KILL) + снять его stale UAPI-сокет. Соседей не трогает.
+# Погасить демон ЭТОГО iface (TERM -> добить KILL) + снять его stale UAPI-сокет. Соседей не трогает
+# (PID-матч по интерфейсу — один владелец daemon-lib.sh::awg_daemon_pids; killall/pidof запрещён).
 # Смерть ждём ПО ПРОЦЕССУ с шагом 0.1 с (daemon_wait_gone), а не секундными обходами /proc — первая проверка после TERM
 # застаёт демона живым, и каждое снятие стоило целой секунды. Потолки прежние: 3 с на TERM, затем KILL и ещё до 5 с.
 awg_kill_daemon() {   # $1 = iface
@@ -933,14 +922,16 @@ cmd_try_each() {   # $1 = URL ; $2 = потолок запроса, с ; $3 = st
         fi
         _tns="$_tam|$(grep -E '^[[:space:]]*I1[[:space:]]*=' "$TRY_CONF" | head -n 1)"
         if [ "$_tns" != "$_tsig" ] || ! ip link show "$TRY_IF" >/dev/null 2>&1; then
+            # Fresh interface: awg_if_start already ran setconf + keepalive + link up (same single-init path as slot-up/slot-probe);
+            # a second setconf right after would fire a 2nd initiation on the same socket and false-green Jc = 4 under a pkt 1..7 DPI.
             awg_if_start "$TRY_IF" "$TRY_CONF" "$_tam" "проба" </dev/null >&2 || return 4
             _tsig=$_tns
+        else
+            "$ENODIA_BIN/awg" setconf "$TRY_IF" "$TRY_CONF" 2>/dev/null || { printf '=%s\t-\t-\n' "$_tn"; continue; }   # text refused: not asked
+            slot_keepalive "$TRY_IF"
         fi
-        # a setconf on the UP interface — the first candidate's too: awg_if_start added its peer before the link went up
-        "$ENODIA_BIN/awg" setconf "$TRY_IF" "$TRY_CONF" 2>/dev/null || { printf '=%s\t-\t-\n' "$_tn"; continue; }   # text refused: not asked
-        slot_keepalive "$TRY_IF"
         # TRY_HS_FIRST — handshakes the FIRST candidate gets (a re-pick asks its config's own port there: one lost packet must not
-        # move a working config); each next one is a fresh peer by setconf, its initiation goes out at once (review s.173 r2)
+        # move a working config); each retry restarts a fresh daemon/socket so a flow cut on pkts 1..7 cannot pass on the same 5-tuple.
         _ths=0; _thn=1; [ "$_tn" = 1 ] && _thn=${TRY_HS_FIRST:-1}
         while :; do
             _thw=0
@@ -951,8 +942,7 @@ cmd_try_each() {   # $1 = URL ; $2 = потолок запроса, с ; $3 = st
             done
             [ "$_ths" = 0 ] || break
             _thn=$((_thn - 1)); [ "$_thn" -gt 0 ] 2>/dev/null || break
-            "$ENODIA_BIN/awg" setconf "$TRY_IF" "$TRY_CONF" 2>/dev/null || break
-            slot_keepalive "$TRY_IF"
+            awg_if_start "$TRY_IF" "$TRY_CONF" "$_tam" "проба" </dev/null >&2 || return 4
         done
         [ "$_ths" = 1 ] || { printf '=%s\t0\t-\n' "$_tn"; continue; }
         [ "$_tca" != "-" ] || _tca=$(curl_ca_opt "$1" --interface "$TRY_IF")   # once: the CA probe by the probe's own path

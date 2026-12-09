@@ -1923,6 +1923,15 @@ scr('done', {step: 3, t: Lbl('Готово', 'All set'),
      : Note(T('<b>VPN пока выключен</b> — роутер работает как из коробки, пока вы не выберете протокол в панели.',
               '<b>No VPN is on yet</b> — the router behaves as it did out of the box until you pick a protocol ' +
               'in the panel.'), 'acc')) +
+   (!ST.upd ? Note(T(
+     '<b>Что уже настроено по умолчанию:</b><br>' +
+     '· заблокированные сайты идут через VPN по встроенному списку подсетей (iplist.opencck);<br>' +
+     '· китайские сервисы (включая Mi Home) идут напрямую (гео <code>cn</code> → «мимо»);<br>' +
+     '· для Zapret нужно выбрать категории в «Гео → в десинк».',
+     '<b>What is already set up by default:</b><br>' +
+     '· blocked sites go via VPN using the built-in subnet list (iplist.opencck);<br>' +
+     '· Chinese services (including Mi Home) go direct (geo <code>cn</code> → “bypass”);<br>' +
+     '· for Zapret, pick categories in “Geo → to desync”.'), 'info') : '') +
    /* Переехавшая на накопитель система — это новое условие эксплуатации, а не деталь установки:
       вынутый накопитель оставляет роутер стоковым. Говорим об этом на последнем экране, который
       человек точно прочтёт, а не только на том, где он выбирал. */
@@ -2237,7 +2246,7 @@ function render(id){
   /* Сначала РАЗМЕТКА, потом работа с узлами: тянуться к элементу, которого ещё нет в
      документе, — классика (в панели за это уже платили). */
   if (s.enter) s.enter();
-  if (REPAINT && ST.said && ST.said.scr === s.id){ var sr = document.getElementById('res'); if (sr) sr.innerHTML = SAID[ST.said.k](ST.said.d); }
+  if (REPAINT && ST.said && ST.said.scr === s.id){ sayPaint(document.getElementById('res')); }
   syncNeed();
   /* Фокус — на заголовок нового экрана, если вход экрана не поставил его сам (поле пароля) и это не перерисовка
      сменой языка (там фокус остаётся на переключателе). */
@@ -2550,15 +2559,20 @@ var SAID = {
       diag: T('Отчёт не собрался', 'The report was not collected')}[d.what], 'bad') + '</div>' +
     (d.what === 'rootpw' ? '<div class="wzgap">' + Note(T(
       'Это не мешает установке: можно продолжить со старым паролем и сменить его позже.',
-      'This does not block the installation: you can continue with the old password and change it later.'), 'info') + '</div>' : ''); },
+      'This does not block the installation: you can continue with the old password and change it later.'), 'info') + '</div>' : '') +
+    (d.lines && d.lines.length ? '<div class="wzgap">' + Log('wzlog') + '</div>' : ''); },
   mismatch: function(){ return Note(T('Пароли не совпадают — наберите заново.', 'The passwords do not match — type them again.'), 'warn'); },
   nopw: function(){ return Note(T('Задайте новый пароль root — иначе после открытия доступа войти будет нечем.',
     'Set a new root password — otherwise there will be nothing to sign in with once access is open.'), 'warn'); }
 };
+function sayPaint(r){
+  if (!r || !ST.said) return;
+  r.innerHTML = SAID[ST.said.k](ST.said.d);
+  if (ST.said.d && ST.said.d.lines && ST.said.d.lines.length) logPush(document.getElementById('wzlog'), ST.said.d.lines);
+}
 function say(k, d){
   ST.said = {scr: CUR, k: k, d: d || {}};
-  var r = document.getElementById('res');
-  if (r) r.innerHTML = SAID[k](ST.said.d);
+  sayPaint(document.getElementById('res'));
 }
 /* Отказ входа — ОДНОЙ красной плашкой (макет `wz-login`): жирным — что не вышло и на чём, дальше — причина словами. До
    шага 7 пачки 5 это были строка-факт с ✕ и синяя плашка с советом — два блока про одну беду, причём синий цвет читался
@@ -2722,8 +2736,11 @@ function act(name, node){
   if (name === 'panelpw'){
     var x = (document.getElementById('p1') || {}).value || '', y = (document.getElementById('p2') || {}).value || '';
     if (x !== y) return say('mismatch');
+    var pwLines = [];
     busy(node, T('Задаю…', 'Setting…'));
-    return runJob('/api/panelpw', {password: x}).then(function(r){
+    return runJob('/api/panelpw', {password: x}, function(lines){
+      pwLines = pwLines.concat(lines);
+    }).then(function(r){
       unbusy(node);
       if (r.gone) return;
       if (r.ok){
@@ -2744,7 +2761,7 @@ function act(name, node){
            сам, а мигающий экран читается как сбой. */
         return go(pwNext(r));
       }
-      say('refused', {what: 'panelpw', error: r.error});
+      say('refused', {what: 'panelpw', error: r.error, lines: pwLines});
     }).catch(function(e){ unbusy(node); say('fail', {e: e}); });
   }
   /* «Оставить прежний пароль» (обновление): раскладка — только если роутеру есть что предложить. Спросить об этом

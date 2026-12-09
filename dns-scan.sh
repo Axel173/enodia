@@ -7,6 +7,7 @@ ENODIA_STATE=${ENODIA_STATE:-/data/usr/app/enodia-state}
 DS_ROOT=${ENODIA_DNS_SCAN_ROOT:-/tmp/enodia-dns-scan}
 DS_SWITCH=${ENODIA_DNS_SCAN_SWITCH:-/tmp/enodia-switching.lock}
 DS_UID=64553
+DS_SPAWN_MAX=20   # ceiling, s: a normal start answers at once, under heavy load a child's first line took 5 (1.6.1 release run)
 export ENODIA_DIR ENODIA_BIN ENODIA_STATE
 if [ -f "$ENODIA_DIR/clock-lib.sh" ]; then . "$ENODIA_DIR/clock-lib.sh"; fi
 command -v uptime_s >/dev/null 2>&1 || uptime_s() { _cl_u=$(awk '{print int($1)}' /proc/uptime 2>/dev/null); case "$_cl_u" in ''|*[!0-9]*) _cl_u=999999999 ;; esac; echo "$_cl_u"; }
@@ -301,10 +302,12 @@ ds_spawn() {
  daemon_exec_nofile /sbin/start-stop-daemon -S -b -m -p "$DS_JOB/$1.pid" -x /bin/sh -- "$ENODIA_DIR/dns-scan.sh" "$@" 7>&- </dev/null >/dev/null 2>&1 || return 1
  # Do not return a dead launcher with neither child identity published yet.
  # Admission stays locked until the detached child acknowledges its start.
- _ds_spawn_wait=0
  while ! ds_ref "$DS_JOB/$1.ref"; do
   [ ! -f "$DS_JOB/finished" ] || return 0
-  [ "$_ds_spawn_wait" -lt 5 ] || return 1
+  [ "$_ds_spawn_wait" -lt "$DS_SPAWN_MAX" ] || return 1
+  # A child already gone will not answer: refuse now, do not sit out the ceiling.
+  _ds_spawned=$(cat "$DS_JOB/$1.pid" 2>/dev/null)
+  if [ -n "$_ds_spawned" ] && [ -z "$(proc_start_id "$_ds_spawned")" ]; then [ -f "$DS_JOB/finished" ]; return; fi
   sleep 1; _ds_spawn_wait=$((_ds_spawn_wait+1))
  done
 }
@@ -353,7 +356,8 @@ ds_cell() {
 }
 ds_worker() {
  ds_root read && ds_load "$1" || exit 1
- printf '%s|%s|0\n' "$$" "$(proc_start_id "$$")" > "$DS_JOB/worker.ref"
+ # Whole or not at all: the guard takes an existing but still empty record for a lost worker.
+ printf '%s|%s|0\n' "$$" "$(proc_start_id "$$")" > "$DS_JOB/worker.ref.new"; mv "$DS_JOB/worker.ref.new" "$DS_JOB/worker.ref" || exit 1
  [ "$(cat "$DS_ROOT/active" 2>/dev/null)" = "$DS_ID" ] && [ ! -f "$DS_JOB/closing" ] || exit 1
  trap 'exit 1' HUP INT TERM PIPE
  DS_INDEX=0
@@ -394,8 +398,12 @@ ds_guard_current() {
 ds_guard() {
  ds_root read && ds_load "$1" || exit 1
  printf '%s|%s|0\n' "$$" "$(proc_start_id "$$")" > "$DS_JOB/guard.ref"
+ # The guard starts BEFORE the worker. While the launcher lives, a worker that has not acknowledged yet is LATE, not lost, and the
+ # launcher itself reports a failed launch; the five seconds are for a launcher that died (uhttpd kills a CGI whose client left).
  _ds_wait=0
- while [ ! -f "$DS_JOB/worker.ref" ] && [ "$_ds_wait" -lt 5 ]; do sleep 1; _ds_wait=$((_ds_wait+1)); done
+ while [ ! -f "$DS_JOB/worker.ref" ] && [ ! -f "$DS_JOB/finished" ] && [ ! -f "$DS_JOB/cancel" ] && [ "$_ds_wait" -lt 5 ]; do
+  sleep 1; ds_ref "$DS_JOB/launcher.ref" || _ds_wait=$((_ds_wait+1))
+ done
  while [ "$(cat "$DS_ROOT/active" 2>/dev/null)" = "$DS_ID" ]; do
   if [ -f "$DS_JOB/cancel" ]; then ds_finish cancelled cancelled; exit; fi
   if [ $(( $(ds_now)-DS_BEGAN )) -ge 600 ]; then ds_finish deadline batch_deadline; exit; fi
@@ -450,6 +458,7 @@ ds_start() (
  # Admission is serialized above; atomic publication leaves no empty lease if killed.
  lbl_commit "$DS_ROOT/active" "$DS_ID" || { ds_start_abort; return; }
  lbl_commit "$DS_ROOT/latest" "$DS_ID" || { ds_start_abort; return; }
+ _ds_spawn_wait=0   # one budget for both children: admission and the CGI's answer wait for this
  ds_spawn guard "$DS_ID" && ds_spawn worker "$DS_ID" || { ds_finish crashed launch_failed; ds_fail launch_failed; return; }
  printf '{"engine":true,"ok":true,"id":"%s"}\n' "$DS_ID"
 )

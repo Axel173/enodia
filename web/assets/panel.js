@@ -17,7 +17,7 @@
   // panel.js маркер ставит, а про inert не знает, и шапка осталась бы глухой навсегда (ревью приёмки, круг 3). Новое обещание
   // разметки = следующий уровень здесь и ветка в страховке (C100 сверяет, что страховка знает текущий уровень).
   window.__enodiaFirstFrame=2;
-  var TOKEN=null, busy=false, cur={live:null,transport:null,ready:[],installed:[],configured:true};
+  var TOKEN=null, busy=false, cur={live:null,transport:null,ready:[],installed:[],configured:true,zapretEmpty:null};
   var names={awg:'AmneziaWG',xray:'Xray',hy2:'Hysteria2',trusttunnel:'TrustTunnel',byedpi:'ByeDPI',zapret:'Zapret'};
 
   // ---- ВХОД: перехват «нужен пароль» / «нужен код» ------------------------------
@@ -803,6 +803,7 @@
     // тумблер снят руками и переживает ребут. Поле от роутера; старый CGI его не знает.
     cur.vpnOffKnown = ('vpn_off' in d);
     cur.vpnOff = (d.vpn_off===1 || d.vpn_off==='1');
+    cur.zapretEmpty = ('zapret_empty' in d) ? (d.zapret_empty === true) : null;
     cur.exitsKept = slotKeepIds(d.exits_kept);
     cur.exitsKeptLive = slotKeepIds(d.exits_kept_live);
     cur.exitsKeptRoadLost = slotKeepIds(d.exits_kept_road_lost);
@@ -1070,6 +1071,7 @@
     // компонент — оставленный открытым экран не должен предлагать то, что было правдой минуту назад.
     tptRepaint('tp-opt', tptOptHtml());
     // Экраны десинка — тем же опросом: ступень «сейчас», строка транспорта и доступность проверки (разбор у bpStateRepaint).
+    ovZapretEmptyPaint();
     bpStateRepaint(); zpStateRepaint();
     // Строка MTU судит и по статусу (у какого транспорта кнопка «Изменить»), а лента отвечает РАНЬШЕ статуса: без этой
     // перерисовки после перезагрузки на экране до минуты висело «действует только на AmneziaWG» у AmneziaWG (круг 1).
@@ -1426,22 +1428,25 @@
       // которого проект лечит шапку: «демон жив» и «сервис работает» — разные вопросы, и тут
       // ответ даёт роутер (поле dns_proxy). Старый CGI поля не знает ⇒ ведём себя как раньше.
       var dbad=(dn.k==='dead' || dn.k==='nobin');
+      var dfrg=(!dbad && !enc && !!dn.forged);
       // `ours` роутер с шага 5a делит на «через туннель» и «открытый»: провайдер видит запросы только во втором (разбор у
       // DNS_SEES). Роутер старше — прежнее «задан роутером».
       var dtxt = dbad ? 'шифрование не работает'
                : enc ? ('шифруется · '+dn.pn+' \u2192 '+(dn.res||'?'))
                : DNS_CHIP[dn.k];
+      if(dfrg) dtxt='подмена DNS';
       // Адрес — В МОНО и отдельным узлом: это технический идентификатор, а `body.streamer .mono`
       // его размывает. При шифровании адреса нет вовсе — там наш же 127.0.0.1#5053, и строка
       // отвечала бы «твой DNS — ты сам» (тот же довод, что на экране DNS).
       // Точку в аварийном виде не рисуем вовсе: у янтарных чипов её нет ни у одного, а серая
       // точка на янтарной плашке читается как «состояние неизвестно» вместо «сломано». Зелёная — там, где провайдер
       // запросов не видит (шифрование или туннель), серая — где видит.
-      h+='<span class="tchip'+(dbad?' wr':'')+'" role="button" tabindex="0" data-t="dns" title="'
+      h+='<span class="tchip'+((dbad||dfrg)?' wr':'')+'" role="button" tabindex="0" data-t="dns" title="'
         +(dn.k==='nobin'?'DNS сети передан локальному прокси шифрования, а его программы на роутере нет: имена не резолвятся, пока компонент не поставят или шифрование не выключат. Нажмите, чтобы открыть экран «Шифрованный DNS».'
          :dbad?'DNS сети передан локальному прокси шифрования, а он сейчас не запущен: имена не резолвятся, пока сторож не поднимет его — обычно это пара минут. Нажмите, чтобы открыть экран «Шифрованный DNS».'
+         :dfrg?'Провайдер подменяет ответы обычного DNS. Нажмите, чтобы открыть экран «Шифрованный DNS» и включить шифрование.'
               :'Куда роутер отправляет DNS-запросы прямо сейчас. Это меняется само: при включённом шифровании — к выбранному резолверу, в прямом режиме — к серверам, которые задал роутер, без наших правил — к серверам провайдера. Нажмите, чтобы открыть экран «Шифрованный DNS».')
-        +'">'+(dbad?'':'<span class="dot'+((enc||dn.k==='tun')?'':' off')+'"></span>')+'DNS <b>'+esc(dtxt)+'</b>'
+        +'">'+((dbad||dfrg)?'':'<span class="dot'+((enc||dn.k==='tun')?'':' off')+'"></span>')+'DNS <b>'+esc(dtxt)+'</b>'
         +(dn.addr?' <span class="mono">'+esc(dn.addr)+'</span>':'')+'</span>';
     }
     // 1б. Резерв — план сторожа (разбор у standChipHtml). Из общего статуса, как число выходов.
@@ -10144,6 +10149,31 @@
     "Соединения устройств роутеру не видны — проверить, кто спрашивает мимо, нельзя.":"The router cannot see the devices' connections — who asks past it cannot be checked.",
     "Видно обычный DNS и соединения на порту 853 за последние полминуты. DNS через HTTPS в браузере или приложении от обычного трафика не отличить.":"Shows plain DNS and connections on port 853 from the last 30 seconds. DNS over HTTPS blends in with regular web traffic.",
     "Не все устройства спрашивают роутер — подробности ниже, в «DNS у устройств».":"Not every device asks the router — details below, in «Devices and DNS».",
+    "подмена DNS":"DNS spoofing",
+    "Провайдер подменяет ответы обычного DNS. Нажмите, чтобы открыть экран «Шифрованный DNS» и включить шифрование.":"Your ISP is forging plain DNS answers. Click to open «Encrypted DNS» and enable encryption.",
+    "Провайдер подменяет ответы DNS — откройте «Шифрованный DNS» и включите шифрование.":"Your ISP is forging DNS answers — open «Encrypted DNS» and enable encryption.",
+    "Провайдер подменяет ответы DNS.":"Your ISP is forging DNS answers.",
+    "Обычный DNS возвращает поддельный ответ — включите шифрованный DNS.":"Plain DNS returns a forged answer — enable encrypted DNS.",
+    "Обычный DNS возвращает поддельный ответ — сначала установите компонент шифрованного DNS, затем включите шифрование.":"Plain DNS returns a forged answer — install the encrypted DNS component first, then enable encryption.",
+    "Обычный DNS возвращает поддельный ответ — установите или обновите компонент шифрованного DNS, затем включите шифрование.":"Plain DNS returns a forged answer — install or update the encrypted DNS component, then enable encryption.",
+    "Обычный DNS возвращает поддельный ответ — выбранный шифрованный резолвер на паузе; попробуйте его снова или выберите другой ниже.":"Plain DNS returns a forged answer — the selected encrypted resolver is paused; try it again or choose another below.",
+    "Обычный DNS возвращает поддельный ответ — попробуйте выбранный резолвер снова или выберите другой ниже.":"Plain DNS returns a forged answer — try the selected resolver again or choose another below.",
+    "обычный DNS":"plain DNS",
+    "пустой ответ":"empty answer",
+    "Устройства, которые спрашивают DNS напрямую, всё равно получат подменённый ответ — проверьте":"Devices asking DNS directly will still get forged answers — check",
+    "«DNS у устройств»":"«Devices and DNS»",
+    "Включить шифрованный DNS":"Enable encrypted DNS",
+    "Установить шифрованный DNS":"Install encrypted DNS",
+    "Проверка подмены DNS:":"DNS spoofing check:",
+    "подмены не найдено":"no spoofing detected",
+    "проверить не удалось":"could not check",
+    "проверяю подмену DNS…":"checking for DNS spoofing…",
+    "Проверка подмены DNS запущена":"DNS spoofing check started",
+    "Проверка не требуется: включён шифрованный DNS":"Check not needed: encrypted DNS is enabled",
+    "Проверка не требуется: DNS идёт через туннель":"Check not needed: DNS goes through the tunnel",
+    "Проверка подмены DNS пропущена для текущего режима DNS":"DNS spoofing check skipped for the current DNS mode",
+    "Проверка подмены DNS не установлена (обновите скрипты)":"DNS spoofing check is not installed (update scripts)",
+    "Не удалось запустить проверку подмены DNS":"Could not start DNS spoofing check",
     ".ru, .рф, .su — у российского резолвера, мимо туннеля":".ru, .su and Cyrillic .rf — from a Russian resolver, past the tunnel",
     "При включённом шифровании имена .ru, .рф и .su всё равно уходят открытыми — к российскому резолверу, мимо прокси: правило зоны сильнее общего.":"With encryption on, .ru, .su and Cyrillic .rf names still go out in the clear — to the Russian resolver, past the proxy: the zone rule beats the general one.",
     "Протокол и резолвер":"Protocol and resolver","через посредника · порт 443":"through an intermediary · port 443",
@@ -12396,6 +12426,8 @@
     "Что мешает десинку":"What blocks the desync","Открыть ByeDPI":"Open ByeDPI",
     "Сейчас идёт операция с компонентами — откройте экран заново, когда она закончится.":"A component operation is running right now — reopen the screen when it finishes.",
     "Что десинкать":"What to desync","Выбрать категории…":"Choose categories…",
+    "Целей десинка нет — nfqws ничего не перехватывает. Выберите категории в «Гео → в десинк».":"No desync targets — nfqws matches nothing. Pick categories in «Geo → to desync».",
+    "Открыть «Гео-списки»":"Open “Geo lists”",
     "Ничего не выбрано — десинк ничего не заворачивает. Выберите категории (YouTube, Discord, любой сервис из каталога) или добавьте свои домены ниже.":"Nothing selected — the desync redirects nothing. Choose categories (YouTube, Discord, any service from the catalog) or add your own domains below.",
     "Источник ровно один — действие «в десинк» в гео-категориях. Крестик у категории снимает это действие там же.":"There is exactly one source — the «to desync» action in geo categories. The cross on a category removes that action there.",
     "Свой пул доменов":"Own domain pool","Подсети сервисов в тот же десинк":"Service subnets into the same desync",
@@ -13742,7 +13774,7 @@
     [/^сервис не ответил \(HTTP ([^()]*)\)$/,"the service did not answer (HTTP $1)"],
     ["HTTP нет связи","HTTP no connection"],
     [/^создаю выход «([^«»]*)»$/,"creating the «$1» exit"],
-    [/^Подобрать порт для «([^«»]*)» заново\? Роутер проверит порты, а если нужно — другие адреса и маскировки, пробным ключом — до трёх минут, работающий выход это не трогает\. Конфиг изменится, только если его порт больше не проходит, идёт через московский узел Cloudflare или в конфиге прежняя маскировка роутера: тогда выход перезапустится\.$/,"Pick the port for «$1» again? The router checks the ports — and other addresses and maskings if needed — with a trial key, up to three minutes; the working exit is not touched. The config changes only if its port no longer passes, goes through Cloudflare's Moscow point, or the config has the router's old masking: then the exit restarts."],
+    [/^Подобрать порт для «([^«»]*)» заново\? Роутер проверит порты, а если нужно — другие адреса и маскировки, пробным ключом — до трёх минут, работающий выход это не трогает\. Конфиг изменится, только если его порт больше не проходит, идёт через московский узел Cloudflare, в конфиге прежняя маскировка роутера или низкий Jc \(< 8\): тогда выход перезапустится\.$/,"Pick the port for «$1» again? The router checks the ports — and other addresses and maskings if needed — with a trial key, up to three minutes; the working exit is not touched. The config changes only if its port no longer passes, goes through Cloudflare's Moscow point, or the config has the router's old masking or a low Jc (< 8): then the exit restarts."],
     [/^Получить «([^«»]*)» заново\? Ключ станет новым, прежний перестанет работать — у всех, кто пользовался этим конфигом, и в бэкапе, снятом раньше\. Выход перезапустится, дороги через него останутся\.$/,"Get «$1» anew? The key becomes new, the old one stops working — for everyone who used this config, and in a backup taken earlier. The exit restarts, the roads through it stay."],
     [/^спрашиваю WARP с этой маскировкой \(порт (\d+)\)$/,"asking WARP with this masking (port $1)"],
     [/^порт (\d+) по-прежнему проходит — конфиг «([^«»]*)» не менялся$/,"port $1 still passes — the config «$2» was not changed"],
@@ -13764,6 +13796,13 @@
     [/^провайдер режет WARP на всех портах \(([0-9, ]*)\) — конфиг не изменён; выход ([№0-9, ]+) не поднялся — откройте его в «Дополнительных выходах»$/,"the ISP cuts WARP on every port ($1) — the config is not changed; exit $2 did not come up — open it in «Additional exits»"],
     [/^«([^«»]*)»: прежняя маскировка роутера заменена новой \(QUIC\), порт (\d+)$/,"«$1»: the router's old masking was replaced with a new one (QUIC), port $2"],
     [/^«([^«»]*)»: прежняя маскировка роутера заменена новой \(QUIC\), порт (\d+); выход ([№0-9, ]+) не поднялся — откройте его в «Дополнительных выходах»$/,"«$1»: the router's old masking was replaced with a new one (QUIC), port $2; exit $3 did not come up — open it in «Additional exits»"],
+    [/^«([^«»]*)»: обновлён параметр маскировки \(Jc = (\d+)\), порт (\d+)$/,"«$1»: masking parameter updated (Jc = $2), port $3"],
+    [/^«([^«»]*)»: обновлён параметр маскировки \(Jc = (\d+)\), порт (\d+); выход ([№0-9, ]+) не поднялся — откройте его в «Дополнительных выходах»$/,"«$1»: masking parameter updated (Jc = $2), port $3; exit $4 did not come up — open it in «Additional exits»"],
+    [/^(\[warp\] )?«([^«»]*)»: поднят Jc до (\d+)$/,"$1«$2»: Jc raised to $3"],
+    [/^(\[warp\] )?«([^«»]*)»: выбран основным сервером AmneziaWG — Jc не меняю$/,"$1«$2»: selected as the main AmneziaWG server — leaving Jc unchanged"],
+    [/^(\[warp\] )?«([^«»]*)»: идёт смена транспорта или сервера — Jc не меняю$/,"$1«$2»: a transport or server switch is in progress — leaving Jc unchanged"],
+    [/^(\[warp\] )?«([^«»]*)»: не удалось обновить Jc$/,"$1«$2»: failed to update Jc"],
+    [/^(\[warp\] )?lift-jc: неизвестный режим «([^«»]*)» \(norestart или без режима\)$/,"$1lift-jc: unknown mode «$2» (norestart or none)"],
     [/^«([^«»]*)»: порт (\d+) шёл через московский узел Cloudflare — теперь (\d+)$/,"«$1»: port $2 went through Cloudflare's Moscow point — now $3"],
     [/^«([^«»]*)»: порт (\d+) шёл через московский узел Cloudflare — теперь (\d+); выход ([№0-9, ]+) не поднялся — откройте его в «Дополнительных выходах»$/,"«$1»: port $2 went through Cloudflare's Moscow point — now $3; exit $4 did not come up — open it in «Additional exits»"],
     [/^роутер не смог спросить сервер конфига \(([^()]*)\): нужен адрес IPv4 — конфиг не изменён$/,"the router could not ask the config's server ($1): an IPv4 address is needed — the config is not changed"],
@@ -28441,7 +28480,7 @@
             if(!poolAvailable(pool)) return;
             params.action='warp_repick_subnet'; params.pool=pool;
             if(askConfirm('Проверить адреса в подсети '+pool+'.0/24? Если найдётся подходящий адрес, роутер применит его к конфигу '+dn+' и при изменении перезапустит выход.')) job(params, 'подбираю порт WARP');
-          } else if(askConfirm('Подобрать порт для '+dn+' заново? Роутер проверит порты, а если нужно — другие адреса и маскировки, пробным ключом — до трёх минут, работающий выход это не трогает. Конфиг изменится, только если его порт больше не проходит, идёт через московский узел Cloudflare или в конфиге прежняя маскировка роутера: тогда выход перезапустится.')) job(params, 'подбираю порт WARP');
+          } else if(askConfirm('Подобрать порт для '+dn+' заново? Роутер проверит порты, а если нужно — другие адреса и маскировки, пробным ключом — до трёх минут, работающий выход это не трогает. Конфиг изменится, только если его порт больше не проходит, идёт через московский узел Cloudflare, в конфиге прежняя маскировка роутера или низкий Jc (< 8): тогда выход перезапустится.')) job(params, 'подбираю порт WARP');
         }
         else if(v==='reget'){
           // «…и в бэкапе, снятом раньше»: the old registration is given back to Cloudflare — a config restored from an earlier
@@ -29539,6 +29578,7 @@
           : via==='tunnel' ? 'tun' : via==='direct' ? 'plain' : 'ours';
     // Адрес при шифровании не печатаем: там наш же 127.0.0.1#5053, «твой DNS — ты сам».
     return {k:k, via:via, split:(t.dns_split===1 || t.dns_split==='1' || t.dns_split===true),
+            forged:(t.dns_forged===1 || t.dns_forged==='1' || t.dns_forged===true),
             addr:(s==='doh') ? '' : String(t.dns_addr||'').replace(/\s+/g,', ').replace(/^, |, $/g,''),
             pn:dohPn(t.dns_proto), res:String(t.dns_resolver||''), relay:String(t.dns_relay||''), cfg:String(t.dns_odoh_sig||'')};
   }
@@ -29572,7 +29612,8 @@
              : (n.k==='stock' && n.split) ? DNS_SEES.stock_split : (DNS_SEES[n.k]||'');
     var note = (sees && n.split && (n.k==='doh' || n.k==='tun')) ? '<div class="v wr">'+DNS_SPLIT_NOTE+'</div>' : '';
     return '<div class="kv"><div class="grow"><div class="k">Кто отвечает</div><div class="v">'+who+'</div></div></div>'
-      + (sees ? '<div class="kv"><div class="grow"><div class="k">Что видит провайдер</div><div class="v'+((n.k==='dead' || n.k==='nobin')?' wr':'')+'">'+sees+'</div>'+note+'</div></div>' : '');
+      + (sees ? '<div class="kv"><div class="grow"><div class="k">Что видит провайдер</div><div class="v'+((n.k==='dead' || n.k==='nobin')?' wr':'')+'">'+sees+'</div>'+note+'</div></div>' : '')
+      + ((n.forged && n.k!=='doh' && n.k!=='dead' && n.k!=='nobin') ? '<div class="cline wr">Провайдер подменяет ответы DNS — откройте «Шифрованный DNS» и включите шифрование.</div>' : '');
   }
 
   // КАРТОЧКА «DNS СЕЙЧАС» РАЗДЕЛА. Кнопки перехода в ней нет: дверь «Шифрованный DNS» стоит прямо под ней, а два пути в одно
@@ -29595,6 +29636,7 @@
     if(c){
       var bad=!!n && (n.k==='dead' || n.k==='nobin'), tx=!n ? '' : n.k==='doh' ? n.pn : bad ? 'не работает' : '';
       c.textContent=tx; c.className='chip '+(bad ? 'wr' : 'acc'); c.style.display=tx ? '' : 'none';
+      if(n && !bad && n.k!=='doh' && n.forged){ c.textContent='подмена DNS'; c.className='chip wr'; c.style.display=''; }
     }
     var b=document.getElementById('nw-now-b'); if(!b) return;
     var h = n ? dnsNowHtml(n)
@@ -29836,6 +29878,8 @@
   // заперты до её конца, и экран должен их отпереть сам). Ответ роутера без `pkg_busy` (старше) — только наша.
   function dohNeedsInst(d){ return !d.installed || d.doh_bin===false || d.dot_installed===false; }
   function dohWaitOf(d){ return !!(d && (d.installing || (d.pkg_busy===true && dohNeedsInst(d)))); }
+  function dohIntChecking(d){ return !!(d && d.dns_intercept && d.dns_intercept.state==='checking'); }
+  function dohPollWait(d){ return dohWaitOf(d) || dohIntChecking(d); }
   function openDns(){
     var fsig=focusMark();   // фокус вернётся на тот же узел после перерисовки (разбор у focusMark)
     openModal(null, {route:'nw-dns', deck:true});
@@ -29875,6 +29919,7 @@
       dnsWire(body, d, rep);
       // Установка идёт (начата отсюда или в «Компонентах», экран открыт заново) — ход опрашивается снова: без этого кнопка
       // оставалась запертой «Устанавливаю…», пока экран не откроют уже после конца установки (ревью шага 5a, круг 1).
+      if(!dohIP.on) dohIP.gr=false;
       dohIP.kick(d);
     }, function(){ if(screenAlive(body)) oops(body,'не удалось получить состояние шифрованного DNS'); });
   }
@@ -29885,14 +29930,15 @@
     return {dns_src:d.cur_src, dns_addr:d.cur_dns, dns_via:d.cur_via, dns_proto:(d.proto_now||d.proto), dns_resolver:(d.proto==='odoh' ? d.odoh_target : d.resolver),
             dns_relay:(d.proto==='odoh' ? (d.odoh_relay_now||'') : ''),
             dns_odoh_sig:(d.proto==='odoh' ? (d.odoh_sig||'') : ''),
-            dns_proxy:(d.running?1:0), dns_bin:(d.installed===false ? '0' : '1'), dns_split:(d.split_on===true ? 1 : 0)};
+            dns_proxy:(d.running?1:0), dns_bin:(d.installed===false ? '0' : '1'), dns_split:(d.split_on===true ? 1 : 0),
+            dns_forged:(d.dns_intercept && d.dns_intercept.forged===true) ? 1 : 0};
   }
   // Протокол в ключе: сторож переводит DoT на DoH (и обратно) при открытом экране, путь при этом прежний — без него экран
   // писал бы «DoT» и молчал о переезде, а лента рядом уже говорила DoH (ревью ветки fix/dot-port-fallback, круг 1).
   // …и ЧТО называет «Кто отвечает»: резолвер (при ODoH — цель) и ретранслятор, через который идём сейчас. Лестница «авто» переходит
   // на второй ретранслятор, пару меняют с другого устройства — путь прежний, а экран называл бы прежние имена (ревью с.145, круг 1).
   // Ретранслятор — только при ODoH: у прочих протоколов его нет, и пустое поле старой ленты не дёргало бы экран.
-  function dnsScrKey(n){ return n ? n.k+'|'+n.via+'|'+(n.split?1:0)+'|'+n.pn+'|'+n.res+'|'+(n.pn==='ODoH' ? n.relay : '')+'|'+n.cfg : ''; }
+  function dnsScrKey(n){ return n ? n.k+'|'+n.via+'|'+(n.split?1:0)+'|'+n.pn+'|'+n.res+'|'+(n.pn==='ODoH' ? n.relay : '')+'|'+n.cfg+'|'+(n.forged?1:0) : ''; }
   // «СЕЙЧАС DNS» НА ЭКРАНЕ — снимок на момент открытия, а лента опрашивает роутер раз в минуту: сторож увёл резолвер мимо
   // туннеля — карточка раздела и чип уже знают, а экран продолжал бы писать «не видит ни резолвера». Путь по ответу ленты
   // разошёлся с нарисованным — экран спрашивает роутер заново (перерисовка держит фокус и черновики). Только на смене пути,
@@ -30046,6 +30092,44 @@
   // ширину «Протокол и резолвер»: ЧЕМ — три плитки, под ними выбор ВЫБРАННОГО протокола (резолвер у DoH/DoT, цель и ретранслятор у
   // ODoH). Третьей в ряду макета стоит «Свой сервер дома» — «скоро», панель её не рисует; чтобы ряд не кончался пустой колонкой,
   // «Сейчас DNS» берёт две (в ней ещё и строки здоровья слоя — самая длинная карточка ряда). Решение — в разборе переноса.
+  // Plain-DNS:53 interception notice on the DNS screen (from router's dns-intercept.sh via `dns_intercept`).
+  // Acts only on what the router reported; offers ONE primary action: `doh_on` when installed, or the existing
+  // install/components door of the «Шифрование» card when `installed:false` (never promises an enable that won't run).
+  function dnsInterceptHtml(d){
+    var ic=d && d.dns_intercept;
+    if(!ic || typeof ic!=='object') return '';
+    if(ic.forged===true){
+      var pl=(ic.kind==='empty') ? '<span>пустой ответ</span>' : '<span class="mono">'+esc(ic.plain||'')+'</span>';
+      var ev=(ic.name && ic.doh)
+        ? '<div class="cline"><span class="mono">'+esc(ic.name)+'</span>: <span>обычный DNS</span> — '+pl+', <span>шифрованный DNS</span> — <span class="mono">'+esc(ic.doh)+'</span></div>'
+        : '';
+      var notInst=(d.installed===false), busyO=(d.pkg_busy===true && !d.installing);
+      var needPkg=notInst && ((d.proto==='odoh' && d.doh_bin===true && d.odoh_capable===false) || ((d.proto==='doq' || d.proto==='doh3') && d.quic_installed===false));
+      var inBail=!!(d.on && !notInst && d.bail_in>=0), onDown=!!(d.on && !notInst && !inBail);
+      var lead=needPkg ? 'Обычный DNS возвращает поддельный ответ — установите или обновите компонент шифрованного DNS, затем включите шифрование.'
+        : notInst ? 'Обычный DNS возвращает поддельный ответ — сначала установите компонент шифрованного DNS, затем включите шифрование.'
+        : inBail ? 'Обычный DNS возвращает поддельный ответ — выбранный шифрованный резолвер на паузе; попробуйте его снова или выберите другой ниже.'
+        : onDown ? 'Обычный DNS возвращает поддельный ответ — попробуйте выбранный резолвер снова или выберите другой ниже.'
+        : 'Обычный DNS возвращает поддельный ответ — включите шифрованный DNS.';
+      var act=needPkg ? '<button type="button" class="btn sm" data-dnsa="pkg">Открыть «Компоненты»</button>'
+        : notInst ? '<button type="button" class="btn sm" data-dnsa="inst"'+((busy||d.installing||busyO)?' disabled':'')+'>'+(d.installing?'Устанавливаю…':'Установить шифрованный DNS')+'</button>'
+        : (inBail || onDown) ? '<button type="button" class="btn sm" data-dnsa="retry"'+(busy?' disabled':'')+'>Попробовать сейчас</button>'
+        : '<button type="button" class="btn sm" data-dnsa="enable-doh"'+(busy?' disabled':'')+'>Включить шифрованный DNS</button>';
+      var body='<div><b>Провайдер подменяет ответы DNS.</b> <span>'+lead+'</span></div>'
+        + ev
+        + '<div class="cline"><span>Устройства, которые спрашивают DNS напрямую, всё равно получат подменённый ответ — проверьте</span> <a href="#dns-lan" data-dnsa="to-lan">«DNS у устройств»</a>.</div>'
+        + '<div class="acts">'+act+'</div>';
+      return '<div id="dns-intercept-warn">'+noteBox(body, 'warn')+'</div>';
+    }
+    if(ic.state==='checking' && !(typeof dohIP!=='undefined' && dohIP.spent)){
+      return '<div class="cline" id="dns-intercept-st" data-checking="1"><span>Проверка подмены DNS:</span> <span>проверяю…</span></div>';
+    }
+    if(ic.state==='clean' || ic.state==='inconclusive' || ic.state==='checking'){
+      var st=(ic.state==='clean') ? 'подмены не найдено' : 'проверить не удалось';
+      return '<div class="cline" id="dns-intercept-st"><span>Проверка подмены DNS:</span> <span>'+st+'</span> <button type="button" class="btn sm gh" data-dnsa="recheck-int"'+(busy?' disabled':'')+'>Проверить снова</button></div>';
+    }
+    return '';
+  }
   function dnsScrHtml(d, fresh){
     var on=!!d.on, auto=(d.auto!==false), hasO=dohHasOdoh(d);
     var P=(dohFam(d.proto)==='dot') ? 'dot' : (d.proto==='odoh' && hasO) ? 'odoh' : 'doh';
@@ -30056,6 +30140,7 @@
     h+='<div class="card w2 eq" id="dns-now"><div class="wt">Сейчас DNS</div>'
       + (n ? dnsScrNowHtml(n, d) : '<div class="cline">Роутер не сообщает, чем резолвит: на нём нет слоя шифрованного DNS — обновите систему.</div>')
       + dohHealthHtml(d)
+      + dnsInterceptHtml(d)
       + (ldnsBad(d.lan_dns) ? dkLine('Не все устройства спрашивают роутер — подробности ниже, в «DNS у устройств».', true) : '')+'</div>';
     // ШИФРОВАНИЕ — КОГДА: три тумблера (раздельный резолв рунета — третьим: это тоже правило пути DNS). Без бинаря тумблер
     // персистится, но шифрования нет — так и сказано, и поставить можно прямо отсюда (движок компонентов, связка doh — обе программы
@@ -30572,6 +30657,9 @@
         else if(a==='res') dohResSave(rep);
         else if(a==='odoh') odohSave(rep);
         else if(a==='retry') postAction('doh_retry', null, 'пробую резолвер снова…', {}, rep, rep);
+        else if(a==='enable-doh'){ var r0=function(){ loadTech(true); rep(); }; postAction('doh_on', null, 'включаю шифрованный DNS…', {}, r0, r0); }
+        else if(a==='recheck-int'){ var recheckDone=function(x){ if(x && x.ok) dohIP.spent=false; loadTech(true); rep(); }; postAction('dns_intercept_check', null, 'проверяю подмену DNS…', {}, recheckDone, recheckDone); }
+        else if(a==='to-lan'){ ev.preventDefault(); var lc=document.getElementById('dns-lan'); if(lc && lc.scrollIntoView) lc.scrollIntoView({behavior:'smooth', block:'nearest'}); }
         else if(a==='pkg') openPackages();
         return;
       }
@@ -30629,7 +30717,7 @@
   // `kick(ответ)` — экран нарисован по ответу: ждать нечего — отметку потолка сбросить, есть что — завести опрос (если не исчерпан).
   function instPoll(o){
     var P={gen:0, on:false, spent:false};
-    function end(){ if(o.onEnd) o.onEnd(); nwWhenIdle(o.rep); }
+    function end(x){ if(o.onEnd) o.onEnd(x); nwWhenIdle(o.rep); }
     P.start=function(){
       if(P.on) return;
       var g=++P.gen, tries=0; P.on=true;
@@ -30643,21 +30731,21 @@
           if(g!==P.gen) return;
           var m=document.getElementById(o.msgId); if(m && screenAlive(m)) m.textContent=(x && x.install_msg)||'';
           if(tries>90) P.spent=true;
-          if(!x || typeof x!=='object' || (!o.waitOf(x) && (!o.needsInst(x) || tries>2)) || tries>90){ stop(); end(); return; }
+          if(!x || typeof x!=='object' || (!o.waitOf(x) && (!o.needsInst(x) || tries>2)) || tries>90){ stop(); end(x); return; }
           // Установка пошла, а экран нарисован без неё (ответ действия опередил фон движка) — перерисовать: строка хода, запертая
           // кнопка и «устанавливается…» у плитки рисуются по `installing`. Опрос при этом один — показ экрана его не заводит второй раз.
           var ec=document.getElementById(o.cardId);
           if(x.installing && ec && screenAlive(ec) && ec.getAttribute('data-inst')!=='1' && !nwTyping()) o.rep();
           setTimeout(poll, 2000);
-        }, function(){ if(g!==P.gen) return; if(tries<90) setTimeout(poll, 3000); else { stop(); end(); } });
+        }, function(){ if(g!==P.gen) return; if(tries<90) setTimeout(poll, 3000); else { stop(); end(null); } });
       })();
     };
     P.kick=function(d){ if(!o.waitOf(d)) P.spent=false; else if(!P.spent) P.start(); };
     return P;
   }
-  var dohIP=instPoll({rep:navIfShown('nw-dns', openDns), section:'doh', q:'&lan=0', msgId:'doh-inst-msg', cardId:'dns-enc', waitOf:dohWaitOf, needsInst:dohNeedsInst});
+  var dohIP=instPoll({rep:navIfShown('nw-dns', openDns), section:'doh', q:'&lan=0', msgId:'doh-inst-msg', cardId:'dns-enc', waitOf:dohPollWait, needsInst:function(d){ return !!(dohIP && dohIP.gr) && dohNeedsInst(d); }, onEnd:function(x){ if(dohIP) dohIP.gr=false; if(x && x.dns_intercept && x.dns_intercept.state==='inconclusive' && !dohWaitOf(x)) dohIP.spent=true; loadTech(true); }});
   var paIP=instPoll({rep:navIfShown('pn-access', openAccess), section:'panel_access', msgId:'pa-inst-msg', cardId:'pa-open', waitOf:paWaitOf, needsInst:paNeedsInst, onEnd:paInstEnd});
-  function dohPollStart(){ dohIP.start(); }
+  function dohPollStart(){ dohIP.gr=true; dohIP.start(); }
 
   // ---- ЭКРАН «ПАРАМЕТРЫ СЕТИ» (`nw-tune`) ----
   // Настройки роутера, у каждой своя карточка: IPv6 клиентам, TSO проводных портов, ускорение TCP для Xray, MTU туннеля, потолок
@@ -34331,6 +34419,26 @@
   function zpAvail(st){ return st==='on' || st==='slot'; }
   // Строка «десинк несёт дополнительный выход» — от того же состояния, и перерисовывает её тот же опрос.
   function zpSlotLnHtml(st){ return st==='slot' ? '<div class="cline" style="margin-top:9px">Десинк сейчас несёт дополнительный выход — стратегия у nfqws одна на всех потребителей, и смена применится сразу.</div>' : ''; }
+  // Router-side fact (`zapret.sh pools-empty`): all desync pools are empty so nfqws matches nothing.
+  // One short warning reused on the Zapret card and the overview; single action leads to «Гео → в десинк».
+  function zpEmptyWarnHtml(show){
+    if(!show) return '';
+    return noteBox('<span>Целей десинка нет — nfqws ничего не перехватывает. Выберите категории в «Гео → в десинк».</span>'
+      +'<div class="acts"><button type="button" class="btn sm" data-cact="geo">Открыть «Гео-списки»</button></div>', 'warn');
+  }
+  function zpEmptyShow(st, d){
+    if(st!=='on') return false;
+    if(cur.zapretEmpty!==null && cur.zapretEmpty!==undefined) return cur.zapretEmpty===true;
+    return !!(d && d.empty===true);
+  }
+  function ovZapretEmptyPaint(){
+    var el=document.getElementById('ov-zp-empty'); if(!el) return;
+    var show=(cur.transport==='zapret' && cur.live && !cur.dead && !cur.vpnOff && cur.zapretEmpty===true);
+    var html=zpEmptyWarnHtml(show);
+    if(el._h!==html){ el._h=html; el.innerHTML=html; }
+    el.style.display=show ? '' : 'none';
+    if(show) wireCacts(el);
+  }
   // Во время проверки этой цели экран не перерисовываем (разбор у bpStateRepaint).
   function zpStateRepaint(){
     var n=document.getElementById('zp-now'); if(!n || !n._d || !screenAlive(n) || dsRunHere('zp')) return;
@@ -34338,6 +34446,12 @@
     tptRepaint('zp-now', zpNowHtml(st));
     if(dot) dot.className='dot'+ZP_ST[st][0];
     tptRepaint('zp-slotln', zpSlotLnHtml(st));
+    var zeb=document.getElementById('zp-empty-box');
+    if(zeb){
+      var zEmpty=zpEmptyShow(st, n._d);
+      tptRepaint('zp-empty-box', zpEmptyWarnHtml(zEmpty));
+      zeb.style.display=zEmpty ? '' : 'none';
+    }
     dsGateRepaint(zpSweepCtx(), zpAvail(st), ZP_ST[st][3]);
   }
   // Перерисовка после действия — только пока экран показан (разбор у bpReopen).
@@ -34374,6 +34488,8 @@
       // (its cache lost by a move to a drive) was «активен» with no way off here (review s.147).
       + '<button id="zp-toggle" type="button" class="btn gh"'+((d.on || (d.installed && !zNoNfq))?'':' disabled')+'>'+(d.on?('Выключить (→ '+zBackLbl+')'):'Включить (без VPS)')+'</button></div>'
       + '<div class="cline">При включении туннель гаснет — весь трафик идёт напрямую (провайдер видит ваш адрес), а заблокированные категории пробивает nfqws. Переключать можно и в шапке «Обзора» или на экране «Транспорт».</div>';
+    var zEmpty=zpEmptyShow(zst, d);
+    h+='<div id="zp-empty-box" style="'+(zEmpty?'margin-top:11px':'display:none;margin-top:11px')+'">'+zpEmptyWarnHtml(zEmpty)+'</div>';
     // Снятие nfqws живёт в «Компонентах» — здесь только ссылка туда. Своей кнопки удаления
     // тут быть не должно: цена операции считается планом («что освободится», «что сломается»),
     // а гард «бинарь несёт дополнительный выход» проверяет движок — вторая кнопка мимо него
@@ -34538,6 +34654,7 @@
     dsWireSweep(zpSweepCtx());
     var zn=document.getElementById('zp-now'); if(zn){ zn._h=zpNowHtml(zst); zn._d=d; }   // слепок — строкой (разбор у dsGateKey)
     var zsl=document.getElementById('zp-slotln'); if(zsl) zsl._h=zpSlotLnHtml(zst);
+    var zeb=document.getElementById('zp-empty-box'); if(zeb) zeb._h=zpEmptyWarnHtml(zEmpty);
     // Ссылка в ЕДИНСТВЕННЫЙ экран установки (карточка «Что мешает» и строка карточки «Транспорт» — взаимоисключающие
     // ветки по `d.installed`, элемент на экране всегда один).
     var zpk=document.getElementById('zp-pkg');

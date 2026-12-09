@@ -135,6 +135,7 @@ command -v is_private_ip >/dev/null 2>&1 || is_private_ip() {
 if [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi
 command -v daemon_exec_nofile >/dev/null 2>&1 || daemon_exec_nofile() { "$@"; }
 command -v go_quiet >/dev/null 2>&1 || go_quiet() { "$@"; }   # the shim of a missing library: the launch as it was, with the banner
+command -v awg_daemon_pids >/dev/null 2>&1 || awg_daemon_pids() { [ -n "$1" ] || return 0; for _adp_f in $(grep -El '[a]mneziawg-go|[a]mnezia-wg|[w]ireguard-go' /proc/[0-9]*/cmdline 2>/dev/null); do case " $(tr '\0' ' ' 2>/dev/null < "$_adp_f") " in *"/amneziawg-go $1 "*|*" amneziawg-go $1 "*|*"/amnezia-wg $1 "*|*" amnezia-wg $1 "*|*"/wireguard-go $1 "*|*" wireguard-go $1 "*) _adp_p=${_adp_f#/proc/}; echo "${_adp_p%/cmdline}" ;; esac; done; }   # argv0: prefilter; awg-pid-shim: fallback without daemon-lib.sh
 if [ -f "$ENODIA_DIR/label-lib.sh" ]; then . "$ENODIA_DIR/label-lib.sh"; fi   # lbl_commit_out: peers.tsv replaced whole or not at all
 command -v lbl_commit_out_as >/dev/null 2>&1 || { lbl_commit_out_as() { _lct=$1; _lcf=$2; shift 2; "$@" > "$_lct" && mv -f "$_lct" "$_lcf" && return 0; rm -f "$_lct"; return 1; }; lbl_commit_out() { _lcf=$1; shift; lbl_commit_out_as "$_lcf.$$.new" "$_lcf" "$@"; }; lbl_grep() { grep "$@" || [ "$?" -le 1 ]; }; lbl_without() { if [ -f "$1" ]; then lbl_grep -v -- "$2" "$1" || return 1; fi; [ -z "${3:-}" ] || printf '%s\n' "$3"; }; }   # write-blind: the shim of a missing library is the old line
 if [ -f "$ENODIA_DIR/clock-lib.sh" ]; then . "$ENODIA_DIR/clock-lib.sh"; fi
@@ -593,19 +594,12 @@ cmd_peer_conf() {
 }
 
 # ================= НЕСУЩАЯ (AmneziaWG) =================
-srv_daemon_pids() {   # матчим по /proc/*/cmdline — killall убил бы awg0 и слот-выходы
-    # Prefilter /proc/[0-9]*/cmdline with one grep (C115) instead of forking `tr` per process; exact iface match follows after tr.
-    for _adp_f in $(grep -l '[a]mneziawg-go' /proc/[0-9]*/cmdline 2>/dev/null); do   # argv0: prefilter by binary name, exact iface match follows after tr (C115)
-        case "$(tr '\0' ' ' 2>/dev/null < "$_adp_f") " in
-            *"amneziawg-go $IFACE "*) _adp_p=${_adp_f#/proc/}; echo "${_adp_p%/cmdline}" ;;
-        esac
-    done
-}
+# PID lookup lives in daemon-lib.sh::awg_daemon_pids (killall would also kill awg0 and awgN exits).
 srv_kill_daemon() {
-    for _pid in $(srv_daemon_pids); do kill "$_pid" 2>/dev/null; done
+    for _pid in $(awg_daemon_pids "$IFACE"); do kill "$_pid" 2>/dev/null; done
     _i=0
-    while [ -n "$(srv_daemon_pids)" ] && [ "$_i" -lt 8 ]; do
-        [ "$_i" = 3 ] && for _pid in $(srv_daemon_pids); do kill -9 "$_pid" 2>/dev/null; done
+    while [ -n "$(awg_daemon_pids "$IFACE")" ] && [ "$_i" -lt 8 ]; do
+        [ "$_i" = 3 ] && for _pid in $(awg_daemon_pids "$IFACE"); do kill -9 "$_pid" 2>/dev/null; done
         sleep 1; _i=$((_i + 1))
     done
     rm -f "/var/run/amneziawg/$IFACE.sock" "/var/run/wireguard/$IFACE.sock" 2>/dev/null
@@ -878,7 +872,7 @@ cmd_up() {
 cmd_down() {
     _cd_had=0
     srv_running && _cd_had=1
-    [ -n "$(srv_daemon_pids)" ] && _cd_had=1
+    [ -n "$(awg_daemon_pids "$IFACE")" ] && _cd_had=1
     # …и отложенное деактивацией намерение (`.on-deact`, разбор у uninstall.sh): выключил человек — «включить обратно» его не вернёт.
     rm -f "$ON_FLAG" "$SRV/.on-deact" || { log "не удалось сохранить выключение сервера"; return 1; }
     # A rule that could not be removed or checked fails the command, but the shutdown goes on: the intent above is already "off"

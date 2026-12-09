@@ -323,12 +323,14 @@ curl_ca_opt_via() {   # same selection and cache with a caller-supplied curl run
 # (NOERROR/NXDOMAIN — оба ответы), тело поэтому кладём в переменную, а не гоним сразу в grep.
 _dnslib_doh_all() {
     _dda_ans=0
-    for _dq in 'https://1.1.1.1/dns-query' 'https://8.8.8.8/resolve'; do
-        # `|| true` — не украшение: curl тут ШТАТНО возвращает ненулевой код (28 таймаут, 7 отказ в
+    _dda_urls=${DNS_DOH_URLS:-https://1.1.1.1/dns-query https://8.8.8.8/resolve}
+    for _dq in $_dda_urls; do
+        # `|| _dda_rc=$?` — не украшение: curl тут ШТАТНО возвращает ненулевой код (28 таймаут, 7 отказ в
         # соединении), а это присваивание из $() и есть та самая последняя команда, о которой речь
         # выше. Без него под `set -e` подоболочка умирала бы на ПЕРВОМ промахе: второй резолвер
         # (8.8.8.8) не пробовался бы вовсе, а наружу уходил бы код curl вместо наших 1/2.
-        _dda_b=$(_dns_seed_curl 8 -s --connect-timeout 3 --max-time 8 $2 "$_dq?name=$1&type=A" -H 'accept: application/dns-json' 2>/dev/null || true)
+        _dda_rc=0
+        _dda_b=$(_dns_seed_curl 8 -s --connect-timeout 3 --max-time 8 $2 "$_dq?name=$1&type=A" -H 'accept: application/dns-json' 2>/dev/null) || _dda_rc=$?
         # СТРОГИЙ ПРОХОД НЕ ОТВЕТИЛ — идём ступенями, теряя проверку КАК МОЖНО ПОЗЖЕ.
         # Замерено на AX3600 (ядро 4.4): оба резолвера дают rc=60 «unable to get local issuer
         # certificate», `doh_ips ya.ru` возвращает ПУСТО. Отказывал резолвер ровно там, ради чего
@@ -340,16 +342,21 @@ _dnslib_doh_all() {
         # СТУПЕНЬ 3 — `-k`, последняя надежда: бывает и по-настоящему негодный бандл, а мёртвый
         # DNS хуже незаверенного (то же fail-open, что и везде в проекте). Раньше эта ступень
         # была ВТОРОЙ, то есть платили проверкой там, где платить не требовалось.
+        # On a dead/stalled path (rc 6/7/28), --cacert and -k cannot help — move on to the next resolver
+        # instead of burning two more timeouts on the same dead IP.
         case "$_dda_b" in
             *'"Status"'*) ;;
-            *) _dda_args=''; [ "${3:-}" != bound ] || _dda_args=$2
-               _dda_ca=$(curl_ca_opt "$_dq?name=$1&type=A" $_dda_args)
-               if [ -n "$_dda_ca" ]; then
-                   _dda_b=$(_dns_seed_curl 8 -s $_dda_ca --connect-timeout 3 --max-time 8 $2 "$_dq?name=$1&type=A" -H 'accept: application/dns-json' 2>/dev/null || true)
-               fi
-               case "$_dda_b" in
-                   *'"Status"'*) ;;
-                   *) _dda_b=$(_dns_seed_curl 8 -sk --connect-timeout 3 --max-time 8 $2 "$_dq?name=$1&type=A" -H 'accept: application/dns-json' 2>/dev/null || true) ;;
+            *) case "$_dda_rc" in
+                   6|7|28) ;;
+                   *) _dda_args=''; [ "${3:-}" != bound ] || _dda_args=$2
+                      _dda_ca=$(curl_ca_opt "$_dq?name=$1&type=A" $_dda_args)
+                      if [ -n "$_dda_ca" ]; then
+                          _dda_b=$(_dns_seed_curl 8 -s $_dda_ca --connect-timeout 3 --max-time 8 $2 "$_dq?name=$1&type=A" -H 'accept: application/dns-json' 2>/dev/null || true)
+                      fi
+                      case "$_dda_b" in
+                          *'"Status"'*) ;;
+                          *) _dda_b=$(_dns_seed_curl 8 -sk --connect-timeout 3 --max-time 8 $2 "$_dq?name=$1&type=A" -H 'accept: application/dns-json' 2>/dev/null || true) ;;
+                      esac ;;
                esac ;;
         esac
         case "$_dda_b" in *'"Status"'*) _dda_ans=1 ;; esac

@@ -263,19 +263,37 @@ wd_carrier=""
 	*)       wd_carrier="" ;;
 esac
 
+# ВЫКЛЮЧЕНО ЧЕЛОВЕКОМ — ОТДЕЛЬНОЕ ПОЛЕ, а не просто «live=0». Причин у «не везёт» теперь две, и
+# для человека они РАЗНЫЕ: туннель упал (чинить) против «я сам выключил» (норма). До 02.09.2026
+# второй не существовало — выключение жило до ребута; теперь это состояние на /data, и шапка
+# обязана его называть, иначе выключенный своими руками роутер выглядит сломанным.
+# Считаем ВЫШЕ live/zapret и доп-выходов: и опрос пулов Zapret, и вердикт выходов от флага зависят.
+voff=0; [ -f "$DS/.vpn-off" ] && voff=1
+
 live=0
+zapret_empty=false
 if [ "$t" = zapret ]; then
-	# «NFQUEUE где-то в POSTROUTING» — НЕ ответ про транспорт: очередь общая у транспорта,
-	# доп-выхода и устройства «целиком в десинк» ⇒ живой ВЫХОД рисовал зелёное «Zapret активен»
-	# поверх транспорта, чьи правила снёс fw3 reload. Спрашиваем владельца. Код 2 = старая копия
-	# верба не знает (или файла нет) ⇒ судим как раньше: обновление ОДНОЙ панели не должно гасить
-	# шапку на роутере, где скрипты постарше.
-	_zrc=2
-	[ -f "$D/zapret.sh" ] && { sh "$D/zapret.sh" t-wired >/dev/null 2>&1; _zrc=$?; }
-	if [ "$_zrc" = 2 ]; then
-		_zrc=1; iptables -t mangle -S POSTROUTING 2>/dev/null | grep -q NFQUEUE && _zrc=0
+	if [ "$backend" = 1 ]; then
+		# «NFQUEUE где-то в POSTROUTING» — НЕ ответ про транспорт: очередь общая у транспорта,
+		# доп-выхода и устройства «целиком в десинк» ⇒ живой ВЫХОД рисовал зелёное «Zapret активен»
+		# поверх транспорта, чьи правила снёс fw3 reload. Спрашиваем владельца. Код 2 = старая копия
+		# верба не знает (или файла нет) ⇒ судим как раньше: обновление ОДНОЙ панели не должно гасить
+		# шапку на роутере, где скрипты постарше.
+		# Fold pools-empty into the same t-wired fork when VPN is not off so a live poll pays one
+		# zapret.sh fork and one POSTROUTING dump; older scripts ignore $2 and stay false.
+		_zrc=2; _zout=""
+		if [ -f "$D/zapret.sh" ]; then
+			if [ "$voff" = 0 ]; then _zout=$(sh "$D/zapret.sh" t-wired empty 2>/dev/null); _zrc=$?
+			else sh "$D/zapret.sh" t-wired >/dev/null 2>&1; _zrc=$?; fi
+		fi
+		if [ "$_zrc" = 2 ]; then
+			_zout=""; _zrc=1; iptables -t mangle -S POSTROUTING 2>/dev/null | grep -q NFQUEUE && _zrc=0
+		fi
+		if [ "$_zrc" = 0 ]; then
+			live=1
+			[ "$voff" = 0 ] && [ "$_zout" = empty ] && zapret_empty=true
+		fi
 	fi
-	[ "$backend" = 1 ] && [ "$_zrc" = 0 ] && live=1
 elif ip rule show 2>/dev/null | grep -q 'fwmark 0x1' && [ -n "$(carrier_iface)" ] && [ "$backend" = 1 ]; then
 	# «Несущая держит маршрут» спрашиваем у владельца (ip-lib.sh::carrier_iface, следит C81):
 	# свой разбор `ip route show table 1000` тут был ЧЕТВЁРТОЙ копией того же ответа — а это
@@ -394,12 +412,6 @@ case "$ev_unread" in ''|*[!0-9]*) ev_unread=0 ;; esac
 # мёртвой несущей выглядел зелёным ВЕЗДЕ (реестр говорит on), а его сайты втихую ехали основным
 # туннелем — или, при fallback=direct, вообще напрямую мимо VPN. Считаем здесь по той же
 # причине, что и события: шапка и так поллит статус (10 с), отдельный round-trip дороже.
-# ВЫКЛЮЧЕНО ЧЕЛОВЕКОМ — ОТДЕЛЬНОЕ ПОЛЕ, а не просто «live=0». Причин у «не везёт» теперь две, и
-# для человека они РАЗНЫЕ: туннель упал (чинить) против «я сам выключил» (норма). До 02.09.2026
-# второй не существовало — выключение жило до ребута; теперь это состояние на /data, и шапка
-# обязана его называть, иначе выключенный своими руками роутер выглядит сломанным.
-# Считаем ВЫШЕ доп-выходов: их вердикт от этого флага зависит (см. ниже).
-voff=0; [ -f "$DS/.vpn-off" ] && voff=1
 
 # ГДЕ РОУТЕР СТОИТ ОТНОСИТЕЛЬНО ДОМА (дом / резерв / прямой режим) и вернётся ли. Вердикт — у СТОРОЖА
 # (`watchdog.sh standing`): правила возврата живут в его тике, и второго сравнения «текущее против
@@ -511,5 +523,5 @@ if [ -f "$D/panel-job-lib.sh" ]; then
 	if [ -f "$D/label-lib.sh" ]; then . "$D/label-lib.sh"; fi
 	vpn_action=$(pj_vpn_status) || vpn_action=null
 fi
-printf '{"transport":"%s","proto_label":"%s","config":"%s","config_file":"%s","sub_label":"%s","live":%s,"vpn_off":%s,"backend":%s,"carrier":"%s","standing":"%s","back":"%s","back_to":"%s","back_in":%s,"fo_mode":"%s","back_why":"%s","home_why":"%s","back_on_fail":"%s","back_on_fail_at":"%s","hs_age":%s,"ready":[%s],"installed":[%s],"configured":%s,"full_tunnel":%s,"support_active":%s,"events_unread":%s,"exits_on":%s,"exits_bad":%s,"exits_paths":{%s},"exits_dead":[%s],"road":"%s","road_name_b64":"%s","road_warp":%s,"road_up":%s,"road_configured":"%s","tasks_n":%s,"tasks_bad":%s,"model":"%s","fw":"%s","cpu_pct":%s,"uptime":%s,"temp":{"soc":%s,"min":%s,"count":%s,"hi":%s,"crit":%s},"ram_free":%s,"ram_total":%s,"disk_free":%s,"disk_total":%s,"disk_used":%s,"disk_used_pct":"%s","store_state":"%s","store_pct":%s,"store_free":%s,"store_total":%s,"ts":%s,"exits_kept":[%s],"exits_kept_live":[%s],"exits_kept_road_lost":[%s],"vpn_action":%s}\n' \
-	"$t" "$label" "${cfg:-?}" "$cfg_file" "$sub_label" "${live:-0}" "$voff" "${backend:-0}" "$wd_carrier" "$fo_st" "$fo_back" "$fo_to" "$fo_in" "$fo_md" "$fo_why" "$fo_hw" "$fo_of" "$fo_ofa" "${hs_age:--1}" "$rj" "$ij" "$tcfg" "$ft" "$sup" "$ev_unread" "$ex_on" "$ex_bad" "$ex_paths" "$ex_dead" "$road_id" "$road_nb" "$road_w" "$road_up" "$road_configured" "$tk_n" "$tk_bad" "$model" "$fw" "${cpu:-0}" "$up" "${soc:-0}" "${tmin:-0}" "${tcount:-0}" "${thi:-0}" "${tcrit:-0}" "${ramfree:-0}" "${ramtot:-0}" "${diskfree:-0}" "${disktot:-0}" "${diskused:-null}" "${diskpct:-?}" "$stst" "${storepct:-0}" "${storefree:-0}" "${storetot:-0}" "$now" "$ex_kept" "$ex_kept_live" "$ex_kept_road_lost" "$vpn_action"
+printf '{"transport":"%s","proto_label":"%s","config":"%s","config_file":"%s","sub_label":"%s","live":%s,"vpn_off":%s,"backend":%s,"carrier":"%s","standing":"%s","back":"%s","back_to":"%s","back_in":%s,"fo_mode":"%s","back_why":"%s","home_why":"%s","back_on_fail":"%s","back_on_fail_at":"%s","hs_age":%s,"ready":[%s],"installed":[%s],"configured":%s,"full_tunnel":%s,"support_active":%s,"events_unread":%s,"exits_on":%s,"exits_bad":%s,"exits_paths":{%s},"exits_dead":[%s],"road":"%s","road_name_b64":"%s","road_warp":%s,"road_up":%s,"road_configured":"%s","tasks_n":%s,"tasks_bad":%s,"model":"%s","fw":"%s","cpu_pct":%s,"uptime":%s,"temp":{"soc":%s,"min":%s,"count":%s,"hi":%s,"crit":%s},"ram_free":%s,"ram_total":%s,"disk_free":%s,"disk_total":%s,"disk_used":%s,"disk_used_pct":"%s","store_state":"%s","store_pct":%s,"store_free":%s,"store_total":%s,"ts":%s,"exits_kept":[%s],"exits_kept_live":[%s],"exits_kept_road_lost":[%s],"vpn_action":%s,"zapret_empty":%s}\n' \
+	"$t" "$label" "${cfg:-?}" "$cfg_file" "$sub_label" "${live:-0}" "$voff" "${backend:-0}" "$wd_carrier" "$fo_st" "$fo_back" "$fo_to" "$fo_in" "$fo_md" "$fo_why" "$fo_hw" "$fo_of" "$fo_ofa" "${hs_age:--1}" "$rj" "$ij" "$tcfg" "$ft" "$sup" "$ev_unread" "$ex_on" "$ex_bad" "$ex_paths" "$ex_dead" "$road_id" "$road_nb" "$road_w" "$road_up" "$road_configured" "$tk_n" "$tk_bad" "$model" "$fw" "${cpu:-0}" "$up" "${soc:-0}" "${tmin:-0}" "${tcount:-0}" "${thi:-0}" "${tcrit:-0}" "${ramfree:-0}" "${ramtot:-0}" "${diskfree:-0}" "${disktot:-0}" "${diskused:-null}" "${diskpct:-?}" "$stst" "${storepct:-0}" "${storefree:-0}" "${storetot:-0}" "$now" "$ex_kept" "$ex_kept_live" "$ex_kept_road_lost" "$vpn_action" "$zapret_empty"

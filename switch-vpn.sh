@@ -111,6 +111,7 @@ if [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi
 command -v carrier_barred >/dev/null 2>&1 || carrier_barred() { return 1; }
 # Смерть демона ждём по процессу с шагом 0.1 с (daemon-lib.sh). Нет библиотеки — прежний секундный шаг.
 command -v daemon_wait_gone >/dev/null 2>&1 || daemon_wait_gone() { _dwg=0; while [ -d "/proc/$1" ]; do [ "$_dwg" -ge "${2:-5}" ] && return 1; sleep 1; _dwg=$((_dwg+1)); done; return 0; }
+command -v awg_daemon_pids >/dev/null 2>&1 || awg_daemon_pids() { [ -n "$1" ] || return 0; for _adp_f in $(grep -El '[a]mneziawg-go|[a]mnezia-wg|[w]ireguard-go' /proc/[0-9]*/cmdline 2>/dev/null); do case " $(tr '\0' ' ' 2>/dev/null < "$_adp_f") " in *"/amneziawg-go $1 "*|*" amneziawg-go $1 "*|*"/amnezia-wg $1 "*|*" amnezia-wg $1 "*|*"/wireguard-go $1 "*|*" wireguard-go $1 "*) _adp_p=${_adp_f#/proc/}; echo "${_adp_p%/cmdline}" ;; esac; done; }   # argv0: prefilter; awg-pid-shim: fallback without daemon-lib.sh
 # Поколение firewall reload (ipt-lib.sh). Нет библиотеки — «reload был всегда»: каждое чтение даёт новую строку, как раньше.
 command -v fw3_gen >/dev/null 2>&1 || fw3_gen() { cat /proc/sys/kernel/random/uuid 2>/dev/null || echo "$$-$RANDOM-$RANDOM"; }
 
@@ -294,27 +295,12 @@ awg_save_backup() (
 )
 
 
-# Глушим amneziawg-go процессы (на случай если init.d не убил)
-# Гасим демон ИМЕННО awg0. ГРАБЛЯ (поймано на железе 30.07.2026): раньше тут стоял killall по
-# ИМЕНИ БИНАРЯ, а инстансов amneziawg-go у нас теперь несколько — awg0 (эта несущая), awgN
-# (awg-выходы слотов) и awgs0 (VPN-сервер «доступ домой»). Каждый failover звал bring_up →
-# killall уносил сервер и слоты вместе с awg0, поднять их было НЕКОМУ до следующего ребута.
-# Снаружи это выглядело как «телефон вчера подключался, а сегодня нет»: правила фаервола на
-# месте, панель показывает «включено», а несущей нет. Матчим по /proc/*/cmdline — зеркало
-# awg_kill_daemon (transport-awg.sh) и srv_kill_daemon (vpn-server.sh).
-awg0_daemon_pids() {
-    # Prefilter /proc/[0-9]*/cmdline with one grep (C115) instead of forking `tr` per process; exact iface match follows after tr.
-    for _adp_f in $(grep -El '[a]mneziawg-go|[a]mnezia-wg|[w]ireguard-go' /proc/[0-9]*/cmdline 2>/dev/null); do   # argv0: prefilter by binary name, exact iface match follows after tr (C115)
-        case "$(tr '\0' ' ' 2>/dev/null < "$_adp_f") " in
-            *"amneziawg-go awg0 "*|*"amnezia-wg awg0 "*|*"wireguard-go awg0 "*) _adp_p=${_adp_f#/proc/}; echo "${_adp_p%/cmdline}" ;;
-        esac
-    done
-}
+# Kill only the awg0 daemon via daemon-lib.sh::awg_daemon_pids (never killall: awgN exits and awgs0 coexist).
 # Смерть ждём ПО ПРОЦЕССУ с шагом 0.1 с (daemon_wait_gone), а не секундными шагами обхода /proc: демон уходит за
 # доли секунды, а первая же проверка после TERM застаёт его живым — и смена сервера платила целую секунду дважды
 # (bring_down + bring_up). Потолки прежние: 3 с на TERM, затем KILL и ещё до 5 с.
 kill_awg_processes() {
-    _kap=$(awg0_daemon_pids)
+    _kap=$(awg_daemon_pids awg0)
     for _pid in $_kap; do kill -TERM "$_pid" 2>/dev/null; done
     for _pid in $_kap; do
         daemon_wait_gone "$_pid" 3 && continue

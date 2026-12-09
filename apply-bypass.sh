@@ -1090,7 +1090,7 @@ rebuild_desync() {
         # Прямой путь — тем же кирпичом, что «мимо VPN» (цепочка VPN_EXCLUDE): десинк имеет смысл
         # ТОЛЬКО вне туннеля. Идемпотентен, второй раз ничего не добавит.
         rule_add_ip "$_dsip"
-        if sh "$ZAPRET_SH" src-wire "$_dsip" >/dev/null 2>&1; then _dsn=$((_dsn+1))
+        if ENODIA_BYPASS_DESYNC=1 sh "$ZAPRET_SH" src-wire "$_dsip" >/dev/null 2>&1; then _dsn=$((_dsn+1))
         else _dsfail="$_dsfail $_dsip"; fi
     done < "$STORE_DESYNC"
     # Провал src-wire = нет бинаря nfqws (или ядро не приняло NFQUEUE). Устройство при этом идёт
@@ -1478,7 +1478,7 @@ case "$1" in
         # строке ответа панели («…НЕТ бинаря… десинк недоступен…») незачем.
         # …but a refusal names ITS cause: a busy device operation or the kernel package's owner were reported as «нет nfqws»
         # with Zapret installed (review s.147). The engine's last own line; none — the old text.
-        _dsw=$(sh "$ZAPRET_SH" src-wire "$2" 2>&1) || {
+        _dsw=$(ENODIA_BYPASS_DESYNC=1 sh "$ZAPRET_SH" src-wire "$2" 2>&1) || {
             _dsy=$(printf '%s\n' "$_dsw" | grep -E '^\[(zapret|nfq-platform)\] ' | tail -n 1 | sed 's/^\[[a-z-]*\] //; s/^src-wire: //')
             echo "десинк недоступен: ${_dsy:-нет nfqws (поставьте Zapret в «Роутер → Компоненты»)}"; exit 1; }
         force_store_del "$2"; rebuild_force >/dev/null

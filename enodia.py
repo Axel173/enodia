@@ -44,7 +44,7 @@ from contextlib import contextmanager
 
 # Версия PC-стороны проекта. Держится В СИНХРОНЕ с `version` в pyproject.toml и requirements.txt
 # (копии сознательные — uv-путь и pip-путь; разъезд ловит C35). См. CHANGELOG.md.
-PROJECT_VERSION = "1.6.0"
+PROJECT_VERSION = "1.6.1"
 
 # --- Зависимость paramiko (in-process SSH) — с авто-доустановкой ---
 # paramiko ОБЯЗАТЕЛЕН (in-process SSH). Если его нет — НЕ падаем молча с кодом 1: на
@@ -3147,6 +3147,7 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
     def _apply_panel_password(self, pw):
         # Задать пароль веб-панели (форма входа) и поднять её. Пароль base64 на stdin (не в argv).
         # Общий код для интерактивной смены пароля и установки «только панель». Возврат True/False.
+        self._panel_apply_err = ""
         b64 = base64.b64encode(pw.encode("utf-8")).decode("ascii")
         cmd = self.renv() + f'p=$(base64 -d); sh {_shq(self.code_dir())}/web-ui.sh setpass "$p" && sh {_shq(self.code_dir())}/web-ui.sh start'
         r = self.router.run(cmd, stdin_data=b64).out
@@ -3163,6 +3164,10 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
             print(r)
             cprint(L(f"Проверить вручную по SSH: sh {_shq(self.code_dir())}/web-ui.sh status",
                      f"Check by hand over SSH: sh {_shq(self.code_dir())}/web-ui.sh status"), C.GRAY)
+            _tail = next((ln.strip() for ln in reversed((r or "").splitlines()) if ln.strip()), "")
+            _base = L("Пароль задан, но панель не подтвердила старт",
+                      "The password was set, but the panel did not confirm it started")
+            self._panel_apply_err = f"{_base}: {_tail}" if _tail else _base
             return False
         # ВЕРДИКТ — ПО ФАКТУ ВХОДА, а не по выводу роутера. С формой входа файл пароля читается на
         # каждом входе и перезапуск не нужен; ветка «перезапускаю» ниже — для роутеров СТАРЕЕ
@@ -3198,6 +3203,13 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
                    f"answer at http://{self.router_ip}:8088, or it is on hold after failed attempts"))
             if _why:
                 cprint(L(f"Ответ панели: {_why}", f"The panel answered: {_why}"), C.GRAY)
+                self._panel_apply_err = L(
+                    f"Пароль задан, но подтвердить вход не вышло: {_why}",
+                    f"The password was set, but the sign-in could not be confirmed: {_why}")
+            else:
+                self._panel_apply_err = L(
+                    f"Пароль задан, но подтвердить вход не вышло: панель не ответила по http://{self.router_ip}:8088 либо на паузе после неудачных попыток",
+                    f"The password was set, but the sign-in could not be confirmed: the panel did not answer at http://{self.router_ip}:8088, or it is on hold after failed attempts")
         else:
             # «Даже после перезапуска» говорим ТОЛЬКО когда перезапуск был, и судим по СВОЕМУ
             # флагу, а не по признаку пробы: тот сбрасывается на КАЖДОМ вызове, и после удачного
@@ -3210,6 +3222,13 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
                        "The password was written, but the panel does NOT accept it — please report this"))
             if _why:
                 cprint(L(f"Ответ панели: {_why}", f"The panel answered: {_why}"), C.GRAY)
+                self._panel_apply_err = L(
+                    f"Пароль записан, но панель по нему не пустила: {_why}",
+                    f"The password was written, but the panel did not accept it: {_why}")
+            else:
+                self._panel_apply_err = L(
+                    "Пароль записан, но панель по нему не пустила",
+                    "The password was written, but the panel did not accept it")
         return False
 
     def action_set_panel_password(self):
@@ -4333,8 +4352,14 @@ def wizard_panel_password(app, pw):
         # значит мигнуть человеку экраном, которого он не просил. Один SSH-раунд в задании,
         # где их и так несколько; движка нет — приедет пусто, и экран просто не появится.
         return {"ok": True, "url": f"http://{app.router_ip}:8088", "store": app.store_state()}
-    return {"ok": False, "error": L("Пароль записан, но панель по нему не пустила — смотрите вывод",
-                                    "The password was written, but the panel did not accept it — see the output")}
+    # Carry the real failure reason in the payload so the screen never refers to an invisible log.
+    reason = getattr(app, "_panel_apply_err", "")
+    if not reason:
+        why = getattr(app, "_panel_probe_msg", "")
+        base = L("Пароль записан, но панель по нему не пустила",
+                 "The password was written, but the panel did not accept it")
+        reason = f"{base}: {why}" if why else base
+    return {"ok": False, "error": reason}
 
 
 # СКОЛЬКО ЖДЁМ ПЕРЕЕЗДА РАСКЛАДКИ, прежде чем признать его повисшим. Число не с потолка:
