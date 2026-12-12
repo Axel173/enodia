@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://axel173.github.io/enodia/sitemap.xml
