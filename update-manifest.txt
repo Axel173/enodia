@@ -28,6 +28,7 @@ transport-awg.sh
 dns-lib.sh
 # Общий примитив «внешний IPv4» (IP-литерал-проба, DNS-free) — сорсят status.sh и web/cgi-bin/ip.
 ip-lib.sh
+ks-lib.sh
 # «Сколько прошло с отметки» с защитой от скачка часов (RTC нет, стоковый ntp доходит через ~13 мин
 # после загрузки и двигает часы разом). Сорсят сторож, transport-awg, switch-vpn, heal, статус,
 # дамп, iplist и cgi-bin/status. Без файла у каждого шим = ПРЕЖНЕЕ поведение, то есть баг.
@@ -92,6 +93,7 @@ trusttunnel-profile.sh
 transport-byedpi.sh
 byedpi-test.sh
 xray-test.sh
+xray-batch.sh
 zapret.sh
 heal.sh
 watchdog.sh
@@ -118,6 +120,10 @@ wifi-lib.sh
 # data?section=wifi_sta (секция `wifi` — про СЕТИ, это другой срез). Только чтение
 # (`wlanconfig list sta`), ничего не настраивает; нет файла — блока статистики просто нет.
 wifi-stats.sh
+# Read-only LAN bridge FDB and upstream link metadata for the device connection snapshot.
+lan-links.sh
+speed-cap.sh
+attention.sh
 # «Кому принадлежит адрес в локальной сети» — аренды, neighbor, приватный MAC и снимок «для кого
 # заводили правило». Сорсят cgi-bin/data, cgi-bin/action и dhcp-static.sh; нет файла — новые поля
 # в списке устройств просто не появляются, поведение ровно до 10.08.2026.
@@ -141,13 +147,12 @@ prog-lib.sh
 cfg-names.sh
 server-favs.sh
 server-checks-lib.sh
+server-ranking.sh
 # «Дорога к серверу»: пакеты несущей к её серверу — через другой выход (адрес VPS заблокирован провайдером). Правила pref 82..87
 # выводит из хранилищ эндпоинтов; зовут apply-bypass, net-tune, slots, vpn-toggle, uninstall — все с гардом `-f`: нет файла —
 # дорог нет, поведение прежнее.
 road.sh
-# «Второе мнение о блокировке» (cheburcheck.sh, opt-in, по умолчанию выкл) и «Получить WARP» (warp.sh): зовут CGI action/ping
-# с гардом `-f`; нет файла — панель честно отказывает, остальное как раньше.
-cheburcheck.sh
+# «Получить WARP»: CGI action delegates to warp.sh.
 warp.sh
 # Amnezia Premium (premium.sh): a subscription by the service's key — the router asks Amnezia's API itself. amnezia-gw.pem is
 # Amnezia's PUBLIC key, byte for byte (the gateway lists' AES key is SHA-512 of its exact bytes; C138 pins the sum). Callers
@@ -223,6 +228,7 @@ traffic-acct.sh
 traffic-dev.sh
 support.sh
 devwatch.sh
+ipinfo.sh
 dns-hosts.sh
 dns-split.sh
 net-tune.sh
@@ -272,3 +278,4 @@ dns-scan.sh
 dns-probe-lib.sh
 # Detects ISP forging/interception of plain DNS:53 on direct upstream path (read-only, RAM-cached; no DNS setter).
 dns-intercept.sh
+udp-check.sh

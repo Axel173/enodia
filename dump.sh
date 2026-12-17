@@ -70,6 +70,7 @@ if [ -f "$ENODIA_DIR/clock-lib.sh" ]; then . "$ENODIA_DIR/clock-lib.sh"; fi
 if [ -f "$ENODIA_DIR/ip-lib.sh" ]; then . "$ENODIA_DIR/ip-lib.sh"; fi
 command -v wan_iface >/dev/null 2>&1 || wan_iface() { ip route show default 2>/dev/null | awk '/^default/{d=""; for(i=1;i<=NF;i++) if($i=="dev") d=$(i+1); if(d!="" && d !~ /^(awg|xtun|tt[0-9])/){print d; exit}}'; }
 command -v wan_gateway >/dev/null 2>&1 || wan_gateway() { ip route show default 2>/dev/null | awk '/^default/{for(i=1;i<=NF;i++) if($i=="via"){print $(i+1); exit}}'; }
+command -v carrier_iface >/dev/null 2>&1 || carrier_iface() { ip route show table "100${1:-0}" 2>/dev/null | awk '/^default/{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}'; }
 # Ожидание xtables-лока (ipt-lib.sh) — нужно САМОМУ дампу: секции iptables ниже читают правила,
 # а при занятом локе чтение падает так же молча, как и запись.
 if [ -f "$ENODIA_DIR/ipt-lib.sh" ]; then . "$ENODIA_DIR/ipt-lib.sh"; fi
@@ -173,6 +174,43 @@ redact() {
 }
 
 sec() { echo ""; echo "==================================================================="; echo "## $1"; echo "==================================================================="; }
+dump_rp_filter() {
+    _dmp_rpf=''
+    case "$2" in
+        ''|.|..|*/*) ;;
+        *) _dmp_rpf=$(cat "/proc/sys/net/ipv4/conf/$2/rp_filter" 2>/dev/null) ;;
+    esac
+    printf 'rp_filter %s (%s): %s\n' "$1" "${2:-—}" "${_dmp_rpf:-нет данных}"
+}
+dump_tun_rpf() {
+    # A missing device can stop hev before there is a carrier route. A built-in driver need not appear in /proc/modules.
+    if [ -c /dev/net/tun ]; then _dmp_tun='символьное устройство'
+    elif [ -f /dev/net/tun ]; then _dmp_tun='обычный файл'
+    elif [ -d /dev/net/tun ]; then _dmp_tun='каталог'
+    elif [ -b /dev/net/tun ]; then _dmp_tun='блочное устройство'
+    elif [ -p /dev/net/tun ]; then _dmp_tun='канал FIFO'
+    elif [ -S /dev/net/tun ]; then _dmp_tun='сокет'
+    elif [ -e /dev/net/tun ]; then _dmp_tun='другой тип'
+    elif [ -L /dev/net/tun ]; then _dmp_tun='битая ссылка'
+    else _dmp_tun='нет'; fi
+    printf '/dev/net/tun: %s\n' "$_dmp_tun"
+    _dmp_tun='не читается'
+    if [ -r /proc/modules ]; then
+        grep -q '^tun[[:space:]]' /proc/modules 2>/dev/null
+        case $? in 0) _dmp_tun='да' ;; 1) _dmp_tun='нет' ;; esac
+    fi
+    printf 'tun в /proc/modules: %s\n' "$_dmp_tun"
+    _dmp_kmods="/lib/modules/$(uname -r)"
+    _dmp_tun='нет'
+    if [ -d "$_dmp_kmods" ] && find "$_dmp_kmods/." -name tun.ko -exec test -f '{}' \; -print 2>/dev/null | grep -q .; then
+        _dmp_tun='да'
+    fi
+    printf 'tun.ko под %s: %s\n' "$_dmp_kmods" "$_dmp_tun"
+    dump_rp_filter all all
+    dump_rp_filter default default
+    dump_rp_filter WAN "$1"
+    dump_rp_filter carrier "$(carrier_iface)"
+}
 sub() { echo ""; echo "----- $1 -----"; }
 
 # несекретный файл: показать содержимое целиком (или пометить отсутствие)
@@ -202,7 +240,7 @@ DUMP_LOGS="enodia-startup enodia-bin-purge enodia-watchdog enodia-switch-vpn-set
 enodia-iplist-update enodia-subs-update enodia-notify enodia-notify-event enodia-hev
 enodia-hysteria enodia-byedpi enodia-byedpi-test-run enodia-zapret-nfqws
 enodia-doh enodia-panel-tls enodia-support enodia-xiaomi-bypass enodia-dnsq enodia-restore
-enodia-store-mode enodia-pkg-restart enodia-dns-filter xray xray-access hytest ussl-dbg
+enodia-store-mode enodia-pkg-restart enodia-dns-filter enodia-img xray xray-access hytest ussl-dbg
 switch-vpn-setup transport-awg-setup iplist-update subs-update notify notify-event hev hysteria
 byedpi byedpi-test-run zapret-nfqws doh panel-tls support xiaomi-bypass"
 # ХВОСТ — имена ДО 02.09.2026 (префикс `enodia-`), и он тут не ради симметрии со списком чистки:
@@ -513,6 +551,10 @@ _dhl=$(( ${_dhc:-0} - $(date +%s) ))
 [ "$_dhl" -gt 0 ] && echo "Авто-режим В КАРАНТИНЕ после отката: ещё $(( _dhl / 60 )) мин (резолвер не отвечал)"
 [ -s /tmp/enodia-doh.log ] && echo "Лог прокси: $(wc -c < /tmp/enodia-doh.log) Б, провалов резолва: $(grep -c 'curl request failed' /tmp/enodia-doh.log 2>/dev/null || true)"
 
+sec "TUN / rp_filter"
+WANDEV=$(wan_iface)
+dump_tun_rpf "$WANDEV"
+
 sec "МАРШРУТИЗАЦИЯ (fwmark / таблицы / прямой путь)"
 sub "ip rule"
 ip rule 2>/dev/null
@@ -522,7 +564,6 @@ sub "default route (main) + WAN-интерфейс"
 ip route show default 2>/dev/null
 # WAN-интерфейс и шлюз — у владельца (ip-lib.sh): дефолт main, свои несущие WAN-ом не считаются
 # (дефолт в awg0/xtun ⇒ пусто — прямой egress и правда мёртв; сырой маршрут напечатан строкой выше).
-WANDEV=$(wan_iface)
 WANGW=$(wan_gateway)
 echo "WAN dev: ${WANDEV:-'(дефолта в main НЕТ либо он смотрит в туннель — прямой egress мёртв!)'}   шлюз: ${WANGW:-?}"
 sub "ip route get 8.8.8.8 (обычно маркируется в туннель)"
@@ -532,9 +573,11 @@ ip route get 77.88.55.242 2>/dev/null
 sub "ip route get 1.1.1.1"
 ip route get 1.1.1.1 2>/dev/null
 sub "ip route get 8.8.8.8 mark 0x1 (МАРКИРОВАННЫЙ — должен уходить в table 1000/несущую)"
-# Без mark route get идёт по main (покажет WAN и введёт в заблуждение). С mark 0x1 видно
-# реальный путь помеченного трафика: жива ли несущая как default в table 1000.
-ip route get 8.8.8.8 mark 0x1 2>/dev/null || echo "(mark-роут не разобран)"
+_dmp_ip=$(command -v ip)
+[ -z "$_dmp_ip" ] || ls -l "$_dmp_ip" 2>&1
+ip -V 2>&1 || :
+# Keep the native diagnostic even where the runtime uses a rule walk.
+ip route get 8.8.8.8 mark 0x1 2>&1 || echo "(mark-роут не разобран)"
 
 sec "IPTABLES mangle (метки в туннель)"
 # «Правило не поставили» и «правило не встало» в дампе выглядят ОДИНАКОВО. Разница — умеет ли
@@ -620,6 +663,9 @@ if [ -n "$WANGW" ]; then
 fi
 
 sec "АЛЬТ-НЕСУЩАЯ (xray / hev / tun2socks / socks 10808)"
+if [ -f "$ENODIA_DIR/net-tune.sh" ]; then
+    sh "$ENODIA_DIR/net-tune.sh" hev-cap-status 2>/dev/null | sed -n '/^hev max-session-count /p'
+fi
 sub "процессы транспортов"
 ps 2>/dev/null | grep -E '[x]ray|[h]ev|tun2socks|[h]ysteria|[b]yedpi|[c]iadpi|[a]mneziawg-go' | head -12 || echo "(процессов альт-несущих нет)"
 sub "интерфейс xtun (tun2socks)"
@@ -999,10 +1045,12 @@ sec "ЛОКИ / СТЕЙТ В /tmp"
 # enodia-pkg-inplace (+ the admission enodia-xray-test.admit) — a tight-flash update is swapping a program in place (packages.sh::
 # inpl_swap; inside — the engine's pid and the file): server checks answer «идёт замена» while that engine lives. A marker whose pid
 # is dead is no swap — the line shows which one it is.
+# Show only cap handoffs, never device addresses.
 for l in enodia-heal.lock enodia-heal.reason enodia-heal.skipped enodia-heal-kick.tries enodia-heal-kick.stamp \
          enodia-heal-kick.said enodia-heal-kick.mailed enodia-heal-kick.cfg enodia-switching.lock enodia-fallback-handover.lock enodia-tt-downgrade.lock enodia-watchdog.lock enodia-watchdog.pid \
-         enodia-watchdog.state enodia-watchdog.xstate enodia-road-failopen enodia-failover.stamp enodia-failover.backoff \
+         enodia-watchdog.state enodia-watchdog.xstate enodia-road.lock enodia-road-failopen enodia-failover.stamp enodia-failover.backoff \
          enodia-failover-episode enodia-awg0.seen enodia-awg0.firstup \
+         enodia-restore.state enodia-speed-cap.pid enodia-speed-cap.receipt \
          enodia-domwarm.stamp enodia-proto-install.lock enodia-byedpi-sweep.lock enodia-zapret-daemon.lock \
          enodia-subs-update.lock enodia-gh-update.lock enodia-pkg-install.lock enodia-uninstall.mode \
          enodia-wanout.valve enodia-wanout.event enodia-wanout.sweep enodia-dns-reload enodia-dns-intercept enodia-pkg-inplace enodia-xray-test.admit \
@@ -1023,6 +1071,7 @@ done
 # enodia-slot-down.<id> — сторож объявил «доп-выход №id недоступен» (внутри — сервер выхода); письмо «снова работает» ждёт именно
 # её. Номеров заранее не знаем — маской, и молчим, когда эпизодов нет.
 for l in /tmp/enodia-slot-down.*; do [ -f "$l" ] && echo "$l: есть -> $(cat "$l" 2>/dev/null)"; done
+[ -n "${KS_DIRECT:-}" ] && [ -f "$KS_DIRECT" ] && echo "$KS_DIRECT: есть$( [ -s "$KS_DIRECT" ] && echo " -> $(cat "$KS_DIRECT" 2>/dev/null)" )"
 # ВЕРДИКТ ВЛАДЕЛЬЦА рядом с его сырьём: «дом / резерв / прямой и вернётся ли» — тот же ответ, что видит
 # шапка панели. Собирать его заново по файлам выше разбор не должен (своя сборка разошлась бы с тиком).
 # Гард — по строке верба, как в cgi-bin/status: старая копия сторожа на `standing` прогнала бы тик.
@@ -1120,6 +1169,10 @@ sec "БИНАРНИКИ + ВЕРСИИ (что реально установле
 # приезжает из bin-manifest.txt, которого у кода, поставленного не пакетом, может не быть. Новый бинарь дописывает СЕБЯ.
 if [ -f "$ENODIA_DIR/store-lib.sh" ]; then . "$ENODIA_DIR/store-lib.sh"; fi
 command -v bin_path  >/dev/null 2>&1 || bin_path()  { printf '%s' "$ENODIA_BIN/$1"; }
+command -v bin_file  >/dev/null 2>&1 || bin_file()  { bin_path "$1"; }
+command -v bin_form  >/dev/null 2>&1 || bin_form()  { [ -x "$(bin_path "$1")" ] && printf 'upx'; }
+command -v img_capable >/dev/null 2>&1 || img_capable() { return 1; }
+command -v img_mounted >/dev/null 2>&1 || img_mounted() { return 1; }
 command -v bin_where >/dev/null 2>&1 || bin_where() { [ -x "$ENODIA_BIN/$1" ] && printf 'router'; }
 # «В каком КАТАЛОГЕ» и «на каком ТОМЕ» — РАЗНЫЕ ответы, и дамп читает человек: в раскладке
 # «всё на накопителе» каталог бинарей и ЕСТЬ накопитель, а bin_where честно говорит «router»
@@ -1129,7 +1182,7 @@ command -v bin_on_store >/dev/null 2>&1 || bin_on_store() { return 1; }
 # накопителем показывает «xray · роутер» и не объясняет НИЧЕГО: читатель решает, что переезд
 # сломался, и лечит здоровое. Шим на старую библиотеку: «не закреплён».
 command -v bin_pinned >/dev/null 2>&1 || bin_pinned() { return 1; }
-DMP_BINS="amneziawg-go awg xray hysteria trusttunnel-client hev byedpi nfqws https-dns-proxy dot-proxy quic-dns-proxy dnsq panel-tls dns-filter"
+DMP_BINS="amneziawg-go awg xray hysteria trusttunnel-client hev byedpi nfqws https-dns-proxy dot-proxy quic-dns-proxy dnsq panel-tls dns-filter stun-probe"
 # СВЕЖА ЛИ СБОРКА — вопрос с одним владельцем (gh-update.sh bin-status: sha стоящего против манифеста, без сети). Без него
 # дамп отвечал «какая версия кода», но не «какая сборка бинаря»: жалоба «DoT уводит на DoH» на dot-proxy до 1.2 и после
 # выглядела одинаково. Прежний апдейтер верба не знает — тогда колонки нет, а не выдуманный ответ.
@@ -1140,7 +1193,14 @@ for _b in $DMP_BINS; do
     [ -n "$_w" ] || continue
     if bin_on_store "$_b"; then _w=store; fi
     _dmp_any=1
-    _p=$(bin_path "$_b")
+    _p=$(bin_file "$_b"); _fm_tag=""
+    if img_capable "$_b"; then
+        _fm=$(bin_form "$_b")
+        if [ "$_fm" = image ]; then
+            if img_mounted "$_b"; then _fm_tag=" · image (mounted)"
+            else _ff=$(head -n 1 "${IMG_FAIL_PFX:-${IMG_ROOT:-/tmp/enodia-img}-fail}.$_b" 2>/dev/null); _fm_tag=" · image (NOT MOUNTED${_ff:+: $_ff})"; fi
+        elif [ -n "$_fm" ]; then _fm_tag=" · $_fm"; fi
+    fi
     # Размер и дата — из ls самого файла: по ним видно и «доехал ли целиком» (обрыв закачки), и
     # «когда его положили» (после обновления или с прошлой установки).
     # ШИРИНУ printf задаём только ASCII-полям: busybox считает её В БАЙТАХ, и «накопитель» (20 Б)
@@ -1154,9 +1214,14 @@ for _b in $DMP_BINS; do
         if (s != "") print " · " s; exit }')
     printf '%-16s %s  %s\n' "$_b" \
         "$(ls -l "$_p" 2>/dev/null | awk '{printf "%10s байт  %s %s %s", $5, $6, $7, $8}')" \
-        "$( [ "$_w" = store ] && echo '· накопитель' || echo '· роутер' )$( bin_pinned "$_b" && echo ' · закреплён' )$_bst"
+        "$( [ "$_w" = store ] && echo '· накопитель' || echo '· роутер' )$( bin_pinned "$_b" && echo ' · закреплён' )$_fm_tag$_bst"
 done
 [ "$_dmp_any" = 1 ] || echo "(бинарников нет — установка «только панель» без бутстрапа либо payload не доехал)"
+_dmp_im=$(grep " ${IMG_ROOT:-/tmp/enodia-img}/" /proc/mounts 2>/dev/null)
+if [ -n "$_dmp_im" ]; then
+    sub "образы squashfs (${IMG_ROOT:-/tmp/enodia-img})"
+    printf '%s\n' "$_dmp_im"
+fi
 # СКОЛЬКО ЖДЁМ СТАРТА — тот же вопрос, что «где лежит бинарь», только с другой стороны: с
 # накопителя демон читается секундами, и «не успел» приезжает в лог как «не поднялся» (разбор
 # 01.09.2026: 448 КБ/с ⇒ 8-МБ xray читается 18 с). Спрашиваем ВЛАДЕЛЬЦА (daemon-lib.sh), а не

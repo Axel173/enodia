@@ -127,6 +127,21 @@ fi
 # делать вид, что права выставлены, мы не вправе: пишем в лог переезда, его читает панель.
 # Состояние «новый движок рядом со старой библиотекой» штатно достижимо (apply-scripts обновляет
 # пофайлово), поэтому это не «на всякий случай». Ревью 02.09.2026.
+if ! command -v img_capable >/dev/null 2>&1; then
+    img_capable() { return 1; }
+    img_present() { return 1; }
+    img_host_capable() { return 1; }
+    img_probe() { return 1; }
+    img_ensure() { return 1; }
+    img_unmount() { return 0; }
+    img_mounted() { return 1; }
+    img_sync_mounts() { return 0; }
+    img_lock_take() { return 0; }
+    img_lock_drop() { return 0; }
+    bin_dir_key() { [ -f "$1/$2" ] && printf '%s' "$2"; }
+    bin_file() { bin_path "$1"; }
+    bin_form() { [ -x "$(bin_path "$1")" ] && printf 'upx'; }
+fi
 if ! command -v harden_perms >/dev/null 2>&1; then
     harden_perms() {
         echo "ВНИМАНИЕ: store-lib.sh старый (нет harden_perms) — права на каталоги НЕ выставлены;" >&2
@@ -227,11 +242,11 @@ mark_write() {
     store_purge_arrival "$1" || return 1
     printf '%s\n' "$1" > "$STORE_MARK"
     if [ -f "$ENODIA_DIR/store-lib.sh" ]; then . "$ENODIA_DIR/store-lib.sh"; fi
-    store_ready
+    img_sync_mounts && store_ready
 }
 # Снимок уходит ВМЕСТЕ с маркером: без маркера хранилища нет, и «что лежало на нём» остался бы
 # ответом про накопитель, которого система больше не ждёт.
-mark_drop()  { rm -f "$STORE_MARK" "$STORE_SEEN" || return 1; if [ -f "$ENODIA_DIR/store-lib.sh" ]; then . "$ENODIA_DIR/store-lib.sh"; fi; }
+mark_drop()  { rm -f "$STORE_MARK" "$STORE_SEEN" || return 1; if [ -f "$ENODIA_DIR/store-lib.sh" ]; then . "$ENODIA_DIR/store-lib.sh"; fi; img_sync_mounts; }
 
 # seen_note — записать снимок «какие наши бинари лежат в хранилище», если он РАЗОШЁЛСЯ с прежним.
 # Зовут её тик (mount-ensure, раз в 2 минуты) и движущие вербы: писатели файлов в хранилище —
@@ -245,7 +260,7 @@ seen_note() {
     store_ready || return 0
     _ssn=
     for _ssb in $STORE_MOVABLE; do
-        if [ -f "$BIN_DIR/$_ssb" ]; then _ssn="${_ssn:+$_ssn }$_ssb"; fi
+        [ -n "$(bin_dir_key "$BIN_DIR" "$_ssb")" ] && _ssn="${_ssn:+$_ssn }$_ssb"
     done
     if [ -f "$STORE_SEEN" ]; then
         _sso=
@@ -324,11 +339,12 @@ need_router_b() {
     _nb=0
     if [ "$BIN_DIR" != "$ENODIA_BIN" ]; then
         for _nx in "$1" $(bin_deps "$1"); do
-            if [ -f "$BIN_DIR/$_nx" ]; then _nb=$((_nb + $(size_b "$BIN_DIR/$_nx"))); fi
+            _nk=$(bin_dir_key "$BIN_DIR" "$_nx")
+            [ -n "$_nk" ] && _nb=$((_nb + $(size_b "$BIN_DIR/$_nk")))
         done
     fi
     printf '%s' "$_nb"
-    unset _nx
+    unset _nx _nk
 }
 # fits_router <имя> — влезет ли возврат, не съев неснижаемый резерв /data. Считает РОУТЕР, а не
 # панель: своей арифметики во фронте нет. Место спрашиваем по ПУТИ каталога (C50), не по /data.
@@ -368,7 +384,20 @@ is_program() {
     return 1
 }
 
+is_sqfs() {
+    [ "$(head -c 4 "$1" 2>/dev/null)" = hsqs ]
+}
+
 md5_of() { md5sum "$1" 2>/dev/null | cut -d' ' -f1; }
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" 2>/dev/null | awk '{print $1}'
+    elif command -v openssl >/dev/null 2>&1; then
+        openssl dgst -sha256 "$1" 2>/dev/null | awk '{print $NF}'
+    else
+        md5_of "$1"
+    fi
+}
 
 # Хвосты прерванного переезда (питание, выдернутая флешка). Сами они не рассосутся: clean.sh
 # знает про `*.new` ТОЛЬКО в $ENODIA_DIR, а на накопителе это до 8.2 МБ, которые du_b честно запишет
@@ -377,8 +406,8 @@ md5_of() { md5sum "$1" 2>/dev/null | cut -d' ' -f1; }
 # снести его на полпути — уже наша поломка, а не уборка.
 drop_stale_new() {
     for _sn in $STORE_MOVABLE; do
-        rm -f "$ENODIA_BIN/$_sn.new" 2>/dev/null
-        [ "$BIN_DIR" != "$ENODIA_BIN" ] && rm -f "$BIN_DIR/$_sn.new" 2>/dev/null
+        rm -f "$ENODIA_BIN/$_sn.new" "$ENODIA_BIN/$_sn.sqfs.new" 2>/dev/null
+        [ "$BIN_DIR" != "$ENODIA_BIN" ] && rm -f "$BIN_DIR/$_sn.new" "$BIN_DIR/$_sn.sqfs.new" 2>/dev/null
     done
     return 0
 }
@@ -419,7 +448,14 @@ move_verified() {   # $1 = source, $2 = destination, $3 = name, $4 = copy to ret
     if ! cp "$1" "$2.new" 2>/dev/null; then
         echo "  $3: не скопировался — пропускаю"; rm -f "$2.new" 2>/dev/null; return 1
     fi
-    if is_program "$1"; then
+    _mv_sqfs=0; _mv_base=${3%.sqfs}
+    case "$3" in *.sqfs) img_capable "$_mv_base" && _mv_sqfs=1 ;; esac
+    if [ "$_mv_sqfs" = 1 ]; then
+        chmod 644 "$2.new" 2>/dev/null || :; sync
+        _mv_h1=$(sha256_of "$1"); _mv_h2=$(sha256_of "$2.new")
+        if [ -z "$_mv_h1" ] || [ "$_mv_h1" != "$_mv_h2" ]; then echo "  $3: копия не сошлась по sha256 — оставляю на месте"; rm -f "$2.new" 2>/dev/null; return 1; fi
+        if ! img_probe "$_mv_base" "$2.new" >/dev/null 2>&1; then echo "  $3: образ не смонтировался/не запустился с этой ФС (${IMG_WHY:-probe}) — оставляю на месте"; rm -f "$2.new" 2>/dev/null; return 1; fi
+    elif is_program "$1"; then
         # Config data keeps its private mode. Prepare the program and its directory before checking the copy.
         if ! { if command -v bin_check_exec >/dev/null 2>&1; then
             if [ "$3" = byedpi ]; then harden_bin_access "$_dstdir"; fi
@@ -434,16 +470,21 @@ move_verified() {   # $1 = source, $2 = destination, $3 = name, $4 = copy to ret
         _mv_program=0
     fi
     sync
-    if [ "$(md5_of "$1")" != "$(md5_of "$2.new")" ]; then
+    if [ "$_mv_sqfs" != 1 ] && [ "$(md5_of "$1")" != "$(md5_of "$2.new")" ]; then
         echo "  $3: копия не сошлась по md5 — оставляю на месте"; rm -f "$2.new" 2>/dev/null; return 1
     fi
-    if [ "$_mv_program" = 1 ] && ! exec_ok "$2.new"; then
+    if [ "$_mv_sqfs" != 1 ] && [ "$_mv_program" = 1 ] && ! exec_ok "$2.new"; then
         echo "  $3: с этой ФС не запускается (noexec?) — оставляю на месте"; rm -f "$2.new" 2>/dev/null; return 1
     fi
-    if ! mv -f "$2.new" "$2" 2>/dev/null; then
-        echo "  $3: не встал на место — оставляю на месте"; rm -f "$2.new" 2>/dev/null; return 1
+    if [ "$4" != copy ] && { [ "$_mv_sqfs" = 1 ] || img_present "$3"; }; then
+        if ! ENODIA_IMG_MOVE_SWHELD="${ENODIA_MOVE_SW:-0}" sh "$ENODIA_DIR/packages.sh" img-move "$_mv_base" "$1" "$2"; then
+            rm -f "$2.new"; echo "  $3: перенос не завершился"; return 1
+        fi
+    elif ! mv -f "$2.new" "$2"; then
+        echo "  $3: не встал на место — оставляю на месте"; rm -f "$2.new"; return 1
+    elif [ "$4" != copy ]; then
+        rm -f "$1" || return 1
     fi
-    [ "$4" = copy ] || rm -f "$1" 2>/dev/null
     sync
     echo "  $3: $(mb "$_sz") МБ → $_dstdir"
     return 0
@@ -492,56 +533,77 @@ free_line() {    # $1 = drive | пусто
 # хранилище, начинает отдавать СТАРЫЙ файл: «обновил, и ничего не изменилось» — ровно тот
 # симптом, ради которого в store-lib.sh записан инвариант «копия РОВНО одна».
 #
-# Кто прав: РЕЗИДЕНТНАЯ копия. Её положили позже — тогда, когда хранилища не было. Одинаковые
-# файлы (прерванная миграция) просто схлопываем, не гоняя мегабайты.
-#
-# Цена под контролем. Дешёвая проверка `[ -f ] && [ -f ]` идёт на каждом тике (это builtin, ни
-# одного форка), а до md5/копирования дело доходит только при РЕАЛЬНОМ дубле — то есть почти
-# никогда. Штамп ставим лишь тогда: если разобрать не вышло (на накопителе нет места), не
-# молотить md5 семимегабайтных файлов каждые две минуты до самого ребута.
-resolve_dups() {
-    [ "$BIN_DIR" != "$ENODIA_BIN" ] || return 0        # хранилища нет — дублей не бывает по определению
-    [ -f "$DEDUP_STAMP" ] && return 0
-    _any=0
-    for _b in $STORE_MOVABLE; do
-        if [ -f "$ENODIA_BIN/$_b" ] && [ -f "$BIN_DIR/$_b" ]; then _any=1; break; fi
+# Across volumes compare modification times. On a tie keep the resident
+# repair. A failed attempt leaves both copies available for the next tick.
+# Reconcile in the same transaction as a move, even if the preferred copy
+# already occupies its destination. A tick cannot wait for itself in switch_hold.
+reconcile_image() {
+    _ri_dst=$(bin_dest "$1"); _ri_dir=${_ri_dst%/*}
+    _ri_best=
+    for _ri_d in "$ENODIA_BIN" "$BIN_DIR"; do
+        _ri_key=$(bin_dir_key "$_ri_d" "$1")
+        [ -n "$_ri_key" ] || continue
+        _ri_file=$_ri_d/$_ri_key
+        if [ "$_ri_key" = "$1.sqfs" ] && [ -x "$_ri_d/$1" ] && ! img_probe "$1" "$_ri_file"; then
+            _ri_file=$_ri_d/$1
+        fi
+        if [ -z "$_ri_best" ] || [ "$_ri_file" -nt "$_ri_best" ]; then _ri_best=$_ri_file; fi
     done
-    [ "$_any" = 0 ] && return 0
-    : > "$DEDUP_STAMP" 2>/dev/null
+    [ -n "$_ri_best" ] || return 1
+    _ri_dst=$_ri_dir/${_ri_best##*/}
+    if [ "$_ri_dst" = "$_ri_best" ]; then
+        ENODIA_IMG_MOVE_SWHELD="$ENODIA_MOVE_SW" sh "$ENODIA_DIR/packages.sh" img-keep "$1" "" "$_ri_dst"
+    else
+        move_verified "$_ri_best" "$_ri_dst" "${_ri_best##*/}"
+    fi
+}
+resolve_dups() {
+    _rd_any=0; _rd_bad=0
     for _b in $STORE_MOVABLE; do
-        [ -f "$ENODIA_BIN/$_b" ] || continue
-        [ -f "$BIN_DIR/$_b" ] || continue
-        if [ "$_b" = byedpi ] && ! command -v bin_check_exec >/dev/null 2>&1; then continue; fi
-        # ЗАКРЕПЛЁННЫЙ бинарь переворачивает разбор выше. Его место назначения — РЕЗИДЕНТНЫЙ путь,
-        # значит все писатели (packages.sh, gh-update.sh, zapret.sh) кладут свежее туда, а копия в
-        # хранилище осталась от жизни ДО закрепления. Она проигрывает и когда файлы одинаковы, и
-        # когда различаются, — переносить в хранилище тут нечего.
-        if bin_pinned "$_b"; then
-            # …но снимать копию, которая СЕЙЧАС РАБОТАЕТ, можно только убедившись, что резидентная
-            # ЗАПУСКАЕТСЯ. Судим тем же exec_ok, что и переезд, а не битом -x: бит теряется штатно
-            # (chmod на exFAT — no-op, `--push` кладёт 644), но и восстановленный бит не обещает,
-            # что файл цел — он мог доехать обрезанным. Вопрос ровно один: стартует ли он.
-            chmod a+x "$ENODIA_BIN/$_b" 2>/dev/null
-            if { ! command -v bin_check_exec >/dev/null 2>&1 || bin_check_exec "$_b" "$ENODIA_BIN/$_b"; } &&
-               exec_ok "$ENODIA_BIN/$_b"; then
-                rm -f "$BIN_DIR/$_b" 2>/dev/null
-                echo "usb-offload: $_b закреплён за роутером — копия в хранилище снята"
-            else
-                echo "usb-offload: $_b закреплён, но резидентная копия не запускается — копию в хранилище ОСТАВЛЯЮ"
+        _rd_img=0
+        if img_capable "$_b" && { [ -f "$ENODIA_BIN/$_b.sqfs" ] || [ -f "$BIN_DIR/$_b.sqfs" ]; }; then
+            [ -f "$ENODIA_BIN/$_b" ] || [ -f "$BIN_DIR/$_b" ] ||
+                { [ "$BIN_DIR" != "$ENODIA_BIN" ] && [ -f "$ENODIA_BIN/$_b.sqfs" ] && [ -f "$BIN_DIR/$_b.sqfs" ]; } || continue
+            _rd_img=1
+        else
+            [ "$BIN_DIR" != "$ENODIA_BIN" ] && [ -f "$ENODIA_BIN/$_b" ] && [ -f "$BIN_DIR/$_b" ] || continue
+        fi
+        _rd_any=1
+        rm -f "$DEDUP_STAMP"
+        if [ "$_rd_img" = 1 ]; then
+            if carrier_busy; then
+                (
+                    _rd_wait=0
+                    while carrier_busy; do
+                        [ "$_rd_wait" -lt 120 ] || exit 1
+                        sleep 1; _rd_wait=$((_rd_wait + 1))
+                    done
+                    exec sh "$ENODIA_DIR/usb-offload.sh" mount-ensure
+                ) </dev/null >/dev/null 2>&1 &
+                return 0
             fi
+            reconcile_image "$_b" || _rd_bad=1
             continue
         fi
-        if [ "$(md5_of "$ENODIA_BIN/$_b")" = "$(md5_of "$BIN_DIR/$_b")" ]; then
-            if command -v bin_check_exec >/dev/null 2>&1 && ! bin_check_exec "$_b" "$BIN_DIR/$_b"; then continue; fi
-            rm -f "$ENODIA_BIN/$_b" 2>/dev/null
-            echo "usb-offload: $_b — лишняя копия на флеше роутера снята (файлы идентичны)"
-        else
-            echo "usb-offload: $_b на флеше роутера отличается от копии в хранилище — переношу свежую"
-            if ! move_verified "$ENODIA_BIN/$_b" "$BIN_DIR/$_b" "$_b" >/dev/null 2>&1; then
-                echo "usb-offload: $_b перенести не вышло — в хранилище остаётся СТАРАЯ копия, она и запускается"
+        _rd_ef="$ENODIA_BIN/$_b"; _rd_sf="$BIN_DIR/$_b"
+        if [ "$_b" = byedpi ] && ! command -v bin_check_exec >/dev/null 2>&1; then _rd_bad=1; continue; fi
+        if bin_pinned "$_b"; then
+            chmod a+x "$_rd_ef" 2>/dev/null
+            if { ! command -v bin_check_exec >/dev/null 2>&1 || bin_check_exec "$_b" "$_rd_ef"; } && exec_ok "$_rd_ef"; then
+                rm -f "$_rd_sf" || _rd_bad=1
+            else
+                echo "usb-offload: $_b закреплён, но резидентная копия не запускается — копию в хранилище ОСТАВЛЯЮ"
+                _rd_bad=1
             fi
+        elif [ "$(md5_of "$_rd_ef")" = "$(md5_of "$_rd_sf")" ]; then
+            { ! command -v bin_check_exec >/dev/null 2>&1 || bin_check_exec "$_b" "$_rd_sf"; } &&
+                rm -f "$_rd_ef" || _rd_bad=1
+        else
+            move_verified "$_rd_ef" "$_rd_sf" "$_b" || _rd_bad=1
         fi
     done
+    [ "$_rd_bad" = 0 ] || return 1
+    [ "$_rd_any" = 0 ] || : > "$DEDUP_STAMP"
     return 0
 }
 
@@ -729,12 +791,12 @@ store_write_guard() {
 
 cmd_mount_ensure() {
     store_write_guard || return 1
-    [ -f "$STORE_MARK" ] || return 1        # маркера нет ⇒ накопитель не наш сценарий, no-op
+    [ -f "$STORE_MARK" ] || { img_sync_mounts && resolve_dups; return 1; }
     # A store already resolved at its recorded path has no admission to gate.
     if store_ready && { [ -f "$MISS_STAMP" ] || [ "${1:-}" = boot ] || [ -n "$ENODIA_ONLY_DEV" ]; }; then
         store_purge_arrival "$STORE_DIR" || :
     fi
-    store_ready && { rm -f "$MISS_STAMP" 2>/dev/null; resolve_dups; seen_note; return 0; }   # уже на месте
+    store_ready && { rm -f "$MISS_STAMP" 2>/dev/null; img_sync_mounts || return 1; resolve_dups; seen_note; return 0; }   # уже на месте
     # Сам ПОИСК носителя живёт в mount-lib.sh — его же зовёт резидентный boot.sh. Здесь остаётся
     # то, чего бутстрап не делает: маркер, разбор дублей и сообщения движка.
     # Предупреждение печатаем ДО вердикта: накопитель, не поднявшийся на запись, — единственная
@@ -751,10 +813,12 @@ cmd_mount_ensure() {
             echo "usb-offload: хранилище $STORE_FOUND ($STORE_FOUND_HOW, $(fs_of_mount "$MNT"))"
         fi
         resolve_dups
+        img_sync_mounts
         seen_note
         return 0
     fi
     [ -n "$STORE_FOUND_WARN" ] && echo "usb-offload: $STORE_FOUND_WARN"
+    img_sync_mounts
     # «Накопитель включён, но выдернут» — ШТАТНОЕ состояние (панель показывает его третьим),
     # а зовут нас с cron каждые 2 минуты: без штампа это 720 строк в сутки в watchdog-лог,
     # который лежит в /tmp (=ОЗУ) и не ротируется, да ещё и ломает инвариант «в здоровом NORMAL
@@ -917,31 +981,24 @@ cmd_enable() {
         # Общее включение накопителя НЕ отменяет поштучного решения человека: закреплённый бинарь
         # остаётся на роутере. Иначе кнопка «включить» молча стирала бы настройку, ради которой
         # закрепление и заводили.
+        _ce_ek=$(bin_dir_key "$ENODIA_BIN" "$_b")
+        _ce_sk=$(bin_dir_key "$BIN_DIR" "$_b")
         if bin_pinned "$_b"; then
-            # И наоборот: закреплённый, который ЛЕЖИТ В ХРАНИЛИЩЕ, здесь ЗАБИРАЕМ. Так бывает
-            # после импорта чужого бэкапа (закрепления приехали, файлы уже на флешке) и после
-            # неудавшегося переноса. Без этого шага `place` обещает «учтётся при включении
-            # накопителя», а включение ничего не делает — то есть обещание ложное, и человек
-            # видит «накопитель · закреплён» бесконечно. Гард места тот же, что у place.
-            # ТОЛЬКО когда резидентной копии НЕТ. Если есть обе — это случай дублей, и там
-            # права РЕЗИДЕНТНАЯ (её положил писатель, пока хранилища не было; так же судит
-            # resolve_dups). Слепой перенос затёр бы более новый файл более старым — то есть
-            # «обновил, и вернулась прошлая версия».
-            if [ "$BIN_DIR" != "$ENODIA_BIN" ] && [ -f "$BIN_DIR/$_b" ] && [ ! -f "$ENODIA_BIN/$_b" ]; then
-                if fits_router "$_b" && move_verified "$BIN_DIR/$_b" "$ENODIA_BIN/$_b" "$_b"; then
+            if [ "$BIN_DIR" != "$ENODIA_BIN" ] && [ -n "$_ce_sk" ] && [ -z "$_ce_ek" ]; then
+                if fits_router "$_b" && move_verified "$BIN_DIR/$_ce_sk" "$ENODIA_BIN/$_ce_sk" "$_ce_sk"; then
                     _back=$((_back+1))
                 else
                     echo "  $_b: закреплён, но забрать с накопителя не вышло (место? битая копия?) — остаётся там"
                     _failed=$((_failed+1))
                 fi
-            elif [ -f "$ENODIA_BIN/$_b" ]; then
+            elif [ -n "$_ce_ek" ]; then
                 echo "  $_b: закреплён за роутером — оставляю на месте"
             fi
             _kept=$((_kept+1)); continue
         fi
-        [ -f "$ENODIA_BIN/$_b" ] || continue
+        [ -n "$_ce_ek" ] || continue
         _had=$((_had+1))
-        if move_verified "$ENODIA_BIN/$_b" "$BIN_DIR/$_b" "$_b"; then _moved=$((_moved+1)); else _failed=$((_failed+1)); fi
+        if move_verified "$ENODIA_BIN/$_ce_ek" "$BIN_DIR/$_ce_ek" "$_ce_ek"; then _moved=$((_moved+1)); else _failed=$((_failed+1)); fi
     done
     if [ "$_had" = 0 ] && [ "$_kept" = 0 ]; then echo "  (переселять нечего — тяжёлых бинарей на флеше роутера нет)"; fi
     # Снимок — сразу, а не ближайшим тиком: флешку могут выдернуть через минуту после переезда, и
@@ -988,7 +1045,8 @@ cmd_disable() {
     # исходов (часть транспортов на /data, часть на флешке, места нет ни на что).
     _need=0
     for _b in $STORE_MOVABLE; do
-        [ -f "$BIN_DIR/$_b" ] && _need=$((_need + $(size_b "$BIN_DIR/$_b")))
+        _cd_sk=$(bin_dir_key "$BIN_DIR" "$_b")
+        [ -n "$_cd_sk" ] && _need=$((_need + $(size_b "$BIN_DIR/$_cd_sk")))
     done
     _free=$(df_free_b "$ENODIA_DIR"); case "$_free" in ''|*[!0-9]*) _free=0 ;; esac
     if [ "$((_free - _need))" -lt "$DATA_RESERVE_B" ]; then
@@ -999,14 +1057,19 @@ cmd_disable() {
     echo "Возвращаю бинари на роутер:"
     _moved=0; _failed=0
     for _b in $STORE_MOVABLE; do
-        [ -f "$BIN_DIR/$_b" ] || continue
-        if move_verified "$BIN_DIR/$_b" "$ENODIA_BIN/$_b" "$_b"; then _moved=$((_moved+1)); else _failed=$((_failed+1)); fi
+        _cd_sk=$(bin_dir_key "$BIN_DIR" "$_b")
+        [ -n "$_cd_sk" ] || continue
+        if move_verified "$BIN_DIR/$_cd_sk" "$ENODIA_BIN/$_cd_sk" "$_cd_sk"; then _moved=$((_moved+1)); else _failed=$((_failed+1)); fi
     done
     if [ "$_failed" -gt 0 ]; then
         echo "Часть бинарей осталась на накопителе — маркер НЕ снимаю (иначе они стали бы недоступны)." >&2
         return 1
     fi
-    _mp="$_store"
+    [ "$1" != prepare ] || return 0
+    disable_finish "$_store"
+}
+disable_finish() {
+    _store=$1; _mp=$1
     # Remove the empty internal layout before dropping the only marker that identifies it.
     if internal_store_path "$_store" && internal_store_safe "$_store" &&
         rmdir "$_store/bin" 2>/dev/null; then
@@ -1122,8 +1185,9 @@ cmd_place() {
         _pfail=0
         if store_ready; then
             for _px in $_pset; do
-                if [ -f "$BIN_DIR/$_px" ]; then
-                    if ! move_verified "$BIN_DIR/$_px" "$ENODIA_BIN/$_px" "$_px"; then _pfail=$((_pfail+1)); fi
+                _cp_sk=$(bin_dir_key "$BIN_DIR" "$_px")
+                if [ -n "$_cp_sk" ]; then
+                    if ! move_verified "$BIN_DIR/$_cp_sk" "$ENODIA_BIN/$_cp_sk" "$_cp_sk"; then _pfail=$((_pfail+1)); fi
                 fi
             done
         fi
@@ -1150,8 +1214,9 @@ cmd_place() {
         if ! keep_del "$_pn"; then echo "не смог снять закрепление" >&2; return 1; fi
         # Говорим ровно то, что произошло. «Отпущен на накопитель» при выдернутой флешке — ложь:
         # файл никуда не уехал, и человек уходит в уверенности, что место освободилось.
-        if store_ready && [ -f "$ENODIA_BIN/$_pn" ]; then
-            if ! move_verified "$ENODIA_BIN/$_pn" "$BIN_DIR/$_pn" "$_pn"; then
+        _cp_ek=$(bin_dir_key "$ENODIA_BIN" "$_pn")
+        if store_ready && [ -n "$_cp_ek" ]; then
+            if ! move_verified "$ENODIA_BIN/$_cp_ek" "$BIN_DIR/$_cp_ek" "$_cp_ek"; then
                 echo "Перенести не вышло — файл пока остаётся на роутере." >&2
                 return 1
             fi
@@ -1200,8 +1265,8 @@ cmd_status() {
         if [ -n "$_w" ] && bin_on_store "$_b"; then _w=store; fi
         if bin_pinned "$_b"; then _p='  <- закреплён за роутером'; else _p=''; fi
         case "$_w" in
-            store)  printf '  %-12s накопитель  %s МБ%s\n' "$_b" "$(mb "$(size_b "$(bin_path "$_b")")")" "$_p" ;;
-            router) printf '  %-12s роутер      %s МБ%s\n' "$_b" "$(mb "$(size_b "$(bin_path "$_b")")")" "$_p" ;;
+            store)  printf '  %-12s накопитель  %s МБ%s\n' "$_b" "$(mb "$(size_b "$(bin_file "$_b")")")" "$_p" ;;
+            router) printf '  %-12s роутер      %s МБ%s\n' "$_b" "$(mb "$(size_b "$(bin_file "$_b")")")" "$_p" ;;
             *)      printf '  %-12s не установлен%s\n' "$_b" "$_p" ;;
         esac
     done
@@ -1295,7 +1360,7 @@ cmd_json() {
         printf '{"name":"%s","where":"%s","on_store":%s,"size_b":%s,"pinned":%s,"deps":"%s","fits_router":%s}' \
             "$_b" "$(bin_where "$_b")" \
             "$(bin_on_store "$_b" && echo true || echo false)" \
-            "$(size_b "$(bin_path "$_b")")" \
+            "$(size_b "$(bin_file "$_b")")" \
             "$(bin_pinned "$_b" && echo true || echo false)" \
             "$(bin_deps "$_b")" \
             "$(fits_router "$_b" && echo true || echo false)"
@@ -1507,8 +1572,11 @@ bins_carry() {      # $1 = откуда, $2 = куда
     _bc_n=0; _bc_bad=0
     for _bc_f in "$1"/*; do
         [ -f "$_bc_f" ] || continue          # пустой каталог даёт саму маску — её отсекает -f
-        case "${_bc_f##*/}" in *.new) continue ;; esac   # ступень прерванного переезда — не бинарь
+        case "${_bc_f##*/}" in *.mvold|*.prev) return 1 ;; *.new) continue ;; esac   # ступень прерванного переезда — не бинарь
         _bc_b=${_bc_f##*/}
+        # Copy, sha-verify, probe and sync every remaining pinned image onto USB before commit-store writes .full-store
+        # so a power cut before mode-drop-router still boots cleanly from USB; flash source stays until restart.
+        if img_capable "${_bc_b%.sqfs}" && [ -f "$1/${_bc_b%.sqfs}.sqfs" ] && [ "$_bc_b" != "${_bc_b%.sqfs}.sqfs" ]; then continue; fi
         if move_verified "$_bc_f" "$2/$_bc_b" "$_bc_b" copy; then _bc_n=$((_bc_n+1)); else _bc_bad=$((_bc_bad+1)); fi
     done
     [ "$_bc_n" != 0 ] && echo "Бинарей перенесено: $_bc_n"
@@ -1527,12 +1595,16 @@ bins_carry_home() {
     _bh_n=0; _bh_bad=0
     for _bh_f in "$1"/*; do
         [ -f "$_bh_f" ] || continue
-        case "${_bh_f##*/}" in *.new) continue ;; esac   # ступень прерванного переезда — не бинарь
+        case "${_bh_f##*/}" in *.new|*.mvold|*.prev) continue ;; esac   # ступень прерванного переезда — не бинарь
         _bh_b=${_bh_f##*/}
-        if store_movable "$_bh_b" && ! bin_pinned "$_bh_b"; then continue; fi
+        _bh_name=${_bh_b%.sqfs}
+        if img_capable "$_bh_name" && [ -f "$1/$_bh_name.sqfs" ]; then
+            [ "$3" != copy ] && [ "$_bh_b" = "$_bh_name.sqfs" ] || continue
+        fi
+        if store_movable "$_bh_name" && ! bin_pinned "$_bh_name"; then continue; fi
         # «Резидентный» — это про ПРОГРАММЫ, которые политика держит на роутере; файл данных (чужой, положенный руками) на
         # флеш роутера не тащим — он остаётся с накопителем, и это не отказ переезда (is_program).
-        is_program "$_bh_f" || continue
+        { is_program "$_bh_f" || is_sqfs "$_bh_f"; } || continue
         if move_verified "$_bh_f" "$2/$_bh_b" "$_bh_b" "$3"; then _bh_n=$((_bh_n+1)); else _bh_bad=$((_bh_bad+1)); fi
     done
     [ "$_bh_n" != 0 ] && echo "Бинарей возвращено на роутер: $_bh_n"
@@ -1704,6 +1776,25 @@ cmd_mode_drop_router() {
     # ($ENODIA_DIR/web), а `web-ui.sh start` при живом pid — no-op: cron её не перезапустит, и
     # снаружи это «панель пропала навсегда» при обещании «поднимется на новом месте». Поэтому
     # гасим ДО удаления и поднимаем ПОСЛЕ — уже с накопителя (ENODIA_DIR у нас уже новый).
+    for _dr_ib in $IMG_BINS; do
+        [ -f "$M_DBIN/$_dr_ib.sqfs" ] || continue
+        # Resolve against both volumes until restart commits. Reuse the verified destination prepared
+        # before commit-store via img-keep; revert the boot choice on failure so flash stays visible.
+        _dr_s1=$(sha256_of "$M_DBIN/$_dr_ib.sqfs")
+        _dr_ok=0
+        if [ -f "$M_STORE/bin/$_dr_ib.sqfs" ] && [ -n "$_dr_s1" ] &&
+            [ "$_dr_s1" = "$(sha256_of "$M_STORE/bin/$_dr_ib.sqfs")" ]; then
+            (export ENODIA_BIN="$M_DBIN"
+             ENODIA_IMG_MOVE_SWHELD="${ENODIA_MOVE_SW:-0}" sh "$ENODIA_DIR/packages.sh" img-keep "$_dr_ib" "$M_DBIN/$_dr_ib.sqfs" "$M_STORE/bin/$_dr_ib.sqfs") && _dr_ok=1
+        else
+            (export ENODIA_BIN="$M_DBIN"
+             move_verified "$M_DBIN/$_dr_ib.sqfs" "$M_STORE/bin/$_dr_ib.sqfs" "$_dr_ib.sqfs") && _dr_ok=1
+        fi
+        if [ "$_dr_ok" != 1 ]; then
+            sh "$ENODIA_BOOT/boot.sh" commit-store "" "$M_STORE" || echo "не удалось вернуть прежнюю раскладку" >&2
+            return 1
+        fi
+    done
     [ -f "$ENODIA_DIR/web-ui.sh" ] && sh "$ENODIA_DIR/web-ui.sh" stop >/dev/null 2>&1
     _dr_n=0
     for _dr in "$M_DSTATE" "$M_DBIN" "$M_DDIR"; do
@@ -1785,7 +1876,6 @@ cmd_mode_drop_store() {
     [ -d "$M_DSTATE" ] || { echo "на флеше роутера нет копии настроек — накопитель НЕ трогаю" >&2; return 1; }
     # Панель служит из каталога на накопителе — его мы сейчас снесём (см. разбор в парном
     # вербе). Гасим ДО удаления, поднимаем ПОСЛЕ — уже с флеша.
-    [ -f "$M_DDIR/web-ui.sh" ] && sh "$M_DDIR/web-ui.sh" stop >/dev/null 2>&1
     if ! store_ready; then cmd_mount_ensure >/dev/null 2>&1; fi
     if store_ready; then
         _ds_s=$(store_root)
@@ -1795,18 +1885,17 @@ cmd_mode_drop_store() {
         # никогда — они остались бы на съёмном носителе, то есть панель по HTTPS и VPN умирали
         # бы вместе с ним.
         bins_carry_home "$_ds_s/bin" "$M_DBIN" \
-            || echo "часть бинарей осталась на накопителе (причина выше) — воткните его и повторите смену режима" >&2
+            || return 1
+        [ "$1" != data ] || cmd_disable prepare || return 1
         mount_tree_clear "$_ds_s" "$_ds_s/enodia" &&
             mount_tree_clear "$_ds_s" "$_ds_s/enodia-state" || return 1
+        [ ! -f "$M_DDIR/web-ui.sh" ] || sh "$M_DDIR/web-ui.sh" stop >/dev/null 2>&1
         rm -rf "$_ds_s/enodia" "$_ds_s/enodia-state" 2>/dev/null
         sync
     else
-        echo "ВНИМАНИЕ: накопителя нет — бинари остались на нём. Воткните его и повторите смену режима." >&2
+        echo "ВНИМАНИЕ: накопителя нет — бинари остались на нём. Воткните его и повторите смену режима." >&2; return 1
     fi
-    # Бинари в режим data забирает прежний движок: у него сверка, проба запуска и гард места.
-    if [ "$1" = data ]; then
-        cmd_disable || echo "код вернулся, а бинари остались на накопителе — повторите «выключить накопитель»" >&2
-    fi
+    [ "$1" != data ] || disable_finish "$_ds_s" || return 1
     if [ -f "$M_DDIR/web-ui.sh" ]; then
         sh "$M_DDIR/web-ui.sh" start >/dev/null 2>&1 \
             || echo "ВНИМАНИЕ: панель не поднялась с флеша — поднимите вручную: sh $M_DDIR/web-ui.sh start" >&2
@@ -1837,7 +1926,13 @@ case "$1" in
         # что (той же меркой install.sh не заводит нам cron-строку). Уходим ДО лока.
         # ...но РЕЖИМ спрашивают и без маркера: «в каком мы режиме» — законный вопрос на
         # роутере без накопителя, и ответ на него «data».
-        [ "$1" = mount-ensure ] && [ ! -f "$STORE_MARK" ] && exit 1
+        if [ "$1" = mount-ensure ] && [ ! -f "$STORE_MARK" ]; then
+            _uw_twins=0
+            for _uw_b in $IMG_BINS; do
+                [ -f "$ENODIA_BIN/$_uw_b" ] && [ -f "$ENODIA_BIN/$_uw_b.sqfs" ] && _uw_twins=1
+            done
+            [ "$_uw_twins" = 1 ] || exit 1
+        fi
         [ "$1" = mode ] && [ -z "$2" ] && { cmd_mode; exit $?; }
         # СКОЛЬКО ЖДАТЬ. Кнопке панели — 20 с (перенос 8-МБ xray на медленной флешке измеряется
         # секундами). Тику — НЕМНОГО, но НЕ НОЛЬ: на буте heal.sh и watchdog.sh зовут нас

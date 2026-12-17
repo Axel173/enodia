@@ -13,7 +13,7 @@
 # у обновления — аномалия, а не свежая установка, ⇒ отказ.
 # PKG_SNAP_ACK=1 consents to an update without a rollback point on tight flash.
 # Коды НЕ-успеха различают, ЧТО ОСТАЛОСЬ на роутере (их читает установка с ПК — чем убирать за собой; апдейтеру хватает «не 0»):
-#   3 — файлы новой версии уже на месте, упал install.sh (снимать каталоги нельзя: он мог завести cron; лечит повтор);
+#   3 — файлы новой версии уже на месте, сбой установки или её завершения (снимать каталоги нельзя: установщик мог завести cron);
 #   прочие — ничего не заменено либо прежний набор возвращён (у свежей — снято положенное).
 #
 # ЧТО ДЕЛАЕТ (install):
@@ -122,7 +122,9 @@ DL_HOLD_MINE=0
 PI_FALLBACK_LOCK=''
 PI_REGISTRY_LOCK=''
 PI_TT_LOCK=''
+PI_KS_DOWNGRADE=0
 pi_unlock() {
+    [ -z "${KS_HANDOFF_PID:-}" ] || ks_handoff_drop
     if [ -n "$PI_REGISTRY_LOCK" ] && [ "$(cat "$PI_REGISTRY_LOCK/pid" 2>/dev/null)" = "$$" ]; then
         rm -f "$PI_REGISTRY_LOCK/pid"; rmdir "$PI_REGISTRY_LOCK"
     fi
@@ -278,7 +280,7 @@ pi_ws_open() {
         # Charge that directory if it is on tmpfs; its caller owns its lifetime.
         update_ws_take || return 1
         if fs_same_volume "$SRC" "$UPDATE_WS_RAM"; then
-            UPDATE_WS_RAM_BASE=$(update_ws_used "$SRC") || return 1
+            UPDATE_WS_RAM_BASE=$(update_ws_used "$SRC") && export UPDATE_WS_RAM_BASE || return 1
         fi
         # The unpacked tree is already paid for on its own volume. Budget only
         # our work and rescue on persistent staging before offering tmpfs.
@@ -675,6 +677,11 @@ pi_restore() {
     fi
     log "возвращаю снимок ${SNAP##*/} — набор не должен остаться смешанным"
     if update_ws_restore_swap "$ENODIA_DIR" "$SNAP" "$T" 0; then
+        # H5: automatic self-return to a pre-image snapshot converts installed images best-effort, never blocking recovery.
+        if [ -f "$PI_HERE/gh-update.sh" ] &&
+            { [ ! -f "$ENODIA_DIR/store-lib.sh" ] || ! grep -q '^img_ensure()' "$ENODIA_DIR/store-lib.sh" 2>/dev/null; }; then
+            ENODIA_IMG_MOVE_SWHELD="$((LOCK_MINE || DL_HOLD_MINE))" ENODIA_DIR="$PI_HERE" sh "$PI_HERE/gh-update.sh" img-to-upx "$ENODIA_DIR" "$TAG" best-effort || :
+        fi
         log "снимок возвращён — работает прежняя версия"
         log "итог: заменено 0, удалено 0"
         return 0
@@ -715,8 +722,7 @@ pi_order_complete() {
 pi_emit_gone() {
     awk 'NR==FNR{m[$0]=1;next} !($0 in m)' "$T/man" "$T/old"
 }
-pi_swap() {
-    NREP=0; NDEL=0
+pi_prepare_swap() {
     : > "$T/absent" || { stop "не удалось подготовить журнал новых файлов"; return 1; }
     # Порядок: всё, кроме страницы, потом страница. Checked sink + complete-order check before first rename.
     if ! lbl_commit_out "$T/order" pi_emit_order || ! pi_order_complete; then
@@ -731,6 +737,9 @@ pi_swap() {
     else
         : > "$T/gone" || { stop "не удалось подготовить список удаляемых файлов"; return 1; }
     fi
+}
+pi_swap() {
+    NREP=0; NDEL=0
     # «N of M» for the screen: every file the loop passes counts, the unchanged ones too — the screen asks how far the swap went,
     # not how much it wrote. About twenty writes a swap whatever M is: the panel asks every 2 s, and a write per file is a fork more
     # per file on the slowest stage (the swap on a USB drive).
@@ -895,6 +904,11 @@ cmd_install() {
     prog_stage chk        # the updater's checks go on here (manifest, paths, syntax) — the same stage, its time counts on
     pi_check_src || return 1
     _nn=$(pi_name "$SRC/VERSION"); _nc=$(pi_code "$SRC/VERSION")
+    if [ "$MODE" = rollback ] && [ -f "$ENODIA_DIR/ks-lib.sh" ]; then
+        . "$ENODIA_DIR/ks-lib.sh"
+        ks_downgrade_gate "$_nn" '' check "$SRC" || return 1
+        PI_KS_DOWNGRADE=1
+    fi
     _on=$(pi_name "$ENODIA_DIR/VERSION"); _oc=$(pi_code "$ENODIA_DIR/VERSION")
     # The installed version could have changed while the updater was staging the package.
     if [ -n "$PKG_RETRY_CODE" ] && [ "$PKG_RETRY_CODE" != "$_oc" ]; then
@@ -1003,6 +1017,11 @@ cmd_install() {
         if [ -s "$ENODIA_STATE/.transport" ] || [ -s "$ENODIA_STATE/.slots" ]; then
             sh "$ENODIA_DIR/transport.sh" rollback-guard "$T/man" || return 1
         fi
+        [ "$PI_KS_DOWNGRADE" = 0 ] || ks_downgrade_gate "$_nn" '' handoff "$SRC" || return 1
+        # H5: manual rollback to a pre-image snapshot must convert installed images to verified UPX first.
+        if [ -f "$ENODIA_DIR/gh-update.sh" ]; then
+            sh "$ENODIA_DIR/gh-update.sh" img-to-upx "$SRC" rollback strict || return 1
+        fi
         # A SOCKS-era plugin cannot retire a native interface or its staging journal.
         if grep -q '^    owned)' "$ENODIA_DIR/transport-trusttunnel.sh" 2>/dev/null &&
            ! grep -q '^    owned)' "$SRC/transport-trusttunnel.sh" 2>/dev/null; then
@@ -1025,6 +1044,7 @@ cmd_install() {
     if [ "${PI_WS:-0}" = 1 ]; then
         pi_ram_room 128 || return 1
     fi
+    pi_prepare_swap || return 1
     # Без снимка (набор не менялся) возвращать нечем — и незачем: замена свелась бы к правам. Сбой в такой замене — гонка с чужой
     # записью, и честнее сказать о ней, чем «вернуть» несуществующий снимок.
     if [ "$NOSNAP" != 1 ]; then
@@ -1034,7 +1054,8 @@ cmd_install() {
     if ! pi_swap; then
         [ "$NOSNAP" = 1 ] || pi_restore_swap
         PHASE=""
-        pi_unlock
+        # On an incompatible abort, EXIT drops the fallback lock before reopening killswitch admission.
+        [ -n "${KS_HANDOFF_PID:-}" ] || pi_unlock
         return 1
     fi
     # Free space now reflects the installed tree. Keep the code-workspace RAM ceiling for the log.
@@ -1086,6 +1107,24 @@ cmd_install() {
         fi
         return 3        # файлы новой версии уже на месте (контракт кодов — в шапке)
     fi
+    if [ "$MODE" = install ] && [ "$FRESH" = 0 ] && [ "$PKG_NEED_PRIOR" = 1 ] && [ -f "$ENODIA_DIR/packages.sh" ]; then
+        if [ -n "$T" ] && [ "${PI_KEEP:-0}" != 1 ]; then
+            if [ -z "${PI_T_ID:-}" ] || [ "$(update_ws_id "$T")" = "$PI_T_ID" ]; then
+                rm -rf "$T" 2>/dev/null; T=""
+            fi
+        fi
+        UPDATE_WS_CODE_KB= sh "$ENODIA_DIR/packages.sh" img-upgrade 2>/dev/null | while IFS= read -r _piu_l || [ -n "$_piu_l" ]; do
+            [ -n "$_piu_l" ] && log "$_piu_l"
+        done
+        # An old parent drops a joined lease without reaping our worker.
+        # Finish retries here, while its claim is still available.
+        if [ "${PI_WS:-0}" = 1 ] && ! update_ws_reap_work; then
+            update_ws_reap_work || update_ws_reap_work || {
+                stop "файлы новой версии на месте, но не удалось снять блокировку компонентов после обновления"
+                return 3
+            }
+        fi
+    fi
     if [ "$MODE" = rollback ]; then
         log "готово: работает ${_nn:-?} (код ${_nc:-?}). Правила примените: «Починить правила» или перезагрузка"
     elif [ "$FRESH" = 1 ]; then
@@ -1103,6 +1142,20 @@ cmd_install() {
 }
 
 case "$MODE" in
-    install|rollback) cmd_install ;;
+    install)
+        # A panel updater can still own the workspace after this installer exits. Pass only its
+        # identity, and let the detached component job acquire its own lease after that one drains.
+        _pi_parent_ws=${UPDATE_WS_TOKEN:-}
+        cmd_install || exit $?
+        [ -f "$ENODIA_DIR/packages.sh" ] || exit 0
+        pi_cleanup
+        trap - EXIT
+        (
+            unset UPDATE_WS_TOKEN UPDATE_WS_DIR UPDATE_WS_ID UPDATE_WS_KIND UPDATE_WS_RAM_BASE ENODIA_UPD_PROG
+            cd / || exit 1
+            exec sh "$ENODIA_DIR/packages.sh" complete-shared "$_nc" "$_pi_parent_ws"
+        ) </dev/null >/dev/null 2>&1 3>&- &
+        exit 0 ;;
+    rollback) cmd_install ;;
     *) echo "usage: $0 install <распакованный пакет> | rollback <распакованный снимок>" >&2; exit 2 ;;
 esac

@@ -502,7 +502,7 @@ safety_off() {
     #    Живые доп-выходы со СВОЕЙ несущей (table 100N) при этом продолжают работать — правильно.
     _sfo_rc=0
     ip_routes_absent 1000 || ip route flush table 1000 2>/dev/null || _sfo_rc=1
-    ip rule del fwmark 0x1 table 1000 2>/dev/null
+    ip rule del fwmark 0x1/0xffffffff table 1000 2>/dev/null; ip rule del fwmark 0x1$PBR_SUFFIX table 1000 2>/dev/null
     # Марки в mangle снимать не нужно и вредно копировать сюда список сетов: их у mark-core
     # ПЯТЬ (+слот-сеты), а здешняя копия отстала на двух и молча не снимала grp_vpn/enodia_ip_vpn/
     # geo_vpn. Без ip rule и без default марка ни на что не влияет, а вернёт её (и правильно)
@@ -556,7 +556,8 @@ safety_off() {
     fi
     echo FAILOPEN > "$WD_STATE" 2>/dev/null || return 1
 
-    printf "${YELLOW}[safety]${NC} %s, трафик весь напрямую\n" "${_dnsmsg:-DNS не менялся}"
+    [ ! -f "$ENODIA_STATE/.killswitch" ] || ks_notice
+    printf "${YELLOW}[safety]${NC} %s, ${KS_RU:-трафик весь напрямую}\n" "${_dnsmsg:-DNS не менялся}"
 }
 
 failover_safety_off() {
@@ -636,18 +637,19 @@ awg_record_live() {
 awg_direct_notice() (
     carrier_barred && return 0
     printf 'FAILOPEN\n' > "$WD_STATE"
+    [ ! -f "$ENODIA_STATE/.killswitch" ] || ks_notice
     _ad_prior=$(cat "$ENODIA_STATE/.transport" 2>/dev/null)
     case "$_ad_prior" in awg|xray|hy2|trusttunnel|byedpi|zapret) ;; *) _ad_prior= ;; esac
     if [ "$NF_LANG" = en ]; then
         _ad_reason='The new connection did not pass verification.'
         [ "$1" != 6 ] || _ad_reason='Could not install the new configuration.'
-        notify_event "switch-failopen" 3600 "VPN change failed, direct mode" \
-            "$_ad_reason The previous connection${_ad_prior:+ ($_ad_prior)} could not be restored. Internet access works directly."
+        notify_event "switch-failopen" 3600 "VPN change failed, ${KS_MODE_EN:-direct mode}" \
+            "$_ad_reason The previous connection${_ad_prior:+ ($_ad_prior)} could not be restored. ${KS_EN:-Internet access works directly.}"
     else
         _ad_reason='Новое подключение не прошло проверку.'
         [ "$1" != 6 ] || _ad_reason='Не удалось разложить новый конфиг.'
-        notify_event "switch-failopen" 3600 "Смена конфигурации VPN не удалась, прямой режим" \
-            "$_ad_reason Прежнее подключение${_ad_prior:+ ($_ad_prior)} не восстановилось. Интернет работает напрямую."
+        notify_event "switch-failopen" 3600 "Смена конфигурации VPN не удалась, ${KS_MODE_RU:-прямой режим}" \
+            "$_ad_reason Прежнее подключение${_ad_prior:+ ($_ad_prior)} не восстановилось. ${KS_RU:-Интернет работает напрямую.}"
     fi
 )
 
@@ -926,19 +928,20 @@ AmneziaWG (ключи, Endpoint), бинари в «Компонентах» и 
         _fo_taile="awg0 does not come up at all — the problem is NOT the server being down: check the
 AmneziaWG config (keys, Endpoint), the binaries in Components and free flash space."
     fi
+    [ ! -f "$ENODIA_STATE/.killswitch" ] || ks_notice
     if [ "$NF_LANG" = en ]; then
-        notify_event "failover-fail" 3600 "BE7000: VPN down, backups unavailable — direct mode" \
+        notify_event "failover-fail" 3600 "BE7000: VPN down, backups unavailable — ${KS_MODE_EN:-direct mode}" \
 "$_fo_heade, and no backup config came up
-(tried:${tried:- none}). The router is in DIRECT mode (safety_off): traffic and DNS
+(tried:${tried:- none}). ${KS_EN:-The router is in DIRECT mode (safety_off): traffic and DNS
 go around the VPN — if the ISP link is alive, the internet works; listed sites are
-unavailable.
+unavailable.}
 $_fo_taile"
     else
-        notify_event "failover-fail" 3600 "BE7000: VPN упал, резервы недоступны — прямой режим" \
+        notify_event "failover-fail" 3600 "BE7000: VPN упал, резервы недоступны — ${KS_MODE_RU:-прямой режим}" \
 "$_fo_head, и ни один резервный конфиг не поднялся
-(пробовал:${tried:- нет}). Роутер в ПРЯМОМ режиме (safety_off): трафик и DNS идут
+(пробовал:${tried:- нет}). ${KS_RU:-Роутер в ПРЯМОМ режиме (safety_off): трафик и DNS идут
 мимо VPN — если связь с провайдером есть, интернет работает; сайты из списка
-недоступны.
+недоступны.}
 $_fo_tail"
     fi
     return 1

@@ -68,7 +68,7 @@ gh_wan_clean() {
     return 1
 }
 gh_wan_run() {
-    local end=${GH_CHECK_END:-} now
+    local end=${GH_CHECK_END:-${GH_FETCH_DEADLINE:-}} now
     command -v flock >/dev/null 2>&1 || { echo "Нет flock — прямой канал GitHub недоступен" >&2; return 1; }
     mkdir -m 0711 "$GH_WAN_DIR" 2>/dev/null || :
     [ ! -L "$GH_WAN_DIR" ] && [ -d "$GH_WAN_DIR" ] &&
@@ -94,15 +94,6 @@ gh_wan_run() {
         "$@"
     ) 9<"$GH_WAN_DIR"
 }
-if [ "$1" = fetch-reap ]; then
-    reap_rc=0
-    if [ -e /tmp/enodia-byedpi-fetch.pid ] || [ -d /tmp/enodia-byedpi-fetch.users ] || [ -e /tmp/enodia-byedpi-fetch.log ]; then
-        sh "$ENODIA_DIR/transport-byedpi.sh" socks-down || reap_rc=1
-    fi
-    gh_wan_run reap || reap_rc=1
-    exit "$reap_rc"
-fi
-
 # Репозиторий-источник. Override: строка `владелец/репо` в $ENODIA_STATE/.gh-repo — ею тестовый
 # роутер переключается на черновой репозиторий, не трогая код. Форму ПРОВЕРЯЕМ: кривая строка
 # построила бы URL, который просто не резолвится, и отказ читался бы как «нет сети».
@@ -182,15 +173,84 @@ GH_WEB_IPS="140.82.121.4 140.82.112.4 140.82.114.3"
 # непредсказуемое имя. Прежние `/tmp/.enodia-gh-*.$$` угадывались по pid: процесс nobody (dnsmasq, пробы десинка) мог
 # заранее положить туда СВОЙ файл сумм и переписать его после закачки (бинарь-подмена при «сумма сошлась») или симлинк,
 # по которому root обрезал бы чужой файл (класс закрыт у подписи и пакета в ревью ветки pkg-update, круг 2; здесь — его
-# соседи). Создаём СРАЗУ: закачку гоняет фоновая подоболочка, каталог обязан быть до неё. Убирает его конец файла, не
-# trap (EXIT срабатывает и в фоновой подоболочке). Не создался — путь под /dev/null: любая запись туда откажет, и
-# проверка, которой нужна времянка, откажет вместе с ней — предсказуемого имени нет.
-case "$1" in
-    bin-arch|bin-purge|bin-stage-guard) GH_TMP= ;; # The checks work even with a full /tmp.
-    *) GH_TMP=$(mktemp -d /tmp/enodia-gh.XXXXXX 2>/dev/null) || GH_TMP= ;;
-esac
-[ -n "$GH_TMP" ] || GH_TMP=/dev/null/enodia-gh
-GH_CODE_FILE="$GH_TMP/code"
+# соседи). An inherited claim keeps the workspace alive even if its parent is killed.
+GH_TMP_BASE=/tmp
+GH_TMP_ROOT="$GH_TMP_BASE/enodia-gh-work"
+GH_TMP_PREFIX="$GH_TMP_ROOT/enodia-gh"
+GH_TMP_MARK=.enodia-gh-owner
+gh_tmp_root() {
+    [ ! -L "$GH_TMP_BASE" ] && [ "$(readlink -f "$GH_TMP_BASE")" = "$GH_TMP_BASE" ] || return 1
+    [ ! -L "$GH_TMP_ROOT" ] || return 1
+    [ -d "$GH_TMP_ROOT" ] || { [ "$1" = create ] && mkdir -m 700 "$GH_TMP_ROOT" 2>/dev/null; }
+    [ ! -L "$GH_TMP_ROOT" ] && [ -d "$GH_TMP_ROOT" ] &&
+        [ "$(stat -c '%a:%u' "$GH_TMP_ROOT" 2>/dev/null)" = "700:$_gh_tmp_uid" ]
+}
+gh_tmp_delete() (
+    [ ! -L "$1/$GH_TMP_MARK" ] && [ -f "$1/$GH_TMP_MARK" ] || exit 1
+    case "$(cat "$1/$GH_TMP_MARK" 2>/dev/null)" in
+        flock)
+            [ ! -L "$1" ] && [ -d "$1" ] || exit 1
+            exec 8<"$1" || exit 1
+            flock -n 8 || exit 1 ;;
+        mkdir)
+            mkdir "$1/.reap" 2>/dev/null || exit 1
+            for _gt_child in "$1"/.child.*; do
+                [ -d "$_gt_child" ] || continue
+                if kill -0 "${_gt_child##*.}" 2>/dev/null; then
+                    rmdir "$1/.reap"
+                    exit 1
+                fi
+            done ;;
+        *) exit 1 ;;
+    esac
+    rm -rf "$1"
+)
+gh_tmp_sweep() {
+    local _gts_dir _gts_name _gts_pid _gts_random _gts_mtime _gts_ps _gts_dir_mode
+    [ ! -L "$GH_TMP_BASE" ] && [ "$(readlink -f "$GH_TMP_BASE")" = "$GH_TMP_BASE" ] || return 0
+    set -- "$GH_TMP_BASE"/enodia-gh.*
+    if gh_tmp_root read; then set -- "$@" "$GH_TMP_PREFIX".*; fi
+    for _gts_dir do
+        [ ! -L "$_gts_dir" ] && [ -d "$_gts_dir" ] || continue
+        _gts_name=${_gts_dir##*/enodia-gh.}
+        _gts_pid=${_gts_name%%.*}; _gts_random=${_gts_name##*.}
+        case "$_gts_random" in *[!A-Za-z0-9]*) continue ;; esac
+        [ "${#_gts_random}" = 6 ] || continue
+        _gts_dir_mode=$(stat -c '%a:%u' "$_gts_dir" 2>/dev/null)
+        [ "$_gts_dir_mode" = "700:$_gh_tmp_uid" ] || continue
+        if [ "$_gts_pid" = "$_gts_name" ]; then
+            # The old format had no PID. Only reclaim old empty directories, and defer while another updater is alive.
+            _gts_mtime=$(stat -c '%Y' "$_gts_dir" 2>/dev/null)
+            case "$_gts_mtime" in ''|*[!0-9]*) continue ;; esac
+            command -v age_since >/dev/null 2>&1 && [ "$(age_since "$_gts_mtime")" -gt 86400 ] || continue
+            _gts_ps=$(ps w 2>/dev/null) || continue
+            printf '%s\n' "$_gts_ps" | awk -v owner="$$" '$1 != owner && /[g]h-update\.sh([[:space:]]|$)/ { live=1 } END { exit !live }' && continue
+            rmdir "$_gts_dir" 2>/dev/null || :
+        else
+            case "$_gts_pid" in ''|0*|*[!0-9]*) continue ;; esac
+            [ "$_gts_name" = "$_gts_pid.$_gts_random" ] || continue
+            kill -0 "$_gts_pid" 2>/dev/null && continue
+            case "$_gts_dir" in
+                "$GH_TMP_ROOT"/*)
+                    gh_tmp_delete "$_gts_dir" 2>/dev/null || rmdir "$_gts_dir" 2>/dev/null || : ;;
+                *) rmdir "$_gts_dir" 2>/dev/null || : ;;
+            esac
+        fi
+    done
+}
+gh_tmp_create() {
+    local dir mode=mkdir
+    gh_tmp_root create || return 1
+    dir=$(mktemp -d "$GH_TMP_PREFIX.$$.XXXXXX" 2>/dev/null) || return 1
+    if command -v flock >/dev/null 2>&1; then
+        exec 8<"$dir" || return 1
+        flock -n 8 || return 1
+        mode=flock
+    fi
+    printf '%s\n' "$mode" > "$dir/$GH_TMP_MARK" || return 1
+    GH_TMP=$dir
+    GH_TMP_MODE=$mode
+}
 gh_code_reset() { : > "$GH_CODE_FILE" 2>/dev/null; }
 gh_code_note() {
     case "$1" in ''|000) return 0 ;; esac   # 000 = не соединились, это не ответ сервера
@@ -231,7 +291,7 @@ gh_code_refused() { case "$(gh_code_get)" in 429|403) return 0 ;; *) return 1 ;;
 # шим: старая установка без свежей библиотеки обязана вести себя ровно как раньше, а не падать.
 if [ -f "$ENODIA_DIR/dns-lib.sh" ]; then . "$ENODIA_DIR/dns-lib.sh"; fi
 command -v curl_ca_opt >/dev/null 2>&1 || curl_ca_opt() { return 0; }
-if ! command -v uptime_s >/dev/null 2>&1 && [ -f "$ENODIA_DIR/clock-lib.sh" ]; then . "$ENODIA_DIR/clock-lib.sh"; fi
+if [ -f "$ENODIA_DIR/clock-lib.sh" ] && ! command -v age_since >/dev/null 2>&1; then . "$ENODIA_DIR/clock-lib.sh"; fi
 command -v uptime_s >/dev/null 2>&1 || uptime_s() { _cl_u=$(awk '{print int($1)}' /proc/uptime 2>/dev/null); case "$_cl_u" in ''|*[!0-9]*) _cl_u=999999999 ;; esac; echo "$_cl_u"; }
 # Keep the CGI deadline when dns-lib is missing during a partial upgrade.
 command -v _dns_time_left >/dev/null 2>&1 || _dns_time_left() {
@@ -296,12 +356,19 @@ gh_pin_hosts() {
         *)                      echo "" ;;
     esac
 }
+gh_fetch_left() {   # $1 = cap -> remaining seconds under GH_FETCH_DEADLINE (or $1 if unset), rc=1 on expiry
+    [ -n "${GH_FETCH_DEADLINE:-}" ] || { echo "$1"; return 0; }
+    _gfl_now=$(uptime_s); _gfl_rem=$((GH_FETCH_DEADLINE - _gfl_now))
+    [ "$_gfl_now" != 999999999 ] && [ "$_gfl_rem" -gt 0 ] || return 1
+    [ "$_gfl_rem" -lt "$1" ] && echo "$_gfl_rem" || echo "$1"
+}
 gh_wan_curl() {   # max time, URL, curl arguments
     local limit=$1 url=$2 curl_path
     shift 2
     # A firewall reload may have removed the exemption during the previous attempt.
     gh_wan_ensure || return 1
     if [ -n "$GH_CHECK_END" ]; then limit=$(_dns_time_left "$limit") || return 28; fi
+    if [ -n "${GH_FETCH_DEADLINE:-}" ]; then limit=$(gh_fetch_left "$limit") || return 28; fi
     curl_path=$(command -v curl) || return 1
     start-stop-daemon -S -c "$GH_WAN_UID:$GH_WAN_GID" -u "$GH_WAN_UID" -x "$curl_path" -- \
         -q --noproxy '*' --max-time "$limit" "$@" "$url"
@@ -339,6 +406,7 @@ gh_curl_out() (   # output, command, curl arguments (normal: URL last)
     fi
     _gco_pipe="$_gco_out.pipe"
     [ "$_gco_cmd" != gh_wan_curl ] || _gco_pipe="$GH_WAN_BODY"
+    [ ! -p "$_gco_pipe" ] || rm -f "$_gco_pipe" || return 1
     (umask 077; mkfifo "$_gco_pipe") || return 1
     trap 'rm -f "$_gco_pipe"' EXIT
     trap 'exit 1' INT TERM HUP PIPE
@@ -375,6 +443,7 @@ gh_get_round() {   # url output CA-option [wan]
             if [ "$mode" = wan ]; then : > "$out" || return 1; fi
             limit=$CURL_TIMEOUT
             if [ -n "$GH_CHECK_END" ]; then limit=$(_dns_time_left 8) || break 2; fi
+            if [ -n "${GH_FETCH_DEADLINE:-}" ]; then limit=$(gh_fetch_left "$limit") || { rc=28; break 2; }; fi
             if [ -n "$GH_DL_TOTAL" ]; then prog_dl "$GH_DL_TOTAL" "$GH_DL_PATH"; fi
             code=$(gh_pin_curl "$mode" "$limit" "$url" "$ca" "$out" "$@" 2>/dev/null)
             rc=$?
@@ -418,7 +487,7 @@ gh_get() {
         return 0
     fi
     _gg_rc=$?
-    if [ "$_gg_rc" = 60 ] && [ -z "$_gg_ca" ] && gh_ca_probe "$_gg_url"; then
+    if [ "$_gg_rc" = 60 ] && [ -z "$_gg_ca" ] && gh_fetch_left 1 >/dev/null && gh_ca_probe "$_gg_url"; then
         _gg_ca=$(gh_ca_opt)
         if gh_get_round "$_gg_url" "$_gg_out" "$_gg_ca"; then
             GH_DL_TOTAL=$_gg_old_tot; GH_DL_PATH=$_gg_old_path; GH_GET_LIMIT=$_gg_old_lim
@@ -426,9 +495,10 @@ gh_get() {
         fi
         _gg_rc=$?
     fi
-    if [ "$_gg_rc" != 22 ] && [ ! -e "$GH_TMP/limit" ] && ! gh_code_refused && [ -n "$(gh_pin_hosts "$_gg_url")" ]; then
+    if [ "$_gg_rc" != 22 ] && [ ! -e "$GH_TMP/limit" ] && ! gh_code_refused && gh_fetch_left 1 >/dev/null && [ -n "$(gh_pin_hosts "$_gg_url")" ]; then
         # Leave the synchronous check time for the pinned WAN round after trying the ordinary route.
-        if [ -n "$GH_CHECK_END" ]; then DNS_SEED_DEADLINE=$GH_CHECK_END; fi
+        if [ -n "$GH_CHECK_END" ]; then DNS_SEED_DEADLINE=$GH_CHECK_END
+        elif [ -n "${GH_FETCH_DEADLINE:-}" ]; then DNS_SEED_DEADLINE=$GH_FETCH_DEADLINE; fi
         gh_wan_run gh_wan_get "$_gg_url" "$_gg_out"
         _gg_rc=$?
     else
@@ -442,6 +512,16 @@ gh_get() {
 # переживает и докачивал бы в ОЗУ/на флеш уже ничей `.dl`. Потомков — ВСЕХ уровней —
 # собираем, ПОКА жив родитель: после его смерти их PPid = 1. `.dl` снимаем и без живого фона: файл лежит рядом с местом установки
 # до самого `mv` (проверки размера, ELF и суммы — секунды), а это пик 20-МБ /data.
+gh_get_bg() {
+    if [ "$GH_TMP_MODE" = mkdir ]; then
+        # /proc/self is this shell when opened by the read builtin.
+        local worker_pid worker_rest
+        read -r worker_pid worker_rest < /proc/self/stat || return 1
+        mkdir "$GH_TMP/.child.$worker_pid" 2>/dev/null || return 1
+        [ ! -d "$GH_TMP/.reap" ] || return 1
+    fi
+    gh_get "$@"
+}
 gh_bg_stop() {
     if [ -n "$GH_BGPID" ] && command -v proc_tree_kill >/dev/null 2>&1; then   # the tree's owner — daemon-lib.sh (frozen first)
         proc_tree_kill "$GH_BGPID"
@@ -467,7 +547,11 @@ gh_bg_stop() {
 }
 # Signals ignored for the cleanup itself (review s.177): in busybox ash a second trapped signal inside the EXIT trap runs `exit 1`
 # and drops the rest of it — between proc_tree_kill's STOP and its CONT that left the download tree frozen for good.
-gh_exit() { trap '' INT TERM HUP PIPE; gh_bg_stop; }
+gh_exit() {
+    trap '' INT TERM HUP PIPE
+    gh_bg_stop
+    case "$GH_TMP" in "$GH_TMP_PREFIX.$$".*) rm -rf "$GH_TMP" 2>/dev/null ;; esac
+}
 trap 'gh_exit' EXIT
 trap 'exit 1' INT TERM HUP PIPE
 # --- ДОСТИЖИМОСТЬ raw.githubusercontent (НЕ наличие файла). Для pre-check в proto-install:
@@ -572,6 +656,27 @@ elf_ok() {
     rm -f "$m" "$t"
     return $rc
 }
+sqfs_ok() {
+    f="$1"
+    command -v cmp >/dev/null 2>&1 || return 0
+    m="$GH_TMP/sqfsmagic"; t="$GH_TMP/sqfshead"
+    printf 'hsqs' > "$m" 2>/dev/null || { rm -f "$m" "$t"; return 0; }
+    head -c 4 "$f" > "$t" 2>/dev/null
+    cmp -s "$m" "$t"; rc=$?
+    rm -f "$m" "$t"
+    return $rc
+}
+bin_magic_ok() {
+    case "$1" in
+        *.sqfs) sqfs_ok "$2" ;;
+        *)      elf_ok "$2" ;;
+    esac
+}
+bin_name_ok() {
+    _bno=${1%.sqfs}
+    case "$_bno" in ''|*[!a-z0-9-]*) return 1 ;; esac
+    return 0
+}
 
 # --- СУММЫ РЕПО (SHA256SUMS) — ТОЛЬКО ДЛЯ СВЕРКИ КОДА ПРЕЖНИХ УСТАНОВОК ---------------------------------
 # Формат — coreutils: «<64hex>␠␠<репо-путь>» (на ПК/Linux его читает `sha256sum -c SHA256SUMS`). Суммы едут ТЕМ ЖЕ каналом, что и
@@ -583,7 +688,6 @@ elf_ok() {
 # 30.07.2026), считает стоковый openssl 1.1.1l, который уже вендорится ради notify.sh/panel-tls/
 # totp.sh. Цена незаметна: 8-МБ xray хешируется меньше секунды.
 SUMS_REL=SHA256SUMS
-SUMS_CACHE="$GH_TMP/sums"
 SUMS_STATE=            # ''=ещё не пробовали · ok=скачали · no=в репо нет
 
 # sha256 файла (64 hex) или пусто, если считать нечем. `openssl dgst` печатает «SHA256(f)= hex»
@@ -622,19 +726,20 @@ sums_load() {
 # Base64 preserves the NULs in e_machine without a scratch file or an od applet.
 # Downloads retain the historical fallback. Destructive maintenance needs a verdict.
 bin_arch() {
+    _ba_req=${1%.sqfs}
     _class=$(dd if=/bin/busybox bs=1 count=5 2>/dev/null | base64)
     _machine=$(dd if=/bin/busybox bs=1 skip=18 count=2 2>/dev/null | base64)
     case "$_class:$_machine" in
         'f0VMRgI=:twA=') echo arm64; return 0 ;;
         'f0VMRgE=:KAA=') : ;;
-        *) [ "$1" != trusttunnel-client ] || return 1
-           [ "$1" = strict ] || return 0
+        *) [ "$_ba_req" != trusttunnel-client ] || return 1
+           [ "$_ba_req" = strict ] || return 0
            echo 'soft-float: purge skipped (BusyBox ELF architecture unknown)' >&2; return 1 ;;
     esac
     _reason=cpuinfo
     if _cpu=$(cat /proc/cpuinfo 2>/dev/null); then
         _reason='cpuinfo Features'
-        _ab=$(printf '%s\n' "$_cpu" | awk -v binary="$1" '
+        _ab=$(printf '%s\n' "$_cpu" | awk -v binary="$_ba_req" '
             BEGIN { seen=0; missing=0; bad=0 }
             tolower($0) ~ /^[ \t]*features[ \t]*:/ {
                 sub(/^[^:]*:/, ""); $0=tolower($0); seen++
@@ -650,15 +755,15 @@ bin_arch() {
             END { if (seen && !bad) print (missing ? "armv7sf" : "armv7") }
         ')
         if [ -n "$_ab" ]; then
-            [ "$1" != trusttunnel-client ] || [ "$_ab" = armv7 ] || return 1
+            [ "$_ba_req" != trusttunnel-client ] || [ "$_ab" = armv7 ] || return 1
             echo "$_ab"; return 0
         fi
     fi
-    if [ "$1" = strict ]; then
+    if [ "$_ba_req" = strict ]; then
         echo "soft-float: purge skipped ($_reason unavailable or incomplete)" >&2
         return 1
     fi
-    [ "$1" != trusttunnel-client ] || return 1
+    [ "$_ba_req" != trusttunnel-client ] || return 1
     echo armv7
 }
 
@@ -687,7 +792,8 @@ BM_FILE="$ENODIA_DIR/$BM_REL"
 # «порог обрыва закачки» = MIN (иначе 563-КБ armv7-сборка https-dns-proxy забракует законные
 # 21 КБ arm64). Одна функция, режим параметром — двух копий разбора не заводим.
 bin_arch_for() {
-    if [ "$1" != trusttunnel-client ] && [ "$BA_DONE" = 1 ]; then printf '%s\n' "$BA_VAL"
+    _baf_req=${1%.sqfs}
+    if [ "$_baf_req" != trusttunnel-client ] && [ "$BA_DONE" = 1 ]; then printf '%s\n' "$BA_VAL"
     else bin_arch "$1"; fi
 }
 bm_field() {
@@ -849,33 +955,61 @@ bin_purge_report() {
         [ ! -d "$_bpr_log" ] && mv -f "$_bpr_tmp" "$_bpr_log"; } 2>/dev/null || rm -f "$_bpr_tmp"
     return 1
 }
-# Где лежат бинари — у владельца ответа (store-lib.sh::bin_path), ОДНИМ заходом в библиотеку на весь срез: «имя путь» построчно.
+# Где лежат бинари — у владельца ответа (store-lib.sh), ОДНИМ заходом в библиотеку на весь срез:
+# «имя⇥форма⇥файл-на-диске⇥путь-запуска» построчно. Для образа файл — `<dir>/<name>.sqfs` (его
+# сверяем с манифестом), а путь запуска — `/tmp/enodia-img/<name>/<name>` (его сверяем с `/proc/<pid>/exe`).
 bs_paths() {
     if [ -f "$ENODIA_DIR/store-lib.sh" ]; then
-        ( . "$ENODIA_DIR/store-lib.sh" >/dev/null 2>&1; for _n in "$@"; do printf '%s %s\n' "$_n" "$(bin_path "$_n")"; done )
-    else for _n in "$@"; do printf '%s %s\n' "$_n" "$ENODIA_BIN/$_n"; done; fi
+        ( . "$ENODIA_DIR/store-lib.sh" >/dev/null 2>&1
+          for _n in "$@"; do
+              _fm=$(command -v bin_form >/dev/null 2>&1 && bin_form "$_n"); [ -n "$_fm" ] || _fm=upx
+              _ff=$(command -v bin_file >/dev/null 2>&1 && bin_file "$_n" || bin_path "$_n")
+              printf '%s\t%s\t%s\t%s\n' "$_n" "$_fm" "$_ff" "$(bin_path "$_n")"
+          done )
+    else
+        for _n in "$@"; do printf '%s\tupx\t%s\t%s\n' "$_n" "$ENODIA_BIN/$_n" "$ENODIA_BIN/$_n"; done
+    fi
 }
-# 0 = живой процесс исполняет ДРУГУЮ сборку этого бинаря (файл заменили под ним). Список — из $BS_DEL.
-# «Та же сборка» по хешу удалённого exe запоминаем В ОЗУ (`$BS_RUN_SAME`, ключ «pid размер mtime + sha стоящего»): после переезда
-# на накопитель демон работает с удалённого файла до перезапуска, и без памяти КАЖДЫЙ показ экрана и каждый клик плана заново
-# читал 8 МБ xray на каждый экземпляр (ревью ветки, круг 2). Ключ с pid — перезапуск даёт новый; файл гибнет с ребутом.
+bs_scan_procs() {   # single /proc/[0-9]*/exe scan for deleted UPX (BS_DEL) and live/detached image (BS_IMG)
+    _bsp_p=${BS_PROC:-/proc}
+    _bsp_ls=$(ls -l "$_bsp_p"/[0-9]*/exe 2>/dev/null)
+    BS_DEL=$(printf '%s\n' "$_bsp_ls" | sed -n "s#^.* $_bsp_p/\\([0-9][0-9]*\\)/exe -> \\(.*\\) (deleted)\$#\\1 \\2#p")
+    BS_IMG=$(command -v img_procs_from_ls >/dev/null 2>&1 && printf '%s\n' "$_bsp_ls" | img_procs_from_ls "$_bsp_p" || :)
+}
+# 0 = живой процесс исполняет ДРУГУЮ сборку этого бинаря (файл заменили под ним). Список — из $BS_DEL и $BS_IMG.
+# «Та же сборка» по хешу удалённого/отсоединённого exe запоминаем В ОЗУ (`$BS_RUN_SAME`, ключ «pid размер mtime + sha стоящего»):
+# после переезда на накопитель демон работает с удалённого файла до перезапуска, и без памяти КАЖДЫЙ показ экрана и каждый клик
+# плана заново читал 8 МБ xray на каждый экземпляр (ревью ветки, круг 2). Ключ с pid — перезапуск даёт новый; файл гибнет с ребутом.
 BS_RUN_SAME=/tmp/enodia-bin-run.same
 # The pids themselves (one per line), not just "is there one": the restart in Components has to know WHICH processes, so it can
 # hand each to its owner (packages.sh::rst_unit). One loop serves both answers, so "flagged stale" and "restarted" can't disagree.
-bs_stale_pids() {   # $1 = имя, $2 = путь стоящего, $3 = его sha
-    [ -n "$BS_DEL" ] || return 0
+bs_stale_pids() {   # $1 = имя, $2 = путь исполняемого (`bin_path`), $3 = sha (для UPX) или пусто (для образа: считаем лениво по $2), $4 = form (upx|image)
+    [ -n "$BS_DEL" ] || [ -n "$BS_IMG" ] || return 0
+    _bsp_proc=${BS_PROC:-/proc}
     _brs=$(stat -c %s "$2" 2>/dev/null)
-    printf '%s\n' "$BS_DEL" | while read -r _bpid _bpath; do
-        [ "${_bpath##*/}" = "$1" ] || continue
-        _bps=$(stat -L -c '%s %Y' "/proc/$_bpid/exe" 2>/dev/null) || continue
-        [ "${_bps% *}" = "$_brs" ] || { echo "$_bpid"; continue; }
-        _brk="$_bpid $_bps $3"
-        grep -qxF "$_brk" "$BS_RUN_SAME" 2>/dev/null && continue
-        if [ "$(file_sha256 "/proc/$_bpid/exe")" = "$3" ]; then echo "$_brk" >> "$BS_RUN_SAME" 2>/dev/null; else echo "$_bpid"; fi
+    _bdi=$(stat -c '%d:%i' "$2" 2>/dev/null)
+    _brh=""; [ "${4:-upx}" != image ] && _brh=$3
+    _bsp_check() {
+        _bpid=$1
+        if [ -n "$_bdi" ]; then
+            _bpdi=$(stat -L -c '%d:%i' "$_bsp_proc/$_bpid/exe" 2>/dev/null) || return 0
+            [ "$_bpdi" = "$_bdi" ] && return 0
+        fi
+        _bps=$(stat -L -c '%s %Y' "$_bsp_proc/$_bpid/exe" 2>/dev/null) || return 0
+        [ -n "$_brs" ] && [ "${_bps% *}" = "$_brs" ] || { echo "$_bpid"; return 0; }
+        [ -n "$_brh" ] || _brh=$(file_sha256 "$2")
+        [ -n "$_brh" ] || { echo "$_bpid"; return 0; }
+        _brk="$_bpid $_bps $_brh"
+        grep -qxF "$_brk" "$BS_RUN_SAME" 2>/dev/null && return 0
+        if [ "$(file_sha256 "$_bsp_proc/$_bpid/exe")" = "$_brh" ]; then echo "$_brk" >> "$BS_RUN_SAME" 2>/dev/null; else echo "$_bpid"; fi
+    }
+    { [ -z "$BS_DEL" ] || printf '%s\n' "$BS_DEL" | awk -v n="$1" '{ x=$2; sub(/^.*\//,"",x); if (x==n) print $1 }'
+      [ -z "$BS_IMG" ] || printf '%s\n' "$BS_IMG" | awk -v n="$1" '$2 == n { print $1 }'; } | while read -r _bpid; do
+        [ -n "$_bpid" ] && _bsp_check "$_bpid"
     done
     return 0
 }
-bs_run_old() { [ -n "$(bs_stale_pids "$1" "$2" "$3" | head -n 1)" ]; }
+bs_run_old() { [ -n "$(bs_stale_pids "$1" "$2" "$3" "$4" | head -n 1)" ]; }
 # bin-status [имя…] — строка на бинарь: имя⇥состояние⇥стоит⇥доступна⇥работает.
 #   состояние: absent (файла нет) · current (хеш совпал с опубликованной сборкой своей арки) · outdated (манифест знает хеш
 #   своей арки, и он другой — новая сборка приехала с обновлением кода)
@@ -883,29 +1017,34 @@ bs_run_old() { [ -n "$(bs_stale_pids "$1" "$2" "$3" | head -n 1)" ]; }
 #   стоит — версия стоящего, если её удалось узнать; доступна — версия в манифесте; работает — `old`, когда живой процесс
 #   исполняет сборку, которую уже заменили. Без имён — все бинари манифеста.
 # В СЕТЬ НЕ ХОДИТ: манифест лежит в каталоге кода (его зовут синхронно экран «Компоненты», план движка и дамп).
-bm_names() { [ -s "$BM_FILE" ] && awk -F'\t' '$1 !~ /^#/ && NF >= 4 { print $1 }' "$BM_FILE" | sort -u; }
-bs_pick() { printf '%s\n' "$_bsp" | awk -v n="$1" '$1 == n { sub(/^[^ ]* /, ""); print; exit }'; }   # из bs_paths — путь имени $1
+bm_names() { [ -s "$BM_FILE" ] && awk -F'\t' '$1 !~ /^#/ && $1 !~ /\.sqfs$/ && NF >= 4 { print $1 }' "$BM_FILE" | sort -u; }
+bs_pick_col() { printf '%s\n' "$_bsp" | awk -F'\t' -v n="$1" -v c="$2" '$1 == n { print $c; exit }'; }
 bin_status() {
     BA_VAL=$(bin_arch); BA_DONE=1
-    BS_DEL=$(exe_deleted)   # процессы, исполняющие удалённый файл, — у владельца (daemon-lib.sh; сорсится ниже, до разбора вербов)
+    bs_scan_procs
     _bsn="$*"
     [ -n "$_bsn" ] || _bsn=$(bm_names)
     _bsp=$(bs_paths $_bsn)
     for _n in $_bsn; do
-        _p=$(bs_pick "$_n")
-        _av=$(bm_field "$_n" 4 max)
-        if [ -z "$_p" ] || [ ! -f "$_p" ]; then printf '%s\tabsent\t\t%s\t\n' "$_n" "$_av"; continue; fi
-        _h=$(bs_sha "$_n" "$_p")
+        _fm=$(bs_pick_col "$_n" 2); [ -n "$_fm" ] || _fm=upx
+        _fp=$(bs_pick_col "$_n" 3)
+        _rp=$(bs_pick_col "$_n" 4)
+        _mn="$_n"; [ "$_fm" = image ] && _mn="$_n.sqfs"
+        _av=$(bm_field "$_mn" 4 max); [ -n "$_av" ] || _av=$(bm_field "$_n" 4 max)
+        if [ -z "$_fp" ] || [ ! -f "$_fp" ]; then printf '%s\tabsent\t\t%s\t\n' "$_n" "$_av"; continue; fi
+        _h=$(bs_sha "$_mn" "$_fp")
         _st=unknown; _cv=""; _run=""
         if [ -n "$_h" ]; then
-            _cv=$(bm_ver_of "$_n" "$_h")
+            _cv=$(bm_ver_of "$_mn" "$_h")
             if [ -n "$_cv" ]; then
-                _st=current; bs_ver_note "$_n" "$_p" "$_h" "$_cv"
+                _st=current; bs_ver_note "$_mn" "$_fp" "$_h" "$_cv"
             else
-                _cv=$(bs_ver_known "$_n" "$_h")
-                _bx=$(bm_field "$_n" 5 max); [ "${#_bx}" = 64 ] && _st=outdated
+                _cv=$(bs_ver_known "$_mn" "$_h")
+                _bx=$(bm_field "$_mn" 5 max); [ "${#_bx}" = 64 ] && _st=outdated
             fi
-            bs_run_old "$_n" "$_p" "$_h" && _run=old
+            if [ -f "$_rp" ]; then
+                bs_run_old "$_n" "$_rp" "$_h" "$_fm" && _run=old
+            fi
         fi
         printf '%s\t%s\t%s\t%s\t%s\n' "$_n" "$_st" "$_cv" "$_av" "$_run"
     done
@@ -914,16 +1053,19 @@ bin_status() {
 # bin-stale [имя…] — WHO runs a replaced build: one line `pid⇥имя` per process. Same judgement as bin-status's `old` (bs_stale_pids),
 # for the restart in Components. Empty output = nothing to restart. No network, like bin-status.
 bin_stale() {
-    BS_DEL=$(exe_deleted)
-    [ -n "$BS_DEL" ] || return 0
+    bs_scan_procs
+    [ -n "$BS_DEL" ] || [ -n "$BS_IMG" ] || return 0
     _bsn="$*"
     [ -n "$_bsn" ] || _bsn=$(bm_names)
     _bsp=$(bs_paths $_bsn)
     for _n in $_bsn; do
-        _p=$(bs_pick "$_n")
-        [ -n "$_p" ] && [ -f "$_p" ] || continue
-        _h=$(bs_sha "$_n" "$_p"); [ -n "$_h" ] || continue
-        bs_stale_pids "$_n" "$_p" "$_h" | while read -r _sp; do printf '%s\t%s\n' "$_sp" "$_n"; done
+        _fm=$(bs_pick_col "$_n" 2); [ -n "$_fm" ] || _fm=upx
+        _fp=$(bs_pick_col "$_n" 3)
+        _rp=$(bs_pick_col "$_n" 4)
+        _mn="$_n"; [ "$_fm" = image ] && _mn="$_n.sqfs"
+        [ -n "$_fp" ] && [ -f "$_fp" ] && [ -f "$_rp" ] || continue
+        _h=$(bs_sha "$_mn" "$_fp"); [ -n "$_h" ] || continue
+        bs_stale_pids "$_n" "$_rp" "$_h" "$_fm" | while read -r _sp; do printf '%s\t%s\n' "$_sp" "$_n"; done
     done
     return 0
 }
@@ -958,10 +1100,12 @@ fetch_bin() {
     # Файл, загруженный с компьютера (bin-stage), — первым: человек положил его именно потому, что GitHub недоступен. Затем — скачанный
     # заранее движком (bin-prefetch). Чужой каталог — мимо, не трогая его файлов (разбор у bstage_ok). Закачка заранее сама локальные
     # источники не спрашивает (FB_NOLOCAL).
+    FB_WHY=""
     if [ "$FB_NOLOCAL" != 1 ]; then
         if bstage_ok && [ -f "$BIN_STAGE/$name" ] && fetch_bin_staged "$name" "$dst"; then return 0; fi
         if bstage_ok "$BIN_PREFETCH" && [ -f "$BIN_PREFETCH/$name" ] && fetch_bin_staged "$name" "$dst" "$BIN_PREFETCH"; then return 0; fi
     fi
+    [ "${FB_LOCAL_ONLY:-0}" != 1 ] || { log "[fetch-bin] FAIL: ${FB_WHY:-подготовленный файл $name пропал}"; return 1; }
     if [ -z "$FB_ARCH" ]; then log "[fetch-bin] FAIL: архитектуру роутера опознать не вышло — какую сборку $name ставить, неизвестно"; return 1; fi
     _fbl=$(bm_line "$name" "$FB_ARCH"); FB_WANT=${_fbl#* }; FB_SIZE=${_fbl%% *}
     if [ "${#FB_WANT}" != 64 ]; then
@@ -977,6 +1121,7 @@ fetch_bin() {
     # жив и файл там есть, — сбой следующего канала (сеть, 429 резерва) перебил бы честное «обновите систему» (ревью ветки, круг 1).
     _fbw=""; _fbo=0; _bref=0; _brc=
     for _bsrc in $(bin_srcs "$_rel"); do
+        gh_fetch_left 1 >/dev/null || { [ -n "$_fbw" ] || _fbw="превышено время ожидания закачки $name"; break; }
         if fetch_bin_one "$_bsrc" "$_rel" "$name" "$dst" "$minsz"; then return 0; fi
         [ "$FB_OTHER" = 1 ] && _fbo=1
         [ "$_fbo" = 1 ] && continue
@@ -1049,7 +1194,7 @@ bm_line() {
 cmd_bin_stage() {
     _sn="$1"; _sf="$2"
     _stage_arch=$(bin_arch "$_sn") || { echo 'FAIL: TrustTunnel requires ARM64 or ARMv7 VFPv3'; return 1; }
-    case "$_sn" in ''|*[!a-z0-9-]*) rm -f "$_sf"; echo "FAIL: имя компонента не по форме"; return 1 ;; esac
+    bin_name_ok "$_sn" || { rm -f "$_sf"; echo "FAIL: имя компонента не по форме"; return 1; }
     [ -f "$_sf" ] || { echo "FAIL: файл не получен"; return 1; }
     bstage_dir || { rm -f "$_sf"; echo "FAIL: не завести своё хранилище в /tmp (место в ОЗУ?)"; return 1; }
     _sl=$(bm_line "$_sn" "$_stage_arch")
@@ -1074,7 +1219,8 @@ cmd_bin_stage() {
     fi
     # Уже стоит ЭТА сборка — принимать нечего: перечень убрал бы файл тут же, а «принят — его поставит установка» было бы неправдой
     # (ревью с.88, круг 2). Хеш стоящего — из кэша bin-status (bs_sha), тот же ответ, что у перечня.
-    _sp=$(bs_paths "$_sn" | cut -d' ' -f2-)
+    _snb=${_sn%.sqfs}
+    _sp=$(bs_paths "$_snb" | awk -F'\t' 'NR==1{print $3}')
     if [ -f "$_sp" ] && [ "$(bs_sha "$_sn" "$_sp")" = "$_ssh" ]; then
         rm -f "$_sf"; echo "FAIL: «$_sn» $(bm_field "$_sn" 4 max) уже стоит — загружать не нужно"; return 1
     fi
@@ -1095,10 +1241,11 @@ cmd_bin_staged() {
     for _bf in "$BIN_STAGE"/*; do
         [ -f "$_bf" ] || continue
         _bn=${_bf##*/}
-        case "$_bn" in ''|*[!a-z0-9-]*) continue ;; esac
+        bin_name_ok "$_bn" || continue
         _bl=$(bm_line "$_bn"); _bm=${_bl#* }
         if [ "${#_bm}" != 64 ] || [ "$(cat "$_bf.sha" 2>/dev/null)" != "$_bm" ]; then rm -f "$_bf" "$_bf.sha"; continue; fi
-        _bp=$(bs_paths "$_bn" | cut -d' ' -f2-)
+        _bnb=${_bn%.sqfs}
+        _bp=$(bs_paths "$_bnb" | awk -F'\t' 'NR==1{print $3}')
         if [ -f "$_bp" ] && [ "$(bs_sha "$_bn" "$_bp")" = "$_bm" ]; then rm -f "$_bf" "$_bf.sha"; continue; fi
         echo "$_bn"
     done
@@ -1118,7 +1265,7 @@ cmd_bin_unstage() {   # [$1 = каталог]
 # и без записи в кэш хеша (кэш — про файл на месте установки; его посеет установка из скачанного). Итог — последней строкой FAIL, как
 # у закачки: её поднимает движок.
 cmd_bin_prefetch() {
-    case "$1" in ''|*[!a-z0-9-]*) log "[fetch-bin] FAIL: имя компонента не по форме"; return 1 ;; esac
+    bin_name_ok "$1" || { log "[fetch-bin] FAIL: имя компонента не по форме"; return 1; }
     if [ -n "${UPDATE_WS_TOKEN:-}" ]; then
         _cbp_sz=$(bin_size "$1")
         if [ "$_cbp_sz" -le 0 ] || ! update_ws_grow "$(update_ws_round "$_cbp_sz")"; then
@@ -1131,8 +1278,8 @@ cmd_bin_prefetch() {
     fetch_bin "$1" "$BIN_PREFETCH/$1" ""
 }
 # Загруженный файл — ВМЕСТО СЕТИ. Сверяем СВОЮ копию (уже рядом с местом установки) с манифестом: файл в общем /tmp мог смениться
-# после приёма. Прочее — как у закачки: ELF, право на исполнение, кэш хеша. Не сошлось — файл из хранилища убираем (второй раз он
-# не сойдётся) и отдаём слово закачке с GitHub.
+# после приёма. Прочее — как у закачки: ELF/squashfs, право на исполнение/чтение, кэш хеша. Не сошлось — файл из хранилища убираем
+# (второй раз он не сойдётся) и отдаём слово закачке с GitHub.
 fetch_bin_staged() {   # $1 = имя, $2 = куда, [$3 = каталог-источник: по умолчанию — загрузки с компьютера; BIN_PREFETCH — скачанное заранее]
     _fsn="$1"; _fsd="$2"; _fsc=${3:-$BIN_STAGE}
     if [ "$_fsc" = "$BIN_PREFETCH" ]; then _fsw="скачанный заранее"; log "[fetch-bin] $_fsn <- скачан заранее (ОЗУ)"
@@ -1143,7 +1290,11 @@ fetch_bin_staged() {   # $1 = имя, $2 = куда, [$3 = каталог-ист
     cp "$_fsc/$_fsn" "$_fsd.dl" 2>/dev/null || { rm -f "$_fsd.dl"; fb_fail "не скопировать $_fsw $_fsn (место?)"; return 1; }
     _fsh=$(file_sha256 "$_fsd.dl")
     if [ "$_fsh" != "$_fss" ]; then rm -f "$_fsd.dl" "$_fsc/$_fsn" "$_fsc/$_fsn.sha"; fb_fail "$_fsw $_fsn не совпал с манифестом"; return 1; fi
-    if ! elf_ok "$_fsd.dl"; then rm -f "$_fsd.dl" "$_fsc/$_fsn" "$_fsc/$_fsn.sha"; fb_fail "$_fsw $_fsn не ELF (не бинарь)"; return 1; fi
+    if ! bin_magic_ok "$_fsn" "$_fsd.dl"; then
+        rm -f "$_fsd.dl" "$_fsc/$_fsn" "$_fsc/$_fsn.sha"
+        case "$_fsn" in *.sqfs) fb_fail "$_fsw $_fsn не squashfs (не образ)" ;; *) fb_fail "$_fsw $_fsn не ELF (не бинарь)" ;; esac
+        return 1
+    fi
     fetch_bin_publish "$_fsn" "$_fsd" || return 1
     rm -f "$_fsc/$_fsn" "$_fsc/$_fsn.sha"
     bs_seed "$_fsn" "$_fsd" "bin/$FB_ARCH/$_fsn.user" "$_fsh"
@@ -1171,7 +1322,20 @@ rel_flat_url() { [ "$GH_REF" = main ] || return 0; echo "$GH_REL/$1"; }
 # FB_OTHER — «по адресу другая сборка» (sha не тот): не подмена и не сбой, а другой релиз — итог выбирает fetch_bin.
 # Строки этой попытки — «[fetch-bin] мимо: …», а не FAIL: итог FAIL пишет fetch_bin, и движок берёт ПОСЛЕДНЮЮ такую строку.
 fb_fail() { FB_WHY="$1"; if [ "$2" = 404 ]; then FB_404=1; else FB_404=0; fi; log "[fetch-bin] мимо: $1"; }
-fetch_bin_publish() {    # $1 = name, $2 = destination, already verified bytes in $2.dl
+fetch_bin_publish() {    # name, destination, [keep verified .dl on failure]
+    case "$1" in
+        *.sqfs)
+            chmod 644 "$2.dl" 2>/dev/null || :
+            if [ ! -r "$2.dl" ]; then
+                [ "${3:-}" = keep ] || rm -f "$2.dl"
+                fb_fail "$1 лёг нечитаемым ($2)"
+                return 1
+            fi
+            sync 2>/dev/null
+            mv "$2.dl" "$2" && sync 2>/dev/null || { [ "${3:-}" = keep ] || rm -f "$2.dl"; fb_fail "не смог поставить $1"; return 1; }
+            GH_BGDL=
+            return 0 ;;
+    esac
     # An explicit mode works under a private umask. On exFAT/NTFS the mount decides; check the staged file on the
     # same filesystem before replacing a working executable.
     if ! (
@@ -1189,11 +1353,11 @@ fetch_bin_publish() {    # $1 = name, $2 = destination, already verified bytes i
             [ -x "$2.dl" ]
         fi
     ); then
-        rm -f "$2.dl"
+        [ "${3:-}" = keep ] || rm -f "$2.dl"
         fb_fail "$1 лёг без права на исполнение ($2) — накопитель смонтирован без exec?"
         return 1
     fi
-    mv "$2.dl" "$2" || { rm -f "$2.dl"; fb_fail "не смог поставить $1"; return 1; }
+    sync 2>/dev/null; mv "$2.dl" "$2" && sync 2>/dev/null || { [ "${3:-}" = keep ] || rm -f "$2.dl"; fb_fail "не смог поставить $1"; return 1; }
     GH_BGDL=
 }
 fetch_bin_one() {
@@ -1207,9 +1371,10 @@ fetch_bin_one() {
     gh_code_reset          # чтобы ответ прошлого канала не выдали за причину этого
     _fbo_cap=
     if command -v update_ws_capture >/dev/null 2>&1; then _fbo_cap=$FB_SIZE; fi
-    gh_get "$url" "$dst.dl" "" "$_fbo_cap" &
+    gh_get_bg "$url" "$dst.dl" "" "$_fbo_cap" &
     cpid=$!; GH_BGPID=$cpid; GH_BGDL="$dst.dl"
     while kill -0 "$cpid" 2>/dev/null; do
+        if ! gh_fetch_left 1 >/dev/null; then gh_bg_stop; break; fi
         sleep 2
         cur=$(stat -c%s "$dst.dl" 2>/dev/null || echo 0); case "$cur" in ''|*[!0-9]*) cur=0;; esac
         # clock-raw: не возраст отметки, а длительность ВНУТРИ одного прогона (t0 взят строкой выше) —
@@ -1229,7 +1394,11 @@ fetch_bin_one() {
     fi
     sz=$(stat -c%s "$dst.dl" 2>/dev/null || echo 0)
     if [ -n "$minsz" ] && [ "${sz:-0}" -lt "$minsz" ]; then rm -f "$dst.dl"; fb_fail "$name мал ($sz < $minsz) — обрыв закачки"; return 1; fi
-    if ! elf_ok "$dst.dl"; then rm -f "$dst.dl"; fb_fail "$name не ELF (не бинарь)"; return 1; fi
+    if ! bin_magic_ok "$name" "$dst.dl"; then
+        rm -f "$dst.dl"
+        case "$name" in *.sqfs) fb_fail "$name не squashfs (не образ)" ;; *) fb_fail "$name не ELF (не бинарь)" ;; esac
+        return 1
+    fi
     # Закачка целая (код curl 0), а размер не тот — это ДРУГАЯ СБОРКА (на ветке уже следующая), а не обрыв: «мал — обрыв»
     # звал бы человека жать «Применить» по кругу вместо «обновите систему» (ревью ветки, круг 1).
     if [ -n "$FB_SIZE" ] && [ "$sz" != "$FB_SIZE" ]; then
@@ -1310,7 +1479,7 @@ rel_sig_ok() {
 # Поля проверяем ФОРМОЙ даже под верной подписью: из них строится URL и путь в /tmp, и ошибка сборки
 # не должна становиться запросом «куда-то не туда».
 rel_load() {
-    REL_STATE=fail; REL_WHY=""; REL_VERSION=""; REL_CODE=""; REL_TAG=""; REL_PKG=""; REL_SIZE=""; REL_SHA=""
+    REL_STATE=fail; REL_WHY=""; REL_VERSION=""; REL_CODE=""; REL_TAG=""; REL_PKG=""; REL_SIZE=""; REL_SHA=""; REL_KILLSWITCH=""
     _rt="$GH_TMP/rel"; _rc=
     if ! gh_get "$RAW/$REL_REL" "$_rt" "" 8192 || [ ! -s "$_rt" ]; then
         if [ -e "$GH_TMP/limit" ]; then
@@ -1342,14 +1511,14 @@ rel_load() {
     fi
     _rf() { sed -n "s/^$1=//p" "$_rt.body" | head -n 1; }
     _rfm=$(_rf FORMAT); REL_VERSION=$(_rf VERSION); REL_CODE=$(_rf CODE); REL_TAG=$(_rf TAG)
-    REL_PKG=$(_rf PKG); REL_SIZE=$(_rf SIZE); REL_SHA=$(_rf SHA256)
+    REL_PKG=$(_rf PKG); REL_SIZE=$(_rf SIZE); REL_SHA=$(_rf SHA256); REL_KILLSWITCH=$(_rf KILLSWITCH)
     if [ "$_rfm" != 1 ]; then
         REL_STATE=newfmt
         REL_WHY="релиз опубликован в формате «$_rfm», а этот апдейтер знает формат 1 — обновите с компьютера"
         return 1
     fi
     _rbad=""
-    awk -F= '/^(FORMAT|VERSION|CODE|TAG|PKG|SIZE|SHA256|SIG)=/ {if (seen[$1]++ || $1=="SIG") exit 1}' "$_rt.body" ||
+    awk -F= '/^(FORMAT|VERSION|CODE|TAG|PKG|SIZE|SHA256|KILLSWITCH|SIG)=/ {if (seen[$1]++ || $1=="SIG") exit 1}' "$_rt.body" ||
         _rbad=" duplicate"
     case "$REL_CODE" in ''|*[!0-9]*) _rbad="$_rbad CODE" ;; esac
     case "$REL_SIZE" in ''|0*|*[!0-9]*) _rbad="$_rbad SIZE" ;; esac
@@ -1361,6 +1530,7 @@ rel_load() {
     case "$REL_VERSION" in ''|*[!A-Za-z0-9._+-]*) _rbad="$_rbad VERSION" ;; esac
     [ "${#REL_SHA}" = 64 ] || _rbad="$_rbad SHA256"
     case "$REL_SHA" in *[!0-9a-f]*) _rbad="$_rbad SHA256" ;; esac
+    case "$REL_KILLSWITCH" in ''|1) ;; *) _rbad="$_rbad KILLSWITCH" ;; esac
     [ "$REL_PKG" = "enodia-$REL_CODE.tar.gz" ] || _rbad="$_rbad PKG"
     if [ -n "$_rbad" ]; then
         REL_STATE=bad; REL_WHY="описание релиза на GitHub вне правил (поле:$_rbad) — не ставим"
@@ -1403,7 +1573,17 @@ pkg_bound() {
 }
 pkg_handoff() (
     _tt_hand=''; _hand=''
-    trap '[ -z "$_tt_hand" ] || lbl_lock_drop "$_tt_hand"; [ -z "$_hand" ] || lbl_lock_drop "$_hand"' EXIT
+    pkg_handoff_cleanup() {
+        [ -z "$_tt_hand" ] || lbl_lock_drop "$_tt_hand"
+        [ -z "$_hand" ] || lbl_lock_drop "$_hand"
+        [ -z "${KS_HANDOFF_PID:-}" ] || ks_handoff_drop
+    }
+    trap 'pkg_handoff_cleanup' EXIT
+    if [ -f "$ENODIA_DIR/ks-lib.sh" ]; then
+        trap 'exit 1' INT TERM HUP PIPE
+        . "$ENODIA_DIR/ks-lib.sh"
+        ks_downgrade_gate "$REL_VERSION" '[apply] ' handoff "$PKG_TMP/root" || return 1
+    fi
     if [ "$REL_CODE" -le "$lc" ] && grep -q '^    owned)' "$ENODIA_DIR/transport-trusttunnel.sh" 2>/dev/null &&
        ! grep -q '^    owned)' "$PKG_TMP/root/transport-trusttunnel.sh" 2>/dev/null; then
         lbl_lock_take /tmp/enodia-tt-downgrade.lock '(gh-update|pkg-install)\.sh' || return 1
@@ -1565,6 +1745,11 @@ cmd_apply() {
         log "[apply] на GitHub код $REL_CODE <= локального $lc — это даунгрейд, отмена (--force чтобы всё равно)"; return 1
     fi
     prog_ver "$(local_name)" "$lc" "$REL_VERSION" "$REL_CODE"
+    # Older signed descriptions predate the capability field; the verified tree is checked again at handoff.
+    if [ -f "$ENODIA_DIR/ks-lib.sh" ] && [ "$REL_KILLSWITCH" != 1 ]; then
+        . "$ENODIA_DIR/ks-lib.sh"
+        ks_downgrade_gate "$REL_VERSION" '[apply] ' || return 1
+    fi
     UPDATE_WS_RAM_RESCUE=0
     if update_ws_ram_rescue; then UPDATE_WS_RAM_RESCUE=1; fi
     pkg_mkdir "$(update_ws_round "$REL_SIZE")" "$REL_SIZE" || { pkg_bound apply; return 1; }
@@ -1601,6 +1786,7 @@ cmd_apply() {
         log "[apply] СТОП: VERSION, установщик, манифест или суммы файлов пакета не сошлись"; return 1
     fi
     pkg_bin_guard "$PKG_TMP/root" apply || { pkg_cleanup; return 1; }
+    img_convert_to_upx "$PKG_TMP/root" apply strict || { pkg_cleanup; return 1; }
     log "[apply] пакет проверен (подпись, sha256, состав, версия) — передаю установщику из пакета"
     # Установщик ИЗ ПАКЕТА — в этом весь смысл: его правила приехали вместе с кодом. Пути — явно: нас
     # зовут и из CGI, и из cron-бутстрапа, и наследование окружения не должно решать, куда ставить.
@@ -1611,6 +1797,39 @@ cmd_apply() {
 
 # Code replacement retains bins. Both apply and rollback must keep the ability
 # to acquire soft-float builds; a package version says nothing about that ability.
+# H5: if target code lacks image support, convert installed images to verified UPX (staged -> prefetch -> network).
+img_convert_to_upx() {   # $1 = target code dir, $2 = log tag (apply|rollback), $3 = strict|best-effort
+    _icu_tgt=$1; _icu_tag=${2:-rollback}; _icu_mode=${3:-strict}
+    if [ -f "$_icu_tgt/store-lib.sh" ] && grep -q '^IMG_BINS=' "$_icu_tgt/store-lib.sh" 2>/dev/null &&
+        grep -q '^img_ensure()' "$_icu_tgt/store-lib.sh" 2>/dev/null; then return 0; fi
+    _icu_list=""
+    for _icu_n in ${IMG_BINS:-}; do
+        if [ "$(bin_form "$_icu_n" 2>/dev/null)" = image ] || [ -f "$ENODIA_BIN/$_icu_n.sqfs" ] ||
+            { store_ready && [ -f "$BIN_DIR/$_icu_n.sqfs" ]; }; then _icu_list="$_icu_list $_icu_n"; fi
+    done
+    [ -n "$_icu_list" ] || return 0
+    log "[$_icu_tag] целевая версия не поддерживает образы squashfs-xz — перевожу в UPX:$_icu_list"
+    _icu_bad=""
+    for _icu_n in $_icu_list; do
+        _icu_local=
+        if { bstage_ok && [ -f "$BIN_STAGE/$_icu_n" ]; } ||
+           { bstage_ok "$BIN_PREFETCH" && [ -f "$BIN_PREFETCH/$_icu_n" ]; }; then _icu_local=1; fi
+        if sh "$ENODIA_DIR/packages.sh" img-convert "$_icu_n" "$_icu_local" &&
+            bin_check_exec "$_icu_n" "$(bin_dest "$_icu_n")" && [ "$(bin_form "$_icu_n")" = upx ]; then
+            log "[$_icu_tag] $_icu_n переведён из образа в UPX"
+        else
+            _icu_bad="$_icu_bad $_icu_n"
+        fi
+    done
+    [ -z "$_icu_bad" ] && return 0
+    if [ "$_icu_mode" = best-effort ]; then
+        log "[$_icu_tag] ВНИМАНИЕ: целевая версия не поддерживает образы squashfs-xz; не переведены в UPX:$_icu_bad — восстановите их на экране «Компоненты»"
+        return 0
+    fi
+    log "[$_icu_tag] СТОП: целевая версия не поддерживает образы squashfs-xz, а перевести в UPX не удалось:$_icu_bad — загрузите UPX-файлы (<имя>.user) с компьютера или проверьте сеть и повторите"
+    return 1
+}
+
 pkg_bin_guard() {                 # $1 = unpacked code, $2 = operation for the log
     if [ "$(bin_arch)" = armv7sf ]; then
         if ! awk -F'\t' '$1 !~ /^#/ && NF == 5 && $2 == "armv7sf" { found=1 } END { exit !found }' "$1/bin-manifest.txt" 2>/dev/null ||
@@ -1646,7 +1865,7 @@ rb_guard() {
     # установках не стоял) — тогда «доформенность» видно по однострочному гейту в `status`.
     _rg="$1/totp.sh"
     if [ -f "$_rg" ]; then
-        grep -qE "^pw_verify *\(\)" "$_rg" && return 0
+        grep -qE "^pw_verify *\(\)" "$_rg" && { img_convert_to_upx "$1" rollback strict; return $?; }
         log "[rollback] снимок СТАРЕЕ формы входа: в его totp.sh нет pw_verify."
     else
         # totp.sh в снимке нет: спрашиваем ЛЮБОЙ гейтованный CGI, какой найдётся (снимок бывает
@@ -1655,8 +1874,8 @@ rb_guard() {
         for _c in status action data list ip ping sysinfo traffic backup diag; do
             [ -f "$1/web/cgi-bin/$_c" ] && { _rs="$1/web/cgi-bin/$_c"; break; }
         done
-        [ -n "$_rs" ] || return 0            # ни totp.sh, ни CGI — это частичный бэкап, откат безопасен
-        grep -q "403 Forbidden" "$_rs" && return 0
+        [ -n "$_rs" ] || { img_convert_to_upx "$1" rollback strict; return $?; }            # ни totp.sh, ни CGI — это частичный бэкап, откат безопасен
+        grep -q "403 Forbidden" "$_rs" && { img_convert_to_upx "$1" rollback strict; return $?; }
         log "[rollback] снимок СТАРЕЕ формы входа: totp.sh в нём нет, а гейт в CGI — прежний, без отказа."
     fi
     log "[rollback] откат туда оставил бы панель открытой всей локалке до ребута, а после ребута"
@@ -1721,8 +1940,19 @@ cmd_rollback() {
 # Где лежит бинарь — у владельца ответа (store-lib.sh::bin_path: накопитель, если бинарь там). Библиотеку сорсим в ПОДОБОЛОЧКЕ:
 # апдейтеру её переменные и шимы не нужны, а смешанная установка без неё — прежний путь.
 bin_file_at() {
-    if [ -f "$ENODIA_DIR/store-lib.sh" ]; then ( . "$ENODIA_DIR/store-lib.sh" >/dev/null 2>&1; bin_path "$1" )
-    else printf '%s' "$ENODIA_BIN/$1"; fi
+    _bfa_bn=$1
+    _bfa_base=${_bfa_bn%.sqfs}
+    if [ -f "$ENODIA_DIR/store-lib.sh" ]; then
+        ( . "$ENODIA_DIR/store-lib.sh" >/dev/null 2>&1
+          _fm=upx
+          if command -v bin_form >/dev/null 2>&1; then _fm=$(bin_form "$_bfa_base"); fi
+          case "$_bfa_bn" in
+              *.sqfs) [ "$_fm" = image ] && bin_file "$_bfa_base" ;;
+              *)      [ "$_fm" != image ] && { if command -v bin_file >/dev/null 2>&1; then bin_file "$_bfa_base"; else bin_path "$_bfa_base"; fi; } ;;
+          esac )
+    else
+        case "$_bfa_bn" in *.sqfs) ;; *) printf '%s' "$ENODIA_BIN/$_bfa_base" ;; esac
+    fi
 }
 # КОД — ПО СУММАМ УСТАНОВЛЕННОГО ПАКЕТА, БИНАРИ — ПО ЕГО ЖЕ МАНИФЕСТУ БИНАРЕЙ. Пакет минифицирован (комментарии срезаны при
 # сборке), и суммы репо к его файлам не подходят по построению — сверка с ними сказала бы «всё расходится». Поэтому пакет несёт
@@ -1894,7 +2124,7 @@ cmd_verify_json() {
 upd_why() {
     if [ -n "$_up_write_why" ]; then printf '%s\n' "$_up_write_why"; return 0; fi
     [ -f "$GH_UPD_LOG" ] || return 0
-    grep -E '^\[(apply|rollback)\] (СТОП:|FAIL |на GitHub нет|на GitHub код|нет снимков|нет .*pkg-install\.sh|не открыть|не создать|снимок СТАРЕЕ|STOP:)' "$GH_UPD_LOG" 2>/dev/null \
+    grep -E '^\[(apply|rollback)\] (СТОП:|FAIL |на GitHub нет|на GitHub код|нет снимков|нет .*pkg-install\.sh|не открыть|не создать|снимок СТАРЕЕ|Сначала выключите защиту от выхода напрямую|STOP:)' "$GH_UPD_LOG" 2>/dev/null \
         | head -n 1 | sed 's/^\[[a-z]*\] //'
 }
 # status-json: версия, источник, снимки отката, последнее обновление журналом.
@@ -1965,23 +2195,44 @@ cmd_status_json() {
 
 if [ -f "$ENODIA_DIR/store-lib.sh" ]; then . "$ENODIA_DIR/store-lib.sh"; fi
 command -v prog_bound >/dev/null 2>&1 || prog_bound() { :; }
-case "$1" in fetch-bin|bin-prefetch)
+# Install the EXIT trap before allocating. Background downloads share the parent's workspace.
+GH_TMP=/dev/null/enodia-gh
+GH_TMP_MODE=
+_gh_tmp_uid=$(id -u)
+gh_tmp_sweep
+case "$1" in
+    fetch-reap)
+        reap_rc=0
+        if [ -e /tmp/enodia-byedpi-fetch.pid ] || [ -d /tmp/enodia-byedpi-fetch.users ] || [ -e /tmp/enodia-byedpi-fetch.log ]; then
+            sh "$ENODIA_DIR/transport-byedpi.sh" socks-down || reap_rc=1
+        fi
+        gh_wan_run reap || reap_rc=1
+        exit "$reap_rc" ;;
+    bin-arch|bin-purge|bin-stage-guard) : ;; # The checks work even with a full /tmp.
+    *) gh_tmp_create || : ;;
+esac
+GH_CODE_FILE="$GH_TMP/code"
+# Each run checks sums against its own downloaded manifest.
+SUMS_CACHE="$GH_TMP/sums"
+case "$1" in fetch-bin|bin-prefetch|img-to-upx)
     if [ -n "${UPDATE_WS_TOKEN:-}" ]; then update_ws_join || exit 1; fi
 esac
 case "$1" in
     fetch-bin)     fetch_bin "$2" "$3" "$4" ;;
+    img-to-upx)    img_convert_to_upx "$2" "$3" "$4" ;;
     # Загрузка бинаря с компьютера (разбор у cmd_bin_stage): принять файл · что принято · арка роутера (имя файла для двери панели).
     bin-stage)     cmd_bin_stage "$2" "$3" ;;
     bin-staged)    cmd_bin_staged ;;
+    bin-stage-path) bin_name_ok "$2" && printf '%s/%s\n' "$BIN_STAGE" "$2" ;;
+    bin-pf-path)   bin_name_ok "$2" && printf '%s/%s\n' "$BIN_PREFETCH" "$2" ;;
     bin-unstage)   cmd_bin_unstage ;;
     bin-arch)      bin_arch "$2" ;;
     bin-purge)     bin_purge_report "$2" "$3" ;;
     bin-stage-guard) bin_stage_guard ;;
     check)         cmd_check ;;
-    # The stage left running ends with the run (its outcome is the state file the CGI's background node writes after us). Not
-    # `exit` here: the cleanup below the `case` (this run's GH_TMP) must still run — `( exit N )` hands the code to `_rc` as it is.
-    apply)         shift; cmd_apply "$@"; _gar=$?; prog_close; ( exit "$_gar" ) ;;
-    rollback)      cmd_rollback; _gar=$?; prog_close; ( exit "$_gar" ) ;;
+    # The stage left running ends with the run. The CGI's background node writes the outcome after us.
+    apply)         shift; cmd_apply "$@"; _gar=$?; prog_close; exit "$_gar" ;;
+    rollback)      cmd_rollback; _gar=$?; prog_close; exit "$_gar" ;;
     verify)        cmd_verify "$2" ;;
     check-json)    cmd_check_json ;;
     verify-json)   cmd_verify_json ;;
@@ -1992,6 +2243,12 @@ case "$1" in
     # Манифест бинарей установленной версии (он в пакете кода; сети не нужно). bin-size/bin-ver — ответы на «сколько займёт» и
     # «что за версия» одним словом, чтобы вызывающему не разбирать TSV.
     bin-manifest)  cat "$BM_FILE" 2>/dev/null ;;
+    bin-meta)      bm_line "$2" ;;
+    bin-hash)      file_sha256 "$2" ;;
+    # The locked component recovery has checked the digest against its journal or the manifest.
+    bin-publish)   update_ws_lease_ok && bin_name_ok "$2" && [ "${3##*/}" = "$2" ] &&
+                   { [ -z "$4" ] || { cp "$4" "$3.dl" && cmp -s "$4" "$3.dl"; }; } &&
+                   fetch_bin_publish "$2" "$3" keep ;;
     bin-size)      bin_size "$2" "$3" ;;
     bin-ver)       bin_ver "$2" ;;
     # bin-status — «стоит ли свежая сборка и какая работает» по факту, без сети (разбор у bin_status).
@@ -2002,10 +2259,3 @@ case "$1" in
     bin-unprefetch) cmd_bin_unstage "$BIN_PREFETCH" ;;
     *) echo "usage: $0 fetch-bin <name> <dst> [minsz] | check | apply [--force] [--no-rollback] | rollback | verify [путь] | check-json | verify-json | status-json | upd-busy | reachable [path] | bin-manifest | bin-size <имя> [min|max] | bin-ver <имя> | bin-status [имя…] | bin-stale [имя…] | bin-stage <имя> <файл> | bin-staged | bin-unstage | bin-prefetch <имя> | bin-unprefetch | bin-arch"; exit 2 ;;
 esac
-_rc=$?
-# Кэш сумм — временный (свежий на каждый запуск): протухшая копия молча пропустила бы
-# подменённый файл следующего релиза. Отметку кода GitHub убираем ЗДЕСЬ и только здесь: в
-# trap её ставить нельзя — EXIT срабатывает и в ФОНОВОЙ подоболочке закачки, то есть стёр бы
-# вердикт ровно перед тем, как родитель его прочтёт.
-case "$GH_TMP" in /tmp/enodia-gh.*) rm -rf "$GH_TMP" 2>/dev/null ;; esac
-exit $_rc

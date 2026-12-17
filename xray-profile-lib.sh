@@ -14,14 +14,15 @@ xp_scan() {
         while(b<=n && level[b]==level[a] && token[b]!="," && token[b]!="}" && token[b]!="]") b++
         return b-1
     }
-    function scan(    i,j,q,c,depth) {
+    function scan(    i,j,q,c,depth,bytes) {
         depth=0; n=0; others=""
-        for(i=1;i<=length(text);i++) {
+        bytes=length(text)
+        for(i=1;i<=bytes;i++) {
             c=substr(text,i,1)
             if(c ~ /[ \t\r\n]/) continue
             start[++n]=i; level[n]=depth
             if(c=="\"") {
-                for(j=i+1;j<=length(text);j++) {
+                for(j=i+1;j<=bytes;j++) {
                     q=substr(text,j,1)
                     if(q=="\\") j++
                     else if(q=="\"") break
@@ -43,6 +44,47 @@ xp_scan() {
     '"$_xps_program"
 }
 
+# Deliberately narrower than !xp_pool: even ONE extra outbound, custom
+# routing/DNS, a chain or an ambiguous key must keep its original runtime.
+# Preserve raw values (including numeric IDs) and replace only the outer tag.
+xp_batch_outbound() {   # id, address destination; profile on stdin
+    xp_scan '
+    END {
+        scan()
+        if (token[1]!="{" || closing[1]!=n) exit 1
+        for (i=2;i<n;i=last+2) {
+            k=key_at(i); last=value_end(i+2)
+            if (last<i+2 || token[i+1]!=":" || seen[k]++) exit 1
+            if (k=="\"outbounds\"") {
+                a=i+3; b=closing[a]
+                if (token[a-1]!="[" || token[a]!="{" || b!=last-1) exit 1
+            } else if (k!~/^"(log|inbounds|remarks)"$/) exit 1
+        }
+        if (!b) exit 1
+        for (i=2;i<n;i++) if (token[i+1]==":") {
+            k=key_at(i)
+            if (k=="\"address\"" && i>a && i<b) {
+                if (host || token[i+2] !~ /^"[a-zA-Z0-9._-]+"$/) exit 1
+                host=substr(token[i+2],2,length(token[i+2])-2)
+                if (host ~ /^[0-9.]+$/) {
+                    if (split(host,octet,".")!=4) exit 1
+                    for(j=1;j<=4;j++) if(octet[j]!~/^(0|[1-9][0-9]*)$/ || octet[j]>255) exit 1
+                }
+            }
+            if (index(k,"\\") || k ~ /^"(dialerproxy|proxysettings|balancers|sniffing|detour|sockoptproxy|finalmask)"$/) exit 1
+        }
+        for (i=a+1;i<b;i=last+2) {
+            k=key_at(i); last=value_end(i+2)
+            if (last<i+2 || token[i+1]!=":" || fields[k]++) exit 1
+            if (k=="\"protocol\"") proto=tolower(token[i+2])
+            if (k!="\"tag\"") out=out "," part(i,last)
+        }
+        if (!host || proto !~ /^"(vless|vmess|trojan|shadowsocks|http|socks)"$/) exit 1
+        print host > target
+        print "{\"tag\":\"out" id "\"" out "}"
+    }' -v id="$1" -v target="$2"
+}
+
 # Fold only keys at the object boundary being read. Preserve the raw JSON
 # value until its type is known (jsonfilter prints strings without quotes).
 xp_object() {
@@ -62,13 +104,78 @@ xp_object() {
     }'
 }
 
+# Xray builds every outbound, including the backups in a provider pool.
+XP_HTTP_REMOVED='^(http|h2|h3)$'
+xp_h2_reason() { printf '%s\n' 'Сервер использует транспорт HTTP/2 — в Xray 26 его больше нет. Попросите у провайдера ссылку с XHTTP или WebSocket.'; }
+xp_transport_unsupported() { printf '%s\n' "$1" | LC_ALL=C grep -iqE "$XP_HTTP_REMOVED"; }
+# Xray's import test handles duplicate keys and case-merged objects outside this verdict.
+xp_file_unsupported_transport() {
+    [ -s "$1" ] || return 1
+    xp_scan '
+    function folded(s,    i,j,d,v,c,out) {
+        s=substr(s,2,length(s)-2)
+        for(i=1;i<=length(s);i++) {
+            c=substr(s,i,1)
+            if(c=="\\") {
+                if(substr(s,i+1,1)=="u") {
+                    v=0
+                    for(j=i+2;j<=i+5;j++) {
+                        d=index("0123456789abcdef",tolower(substr(s,j,1)))
+                        if(!d) break
+                        v=v*16+d-1
+                    }
+                    if(j==i+6 && v>0 && v<128) { out=out sprintf("%c",v); i+=5; continue }
+                    if(j==i+6 && (v==383 || v==8490)) { out=out (v==383 ? "s" : "k"); i+=5; continue }
+                }
+                c=c substr(s,++i,1)
+            }
+            out=out c
+        }
+        out=tolower(out); gsub(/ſ/,"s",out); gsub(/K/,"k",out)
+        return out
+    }
+    function field(a,key,    i,v) {
+        if(token[a]!="{") return 0
+        for(i=a+1;i<closing[a];i=value_end(i+2)+2)
+            if(token[i+1]==":" && folded(token[i])==key) v=i+2
+        return v
+    }
+    function removed(s,    t,x,e) {
+        while(token[s]=="{") {
+            t=field(s,"method")
+            if(token[t]!~/^"/) t=field(s,"network")
+            if(token[t]~/^"/ && folded(token[t]) ~ http_removed) return 1
+            x=field(s,"xhttpsettings")
+            if(token[x]!="{") x=field(s,"splithttpsettings")
+            e=field(x,"extra")
+            # RawMessage distinguishes omitted extra from explicit null.
+            s=field(e ? e : x,"downloadsettings")
+        }
+        return 0
+    }
+    END {
+        scan()
+        a=field(1,"outbounds")
+        if(token[a]=="[") for(i=a+1;i<closing[a];i=value_end(i)+2)
+            if(removed(field(i,"streamsettings"))) exit 0
+        exit 1
+    }' -v http_removed="$XP_HTTP_REMOVED" < "$1"
+}
+
 # jsonfilter parses JSON first. The scanner copies whole values outside the
 # router-owned boundary, including unknown provider extensions.
+xp_geo_reason() { printf '%s\n' 'Для этого профиля нужны геофайлы, которых нет на роутере.'; }
 xp_sanitize_base() {   # <owned error path> [SOCKS port] [emit geo status] [test log level]; JSON on stdin
     xp_scan '
+    function geo_field(a,key,    i,v) {
+        if(token[a]!="{") return 0
+        for(i=a+1;i<closing[a];i=value_end(i+2)+2)
+            if(key_at(i)==key) v=i+2
+        return v
+    }
     function geo_ref(s) {
         sub(/^([[:space:]]|\\[trnf])+/, "", s)
-        return tolower(s) ~ /^geo(site|ip):/
+        return tolower(s) ~ /^!*(geo(site|ip)|ext(-ip|-domain|-site)?):/
     }
     function geo_match(a,b,    i,last,s,keep,before,count,items) {
         before=geo
@@ -98,7 +205,7 @@ xp_sanitize_base() {   # <owned error path> [SOCKS port] [emit geo status] [test
         }
         return part(a,b)
     }
-    function geo_rule(a,b,    i,last,key,s,keep,before,sourceip,domains,active,seen) {
+    function geo_rule(a,b,    i,last,key,s,keep,before,sourceip,domains,active,seen,target) {
         if(token[a]!="{") return part(a,b)
         before=geo
         for(i=a+1;i<b;i=last+2) {
@@ -117,7 +224,14 @@ xp_sanitize_base() {   # <owned error path> [SOCKS port] [emit geo status] [test
                 active=(i==seen[key] && !(key=="\"source\"" && sourceip || key=="\"domain\"" && domains))
                 s=geo_match(i+2,last)
                 if(s=="") {
-                    if(active) return ""
+                    if(active) {
+                        # Dropping the whole rule must not send its traffic to
+                        # a different handler. A balancer is not a fixed tag.
+                        target=token[geo_field(a,"\"outboundtag\"")]
+                        if(target!~/^".+"$/ || target!=default_tag ||
+                           token[geo_field(a,"\"balancertag\"")]~/^".+"$/) exit 42
+                        return ""
+                    }
                     continue
                 }
                 s=part(i,i+1) s
@@ -149,9 +263,107 @@ xp_sanitize_base() {   # <owned error path> [SOCKS port] [emit geo status] [test
         }
         return geo==before ? part(a,b) : "{" keep "}"
     }
+    function geo_fields(a,b,fields,scope,    i,last,key,s,keep,before,active,preferred,expected,drop) {
+        if(token[a]!="{") return part(a,b)
+        before=geo
+        if(scope!="") {
+            for(i=a+1;i<b;i=last+2) {
+                last=value_end(i+2)
+                key=key_at(i)
+                if(key==scope) active=i
+                if(scope=="\"domains\"" && key=="\"expectedips\"") preferred=i
+            }
+        }
+        if(preferred) expected=geo_match(preferred+2,value_end(preferred+2))
+        for(i=a+1;i<b;i=last+2) {
+            last=value_end(i+2)
+            key=key_at(i)
+            if(key ~ fields) {
+                s=(i==preferred ? expected : geo_match(i+2,last))
+                # Xray falls back to expectIPs when expectedIPs is empty.
+                # Clearing a formerly nonempty preferred field must not enable its alias.
+                if(key=="\"expectips\"" && preferred && expected=="") s="[]"
+                if(s=="") {
+                    if(i==active) drop=1
+                    s="[]"
+                }
+                s=part(i,i+1) s
+            } else s=part(i,last)
+            if(keep!="") keep=keep ","
+            keep=keep s
+        }
+        # A DNS server or an outbound rule without its former scope can match everything.
+        if(drop) return ""
+        return geo==before ? part(a,b) : "{" keep "}"
+    }
+    function geo_list(a,b,kind,    i,last,s,keep,before) {
+        if(token[a]!="[") return part(a,b)
+        before=geo
+        for(i=a+1;i<b;i=last+2) {
+            last=value_end(i)
+            s=geo_record(i,last,kind)
+            if(s=="") continue
+            if(keep!="") keep=keep ","
+            keep=keep s
+        }
+        # With no servers Xray silently supplies the system resolver.
+        if(kind=="dns-server" && geo>before && keep=="") exit 42
+        return geo==before ? part(a,b) : "[" keep "]"
+    }
+    function geo_record(a,b,kind,    i,last,key,v,s,keep,before,type,child,nextkind) {
+        if(token[a]!="{") return part(a,b)
+        if(kind=="dns-server") return geo_fields(a,b,"^\"(domains|expectedips|expectips|unexpectedips)\"$","\"domains\"")
+        if(kind=="dns-rule") return geo_fields(a,b,"^\"domain\"$","\"domain\"")
+        if(kind=="freedom-rule") return geo_fields(a,b,"^\"ip\"$","\"ip\"")
+        before=geo
+        if(kind=="stream") {
+            child=geo_field(a,"\"xhttpsettings\"")
+            if(token[child]!="{") child=geo_field(a,"\"splithttpsettings\"")
+            nextkind="xhttp"
+        } else if(kind=="xhttp" || kind=="extra") {
+            if(kind=="xhttp") child=geo_field(a,"\"extra\"")
+            if(child) nextkind="extra"
+            else { child=geo_field(a,"\"downloadsettings\""); nextkind="stream" }
+        } else if(kind=="outbound" || kind=="mask") {
+            for(i=a+1;i<b;i=value_end(i+2)+2) {
+                key=key_at(i)
+                if(token[i+2]~/^"/ && key==(kind=="outbound" ? "\"protocol\"" : "\"type\""))
+                    type=tolower(token[i+2])
+            }
+        }
+        for(i=a+1;i<b;i=last+2) {
+            v=i+2
+            last=value_end(v)
+            key=key_at(i)
+            s=part(v,last)
+            if(v==child) s=geo_record(v,last,nextkind)
+            else if(kind=="dns" && key=="\"servers\"") s=geo_list(v,last,"dns-server")
+            else if(kind=="dns" && key=="\"hosts\"") s=geo_record(v,last,"dns-hosts")
+            else if(kind=="dns-hosts" && geo_ref(substr(token[i],2,length(token[i])-2))) {
+                geo++
+                continue
+            } else if(kind=="inbound" && key=="\"sniffing\"" && token[v]=="{") {
+                s=geo_fields(v,last,"^\"(domainsexcluded|ipsexcluded)\"$","")
+                sniffs[v]=s
+            } else if(kind=="outbound" && key=="\"settings\"" && type=="\"dns\"") s=geo_record(v,last,"dns-out")
+            else if(kind=="outbound" && key=="\"settings\"" && (type=="\"freedom\"" || type=="\"direct\"")) s=geo_record(v,last,"freedom")
+            else if(kind=="outbound" && key=="\"streamsettings\"") s=geo_record(v,last,"stream")
+            else if(kind=="dns-out" && key=="\"rules\"") s=geo_list(v,last,"dns-rule")
+            else if(kind=="freedom" && key=="\"finalrules\"") s=geo_list(v,last,"freedom-rule")
+            else if(kind=="stream" && key=="\"finalmask\"") s=geo_record(v,last,"finalmask")
+            else if(kind=="finalmask" && (key=="\"tcp\"" || key=="\"udp\"")) s=geo_list(v,last,"mask")
+            else if(kind=="mask" && type=="\"filter\"" && key=="\"settings\"")
+                s=geo_fields(v,last,"^\"(blockedsourceips|allowedsourceips)\"$","")
+            if(keep!="") keep=keep ","
+            keep=keep part(i,i+1) s
+        }
+        return geo==before ? part(a,b) : "{" keep "}"
+    }
     END {
         scan()
         if(token[1]!="{") exit 1
+        first=geo_field(1,"\"outbounds\"")
+        if(token[first]=="[") default_tag=token[geo_field(first+1,"\"tag\"")]
         for(k=2;k<n;k++) {
             if(level[k]!=1 || token[k+1]!=":") continue
             last=k+2
@@ -181,27 +393,35 @@ xp_sanitize_base() {   # <owned error path> [SOCKS port] [emit geo status] [test
             } else if(key=="\"routing\"" && token[k+2]=="{") {
                 if(others!="") others=others ","
                 others=others part(k,k+1) routing(k+2,last-1)
-            } else if(port=="" || key!="\"inbounds\"") {
-                if(others!="") others=others ","
-                others=others substr(text,start[k],finish[last-1]-start[k]+1)
-            } else if(!listener && token[k+2]=="[") {
-                # Routing still needs the selected listener tag and sniffing.
-                for(j=k+3;j<last;j++) {
-                    if(level[j]!=3) continue
-                    if(token[j]=="}") {
-                        if(firsttag=="" && candidate!="\"\"") firsttag=candidate
-                        if(proto=="\"socks\"" || proto=="\"mixed\"") {
-                            if(!first_socks) { first_sniff=sniff; first_socks=1 }
-                            if(candidate!="" && candidate!="\"\"") {
-                                tag=candidate; sniffing=sniff; listener=1; break
+            } else if(key=="\"geodata\"") {
+                # The engine would use this configuration to download assets to flash.
+                geo++
+            } else {
+                if(key=="\"dns\"") value=geo_record(k+2,last-1,"dns")
+                else if(key=="\"outbounds\"") value=geo_list(k+2,last-1,"outbound")
+                else if(key=="\"inbounds\"") value=geo_list(k+2,last-1,"inbound")
+                if(port=="" || key!="\"inbounds\"") {
+                    if(others!="") others=others ","
+                    others=others substr(text,start[k],start[k+2]-start[k]) value
+                } else if(!listener && token[k+2]=="[") {
+                    # Routing still needs the selected listener tag and sniffing.
+                    for(j=k+3;j<last;j++) {
+                        if(level[j]!=3) continue
+                        if(token[j]=="}") {
+                            if(firsttag=="" && candidate!="\"\"") firsttag=candidate
+                            if(proto=="\"socks\"" || proto=="\"mixed\"") {
+                                if(!first_socks) { first_sniff=sniff; first_socks=1 }
+                                if(candidate!="" && candidate!="\"\"") {
+                                    tag=candidate; sniffing=sniff; listener=1; break
+                                }
                             }
+                            candidate=""; proto=""; sniff=""
+                        } else if(token[j+1]==":") {
+                            key=tolower(token[j])
+                            if(key=="\"tag\"" && token[j+2]~/^"/) candidate=token[j+2]
+                            if(key=="\"protocol\"") proto=tolower(token[j+2])
+                            if(key=="\"sniffing\"") sniff=sniffs[j+2]
                         }
-                        candidate=""; proto=""; sniff=""
-                    } else if(token[j+1]==":") {
-                        key=tolower(token[j])
-                        if(key=="\"tag\"" && token[j+2]~/^"/) candidate=token[j+2]
-                        if(key=="\"protocol\"") proto=tolower(token[j+2])
-                        if(key=="\"sniffing\"") sniff=(token[j+2]=="{" ? part(j+2,closing[j+2]) : "")
                     }
                 }
             }
@@ -454,29 +674,49 @@ xp_reality_failure() {   # <fp> <class> <revision> <this run's error log>
 
 # jsonfilter prints JSON null elements as no match. Split the validated JSON
 # itself so such a row cannot hide later profiles or change their indices.
-xp_profile_rows() {
-    xp_get "$1" '@' | awk '
+# Work on short chunks: on stock awk each substr() measures its input string,
+# and jsonfilter emits the entire provider array on one line.
+xp_profile_rows() (
+    # Keep the writer's exit code independent of the splitter's stdout.
+    exec 4>&1
+    _xpr_status=$( {
+        { xp_get "$1" '@' 3>&- 4>&-; printf 'p%s\n' "$?" >&3; } |
+        LC_ALL=C awk '
     /^[[:space:]]*\[/ {
-        depth=0; start=0
-        for(i=1;i<=length($0);i++) {
-            c=substr($0,i,1)
-            if(quoted) {
-                if(c=="\\") i++
-                else if(c=="\"") quoted=0
-                continue
+        array=1
+        depth=quoted=escaped=0; row=""; bytes=length($0)
+        for(offset=1;offset<=bytes;offset+=4096) {
+            chunk=substr($0,offset,4096); size=length(chunk)
+            start=(row!="" ? 1 : 0)
+            for(i=1;i<=size;i++) {
+                c=substr(chunk,i,1)
+                if(quoted) {
+                    if(escaped) escaped=0
+                    else if(c=="\\") escaped=1
+                    else if(c=="\"") quoted=0
+                    continue
+                }
+                if(closed && c!~/[ \t\r\n]/) exit 1
+                if(depth==1 && (c=="," || c=="]")) {
+                    if(start) print row substr(chunk,start,i-start)
+                    row=""; start=0
+                    if(c=="]") closed=1
+                } else if(depth==1 && !start && c!~/[ \t\r\n]/) start=i
+                if(c=="\"") quoted=1
+                if(c=="[" || c=="{") depth++
+                if(c=="]" || c=="}") depth--
             }
-            if(depth==1 && (c=="," || c=="]")) {
-                if(start) print substr($0,start,i-start)
-                start=0
-            } else if(depth==1 && !start && c!~/[ \t\r\n]/) start=i
-            if(c=="\"") quoted=1
-            if(c=="[" || c=="{") depth++
-            if(c=="]" || c=="}") depth--
+            if(start) row=row substr(chunk,start)
         }
         next
     }
-    {print}'
-}
+    {print}
+    END { if(NR!=1 || (array && !closed)) exit 1 }' >&4 3>&- 4>&-
+        printf 'a%s\n' "$?" >&3
+    } 3>&1 )
+    [ "$_xpr_status" = 'p0
+a0' ]
+)
 
 # The flat form wins over stale server arrays. WireGuard's address array
 # belongs to its local interface; xp_object exposes only address strings.
@@ -538,7 +778,7 @@ xp_outbound_endpoints() {
 }
 
 xp_endpoints() {
-    xp_read "$(xp_object "$(xp_get "$1" '@')")" '@.outbounds[*]' | while IFS= read -r _xep_outbound; do
+    xp_read "${2-$(xp_object "$(xp_get "$1" '@')")}" '@.outbounds[*]' | while IFS= read -r _xep_outbound; do
         xp_outbound_endpoints "$_xep_outbound" || :
     done | sort -u
 }
@@ -546,7 +786,7 @@ xp_endpoints() {
 # Every member of a provider profile, independent of outbound and account
 # order. Transport tuning and the provider's display name can change in place.
 xp_subscription_rows() {
-    xp_read "$(xp_object "$(xp_get "$1" '@')")" '@.outbounds[*]' | while IFS= read -r _xsi_ob; do
+    xp_read "${2-$(xp_object "$(xp_get "$1" '@')")}" '@.outbounds[*]' | while IFS= read -r _xsi_ob; do
         _xsi_doc=$(xp_object "$_xsi_ob")
         _xsi_proto=$(xp_read "$_xsi_doc" '@.protocol' | xp_dialer_types) || continue
         xp_servers "$_xsi_doc" | while IFS= read -r _xsi_item; do
@@ -580,7 +820,7 @@ xp_subscription_rows() {
 }
 xp_subscription_ids() {
     # A subset of the members can identify a different saved profile.
-    _xsi_rows=$(xp_subscription_rows "$1") || return 2
+    _xsi_rows=$(xp_subscription_rows "$@") || return 2
     [ -n "$_xsi_rows" ] || return 0
     printf '%s\n' "$_xsi_rows" | LC_ALL=C sort -u || return 2
 }
@@ -708,7 +948,7 @@ xp_view() {
     fi
     printf '}\n'
 }
-xp_field() { xp_first "$1" | jsonfilter -e "@.$2" 2>/dev/null; }
+xp_field() { xp_first "$1" '' ${3:+"$3"} | jsonfilter -e "@.$2" 2>/dev/null; }
 xp_reality_fp() {   # unambiguous REALITY stream, from the existing outbound reader
     _xrf_doc=$(xp_get "$1" '@') || return 1
     [ "$(printf '%s\n' "$_xrf_doc" | grep -oi '"realitysettings"[[:space:]]*:' | wc -l)" -eq 1 ] || return 1
@@ -804,7 +1044,9 @@ xp_meta_stage() {   # private, unchanged file; stdout goes into the import's tem
     _xms_hash=$(md5sum < "$1" 2>/dev/null | cut -c1-32)
     [ "${#_xms_hash}" -eq 32 ] || return 0
     _xms_src=$1; shift
-    if [ "$#" -gt 0 ]; then
+    if [ "${1:-}" = --prepared ]; then
+        _xms_rows=$(xp_meta_file "$_xms_src" "$2" "$3") || return 0
+    elif [ "$#" -gt 0 ]; then
         xp_get "$_xms_src" '@' >/dev/null || return 0
         _xms_rows=$(xp_meta_values "$@")
     else
@@ -819,6 +1061,8 @@ xp_meta_stage() {   # private, unchanged file; stdout goes into the import's tem
 }
 xp_meta_kick() {
     [ -f "$ENODIA_DIR/xray-transport.sh" ] && [ -x /bin/nice ] || return 0
+    # The importer is already preparing rows for the new files, so do not scan them again in the background.
+    if [ -f "$ENODIA_DIR/subs-import.sh" ] && sh "$ENODIA_DIR/subs-import.sh" running >/dev/null 2>&1; then return 0; fi
     command -v daemon_exec_nofile >/dev/null 2>&1 || { [ -f "$ENODIA_DIR/daemon-lib.sh" ] && . "$ENODIA_DIR/daemon-lib.sh"; } || return 1
     _xmk_pidfile="$XP_META_CACHE-warm.pid"
     _xmk_pid=$(cat "$_xmk_pidfile" 2>/dev/null | tr -cd '0-9')
@@ -829,11 +1073,15 @@ xp_meta_kick() {
 xp_meta_file() {   # <file> — `P` (a pool), `R⇥host` (a chain's relay, the address the router dials), `K⇥key⇥value`; 2 — unread
     # The reader itself failed (no jsonfilter, a fork refused under the boot's memory pressure, not JSON): rows read now would be
     # blank, and cached they would stay blank after recovery (review 2) — code 2, the caller answers without caching.
-    _xmf_doc=$(xp_get "$1" '@') || return 2
-    _xmf_doc=$(xp_object "$_xmf_doc")
+    if [ "$#" -gt 1 ]; then _xmf_doc=$2
+    else
+        _xmf_doc=$(xp_get "$1" '@') || return 2
+        _xmf_doc=$(xp_object "$_xmf_doc")
+        if xp_file_unsupported_transport "$1"; then printf 'U\n'; fi
+    fi
     if xp_pool "$1" "$_xmf_doc"; then printf 'P\n'; fi
     if grep -q '"dialerProxy"' "$1" 2>/dev/null; then
-        _xmf_rh=$(xp_members "$1" endpoints | head -n 1 | cut -f1 | tr -cd 'A-Za-z0-9.:-')
+        _xmf_rh=$(printf '%s\n' "${3-$(xp_endpoints "$1" "$_xmf_doc")}" | head -n 1 | cut -f1 | tr -cd 'A-Za-z0-9.:-')
         [ -z "$_xmf_rh" ] || printf 'R\t%s\n' "$_xmf_rh"
     fi
     _xmf_m=$(xp_first "$1" '' "$_xmf_doc")
@@ -935,6 +1183,7 @@ _XP_ADMIT_MINE=0
 _XP_ADMIT_SEQ=0
 _XP_ADMIT_TOK=''
 _XP_GML=''
+_XP_RELAXED=0
 _XP_STAMP_KEY=''
 _XP_STAMP_VAL=''
 _xp_load_daemon_lib() {
@@ -946,11 +1195,11 @@ xp_ram_room() {   # -> 0 room for a second xray, 1 low RAM
     _xp_load_daemon_lib
     # The shared Go pool (daemon-lib.sh::go_admit, MOD-1b): the import check is a test — the lowest rank, and the RSS loan. Its lease
     # names the cap the check's engine runs under (_XP_GML) and goes with xp_admit_drop.
-    _XP_GML=''
+    _XP_GML=''; _XP_RELAXED=0
     if command -v go_admit >/dev/null 2>&1; then
         go_admit xray test
         case "$?" in
-            0) _XP_GML=$(sh "${ENODIA_DIR:-/data/usr/app/enodia}/net-tune.sh" memlimit-env xray test 2>/dev/null | grep -E '^GOMEMLIMIT=[0-9]+MiB$'); return 0 ;;
+            0) _XP_RELAXED=${GO_RELAXED:-0}; _XP_GML=$(sh "${ENODIA_DIR:-/data/usr/app/enodia}/net-tune.sh" memlimit-env xray test 2>/dev/null | grep -E '^GOMEMLIMIT=[0-9]+MiB$'); return 0 ;;
             1) return 1 ;;
         esac
     fi
@@ -968,7 +1217,7 @@ xp_ram_room() {   # -> 0 room for a second xray, 1 low RAM
 }
 xp_admit_drop() {
     if command -v go_release >/dev/null 2>&1; then go_release; fi
-    _XP_GML=''
+    _XP_GML=''; _XP_RELAXED=0
     [ "${_XP_ADMIT_MINE:-0}" = 1 ] || return 0
     _XP_ADMIT_MINE=0
     _xp_load_daemon_lib
@@ -1183,7 +1432,8 @@ _xp_admit_write_if_tok() {   # <dir> <tok> <file> <val>
     [ -d "$1" ] && [ "$(cat "$1/tok" 2>/dev/null)" = "$2" ] || return 1
     printf '%s\n' "$4" > "$1/$3" 2>/dev/null
 }
-_xp_run_engine() {   # <bin> [args...] -> sets _XPR_RC, _XPR_OOM (separate FD 3; bounded time & stderr; ash-safe)
+_xp_run_engine() {   # <bin> [args...] -> sets _XPR_RC, _XPR_OOM, _XPR_OOMGUARD (separate FD 3; bounded time & stderr; ash-safe)
+    _xp_load_daemon_lib
     _xpr_bin=$1; shift
     _xpr_dir=$(xp_asset_dir "$_xpr_bin")
     _xpr_lim=${XP_TEST_TIMEOUT:-15}
@@ -1195,7 +1445,7 @@ _xp_run_engine() {   # <bin> [args...] -> sets _XPR_RC, _XPR_OOM (separate FD 3;
         _xpr_admit=$XP_ADMIT_DIR
         _xpr_done="$XP_ADMIT_DIR/done.$_xpr_tok_s"
     fi
-    _XPR_RC=1; _XPR_OOM=0
+    _XPR_RC=1; _XPR_OOM=0; _XPR_OOMGUARD=0
     _xpr_res=$(
         {
             {
@@ -1212,8 +1462,17 @@ _xp_run_engine() {   # <bin> [args...] -> sets _XPR_RC, _XPR_OOM (separate FD 3;
                         exit 1
                     fi
                 fi
-                # Close FD 3 in the child so neither xray nor any descendant can write to the status channel.
-                ( XRAY_LOCATION_ASSET="$_xpr_dir" exec env ${_XP_GML:-} "$_xpr_bin" "$@" </dev/null >/dev/null ) 3>&- &
+                # Right before exec, run daemon-lib.sh::go_test_oom_arm (ONE helper shared with xray-test.sh); any failure on a
+                # relaxed grant reports oomguard=1 on FD 3 and aborts without exec. Close FD 3 before exec so xray never sees it.
+                (
+                    if command -v go_test_oom_arm >/dev/null 2>&1; then
+                        go_test_oom_arm "${_XP_RELAXED:-0}" || { printf 'oomguard=1\n' >&3; exit 126; }
+                    elif [ "${_XP_RELAXED:-0}" = 1 ]; then
+                        printf 'oomguard=1\n' >&3; exit 126
+                    fi
+                    exec 3>&-
+                    XRAY_LOCATION_ASSET="$_xpr_dir" exec env ${_XP_GML:-} "$_xpr_bin" "$@" </dev/null >/dev/null
+                ) &
                 _xpr_pid=$!
                 if [ -n "$_xpr_admit" ]; then
                     _xp_admit_write_if_tok "$_xpr_admit" "$_xpr_tok" xray.pid "$_xpr_pid" || :
@@ -1292,17 +1551,20 @@ _xp_run_engine() {   # <bin> [args...] -> sets _XPR_RC, _XPR_OOM (separate FD 3;
             } >/dev/null
         } 3>&1
     )
-    _xpr_rc=''; _xpr_oom=1; _xpr_to=0; _xpr_sf=0
+    _xpr_rc=''; _xpr_oom=1; _xpr_to=0; _xpr_sf=0; _xpr_og=0
     for _xpr_line in $_xpr_res; do
         case "$_xpr_line" in
-            supfail=1) _xpr_sf=1 ;;
-            timeout=1) _xpr_to=1 ;;
-            rc=[0-9]*) _xpr_rc=${_xpr_line#rc=} ;;
-            oom=0)     _xpr_oom=0 ;;
+            supfail=1)  _xpr_sf=1 ;;
+            oomguard=1) _xpr_og=1 ;;
+            timeout=1)  _xpr_to=1 ;;
+            rc=[0-9]*)  _xpr_rc=${_xpr_line#rc=} ;;
+            oom=0)      _xpr_oom=0 ;;
         esac
     done
     _xpr_res=
-    if [ "$_xpr_sf" = 1 ]; then
+    if [ "$_xpr_og" = 1 ]; then
+        _XPR_RC=126; _XPR_OOM=0; _XPR_OOMGUARD=1
+    elif [ "$_xpr_sf" = 1 ]; then
         _XPR_RC=125; _XPR_OOM=0
     elif [ "$_xpr_to" = 1 ]; then
         _XPR_RC=124; _XPR_OOM=0
@@ -1310,6 +1572,21 @@ _xp_run_engine() {   # <bin> [args...] -> sets _XPR_RC, _XPR_OOM (separate FD 3;
         case "$_xpr_rc" in ''|*[!0-9]*) _XPR_RC=1 ;; *) _XPR_RC=$_xpr_rc ;; esac
         if [ "$_xpr_oom" = 0 ]; then _XPR_OOM=1; else _XPR_OOM=0; fi
     fi
+}
+# Run the test engine after xp_ram_room granted admission. If the child's pre-exec OOM guard refused a relaxed grant
+# (_XPR_OOMGUARD=1), drop the relaxed lease and re-admit strictly (GO_NO_RELAX=1); return 1 if strict admission declines.
+_xp_run_engine_admitted() {   # <bin> [args...]
+    _xp_run_engine "$@"
+    if [ "$_XPR_OOMGUARD" = 1 ]; then
+        if command -v go_release >/dev/null 2>&1; then go_release; fi
+        _XP_GML=''; _XP_RELAXED=0
+        _xra_rc=0; GO_NO_RELAX=1; xp_ram_room || _xra_rc=$?; GO_NO_RELAX=0
+        [ "$_xra_rc" = 0 ] || return 1
+        _xp_run_engine "$@"
+    fi
+    if command -v go_release >/dev/null 2>&1; then go_release; fi
+    _XP_GML=''; _XP_RELAXED=0
+    return 0
 }
 xp_verify_file() {   # <pinned binary path> <already-sanitized .json> [keep] -> 0 verified by current engine, 1 not verified/unavailable
     [ -x "$1" ] && [ -f "$2" ] || return 1
@@ -1321,10 +1598,7 @@ xp_verify_file() {   # <pinned binary path> <already-sanitized .json> [keep] -> 
         [ "${3:-}" = keep ] || xp_admit_drop
         return 0
     fi
-    if ! xp_ram_room; then xp_admit_drop; return 1; fi
-    _xp_run_engine "$1" run -test -c "$2"
-    if command -v go_release >/dev/null 2>&1; then go_release; fi
-    _XP_GML=''
+    if ! xp_ram_room || ! _xp_run_engine_admitted "$1" run -test -c "$2"; then xp_admit_drop; return 1; fi
     _xvf_stamp2=''; if _xp_engine_stamp_set "$1" fresh; then _xvf_stamp2=$_XP_STAMP_OUT; fi
     if [ "$_XPR_RC" = 0 ] && [ -n "$_xvf_stamp" ] && [ "$_xvf_stamp" = "$_xvf_stamp2" ]; then
         xp_verified_put "$_xvf_stamp" "$_xvf_md5"
@@ -1335,18 +1609,29 @@ xp_verify_file() {   # <pinned binary path> <already-sanitized .json> [keep] -> 
 }
 xp_prepare() {   # <source> <private .json destination> <pinned binary path>
     XP_REASON='невалидный JSON (проверьте скобки и запятые)'
+    XP_UNSUPPORTED=0
     XP_GEO_REMOVED=0
     XP_TEST_SKIPPED=0
     XP_SKIP_REASON=''
     XP_TIMED_OUT=0
     XP_ENGINE_STAMP=''
+    XP_PREPARED_DOC=; XP_PREPARED_ENDPOINTS=
     _XP_ADMIT_SLEPT=0
-    _xpp_doc=$(xp_runtime "$1" 10808 '' geo) || return 1
+    _xpp_doc=$(xp_runtime "$1" 10808 '' geo) || {
+        if [ "$?" = 42 ]; then XP_REASON=$(xp_geo_reason); fi
+        return 1
+    }
     _xpp_nl='
 '
     (umask 077; printf '%s\n' "${_xpp_doc#*"$_xpp_nl"}" > "$2") || return 1
+    if xp_file_unsupported_transport "$2"; then
+        XP_UNSUPPORTED=1; XP_REASON=$(xp_h2_reason); return 1
+    fi
     XP_REASON='не найден адрес прокси-сервера'
-    [ -n "$(xp_endpoints "$2")" ] || return 1
+    # Identity, display label and cache rows reuse the graph that passed validation.
+    XP_PREPARED_DOC=$(xp_object "${_xpp_doc#*"$_xpp_nl"}")
+    XP_PREPARED_ENDPOINTS=$(xp_endpoints "$2" "$XP_PREPARED_DOC")
+    [ -n "$XP_PREPARED_ENDPOINTS" ] || return 1
     XP_REASON='Xray отклонил конфиг (run -test)'
     if [ -x "$3" ]; then
         _xpp_md5=$(_xp_file_md5 "$2") || _xpp_md5=''
@@ -1366,14 +1651,11 @@ xp_prepare() {   # <source> <private .json destination> <pinned binary path>
                 xp_admit_drop
                 XP_TEST_SKIPPED=1
                 XP_SKIP_REASON=${XP_NO_SPAWN_REASON:-ram}
-            elif ! xp_ram_room; then
+            elif ! xp_ram_room || ! _xp_run_engine_admitted "$3" run -test -c "$2"; then
                 xp_admit_drop
                 XP_TEST_SKIPPED=1
                 XP_SKIP_REASON='ram'
             else
-                _xp_run_engine "$3" run -test -c "$2"
-                if command -v go_release >/dev/null 2>&1; then go_release; fi
-                _XP_GML=''
                 if [ "$_XPR_RC" = 125 ]; then
                     xp_admit_drop
                     XP_TEST_SKIPPED=1

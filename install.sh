@@ -278,6 +278,17 @@ if [ -z "$INSTALL_FROM_PKG" ]; then rm -f "$ENODIA_DIR/.pkg-sums" 2>/dev/null ||
 # Кэш манифеста бинарей в настройках (`.bin-manifest`, качался с GitHub) — до 30.09.2026: манифест теперь едет в подписанном
 # пакете кода и лежит в каталоге кода (разбор у gh-update.sh::BM_FILE). Прежний кэш больше никто не читает и не освежает.
 rm -f "$ENODIA_STATE/.bin-manifest" 2>/dev/null || true
+# The package removes cheburcheck.sh from code. Retire its local opt-in and answers here.
+rm -f "$ENODIA_STATE/.chebur" "$ENODIA_STATE/.chebur-auto" 2>/dev/null || true
+if [ ! -L /tmp ]; then
+    if [ -L /tmp/enodia-chebur ]; then
+        rm -f /tmp/enodia-chebur 2>/dev/null || true
+    elif [ -d /tmp/enodia-chebur ] && [ -f "$ENODIA_DIR/mount-lib.sh" ]; then
+        ( . "$ENODIA_DIR/mount-lib.sh"
+          mount_tree_clear /tmp/enodia-chebur /tmp/enodia-chebur && rm -rf /tmp/enodia-chebur
+        ) 2>/dev/null || true
+    fi
+fi
 # …и то же самое ВГЛУБЬ. Двух chmod выше хватало ровно до появления накопителя: exFAT монтируется
 # с `dmask=0000`, оттуда 0777 приезжает `cp -rp`-ом на любую ФС, которая права хранит, — и на
 # ext4-флешку, и обратно на флеш роутера. На BE7000 02.09.2026 так стали 0777 каталоги `web` и

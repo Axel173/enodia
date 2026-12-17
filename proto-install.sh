@@ -105,6 +105,11 @@ apply() {
     #    ложно ронял смену набора на этом 404 (поймано на железе 2026-07-11).
     #    have_* тут ещё в ДО-purge состоянии, но purge удаляет НЕ целевой альт → оценка верна.
     need_dl=0
+    # Keep the legacy CLI switch in step with the component plan.
+    need_probe=0
+    case "$WANT_AWG:$WANT_ALT" in
+        1:*|*:xray|*:hy2) [ -x "$(bin_path stun-probe)" ] || { need_probe=1; need_dl=1; } ;;
+    esac
     { [ "$WANT_AWG" = 1 ] && ! have_awg; }           && need_dl=1
     { [ "$WANT_ALT" = xray ]   && ! have_xray; }      && need_dl=1
     { [ "$WANT_ALT" = hy2 ]    && ! have_hy2; }       && need_dl=1
@@ -221,6 +226,7 @@ apply() {
     { [ "$WANT_ALT" = xray ]   && ! have_xray; }   && add_need xray
     { [ "$WANT_ALT" = hy2 ]    && ! have_hy2; }    && add_need hysteria
     { [ "$WANT_ALT" = byedpi ] && ! have_byedpi; } && add_need byedpi
+    [ "$need_probe" = 0 ] || add_need stun-probe
     { [ "$WANT_ALT" != none ] && [ ! -x "$(bin_path hev)" ]; } && add_need hev   # bin_path: hev может лежать на накопителе (иначе лишняя перекачка и завышенный план места)
     [ "$need_unknown" = 0 ] || log "Размеры части бинарей неизвестны (нет bin-manifest.txt) — гард места неполный"
     sync 2>/dev/null   # отразить недавние rm (purge-alt): UBIFS пишет лениво, иначе df завышает «занято»
@@ -257,9 +263,9 @@ apply() {
         log "Скачиваю $2…"
         _d=$(bin_dest "$1"); mkdir -p "${_d%/*}" 2>/dev/null
         sh "$GH" fetch-bin "$1" "$_d" >> "$LOG" 2>&1 || { set_state FAIL; log "не скачал $1"; return 1; }
-        bin_prune "$1"
-        return 0
+        bin_prune "$1" upx || { set_state FAIL; log "не удалось проверить установленный $1"; return 1; }
     }
+    [ "$need_probe" = 0 ] || dl_bin stun-probe stun-probe || return 1
     case "$WANT_ALT" in
         xray)
             have_xray || dl_bin xray "Xray" || return 1
@@ -346,25 +352,29 @@ apply() {
 
 case "$1" in
     apply)
-        # АТОМАРНЫЙ лок через mkdir (succeeds-or-fails без гонки). Прежний `[ RUNNING ] && [ -f LOCK ]`
-        # + `: > LOCK` имел TOCTOU-окно между созданием файла и set_state RUNNING: два быстрых клика
-        # из панели проходили гард ОБА → два purge+fetch на 20-МБ флеше = «No space». mkdir так не даст.
-        if ! mkdir "$LOCK" 2>/dev/null; then
-            # ЛОК МОЖЕТ БЫТЬ ПРОТУХШИМ, и признать это обязаны МЫ. Держатель снимает его trap'ом, но
-            # `kill -9` (OOM на 176-МБ модели) трапов не знает, а `ram-lib.sh` мог принести сюда лок,
-            # взятый кодом ПРОШЛОЙ эпохи под прежним именем — снять его по старому пути уже некому.
-            # Судим ПО ДЕРЖАТЕЛЮ: pid внутри каталога. Пусто — это либо ОКНО между `mkdir` и записью
-            # ПИДа (микросекунды), либо как раз прошлая эпоха (тогда pid внутрь не писали вовсе).
-            # Различаем ОДНОЙ секундой сна, без часов: окно закрывается само, эпоха — нет. Часам тут
-            # верить нельзя (RTC нет, они прыгают через ~13 мин после загрузки), поэтому не возраст.
-            _pl=$(cat "$LOCK/pid" 2>/dev/null | tr -cd '0-9')
-            [ -n "$_pl" ] || { sleep 1; _pl=$(cat "$LOCK/pid" 2>/dev/null | tr -cd '0-9'); }
-            # Держатель — ЖИВОЙ процесс движка или этого скрипта (тот же ответ, что у packages.sh::pkg_pid_ours и `busy`).
-            if pid_runs "$_pl" 'packages\.sh|proto-install\.sh'; then echo "уже выполняется"; exit 1; fi
-            rm -rf "$LOCK" 2>/dev/null
-            mkdir "$LOCK" 2>/dev/null || { echo "уже выполняется"; exit 1; }
+        if command -v daemon_pkg_take >/dev/null 2>&1; then
+            daemon_pkg_take || { echo "уже выполняется"; exit 1; }
+            proto_lock_drop() { daemon_admit_drop "$LOCK" "$PKG_LOCK_TOKEN"; }
+        else
+            # Older library, same fallback as packages.sh.
+            if ! mkdir "$LOCK" 2>/dev/null; then
+                # ЛОК МОЖЕТ БЫТЬ ПРОТУХШИМ, и признать это обязаны МЫ. Держатель снимает его trap'ом, но
+                # `kill -9` (OOM на 176-МБ модели) трапов не знает, а `ram-lib.sh` мог принести сюда лок,
+                # взятый кодом ПРОШЛОЙ эпохи под прежним именем — снять его по старому пути уже некому.
+                # Судим ПО ДЕРЖАТЕЛЮ: pid внутри каталога. Пусто — это либо ОКНО между `mkdir` и записью
+                # ПИДа (микросекунды), либо как раз прошлая эпоха (тогда pid внутрь не писали вовсе).
+                # Различаем ОДНОЙ секундой сна, без часов: окно закрывается само, эпоха — нет. Часам тут
+                # верить нельзя (RTC нет, они прыгают через ~13 мин после загрузки), поэтому не возраст.
+                _pl=$(cat "$LOCK/pid" 2>/dev/null | tr -cd '0-9')
+                [ -n "$_pl" ] || { sleep 1; _pl=$(cat "$LOCK/pid" 2>/dev/null | tr -cd '0-9'); }
+                # Держатель — ЖИВОЙ процесс движка или этого скрипта (тот же ответ, что у packages.sh::pkg_pid_ours и `busy`).
+                if pid_runs "$_pl" 'packages\.sh|proto-install\.sh'; then echo "уже выполняется"; exit 1; fi
+                rm -rf "$LOCK" 2>/dev/null
+                mkdir "$LOCK" 2>/dev/null || { echo "уже выполняется"; exit 1; }
+            fi
+            echo $$ > "$LOCK/pid" 2>/dev/null
+            proto_lock_drop() { rm -rf "$LOCK" 2>/dev/null; }
         fi
-        echo $$ > "$LOCK/pid" 2>/dev/null
         # ВТОРОЙ лок — «идёт смена транспорта» (класс Б5-4). Между релинквишем несущей (шаг 1) и
         # её подъёмом (шаг 5) лежат ЗАКАЧКИ, то есть минуты, в течение которых `.transport` всё
         # ещё называет снятый транспорт: тик сторожа честно читает «health провалился» и
@@ -375,7 +385,7 @@ case "$1" in
         [ -e "$SWLOCK" ] || { ( set -C; printf '%s\n' "$$" > "$SWLOCK" ) 2>/dev/null && { SWMINE=1; ENODIA_SWITCH_HOLDER=$$; export ENODIA_SWITCH_HOLDER; }; }
         # Сигнал — ВЫХОД (C121). HUP и PIPE глушим, как pkg-install.sh: между снятием несущей и подъёмом новой — минуты закачек,
         # и обрыв SSH у ручного запуска не должен бросать роутер без транспорта посреди смены.
-        trap 'rm -rf "$LOCK" 2>/dev/null; [ "$SWMINE" = 1 ] && rm -f "$SWLOCK" 2>/dev/null' EXIT
+        trap 'proto_lock_drop; [ "$SWMINE" = 1 ] && rm -f "$SWLOCK" 2>/dev/null' EXIT
         trap 'exit 1' INT TERM
         trap '' HUP PIPE
         apply "$2"

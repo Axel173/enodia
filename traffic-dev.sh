@@ -38,6 +38,7 @@
 # Commands:
 #   traffic-dev.sh snap            — trafficd now, TSV per pair: mac⇥ip⇥rx⇥tx⇥assoc⇥ifname⇥host (MAC lowercase; ifname «-»
 #                                    when empty; host without quotes, backslashes, tabs and control bytes — it goes into JSON)
+#   traffic-dev.sh json-live       — one live sample, with firmware rates or counters for a delta between samples (JSON)
 #   traffic-dev.sh tick            — one accounting step (traffic-acct.sh calls it every 5 min, under its lock)
 #   traffic-dev.sh json <today|week|month|year> — the window's devices by volume (JSON for cgi-bin/traffic)
 #   traffic-dev.sh json-mac <mac>  — one device: the four windows and the house's total in each (JSON)
@@ -100,8 +101,15 @@ td_boot() {
 # counters go to the pair opened by its "ip" line, not to whatever MAC the last "hw" line named.
 # `-t 5`: the tick holds traffic-acct.sh's lock — a hung bus must not hold it for an hour.
 td_snap() {
-	ubus -t 5 call trafficd hw 2>/dev/null | tr -d '\000-\010\013-\037\\' | awk -v T="$TAB" '
+	_td_hw=$(ubus -t 5 call trafficd hw 2>/dev/null) || { [ "$1" != rates ]; return; }
+	[ -n "$_td_hw" ] || { [ "$1" != rates ]; return; }
+	printf '%s\n' "$_td_hw" | tr -d '\000-\010\013-\037\\' | awk -v T="$TAB" -v rates="$1" '
 		BEGIN { OFMT = "%.0f"; CONVFMT = "%.0f" }
+		function rate(line) {
+			sub(/^[ \t]*"[rt]x_rate":[ \t]*/, "", line)
+			sub(/,?[ \t]*$/, "", line)
+			return (line ~ /^[0-9]+$/ && length(line) <= 15) ? line + 0 : "null"
+		}
 		/^[ \t]*\{[ \t]*$/ { ip = ""; pk = "" }
 		# the device is named by the "hw" of its object, never by the "hw" inside an address entry (round 2: if trafficd keeps
 		# the current holder of the address there, the bytes of the next entry would go to another MAC)
@@ -116,12 +124,35 @@ td_snap() {
 			if (!(pk in seen)) { seen[pk] = 1; pm[++n] = mac; pi[n] = ip } }
 		/^[ \t]*"rx_bytes":/ { v = $0; gsub(/[^0-9]/, "", v); if (length(v) > 15) v = 0; if (pk != "") rx[pk] += v }
 		/^[ \t]*"tx_bytes":/ { v = $0; gsub(/[^0-9]/, "", v); if (length(v) > 15) v = 0; if (pk != "") tx[pk] += v }
+		rates && pk != "" && /^[ \t]*"rx_rate":/ { rr[pk] = rate($0) }
+		rates && pk != "" && /^[ \t]*"tx_rate":/ { rt[pk] = rate($0) }
 		END { for (i = 1; i <= n; i++) {
 			m = pm[i]; a = pi[i]; k = m T a
 			if (m !~ /^[0-9a-f][0-9a-f](:[0-9a-f][0-9a-f])(:[0-9a-f][0-9a-f])(:[0-9a-f][0-9a-f])(:[0-9a-f][0-9a-f])(:[0-9a-f][0-9a-f])$/) continue
 			if (a !~ /^[0-9A-Fa-f:.]+$/) a = "-"
 			f = ifn[m]; if (f !~ /^[A-Za-z0-9._-]+$/) f = "-"
-			printf "%s%s%s%s%.0f%s%.0f%s%d%s%s%s%s\n", m, T, a, T, rx[k] + 0, T, tx[k] + 0, T, as[m], T, f, T, hn[m] } }'
+			printf "%s%s%s%s%.0f%s%.0f%s%d%s%s%s%s", m, T, a, T, rx[k] + 0, T, tx[k] + 0, T, as[m], T, f, T, hn[m]
+			if (rates) printf "%s%s%s%s", T, ((k in rr) ? rr[k] : "null"), T, ((k in rt) ? rt[k] : "null")
+			printf "\n" } }'
+}
+
+# Keep the precise monotonic timestamp and both counters per address. The viewing tab owns the
+# previous sample, so simultaneous viewers and gaps between visits cannot change each other's rates.
+td_live() {
+	read -r _tup _ < /proc/uptime  # raw-uptime: centisecond sample time for panel rate deltas
+	_tls=$(td_snap rates) || { echo '{"ok":false}'; return; }
+	{
+		if [ -f "$ENODIA_DIR/dev-names.sh" ]; then
+			sh "$ENODIA_DIR/dev-names.sh" list 2>/dev/null | td_clean | awk -F'\t' 'NF >= 2 { print "A\t" $1 "\t" $2 }'
+		fi
+		printf '%s\n' "$_tls"
+	} | LC_ALL=C awk -F'\t' -v up="$_tup" -v boot="$(td_boot)" '
+		BEGIN { printf "{\"ok\":true,\"up\":%.2f,\"boot\":\"%s\",\"pairs\":[", up, boot }
+		$1 == "A" { alias[$2] = $3; next }
+		NF == 9 {
+			printf "%s{\"mac\":\"%s\",\"ip\":\"%s\",\"rx\":%s,\"tx\":%s,\"host\":\"%s\",\"alias\":\"%s\",\"rx_rate\":%s,\"tx_rate\":%s}", (n++ ? "," : ""), $1, $2, $3, $4, $7, alias[$1], $8, $9
+		}
+		END { print "]}" }'
 }
 
 # td_deltas <last|/dev/null> <snap> <delta|boot|seed|live> <elapsed s> → «mac drx dtx» per device that moved.
@@ -361,6 +392,7 @@ td_read() {   # list <today|week|month|year> | mac <mac>
 
 case "$1" in
 	snap) td_snap ;;
+	json-live) td_live ;;
 	tick) cmd_tick ;;
 	json)
 		case "$2" in today|week|month|year) td_read list "$2" ;; *) echo '{"ok":false,"msg":"period"}'; exit 1 ;; esac ;;
@@ -368,5 +400,5 @@ case "$1" in
 		_jm=$(mac_norm "$2")
 		mac_ok "$_jm" || { echo '{"ok":false,"msg":"mac"}'; exit 1; }
 		td_read mac "$_jm" ;;
-	*) echo "usage: traffic-dev.sh snap | tick | json <today|week|month|year> | json-mac <mac>" >&2; exit 1 ;;
+	*) echo "usage: traffic-dev.sh snap | tick | json <today|week|month|year> | json-mac <mac> | json-live" >&2; exit 1 ;;
 esac

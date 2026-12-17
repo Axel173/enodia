@@ -109,7 +109,15 @@
     layoutCacheLocal();
     if(_layoutSaveTimer) clearTimeout(_layoutSaveTimer);
     _layoutSaveTimer=setTimeout(function(){ _layoutSaveTimer=null;
-      subPost({action:'save_layout', data:JSON.stringify(LAYOUT)}).catch(function(){}); }, 600);
+      var data=JSON.stringify(LAYOUT);
+      // Dismissals share the layout blob's 4096-byte ceiling. Drop oldest
+      // dismissals first, never the person's card or subscription order.
+      while(data.length>4096 && LAYOUT.attHide && LAYOUT.attHide.length){
+        LAYOUT.attHide.shift(); data=JSON.stringify(LAYOUT);
+      }
+      subPost({action:'save_layout', data:data}).then(function(d){
+        if(!d || !d.ok) throw 0;
+      }).catch(function(){ showToast('не удалось сохранить раскладку',false); }); }, 600);
   }
   // ПЕРЕСТАВИТЬ БЛОК СОСЕДЕЙ НА МЕСТЕ: узлы (дети ОДНОГО родителя) встают в заданном порядке перед тем, что шло за последним из них.
   // `appendChild` уносил их в конец родителя — под чужие узлы: единственную строку закреплённого — под его заметку, группы подписок —
@@ -151,7 +159,9 @@
         // а до того телефон показывал бы заводскую колоду при записи «хранится на роутере» на
         // экране. Отдаём, только если есть что отдавать: заводскую раскладку файлом не заводим.
         // Молчание роутера (`.catch` ниже) — не «файла нет», и тогда мы не пишем ничего.
-        var KEYS=['cardorder','collapsed','sub_order','cardoff','cardw'];
+        ['attHide','attFold'].forEach(function(k){ LAYOUT[k]=Array.isArray(d[k])?d[k]:[]; });
+        if(typeof attRows!=='undefined' && attRows.length) attPaint(attRows);
+        var KEYS=['cardorder','collapsed','sub_order','cardoff','cardw','attHide','attFold'];
         if(!KEYS.some(function(k){ return Object.prototype.hasOwnProperty.call(d,k); })){
           if(layoutNonEmpty()) layoutSave();
           return;
@@ -354,7 +364,7 @@
   // Единый наглядный индикатор. state: 'busy' (крутилка, висит) | true (✓, ок) |
   // false (✕, ошибка). Результат авто-скрывается; busy висит до следующего вызова.
   var toastTimer=null;
-  function showToast(msg, state, detail, english){
+  function showToast(msg, state, detail, english, action){
     // Пока висит ЛЮБОЙ экран входа (пароль или код), все запросы честно отвечают 403 — тосты
     // про «сбой» от каждого фонового поллинга только мешали бы вводить пароль и пугали бы
     // поломкой. Про форму пароля рассуждение то же, что и про окно кода: гард был только на
@@ -363,10 +373,11 @@
     var el=document.getElementById('toast'); if(!el) return;
     var sp=document.getElementById('toast-sp'), mg=document.getElementById('toast-msg');
     var localized=typeof english==='string';
-    el._toastCopy=localized ? {ru:msg,en:english} : null;
+    el._toastCopy=localized || action ? {ru:msg,en:english,action:action} : null;
     el.classList.remove('ok','err');
     if(state==='busy'){ if(sp){sp.className='sp';sp.textContent='';} }
     else if(state===true){ if(sp){sp.className='mk';sp.textContent='✓';} el.classList.add('ok'); }
+    else if(state==='info'){ if(sp){sp.className='mk';sp.textContent='';} }
     else { if(sp){sp.className='mk';sp.textContent='✕';} el.classList.add('err'); }
     if(mg){
       // Some messages are localized before adding user data that can resemble a translation key.
@@ -379,10 +390,20 @@
         mg.appendChild(document.createTextNode(' · '));
         mg.appendChild(note);
       }
+      if(action){
+        var btn=document.createElement('button');
+        btn.type='button'; btn.className='btn sm gh'; btn.textContent=tkL(action.label, action.english);
+        btn.onclick=function(){
+          btn.disabled=true;
+          action.run(function(){ return el.classList.contains('show') && mg.contains(btn); });
+        };
+        mg.appendChild(document.createTextNode(' '));
+        mg.appendChild(btn);
+      }
     }
     el.classList.add('show');
     if(toastTimer){ clearTimeout(toastTimer); toastTimer=null; }
-    if(state!=='busy'){ toastTimer=setTimeout(function(){ toastTimer=null; hideToast(); }, 4000); }
+    if(state!=='busy' && !action){ toastTimer=setTimeout(function(){ toastTimer=null; hideToast(); }, 4000); }
   }
   // Глобальный перехват «тихих» отказов промисов: любой fetchJson(...).then(...) без локального
   // .catch иначе падал молча — пользователь видел «ничего не произошло» (жалоба: тосты часто
@@ -513,7 +534,9 @@
       case 'staged': return tkL('Сервер выбран для следующего подключения.', 'Server selected for the next connection.');
       case 'restored': return tkL('Прежний сервер восстановлен.', 'Previous server restored.');
       case 'restored_off': return tkL('Прежний сервер сохранён. VPN выключен.', 'Previous server selected. VPN is off.');
-      case 'restored_direct': return tkL('Прежний сервер сохранён. Роутер работает напрямую.', 'Previous server selected. The router is using a direct connection.');
+      case 'restored_direct': return cur.ksActive
+        ? tkL('Прежний сервер сохранён. Сайты через VPN заблокированы, пока он не вернётся.', 'Previous server selected. VPN-routed sites are blocked until the VPN comes back.')
+        : tkL('Прежний сервер сохранён. Роутер работает напрямую.', 'Previous server selected. The router is using a direct connection.');
       case 'recovery_required': return tkL('Восстановление соединения ещё не завершено.', 'Connection recovery is still incomplete.');
       case 'interrupted': return tkL('Выбор сервера прерван.', 'Server selection was interrupted.');
       case 'foreign_change': return detail
@@ -561,7 +584,10 @@
     if(_2faOpen || _loginOpen || (busy && !vpnActive)) return;
     var label=info && vpnActionLabel(info.kind);
     if(label && /^[A-Za-z0-9]{6}$/.test(info.id) && (info.phase==='starting' || info.phase==='running')){
-      if(vpnActive!==info.id){ vpnActive=info.id; setBusy(true, label==='Проверяю сервер…' ? tkL(label,'Checking server…') : label); }
+      if(vpnActive!==info.id){
+        if(memDialog) memDialog('cancel');
+        vpnActive=info.id; setBusy(true, label==='Проверяю сервер…' ? tkL(label,'Checking server…') : label);
+      }
       clearTimeout(vpnTimer);
       vpnTimer=setTimeout(function(){ load(); }, 1500);   // plain-poll: faster status tick during a VPN job
       return;
@@ -584,7 +610,7 @@
   // `onNet` — что делать, если до роутера НЕ ДОШЛИ (отказ сети, ответ не JSON): тумблеру — перечитать экран (разбор у swPost).
   // reconcile can recover a lost mutation reply before the common log/toast and unlock.
   function postAction(action, confirmMsg, busyLabel, params, after, onNet, reconcile){
-    if(busy) return false;
+    if(busy || memChecking) return false;   // the memory question is pending: another action would take its place and lose it
     if(confirmMsg && !askConfirm(confirmMsg)) return false;
     var np=navMark();   // где нажали (разбор у navLate)
     setBusy(true, busyLabel);
@@ -663,8 +689,8 @@
   function roadNameOf(d){
     return b64toUtf8(d.road_name_b64) || ('№'+d.road);
   }
-  function heroSub(hw){
-    var el=document.getElementById('vpn-sub'); if(!el) return;
+  function heroSub(hw, id){
+    var el=document.getElementById(id||'vpn-sub'); if(!el) return;
     var sg=hw[2];
     if(!sg){ el.removeAttribute('data-hk'); el.textContent=hw[1]; return; }
     var k=sg.map(function(x){ return (x[1]?'*':'')+x[0]; }).join('\n');
@@ -681,6 +707,16 @@
   }
   function heroWords(c, d, where){
     var isZ=(c.transport==='zapret'), ft=(d.full_tunnel===true||d.full_tunnel==='true'), fs=d.standing||'';
+    var neutralOff=('vpn_off_by' in d && d.vpn_off_by!=='user');
+    var offNote='';
+    if(c.vpnOff && neutralOff){
+      switch(d.vpn_off_by){
+        case 'backup': offNote='Выключение восстановлено из резервной копии. Включить обратно можно этим же тумблером.'; break;
+        case 'settle': offNote='Выключение завершено автоматически. Включить обратно можно этим же тумблером.'; break;
+        case 'deactivate': offNote='Выключение произошло при деактивации. Включить обратно можно этим же тумблером.'; break;
+        case 'tool': offNote='Выключено внешней командой. Включить обратно можно этим же тумблером.'; break;
+      }
+    }
     if(c.vpnOff){
       var ids=(c.exitsKeptLive||[]).slice();
       Object.keys(c.exitsPaths||{}).forEach(function(n){
@@ -689,9 +725,10 @@
       });
       if(ids.length){
         var multiple=ids.length>1, label=ids.sort().map(function(id){return '№'+id;}).join(', ');
-        return [(multiple ? 'VPN выключен · работают выходы ' : 'VPN выключен · работает выход ')+label,
-          multiple ? 'Привязанные правила продолжают работать через эти выходы.' :
-            'Привязанные правила продолжают работать через этот выход.'];
+        var title=(multiple ? 'VPN выключен · работают выходы ' : 'VPN выключен · работает выход ')+label;
+        var keptNote=multiple ? 'Привязанные правила продолжают работать через эти выходы.' :
+          'Привязанные правила продолжают работать через этот выход.';
+        return offNote ? [title, offNote+' '+keptNote, [[offNote+' ',false],[keptNote,false]]] : [title, keptNote];
       }
     }
     if(!c.configured){
@@ -711,12 +748,9 @@
               : 'Роутер работает как обычно, наших правил в нём нет. Откройте «Компоненты», поставьте протокол — и включите его здесь же.')];
     }
     if(c.vpnOff){
-      // ВЫКЛЮЧИЛ ЧЕЛОВЕК — и это не то же, что «туннель не поднят». С 02.09.2026 выключение
-      // переживает ребут (флаг на роутере), поэтому «не активен · fail-open» здесь читалось бы
-      // как поломка: человек видит роутер, который сам же и выключил, и текст зовёт его чинить.
-      // Признак приходит от РОУТЕРА (vpn_off в cgi-bin/status), своей арифметики во фронте нет;
-      // старый CGI поля не знает ⇒ ветка не срабатывает и всё как раньше.
-      return [isZ?'Zapret выключен вами':'VPN выключен вами',
+      // Older status CGI omits vpn_off_by and keeps the original off wording.
+      var offTitle=neutralOff ? (isZ?'Zapret выключен':'VPN выключен') : (isZ?'Zapret выключен вами':'VPN выключен вами');
+      return [offTitle, offNote ||
               'Роутер работает как обычно — весь трафик идёт напрямую. Выключение переживает перезагрузку: включить обратно можно этим же тумблером.'];
     }
     // ТРИ состояния, а не два. Среднее («поднят, но не везёт») до 09.08.2026 рисовалось как
@@ -742,7 +776,7 @@
       // подпись несла то же имя в кадр), разделитель и протокол — своими: у ByeDPI «сервер» — слово роутера («авто»), и перевод,
       // берущий узел целиком, «авто · ByeDPI» не перевёл бы. Имя подписки ищем по ИМЕНИ ФАЙЛА (`config` у неё — уже ремарка);
       // «?» статуса — «имени не знаю», а не имя (ревью пачки 2, круг 3).
-      var cv=(d.config && d.config!=='?') ? String(d.config) : '', nm=cv ? (ownVal(subNames, d.config_file||cv) || cv) : '', tl=names[c.transport]||c.transport||'';
+      var cv=(d.config && d.config!=='?') ? String(d.config) : '', nm=cv ? (ownVal(subNames, d.config_file||cv) || dispName(cv, [])) : '', tl=names[c.transport]||c.transport||'';
       // Разделители — своими узлами: перевод берёт узел ОБРЕЗАННЫМ (_i18nText), и « · весь трафик…» с точкой в начале не совпал бы ни с чем.
       var sg=[]; if(nm) sg.push([nm, 1], [' · ']); sg.push([tl]);
       // THE ROAD'S MARK (the user's request, 10.10.2026): the server's packets ride another exit — said right where the server is
@@ -757,7 +791,9 @@
     // объявленным прямым режимом. ЦВЕТ остаётся тревожным — это факт (трафик сейчас без защиты), его решает
     // paint. Положение `boot` сторож даёт только AmneziaWG и не раньше конца грейса загрузки (до того тик
     // выходит, и положение — прежнее). Текст — тот же, что у блока «Сейчас» (STAND_BOOT).
+    if(!isZ && c.ksActive) return ['VPN не работает', 'Сайты через VPN не открываются, пока он не вернётся'];
     if(fs==='boot') return ['VPN поднимается', STAND_BOOT];
+    if(!isZ && c.ksDirect && fs==='direct') return ['VPN не активен', 'Защита от выхода напрямую отключена вручную до нажатия «Вернуть защиту», выключения защиты или перезагрузки роутера'];
     // «FAIL-OPEN» — ТЕРМИНАЛ ЛЕСТНИЦЫ СТОРОЖА (прямой режим объявлен), а панель выводила его сама из
     // `!live`: в гистерезисе сторожа (рукопожатие awg устарело, а тик ещё не решил), посреди
     // переключения, при снесённых мимо панели правилах шапка объявляла прямой режим, которого сторож
@@ -771,6 +807,7 @@
         ? 'Десинк сейчас не работает — весь трафик идёт напрямую'
         : 'Туннель сейчас не везёт трафик, но прямой режим сторож не объявлял'];
     }
+    if(!isZ && c.ksPartial) return ['VPN не активен', 'Основной туннель не поднят — его трафик идёт напрямую, но отдельные выходы заблокированы защитой'];
     return [isZ?'Zapret не активен':'VPN не активен', isZ
       ? 'Десинк не поднят — весь трафик идёт напрямую (fail-open)'
       : 'Туннель не поднят — весь трафик идёт напрямую (fail-open)'];
@@ -803,6 +840,9 @@
     // тумблер снят руками и переживает ребут. Поле от роутера; старый CGI его не знает.
     cur.vpnOffKnown = ('vpn_off' in d);
     cur.vpnOff = (d.vpn_off===1 || d.vpn_off==='1');
+    cur.ksActive = (d.killswitch_active === true);
+    cur.ksPartial = (d.killswitch_partial === true);
+    cur.ksDirect = (d.killswitch_direct === true);
     cur.zapretEmpty = ('zapret_empty' in d) ? (d.zapret_empty === true) : null;
     cur.exitsKept = slotKeepIds(d.exits_kept);
     cur.exitsKeptLive = slotKeepIds(d.exits_kept_live);
@@ -944,6 +984,7 @@
     // Карточка рисуется реже (её питает cgi-bin/traffic), так что к моменту первой отрисовки
     // значение уже есть; не успело — она подписывается транспортом, а не выдумывает имя.
     lastCfgName = cur.configured ? (d.config||'') : '';
+    if(typeof attRows!=='undefined') attStatus(cur.transport, d.config_file, lastCfgName, cur.vpnOff || !cur.configured);
     // Экран сервера сверяет «кто активен» по ИМЕНИ ФАЙЛА (`config_file`): `config` у сервера подписки — ремарка провайдера, и сверка по
     // ней считала активный сервер «не активным» на каждом опросе (ревью пачки 2, круг 2). Старый роутер поля не шлёт — прежний путь.
     srvScrTick(cur.configured ? String(d.config_file!=null ? d.config_file : (d.config||'')) : '');
@@ -1018,7 +1059,7 @@
     // сменился транспорт, поднялся или погас туннель, выключили VPN. У несущей при этом
     // ИСЧЕЗАЕТ MTU, а у DNS меняется путь — ждать до минуты значило бы показывать MTU туннеля,
     // которого уже нет. Первый кадр ключ только ЗАПОМИНАЕТ: начальную загрузку делает старт.
-    var tkey=cur.transport+'|'+(cur.live?1:0)+'|'+(cur.vpnOff?1:0)+'|'+(cur.dead?1:0);
+    var tkey=cur.ksActive+'|'+cur.ksPartial+'|'+cur.ksDirect+'|'+cur.transport+'|'+(cur.live?1:0)+'|'+(cur.vpnOff?1:0)+'|'+(cur.dead?1:0);
     if(_techKey!==null && tkey!==_techKey) loadTech(true);
     _techKey=tkey;
     // ВЕРДИКТ СТОРОЖА ДЛЯ ЧИПА ЛЕНТЫ — из этого же ответа, как число выходов: второй запрос ради чипа
@@ -1039,7 +1080,7 @@
     // тогда хвоста нет, а не выдуманный режим. Строки целиком — ключи словаря (узел один).
     var fm=d.fo_mode, fs=d.standing;
     var foTail = fs==='none' ? ' · протокол не выбран'
-               : fs==='off' ? ' · VPN выключен' : fs==='direct' ? ' · прямой режим' : fs==='boot' ? ' · загружается'
+               : fs==='off' ? ' · VPN выключен' : fs==='direct' ? (cur.ksActive ? ' · прямой выход закрыт' : ' · прямой режим') : fs==='boot' ? ' · загружается'
                : fs==='reserve' ? ' · на резерве'
                : fm==='off' ? ' · без авто-резерва' : fm==='home' ? ' · авто-резерв с возвратом'
                : fm==='sticky' ? ' · авто-резерв' : '';
@@ -1072,6 +1113,7 @@
     tptRepaint('tp-opt', tptOptHtml());
     // Экраны десинка — тем же опросом: ступень «сейчас», строка транспорта и доступность проверки (разбор у bpStateRepaint).
     ovZapretEmptyPaint();
+    ovKsBarPaint();
     bpStateRepaint(); zpStateRepaint();
     // Строка MTU судит и по статусу (у какого транспорта кнопка «Изменить»), а лента отвечает РАНЬШЕ статуса: без этой
     // перерисовки после перезагрузки на экране до минуты висело «действует только на AmneziaWG» у AmneziaWG (круг 1).
@@ -1577,7 +1619,7 @@
   // ФОКУС ПЕРЕЖИВАЕТ ПЕРЕРИСОВКУ ЭКРАНА. Экран после действия рисуется заново целиком, и фокус клавиатуры уходил в body:
   // нажал пробелом тумблер выхода — и следующий Tab начинается с начала страницы (тот же класс, что лечили у ленты в
   // шаге 2 и у плиток «Транспорта»). Примету узла берём ДО перерисовки, возвращаем фокус на узел с той же приметой.
-  var FOCUS_ATTRS=['data-xa','data-fb','data-fo','data-xk','data-sa','data-scla','data-scl','data-si','data-va','data-pa','data-pm','data-ck','data-ap','data-cact','data-rdel','data-rb','data-rdon','data-rst','data-rstg','data-rstale','data-ga','data-gd','data-gs','data-tab','data-t','data-dvm','data-dvs','data-dvos','data-dvps','data-dvt','data-dvod','data-dvpp','data-dvpd','data-dvpr','data-dwd','data-dwc','data-dwa','data-dwr','data-dwx','data-dws','data-dwg','data-dwgd','data-dva','data-gact','data-gsrc','data-gtab','data-rna','data-rns','data-rnd','data-rnx','data-rnpr','data-rnc','data-ris','data-ric','data-rix','data-rit','data-dnsp','data-dnsa','data-ntm','data-nta','data-dha','data-dhd','data-wfa','data-wfo','data-blka','data-lsi','data-dk','data-dkm','data-dkc','data-pkg','data-pka','data-pku','data-pkrs','data-upd','data-sia','data-sup','data-sud','data-unm','data-una','data-hk','data-paa','data-tfa','data-pvt','data-pvl','data-pvs','data-sid','data-nfa','data-eva','data-evs','data-ala','data-sv','data-sc-lmode','data-scact','data-scov','data-sccat','data-scd','data-sc-base','data-sc-ws','data-scwdel','data-scdel','data-scgdel','data-scgadd','data-sctpl','data-wpk','data-wpm','id'];
+  var FOCUS_ATTRS=['data-xa','data-fb','data-fo','data-xk','data-sa','data-scla','data-scl','data-si','data-va','data-pa','data-pm','data-ck','data-ap','data-cact','data-rdel','data-rb','data-rdon','data-rst','data-rstg','data-rstale','data-ga','data-gd','data-gs','data-tab','data-t','data-dvm','data-dvs','data-dvos','data-dvps','data-dvt','data-dvod','data-dvpp','data-dvpd','data-dvpr','data-dwd','data-dwc','data-dwa','data-dwr','data-dwx','data-dws','data-dwg','data-dwgd','data-dva','data-gact','data-gsrc','data-gtab','data-rna','data-rns','data-rnd','data-rnx','data-rnpr','data-rnc','data-ris','data-ric','data-rix','data-rit','data-dnsp','data-dnsa','data-ntm','data-nta','data-dha','data-dhd','data-wfa','data-wfo','data-blka','data-lsi','data-dk','data-dkm','data-dkc','data-pkg','data-pka','data-pku','data-pkrs','data-upd','data-sia','data-sup','data-sud','data-unm','data-una','data-hk','data-paa','data-tfa','data-pvt','data-pvl','data-pvs','data-sid','data-nfa','data-eva','data-evs','data-ala','data-sv','data-sc-lmode','data-scact','data-scov','data-sccat','data-scd','data-sc-base','data-sc-ws','data-scwdel','data-scdel','data-scgdel','data-scgadd','data-sctpl','data-wpk','data-wpm','data-pkreimage','id'];
   // …and of a TEXT field its caret, selection and inner scroll: a field built from markup comes back with the caret at 0, and text
   // typed after a background repaint glued onto the start (`newsite.comroblox.com` — the schedule's own sites; review s.113, r.5)
   function focusMark(){
@@ -1635,10 +1677,13 @@
   // Спрашивать чаще значило бы будить uhttpd ради заведомо тех же цифр; кнопка «Обновить»
   // устаревает карточку сама (ovcInvalidate из postAction).
   var OVC=[
+    {id:'attention', ttl:60000, load:ovcAttention},
     {id:'exits',   ttl:60000,  load:ovcExits},
     {id:'devices', ttl:120000, load:ovcDevices},
+    {id:'devload', ttl:3000, load:ovcDevLoad, fast:true},
     // schedules change at window edges, minutes apart; the list answer is the registry read and one awk per schedule
     {id:'sched',   ttl:60000,  load:ovcSched},
+    {id:'tasks',   ttl:60000,  visible:ovcTasksVisible, quick:function(){ return _ovTasksRunning; }, load:ovcTasks},
     {id:'events',  ttl:120000, load:ovcEvents},
     {id:'ram',     ttl:120000, load:ovcRam},
     {id:'subs',    ttl:600000, load:ovcSubs}
@@ -1654,7 +1699,7 @@
   // ВИДНА ЛИ КАРТОЧКА. `offsetParent===null` — это «узел или любой его предок скрыт», то есть
   // одним условием и «раздел сейчас не „Обзор“» (paintSec прячет #scr-ov), и будущее выключение
   // карточки в настройке главной. Три отдельные проверки пришлось бы держать в синхроне.
-  function ovcVisible(id){ return cardSeen(ovcNode(id)); }
+  function ovcVisible(id){ return cardSeen(id==='attention'?document.getElementById('mcards'):ovcNode(id)); }
   // …И ЭТО УСЛОВИЕ — ОДНО НА ВСЕ КАРТОЧКИ КОЛОДЫ: его спрашивают и планировщик, и тик трафика
   // (`trafNeed`), и ноты трафика (`trafNoAnswer`). Три копии «развёрнута и видна» разъехались бы:
   // нота «не удалось получить» легла бы в карточку, которую тик трафика и не спрашивал (найдено
@@ -1692,7 +1737,9 @@
     if(!c || c.classList.contains('mc-na')) return;   // «роутер не умеет» — карточки нет вовсе
     ovcWrite(id, cardHeadOf(id, c.getAttribute('data-title')||'') + '<div class="lempty">'+noteText(net)+'</div>', false);
   }
-  function ovcTick(){
+  // fast: true = only the 3-s live-load cards, false = only the regular cards, undefined = all;
+  // prefer: a card id due now (a task the person just started).
+  function ovcTick(fast, prefer){
     // Вкладка в фоне и открытый поверх экран — это «карточек не видно». Спрашивать роутер в
     // такие моменты незачем: человек всё равно увидит ответ только после возвращения, а тик,
     // который случится сразу после него, уже свежий.
@@ -1701,7 +1748,12 @@
     if(m && m.classList.contains('open')) return;
     var now=Date.now(), pick=null, pickDue=0;
     OVC.forEach(function(c){
-      if(!ovcVisible(c.id)) return;
+      if(fast!==undefined && !!c.fast!==fast) return;
+      if(!(c.visible ? c.visible() : ovcVisible(c.id))) return;
+      if(c.fast){
+        if(!devLoadCardVisible()) return;
+        if(_ovcData.devload) ovcWrite('devload', devLoadCardHtml(devLoadCurrent(), true), true);
+      }
       // ПЕРВЫЙ ЗАПРОС ПОВИС (у fetch нет таймаута). Дольше потолка «роутер не отвечает» (TR_CEIL, тот же,
       // что у живой скорости) он засчитывается ОТКАЗОМ СЕТИ — тем же исходом, что обрыв (`done(true)`):
       // кость сменяется нотой «не ответил» и карточка встаёт в очередь. Прежде нота обещала «спрошу ещё
@@ -1712,6 +1764,7 @@
       // роутеру. И только у карточки БЕЗ данных: у карточки с данными нота не пишется и ничего не обещает,
       // а два её запроса в воздухе могли бы вернуться не по порядку — старый ответ лёг бы поверх нового.
       if(_ovcBusy[c.id]){ if(!_ovcData[c.id] && !_ovcLost[c.id] && now-(_ovcT0[c.id]||now)>TR_CEIL) _ovcDone[c.id](true, true); return; }
+      if(c.fast){ if(now-(_ovcT0[c.id]||0)>=c.ttl-100) ovcStart(c, now); return; }
       // ПЕРВЫЙ КАДР — БЕЗ ОЧЕРЕДИ, ФОНОВОЕ ОБНОВЛЕНИЕ — ПО ОДНОМУ ЗА ТИК. Сроки карточек кратны
       // друг другу, и без этого ограничения они раз в две минуты выстреливали бы ЧЕТЫРЬМЯ
       // запросами разом: uhttpd форкает процесс на каждый, и очередь видно невооружённым глазом
@@ -1723,7 +1776,9 @@
       // сроки только истекали, разницы не было; но карточка без данных после отказа встаёт в
       // очередь СРАЗУ (разбор в ovcStart), и «первая по порядку» при лежащем роутере забирала бы
       // каждый тик себе — соседки не спрашивались бы вовсе (поймано стендом ovc-tick-test, сц. 8).
-      var due=(_ovcAt[c.id]||0)+c.ttl;
+      // Running tasks follow the ten-second pulse from request start. An invalidation still makes them due.
+      var at=_ovcAt[c.id]||0, quick=c.quick && c.quick();
+      var due=c.id===prefer ? 0 : (quick && at ? _ovcT0[c.id] : at)+(quick ? 9900 : c.ttl);
       if(now<due) return;
       if(!pick || due<pickDue){ pick=c; pickDue=due; }
     });
@@ -1787,8 +1842,132 @@
   // шапку не рисовал никто, и в ней остались числа и пульс с момента ухода — до первого ответа (а на
   // повисшем роутере до срабатывания «застрял») они выдавались бы за «сейчас». Проверка свежести
   // (`liveFresh`) сама покажет «меряю…».
-  function ovKick(){ ovcTick(); livePaint(); loadTraffic(); }
+  function ovKick(){
+    var tasks=ovcNode('tasks');
+    if(tasks && tasks.hidden && !_ovcBusy.tasks) ovcExpire('tasks');
+    ovcTick(); livePaint(); loadTraffic();
+  }
   function ovcExpire(id){ _ovcAt[id]=0; _ovcGen[id]=(_ovcGen[id]|0)+1; }
+
+  // attention-begin
+  // Visibility belongs to the deck, never to its optional cards. The router
+  // supplies the findings and opaque dismissal keys, layout only filters them.
+  var attRows=[], attKeys=[], attClosed=false, attKind='', attFile='', attName='', attOff=null;
+  function attStatus(kind, file, name, off){
+    var changed=attKind!==kind || attFile!==file || attOff!==off;
+    if(!changed && attName===name) return;
+    attKind=kind; attFile=file; attName=name; attOff=off;
+    if(changed) ovcExpire('attention');
+    if(attRows.length) attPaint(attRows);
+  }
+  function ovcAttention(fresh){
+    var gen=_ovcGen.attention|0;
+    return fetchJson('/cgi-bin/data?section=attention').then(function(d){
+      if(fresh && !fresh()) return;
+      if(gen!==(_ovcGen.attention|0) || !d || !Array.isArray(d.items)) return;
+      _ovcData.attention=1;
+      attPaint(d.items);
+    });
+  }
+  function attView(r){
+    var l=tkL, name=(r.cfg && r.cfg===attFile && r.kind===attKind && attName) || r.cfg || '',
+        server=name ? ' «<span class="sens" translate="no">'+esc(name)+'</span>»' : '';
+    switch(r.id){
+    case 'udp': return [l('Сервер','Server')+server+l(' не пропускает UDP',' drops UDP'),
+      l('Сайты работают, а звонки, голос в Discord и игры могут обрываться. Сервер VPN не пропускает пакеты UDP, кроме DNS.',
+        'Websites work, but calls, Discord voice and games may drop out. The VPN server drops UDP packets other than DNS.'),
+      'servers',l('Сменить сервер','Change server')];
+    case 'mtu':
+      var direct=r.safe && !ntMtuBelowV6(r.safe);
+      return [l('MTU туннеля больше, чем пропускает путь до сервера','Tunnel MTU exceeds the path to the server'),
+      l('В конфиге'+server+' задан MTU '+Number(r.mtu)+'. С заголовками AmneziaWG пакет больше, чем допускает провайдер ('+Number(r.wan)+'). Большие пакеты теряются — сайты открываются через раз.',
+        'The MTU in profile'+server+' is '+Number(r.mtu)+'. With AmneziaWG headers, packets exceed the uplink MTU ('+Number(r.wan)+'). Large packets get lost and sites may fail to load.'),
+      direct?'mtu':'tune',direct?l('Установить MTU ','Set MTU ')+r.safe:l('Настроить MTU','Adjust MTU')];
+    case 'vision': return [l('Xray без Vision упирается в процессор этого роутера','The processor limits Xray speed without Vision'),
+      l('При подключении к серверу'+server+' шифрование может замедлять загрузки. Попробуйте сервер с Reality и Vision.',
+        'Encryption on this router can slow downloads via the server'+server+'. Try a server with Reality and Vision.'),
+      'servers',l('Серверы с Vision','Servers with Vision')];
+    case 'tso': return [l('Аппаратная нарезка пакетов (TSO) включена на проводных портах','TCP segmentation offload (TSO) is on for wired ports'),
+      l('Проводное устройство ходит через VPN. Из-за TSO на порту '+esc(r.port)+' загрузки могут замирать, а страницы — открываться через раз. Wi-Fi это не касается.',
+        'A wired device uses the VPN. TSO on '+esc(r.port)+' can stall downloads and keep pages from loading. Wi-Fi is unaffected.'),
+      'tso',l('Выключить TSO','Turn off TSO')];
+    case 'drive': return [l('Накопитель подключён только для чтения','The drive is read-only'),
+      l('Настройки на накопителе не сохраняются. Обычно так файловая система защищается после ошибки.',
+        'Settings cannot be saved on the drive. The file system usually does this to protect itself after an error.'),
+      'disk',l('Открыть накопитель','Open storage')];
+    case 'services':
+      var n=Number(r.count);
+      return [l(n===1?'Остановлена 1 служба прошивки':'Остановлено '+n+(n>=2 && n<=4?' службы':' служб')+' прошивки',
+                n+' firmware service'+(n===1?'':'s')+' stopped'),
+      l('Некоторые функции прошивки могут быть недоступны.','Some firmware features may be unavailable.'),'rr-svc'];
+    case 'memory': return [l('Память программ VPN ограничена вручную','VPN programs have a manual memory limit'),
+      l('Для программ на Go задано '+Number(r.mb)+' МиБ.','Go programs have a limit of '+Number(r.mb)+' MiB.'),'tune'];
+    case 'ipv6': return [l('Выход по IPv6 выключен','IPv6 internet access is off'),
+      l('Устройства выходят в интернет по IPv4.','Devices use IPv4 to reach the internet.'),'tune'];
+    case 'dns': return [l('Шифрованный DNS выключен вручную','Encrypted DNS was turned off manually'),
+      l('Роутер не включит шифрование DNS автоматически.','The router will not turn DNS encryption on automatically.'),'dns'];
+    }
+  }
+  function attPaint(rows){
+    attRows=rows.filter(function(r){
+      return r && (!r.cfg || (attOff!==true && (!attKind || (r.kind===attKind && r.cfg===attFile))));
+    });
+    var deck=document.getElementById('mcards'), block=document.getElementById('ov-attention');
+    if(!deck) return;
+    var warnings=[], quiet=[], hidden=LAYOUT.attHide||[], folded=LAYOUT.attFold||[], first='', more='';
+    attKeys=[];
+    attRows.forEach(function(r){
+      if(r.key && hidden.indexOf(r.key)>=0) return;
+      var v=attView(r); if(!v || !!v[3]!==!!r.key) return;
+      attKeys.push(r.key||r.id);
+      var title=v[0], text='<span class="dot '+(r.key && r.id!=='vision'?'warn':'off')+'"></span>'
+        +'<div class="grow"><div class="nm">'+title+'</div><div class="ds">'+v[1]+'</div></div>';
+      if(!first) first=title;
+      if(!r.key){ quiet.push(lrowGo(v[2],null,{fit:false})+text+icUse('i-chev','s chev')+'</div>'); return; }
+      warnings.push('<div class="lrow">'+text+'<span class="att-act"><button type="button" class="btn sm'+(r.id==='vision'?' gh':'')
+        +'" data-att="'+v[2]+'" data-key="'+esc(r.key)+'">'+esc(v[3])+'</button>'
+        +'<button type="button" class="btn sm gh" data-att="hide" data-key="'+esc(r.key)+'">'+tkL('Скрыть','Hide')+'</button></span></div>');
+    });
+    if(!attKeys.length){ if(block) block.remove(); return; }
+    attClosed=attKeys.every(function(k){ return folded.indexOf(k)>=0; });
+    if(!block){
+      block=document.createElement('div'); block.id='ov-attention'; block.translate=false;
+      block.onclick=function(e){
+        var b=e.target.closest('button[data-att]');
+        if(b) attClick(b.getAttribute('data-att'),b.getAttribute('data-key'));
+      };
+      deck.insertBefore(block,deck.firstChild);
+    }
+    var usual=tkL('Не как обычно','Different from usual');
+    if(attKeys.length>1) more=tkL(' — и ещё '+(attKeys.length-1),' — and '+(attKeys.length-1)+' more');
+    var html='<div class="wt">'+(warnings.length?tkL('Требует внимания','Needs attention')+' <span class="chip wr">'+warnings.length+'</span>':usual)
+      +'<span class="sp"></span><button type="button" class="btn sm gh" data-att="toggle" aria-expanded="'+(!attClosed)+'">'
+      +'<span class="att-c">'+tkL('Свернуть','Collapse')+'</span><span class="att-e">'+tkL('Развернуть','Expand')+'</span></button></div>'
+      +'<div class="att-sum tiny"><span>'+first+'</span>'+more+'</div><div class="att-body">'+warnings.join('')
+      +(warnings.length && quiet.length?'<div class="tiny att-sub">'+usual+'</div>':'')+quiet.join('')+'</div>';
+    block.className='card wfull att'+(attClosed?' att-min':'');
+    if(block._attHtml!==html){ block._attHtml=html; block.innerHTML=html; }
+  }
+  function attClick(action,key){
+    var r=attRows.filter(function(row){ return row.key && row.key===key; })[0];
+    if(action==='toggle') LAYOUT.attFold=attClosed?[]:attKeys.slice();
+    else if(!r) return;
+    else if(action==='hide') LAYOUT.attHide=(LAYOUT.attHide||[]).concat(key).slice(-32);
+    else if(action==='mtu'){
+      postAction('set_tun_mtu',null,'применяю MTU…',{mtu:r.safe,attention:key.slice(4)},function(d){
+        if(d && d.ok){ nwDraftDrop(['nt-mtu']); loadPrefs(); }
+        ovcTick();
+      });
+      return;
+    }else if(action==='tso'){ ntWtToggle({checked:false},true); return; }
+    else if(action==='tune' && r.id==='mtu' && ntMtuBelowV6(r.safe)){
+      nwDraftSet('nt-mtu', String(r.safe)); cardGo('tune'); return;
+    }
+    else { cardGo(action); return; }
+    attPaint(attRows);
+    layoutSave();
+  }
+  // attention-end
   // ЗАГОЛОВОК КАРТОЧКИ КОЛОДЫ: [знак раздела · имя … действие]. Знак и цвет берутся у РАЗДЕЛА,
   // в который ведёт действие (таблица SEC), а не выбираются по вкусу: так метка карточки заранее
   // говорит, куда попадёшь, и новых картинок в спрайт для этого не нужно.
@@ -1826,7 +2005,9 @@
     exits:  ['cn',['Все выходы','exits'],'js'],
     subs:   ['cn',['Все подписки','subs'],'js'],
     devices:['rt',['Все устройства','devices'],'js'],
+    devload:['rt',['Все устройства','devices'],'js'],
     sched:  ['rt',['Все расписания','sched'],'js'],
+    tasks:  ['rr',['Все задачи','tasks'],'js'],
     events: ['pn',['Все события','events'],'js'],
     ram:    ['rr',['Все процессы','ram'],'js'],
     // «Трафик» ведёт на экран «Обзора», у «Журнала» перехода нет вовсе: его «Очистить» — своё
@@ -2191,7 +2372,7 @@
   }
   function ovcDevicesPaint(){
     var r=_ovcDevLast; _ovcDevKey=dvCurKey();
-    var d=r[0], ws=wsIndex(r[1]), wsFail=!(r[1] && r[1].ok), wf=r[2];
+    var d=r[0], ws=wsIndex(r[1]), wsFail=!(r[1] && r[1].ok), wf=r[2], wired=wiredIndex(r[1]);
     var list=d.devices;
     // Счётчики правил по устройству — ровно как на экране устройств: без них сводка врала бы
     // «раздельно» у адреса, половина сайтов которого уезжает в выход.
@@ -2213,7 +2394,7 @@
         var nP=pBy[dev.ip]||0, nD=dBy[dev.ip]||0;
         // Имя и адрес — под `.sens`: режим стримера прячет их на экране устройств, и «Обзор»,
         // который как раз и попадает в кадр, обязан прятать то же самое.
-        h+=devRow(dev, nP, nD, false, ws[dev.ip], dvNet(dev, ws[dev.ip], wf, wsFail), d.desync_ready===true, d.ports||[]);
+        h+=devRow(dev, nP, nD, false, ws[dev.ip], wf, d.desync_ready===true, d.ports||[], wired, wsFail);
       });
       if(rows.length>OVC_DEV_MAX)
         h+=lrowGo('devices','открыть список устройств')+'<div class="grow"><div class="ds">ещё '
@@ -2489,6 +2670,7 @@
   function cardGo(a){
     if(!a) return;
     if(a.indexOf('dev:')===0){ openDevice(a.slice(4)); return; }
+    if(a.indexOf('dev-load:')===0){ devLoadOpen(a.slice(9)); return; }
     // Строка подписки и строка выхода ведут в СВОЙ экран (шаг 3c-1), а не в общий список: человек нажал на
     // «liberty» — и спрашивает про неё. Метку и номер проверяет разрешитель — они приходят из разметки.
     if(a.indexOf('sub:')===0){ subScrOpen(a.slice(4)); return; }
@@ -2514,7 +2696,9 @@
       case 'exits':   openExits(); break;
       case 'subs':    openSubs();  break;
       case 'servers': openServers(); break;
-      case 'checks':  openChecks();  break;   // карточка второго мнения: где его включают и выключают
+      case 'checks': openChecks(); break;
+      case 'tune':    openNetTune(); break;
+      case 'dns':     openDns(); break;
       case 'warp':    openWarp();    break;
       case 'routes':  rpGo('all');   break;   // «Все маршруты» — это РАЗДЕЛ (область «Весь роутер»), а не экран поверх
       // Проверялка «Что победит» живёт в боковине раздела: туда и доводим взгляд (боковина на телефоне — под списком).
@@ -2628,6 +2812,132 @@
     var b=(Number(bps)||0)*8, u=['бит/с','Кбит/с','Мбит/с','Гбит/с'], i=0;
     while(b>=1000 && i<u.length-1){ b/=1000; i++; }
     return (i===0? String(Math.round(b)) : b.toFixed(1))+' '+u[i];
+  }
+  // Live load belongs to one sample per viewing tab. Stock trafficd counts even offloaded flows.
+  // Older firmware supplies only counters: use two recent monotonic samples of the SAME (MAC, IP).
+  var _devLoad=null, _devLoadReq=null, _devLoadAsked=0;
+  function devLoadCurrent(){ return _devLoad && Date.now()-_devLoad.at<=8000 ? _devLoad : null; }
+  function devLoadDelta(counter, previous, elapsed){
+    var rate=(counter-previous)/elapsed;
+    return rate>=0 && rate<=1250000000 ? rate : null;
+  }
+  function devLoadSample(d, prev){
+    if(!d || d.ok!==true || !Array.isArray(d.pairs) || !Number.isFinite(d.up)) return null;
+    var elapsed=prev && d.boot===prev.boot ? d.up-prev.up : 0, pairs=Object.create(null), devices=Object.create(null);
+    d.pairs.forEach(function(p){
+      var key=p.mac+' '+p.ip;
+      var old=elapsed>0 && elapsed<=12 && p.ip!=='-' && prev.pairs[key];
+      var rx=p.rx_rate, tx=p.tx_rate;
+      if(rx==null && old) rx=devLoadDelta(p.rx, old.rx, elapsed);
+      if(tx==null && old) tx=devLoadDelta(p.tx, old.tx, elapsed);
+      pairs[key]=p;
+      var item=devices[p.mac] || (devices[p.mac]={mac:p.mac, host:p.host, alias:p.alias, rx:0, tx:0, pending:false});
+      item.rx+=rx||0; item.tx+=tx||0;
+      if(rx==null || tx==null) item.pending=true;
+    });
+    return {up:d.up, boot:d.boot, pairs:pairs, devices:devices};
+  }
+  function devLoadFetch(){
+    if(_devLoadReq) return _devLoadReq;
+    var now=Date.now();
+    if(now-_devLoadAsked<2900) return Promise.resolve(devLoadCurrent());
+    _devLoadAsked=now;
+    _devLoadReq=vpnRequest(function(signal){
+      return fetchJson('/cgi-bin/traffic?devlive=1', signal);
+    }, 8000).then(function(d){
+      return devLoadSample(d, _devLoad);
+    }).catch(function(){ return null; }).then(function(sample){
+      _devLoadReq=null;
+      if(sample) sample.at=Date.now();
+      _devLoad=sample;
+      return sample;
+    });
+    return _devLoadReq;
+  }
+  function devLoadRateHtml(d, compact){
+    function number(bps){
+      var speed=bps*8/1000000, small=speed>0 && speed<0.1;
+      var n=(small ? 0.1 : speed).toFixed(1);
+      return (small ? '&lt;' : '')+(LANG==='en' ? n : n.replace('.', ','));
+    }
+    var unit=' <span>Мбит/с</span>';
+    return '↓ '+number(d.rx)+(compact ? '' : unit)+' · ↑ '+number(d.tx)+unit;
+  }
+  function devLoadCardVisible(){
+    if(document.hidden || screenOpen() || !ovcVisible('devload')) return false;
+    var r=ovcNode('devload').getBoundingClientRect();
+    return r.bottom>0 && r.top<window.innerHeight && r.right>0 && r.left<window.innerWidth;
+  }
+  function devLoadCardHtml(sample, measuring){
+    var h=cardHeadOf('devload','Кто грузит канал'), total={rx:0, tx:0}, active=[], idle=0, pending=false;
+    if(!sample) return h+'<div class="lempty">'+(measuring?'Измеряем скорость…':'Скорость устройств недоступна')+'</div>';
+    Object.keys(sample.devices).forEach(function(mac){
+      var d=sample.devices[mac];
+      if(d.pending){ pending=true; return; }
+      if(!d.rx && !d.tx){ idle++; return; }
+      active.push(d); total.rx+=d.rx; total.tx+=d.tx;
+    });
+    active.sort(function(a,b){ return b.rx-a.rx || b.tx-a.tx || a.mac.localeCompare(b.mac); });
+    if(!pending) h+='<div style="font-size:14.5px;font-weight:500;margin-bottom:4px">'+devLoadRateHtml(total)+'</div>'
+      + '<div class="tiny" style="margin-bottom:6px;color:var(--ink3)">все устройства сейчас</div>';
+    active.forEach(function(d){
+      var share=total.rx ? d.rx/total.rx : d.tx/total.tx, pct=Math.round(100*share);
+      h+=lrowGo('dev-load:'+d.mac, 'открыть правила устройства')+'<div class="grow"><div class="nm"><span class="sens" translate="no">'
+        +esc(d.alias||d.host||d.mac.toUpperCase())+'</span></div><div class="ds">'
+        +(pending ? '' : '<div class="meter" style="margin:6px 0 5px"><i style="width:'+Number((100*share).toFixed(2))+'%"></i></div>')
+        +devLoadRateHtml(d)+'</div></div>'+(pending ? '' : '<span class="chip">'+pct+' %</span>')+CHEV+'</div>';
+    });
+    if(idle) h+=lrowGo('devices', 'Все устройства')+'<div class="grow"><div class="ds">ещё '+idle
+      +' '+unitF(idle,'устройств')+' — без трафика</div></div>'+CHEV+'</div>';
+    if(pending) h+='<div class="lempty">Измеряем скорость…</div>';
+    if(!active.length && !idle && !pending) h+='<div class="lempty">Роутер пока не видит трафика устройств</div>';
+    return h+'<div class="tiny" style="margin-top:9px;color:var(--ink3)"><span>обновляется каждые 3 с</span> · '
+      +'<span>роутер считает скорость по устройствам, у отдельных соединений её нет из-за аппаратного ускорения</span></div>';
+  }
+  function ovcDevLoad(fresh){
+    return devLoadFetch().then(function(sample){
+      if(fresh && !fresh()) return;
+      if(!devLoadCardVisible()) return;
+      var b=ovcBody('devload'), focus=b && b.contains(document.activeElement) ? focusMark() : null;
+      ovcPaint('devload', devLoadCardHtml(sample));
+      if(focus && !b.contains(document.activeElement)) focusBack(b, focus);
+    });
+  }
+  function devLoadOpen(mac){
+    // trafficd can keep an old address. Resolve the MAC in the device roster when opening the row.
+    var mark=navMark();
+    fetchJson('/cgi-bin/data?section=devices').then(function(d){
+      if(!navHere(mark)) return;
+      var devices=d && Array.isArray(d.devices) ? d.devices : [];
+      var dev=devices.find(function(x){ return String(x.mac||'').toLowerCase()===mac && x.online && !x.stale && argIp(x.ip); });
+      if(dev) openDevice(dev.ip); else openDevices();
+    }, function(){ if(navHere(mark)) openDevices(); });
+  }
+  function devLoadScreen(){
+    if(document.hidden) return null;
+    var head=document.getElementById('dv-load');
+    if(screenOpen()) return screenAlive(head) ? head : null;
+    if(_curSec!=='rt' || _rpSc!=='dev') return null;
+    var box=document.getElementById('rp-dev');
+    return box && box.offsetParent ? box.querySelector('#rp-dsearch') : null;
+  }
+  function devLoadScreenTick(){
+    var target=devLoadScreen();
+    if(!target) return;
+    function paint(sample){
+      if(devLoadScreen()!==target) return;
+      if(target._rpPaintResults){ target._rpPaintResults(true); return; }
+      var d=sample && sample.devices[target.getAttribute('data-mac')];
+      if(target._capRate) target._capRate(d);
+      var html=d && !d.pending ? ' · <span>сейчас</span> '+devLoadRateHtml(d) : '';
+      if(target._devLoadHtml!==html){ target._devLoadHtml=html; target.innerHTML=html; }
+    }
+    if(target._rpRefreshCaps && (!target._capNext || Date.now()>=target._capNext)){
+      target._capNext=Date.now()+12000;
+      target._rpRefreshCaps();
+    }
+    if(!devLoadCurrent()) paint(null);
+    devLoadFetch().then(paint);
   }
   // «Занято на флеше, МБ» — ОДИН ответ на два экрана (карточка «О роутере» и её текстовый экспорт).
   // Считает РОУТЕР (cgi-bin/sysinfo, поле `used`), здесь только читаем: раньше оба места вычитали
@@ -3937,8 +4247,72 @@
     return true;
   }
   function vpnIntentOn(){ return cur.configured && (cur.vpnOffKnown===false ? cur.live : !cur.vpnOff); }
+  var memChecking=false, memDialog=null;
+  function memoryWarningTitle(){ return tkL('Памяти может не хватить','Memory may run low'); }
+  function mainCarrierAction(mode, target, run){
+    if(busy || memChecking || _loginOpen || _2faOpen) return;
+    memChecking=true;
+    var ac=typeof AbortController==='function' ? new AbortController() : null;
+    var timer, deadline=new Promise(function(resolve){
+      timer=setTimeout(function(){ resolve(null); if(ac) ac.abort(); },1500);
+    });
+    var url='/cgi-bin/data?section=mem_check&mode='+encodeURIComponent(mode)+'&t='+encodeURIComponent(target);
+    var check=fetchJson(url,ac && ac.signal).catch(function(e){ return e && e.status===403 ? false : null; });
+    Promise.race([check,deadline]).then(function(d){
+      clearTimeout(timer);
+      if(d===false || busy || _loginOpen || _2faOpen) return 'cancel';
+      if(d && d.verdict==='warn' && typeof d.carrier==='string' && d.carrier &&
+          Number.isInteger(d.peak_mb) && d.peak_mb>0 && Number.isInteger(d.available_mb) && d.available_mb>=0){
+        return memoryWarning(d);
+      }
+      return 'go';
+    }).then(function(choice){
+      memChecking=false;
+      if(busy || _loginOpen || _2faOpen) return;
+      if(choice==='go') run();
+      else if(choice==='services') openStockServices();
+    });
+  }
+  function memoryWarning(d){
+    return new Promise(function(resolve){
+      var box=document.createElement('dialog'), prev=document.activeElement;
+      box.className='rbpop mem-warning';
+      box.setAttribute('aria-labelledby','mem-title');
+      box.setAttribute('aria-describedby','mem-copy');
+      box.setAttribute('translate','no');
+      var carrier=esc(d.carrier), peak=d.peak_mb, avail=d.available_mb;
+      var amount=tkL(carrier+(d.estimated?' под нагрузкой занимает примерно до ':' под нагрузкой занимает до ')+peak+' МБ, а свободно будет '+avail+' МБ.',
+                     carrier+' can use up to '+(d.estimated?'about ':'')+peak+' MB under load, and '+avail+' MB will be available.');
+      var oom=d.panic_on_oom===0 ? tkL('Если память закончится, прошивка может остановить VPN.', 'If memory runs out, the firmware may stop the VPN.') :
+        Number.isInteger(d.panic_on_oom) ? tkL('Если память закончится, роутер перезагрузится.', 'If memory runs out, the router will reboot.') :
+        tkL('Если память закончится, работа VPN может прерваться.', 'If memory runs out, the VPN may be interrupted.');
+      box.innerHTML='<div class="nm" id="mem-title">'+memoryWarningTitle()+'</div>'
+        +'<div class="ds" id="mem-copy">'+amount+'<br>'+oom+'</div>'
+        +(d.stock_services===true ? '<div class="ds"><a href="#rr-svc" value="services">'+tkL('Освободить память','Free up memory')+'</a></div>' : '')
+        +'<div class="acts"><button type="button" class="btn gh" value="cancel" autofocus>'+tkL('Отмена','Cancel')+'</button>'
+        +'<button type="button" class="btn pri" value="go">'+tkL('Включить всё равно','Turn on anyway')+'</button></div>';
+      function choose(value){
+        box.close(); box.remove(); memDialog=null;
+        if(prev && prev.isConnected) prev.focus({preventScroll:true});
+        resolve(value);
+      }
+      box.querySelector('[value="cancel"]').onclick=function(){ choose('cancel'); };
+      box.querySelector('[value="go"]').onclick=function(){ choose('go'); };
+      if(d.stock_services===true) box.querySelector('[value="services"]').onclick=function(e){ e.preventDefault(); choose('services'); };
+      box.addEventListener('cancel',function(e){ e.preventDefault(); choose('cancel'); });
+      document.body.appendChild(box);
+      if(!box.showModal){ box.remove(); resolve('go'); return; }
+      try { box.showModal(); memDialog=choose; }
+      catch(e){ box.remove(); resolve('go'); }
+    });
+  }
+  function vpnOn(after, started){
+    mainCarrierAction('on','',function(){
+      if(postAction('vpn_on', null, 'Включаю VPN…', null, after) && started) started();
+    });
+  }
   function vpnToggle(){
-    if(busy) return;
+    if(busy || memChecking) return;
     if(heroUnknown()) return;
     // Включать нечего: транспорт не выбран (установка «только панель»). `vpn_on` в этом
     // состоянии честно ничего не сделает, и человек получил бы молчание вместо ответа —
@@ -3950,7 +4324,7 @@
       return;
     }
     if(vpnIntentOn()) postAction('vpn_off',vpnOffPrompt(cur.exitsKept,cur.exitsKeptLive,cur.exitsKeptRoadLost,cur.live),'Выключаю VPN…');
-    else postAction('vpn_on', null, 'Включаю VPN…');
+    else vpnOn();
   }
   function slotKeepIds(ids){
     return Array.isArray(ids) ? ids.filter(function(id){return /^[2-7]$/.test(String(id));}) : [];
@@ -4090,7 +4464,7 @@
       + '<div class="cline">«Починить правила» заново ставит правила маршрутизации, если их смыло: например, сохранение настроек в родной панели Xiaomi снимает их все.</div></div>'
       + '<div class="card wfull" id="dg-in"><div class="wt">Что внутри</div>'
       + diagRow('Версия и состояние подсистем','что установлено и что несёт трафик: транспорт, дополнительные выходы, десинк, доступ домой, шифрованный DNS, учёт трафика по устройствам; включены ли письма и о чём; у секретных файлов — только «есть ли»')
-      + diagRow('Правила ядра','маршрутизация, метки, цепочки, наборы адресов и проба прямого пути')
+      + diagRow('Правила ядра','маршрутизация, метки, цепочки, наборы адресов, TUN, rp_filter и проба прямого пути')
       + diagRow('DNS','настройки резолвера и что он положил в наборы')
       + diagRow('Клиенты сети','адреса домашней сети и производитель по MAC; имена из аренд заменены метками')
       + diagRow('Расписания доступа','сверено ли время роутера, что сейчас закрыто и правила в ядре; имена расписаний не входят')
@@ -4158,8 +4532,10 @@
   // VPN ВЫКЛЮЧЕН ТУМБЛЕРОМ — переключение его ВКЛЮЧИТ: `transport switch` снимает `.vpn-off` (C67). Вопрос обязан это
   // сказать, иначе плитка и всплывашка молча включают то, что человек выключил (ревью шага 3b, круг 1).
   function tptSwitch(k){
-    postAction('switch_'+k, cur.vpnOff ? 'Переключить транспорт на '+TNAMES[k]+'? VPN сейчас выключен — переключение включит его.'
-                                       : 'Переключить транспорт на '+TNAMES[k]+'?', 'переключаю транспорт…');
+    if(busy || memChecking) return;
+    if(!askConfirm(cur.vpnOff ? 'Переключить транспорт на '+TNAMES[k]+'? VPN сейчас выключен — переключение включит его.'
+                             : 'Переключить транспорт на '+TNAMES[k]+'?')) return;
+    mainCarrierAction('switch',k,function(){ postAction('switch_'+k, null, 'переключаю транспорт…'); });
   }
   var TPT_MENU_TAIL={kernel:' · ядро не умеет NFQUEUE', nosrv:' · нет сервера →', absent:' · не установлен →'};
   function openProtoMenu(anchor, back){
@@ -4204,6 +4580,9 @@
           // subDisp зовём и для hy2: подписка теперь раскладывает hysteria2-ссылки тоже, и
           // без этого её сервера показывались бы именем ФАЙЛА (sub-tag-…) вместо «🇳🇱 Нидерланды».
           var disp=cfgDisp(t,nm,subs);
+          if(t==='xray' && grp.meta && grp.meta[nm] && grp.meta[nm].unsupported){
+            items.push({label:disp, data:true, muted:true, onClick:function(){ showToast(XRAY_H2_REASON, false); }}); return;
+          }
           // A config whose key an EXIT holds can't become the main one — the router refuses (switch-vpn.sh key_busy), and the
           // menu used to offer it as if it could. Same words as the «Серверы» row (srvHeldByExit + slotHeldBy), plus a door: the
           // holder's screen, where the exit gets another server or is turned off.
@@ -4220,9 +4599,9 @@
     });
   }
   var protoCell=document.getElementById('proto-cell');
-  if(protoCell) protoCell.addEventListener('click', function(){ if(!busy && !heroUnknown()) openProtoMenu(protoCell); });
+  if(protoCell) protoCell.addEventListener('click', function(){ if(!busy && !memChecking && !heroUnknown()) openProtoMenu(protoCell); });
   var cfgCell=document.getElementById('cfg-cell');
-  if(cfgCell) cfgCell.addEventListener('click', function(){ if(!busy && !heroUnknown()) openCfgMenu(cfgCell); });
+  if(cfgCell) cfgCell.addEventListener('click', function(){ if(!busy && !memChecking && !heroUnknown()) openCfgMenu(cfgCell); });
   // Главные переключатели шапки были `div` без роли и tabindex — с клавиатуры до них не добраться вовсе (приёмка 24.09.2026, обход
   // всех экранов: ровно три таких узла, все в шапке). Роль и tabindex — в разметке; Enter и пробел — тот же щелчок, со всеми его
   // гардами (занята панель, статус ещё не пришёл).
@@ -4527,14 +4906,20 @@
     var m=/^(\d+)MiB$/i.exec(String(g));
     return 'лимит памяти Go '+(m ? (m[1]+'\u00a0МБ') : String(g));
   }
+  function programFormChip(form){
+    if(form==='image') return '<span class="chip sm acc">образ</span>';
+    return form==='upx' ? '<span class="chip sm">UPX</span>' : '';
+  }
   function procGroupRows(d){
     var map={}, out=[], dt=Number((d && d.cpu && d.cpu.dt)||0);
     (d && d.list || []).forEach(function(p){
       var own=(p.owner==='our' || p.owner==='kern') ? p.owner : 'fw';
       var nm=String(p.name||''); if(!nm) return;
-      var k=own+'|'+nm, g=map[k];
+      var form=own==='our' && (p.form==='image' || p.form==='upx') ? p.form : '';
+      var k=own+'|'+nm+(form?'|'+form:''), g=map[k];
       if(!g){
         g=map[k]={key:k, name:nm, owner:own, n:0, pids:[], cpu_t:0, rss_b:0, hwm_b:0, thr:0, nice:Number(p.nice)||0, age_s:-1, cmd:'', gomem:''};
+        g.form=form;
         out.push(g);
       }
       g.n++;
@@ -4680,11 +5065,12 @@
       var ownLabel=(r.name==='скрипты проекта' || r.name==='запросы панели' || r.name==='uhttpd (панель)');
       var nmHtml=ownLabel ? ('<span>'+esc(r.name)+'</span>') : ('<span translate="no">'+esc(r.name)+'</span>');
       var disp=nmHtml+(r.n>1 ? (' ×'+r.n) : '');
+      if(r.form) disp='<span class="pr-form">'+disp+' '+programFormChip(r.form)+'</span>';
       var rssTx=r.rss_b ? procBytes(r.rss_b) : '—';
       var hwmTx=r.hwm_b ? procBytes(r.hwm_b) : '—';
       var ageTx=procAgeShort(r.age_s);
       h+='<tr class="pr'+(open?' on':'')+'" tabindex="0" role="button" aria-expanded="'+(open?'true':'false')+'" data-pkey="'+esc(r.key)+'">'
-        + '<td'+(ownLabel ? '' : ' translate="no"')+' title="'+esc(r.name+(r.n>1 ? (' ×'+r.n) : ''))+'">'+disp+'</td>'
+        + '<td'+(ownLabel || r.form ? '' : ' translate="no"')+' title="'+esc(r.name+(r.n>1 ? (' ×'+r.n) : ''))+'">'+disp+'</td>'
         + '<td class="c">'+ownTx+'</td>'
         + '<td class="c">'+esc(procCpuText(r.cpu_t, dt))+'</td>'
         + '<td class="c">'+rssTx+'</td>'
@@ -5710,6 +6096,7 @@
     'watchdog.sh':['Сторож','следит за туннелем и уводит на резерв'], 'traffic-acct.sh':['Учёт трафика',''],
     'web-ui.sh':['Панель','поднимает панель, если она упала'],
     'iplist-update.sh':['Обновление списков','меняется в «Источниках списков»','sources'],
+    'server-ranking.sh':['Рейтинг по расписанию','меняется в «Проверке серверов»','checks'],
     'subs-update.sh':['Обновление подписок','меняется в «Подписках»','subs']};
   // Foreign lines the panel recognises: their badge and the warning that also goes into the delete question.
   var TK_KNOWN=[{re:/\/etc\/crontabs\/patches\/ssh_patch\.sh/, badge:'держит SSH', ds:'без неё SSH закроется после перезагрузки'}];
@@ -5822,11 +6209,54 @@
   }
 
   // ---- the list ----
+  var TK_LIST_URL='/cgi-bin/data?section=tasks';
+  var _ovTasksRunning=false, _ovTaskPending={};
+  function ovcTasksVisible(){
+    var c=ovcNode('tasks');
+    // Discover an empty card once on entry or after a layout/action invalidation. Regular polls require a visible card.
+    return cardSeen(c) || !!(c && c.hidden && (!_ovcAt.tasks || !_ovcData.tasks) && c.parentNode.offsetParent
+      && !c.classList.contains('mc-off') && !c.classList.contains('collapsed'));
+  }
+  function ovcTasks(fresh){
+    var gen=_ovcGen.tasks;
+    return fetchJson(TK_LIST_URL).then(function(d){
+      if(fresh && !fresh()) return;
+      if(gen!==_ovcGen.tasks || !d || d.ok!==true || !Array.isArray(d.tasks)) return;
+      var card=ovcNode('tasks'); if(!card) return;
+      var tasks=d.tasks.filter(function(t){ return t.own===true; }), empty=!tasks.length;
+      _ovTasksRunning=tasks.some(function(t){ return !!t.running; });
+      card.hidden=empty;
+      var h=empty ? '' : cardHeadOf('tasks','Задачи')+tasks.map(function(t){ return tkTaskRow(t, d.now, d.form==='off', true); }).join('');
+      ovcPaint('tasks', h);
+      ovcBody('tasks').onclick=ovcTaskRun;
+    });
+  }
+  function ovcTaskRun(e){
+    var btn=e.target.closest('[data-tk-run]'); if(!btn) return;
+    e.stopPropagation();
+    var id=btn.getAttribute('data-tk-run');
+    if(btn.disabled || _ovTaskPending[id]) return;
+    _ovTaskPending[id]=true; btn.disabled=true;
+    tkPost('task_run', {id:id, own:1}).then(function(r){
+      if(r && !r.need_login && !r.need2fa) showToast(r.msg || (r.ok?'задача запущена':'ошибка'), !!r.ok);
+    }, function(){ showToast('сбой запроса — нет связи с роутером', false); }).then(function(){
+      delete _ovTaskPending[id];
+      // Repaint even when the router returns the same row (a refusal or a task that finished before the first read).
+      _ovcHtml.tasks=null;
+      ovcExpire('tasks'); ovcTick(undefined, 'tasks');
+    });
+  }
+  function tkQuickButton(t){
+    var run=!!t.running, pending=!!_ovTaskPending[t.id];
+    var label=run ? tkL('Идёт…','Running…') : pending ? tkL('Запускаю…','Starting…') : tkL('Запустить','Run');
+    return '<button type="button" class="btn sm gh tk-run" data-tk-run="'+esc(t.id)+'" title="'+esc(label)+'" aria-label="'+esc(label)+'" translate="no"'
+      +(run || pending ? ' disabled' : '')+'>'+icUse(run || pending ? 'i-clock' : 'i-zap','s')+'<span class="tk-l">'+esc(label)+'</span></button>';
+  }
   function openTasks(){
     var fsig=focusMark();
     openModal(null, {route:'rr-tasks', deck:true});
     var body=document.getElementById('modal-body'), rep=navIfShown('rr-tasks', openTasks); loading(body);
-    fetchJson('/cgi-bin/data?section=tasks').then(function(d){
+    fetchJson(TK_LIST_URL).then(function(d){
       if(!screenAlive(body)) return;
       if(!d || d.ok!==true || !Array.isArray(d.tasks)){ body.innerHTML=pnErrHtml('tk-list', 'Задачи', (d && d.msg) ? trNow(String(d.msg)) : pnErrText(null)); return; }
       _tkFor=Array.isArray(d.foreign) ? d.foreign : [];
@@ -5835,24 +6265,26 @@
       tkListWire(body, d, rep);
     }, function(e){ if(screenAlive(body)) body.innerHTML=pnErrHtml('tk-list', 'Задачи', pnErrText(e)); });
   }
-  function tkTaskRow(t, now, off){
-    var on=!!t.enabled, run=t.running, last=t.last, badge='', ds=[tkWhenText(t)], dot=(on && !off) ? 'ok' : 'off';
-    if(run){ badge=' <span class="badge acc">'+esc(tkL('идёт','running'))+'</span>'; }
-    else if(last){
+  function tkTaskRow(t, now, off, quick){
+    var on=!!t.enabled, run=t.running, last=t.last, badge='', ds=quick ? [] : [tkWhenText(t)], dot=(on && !off) ? 'ok' : 'off';
+    if(run){ badge=' <span class="badge acc">'+esc(tkL('идёт','running')+(quick ? ' · '+tkSec(run.dur) : ''))+'</span>'; }
+    if(last && (!run || quick)){
       var e=tkEnd(last);
-      if(e[0]){ badge=' <span class="badge '+e[0]+'">'+esc(e[1])+'</span>'; if(on) dot='bad'; }
-      else ds.push(tkL('последний ','last ')+tkWhen(last.ts, now)+' — '+e[1]);
+      var when=tkL('последний ','last ')+tkWhen(last.ts, now);
+      if(e[0] && !run){ badge=' <span class="badge '+e[0]+'">'+esc(e[1])+'</span>'; if(on) dot='bad'; if(quick) ds.push(when); }
+      else ds.push(when+' — '+e[1]);
     }
-    if(!on) ds.push(tkL('выключена — строки в cron нет','disabled — no cron line'));
+    if(!on) ds.push(quick ? tkL('выключена — запускается только вручную','disabled — runs manually only') : tkL('выключена — строки в cron нет','disabled — no cron line'));
     // off: a task taken from crontab runs as a plain line of it (the router's `plain`: the line it wrote is active), the rest wait
     else if(off) ds.push(t.plain ? tkL('работает обычной строкой crontab, пока Enodia снята с расписания','runs as a plain crontab line while Enodia is off the schedule')
                                  : tkL('не запускается, пока Enodia снята с расписания','not run while Enodia is off the schedule'));
     else if(t.next && t.next[0]) ds.push(tkL('следующий ','next ')+tkWhen(t.next[0], now));
+    if(!ds.length) ds.push(tkWhenText(t));
     if(t.lang==='lua') ds.push('Lua');
     var stock=t.id==='stock-svc';
-    return lrowGo('task:'+t.id, '')+'<span class="dot'+(dot==='ok'?'':' '+dot)+'"></span>'
+    return lrowGo('task:'+t.id, '', quick ? {fit:false} : null)+'<span class="dot'+(dot==='ok'?'':' '+dot)+'"></span>'
       + '<div class="grow"><div class="nm"><span translate="no">'+esc(stock ? tkL('Службы Xiaomi','Xiaomi services') : t.name)+'</span>'+badge+'</div><div class="ds" translate="no">'+esc(ds.join(' · '))+'</div></div>'
-      + (stock ? '' : '<label class="sw tk-sw"><input type="checkbox" data-tkid="'+esc(t.id)+'" aria-label="'+esc(tkL('задача включена','task enabled'))+'"'+(on?' checked':'')+'><i></i></label>')+CHEV+'</div>';
+      + (quick ? tkQuickButton(t) : stock ? '' : '<label class="sw tk-sw"><input type="checkbox" data-tkid="'+esc(t.id)+'" aria-label="'+esc(tkL('задача включена','task enabled'))+'"'+(on?' checked':'')+'><i></i></label>')+CHEV+'</div>';
   }
   function tkListHtml(d){
     var h='<div class="vwrap c3">'
@@ -5984,7 +6416,7 @@
     openModal(null, {route:'rr-task-new', deck:true});
     var body=document.getElementById('modal-body'); loading(body);
     // languages are the router's: the list endpoint answers them without a task
-    fetchJson('/cgi-bin/data?section=tasks').then(function(d){
+    fetchJson(TK_LIST_URL).then(function(d){
       if(!screenAlive(body)) return;
       tkFormShow(body, {langs:(d && d.langs) || ['sh'], now:(d && d.now) || '', task:null});
     }, function(){ if(screenAlive(body)) tkFormShow(body, {langs:['sh'], now:'', task:null}); });
@@ -7205,7 +7637,7 @@
   }
 
   // Router-owned check records. Endpoint probes can update latency without replacing an egress verdict.
-  var CHK={}, _chkOk=false, _chkRequest=0, _cfgRevisions={};
+  var CHK={}, _chkOk=false, _chkRequest=0, _cfgRevisions={}, _sweepNotes=new Map();
   function chkKey(tpt,name,rev){ return tpt+'|'+name+(rev ? '|'+rev : ''); }
   function checkRev(rev){ return typeof rev==='string' && /^[0-9a-f]{32}$/.test(rev) ? rev : ''; }
   function cfgRev(list,tpt,name){
@@ -7219,7 +7651,7 @@
     return !cached || incoming && +(incoming.ts||0)>+(cached.ts||0) ? incoming : cached;
   }
   function chkEgress(rec){
-    if(rec.scope==='endpoint') return null;
+    if(!rec || rec.scope==='endpoint') return null;
     if(rec.egress) return rec.egress;
     if(!rec.endpoint) return rec;
     var raw=Object.assign({},rec);
@@ -7243,7 +7675,7 @@
     var row=Object.assign({},egress,{egress:egress,endpoint:endpoint,endpointTs:endpoint.ts});
     // Prefer the endpoint RTT when both checks pass. The HTTPS duration stays in the egress record.
     if(row.st==='ok' && endpoint.st==='ok' && endpoint.ms!=null){
-      ['ms','method','cdn','tms','via','dms','chb'].forEach(function(f){ row[f]=endpoint[f]; });
+      ['ms','method','cdn','tms','via','dms'].forEach(function(f){ row[f]=endpoint[f]; });
     }
     return row;
   }
@@ -7257,10 +7689,19 @@
         var rec=d[k], rev=checkRev(rec && rec.rev);
         if(!rev) return;
         var key=k+'|'+rev;
-        CHK[key]=chkMerge(CHK[key]||rec,rec);
+        chkRemember(key,rec);
       });
       _chkOk=true; return true;
     }, function(){ return false; });
+  }
+  function chkRemember(key,rec){
+    var saved=CHK[key]=chkMerge(CHK[key]||rec,rec);
+    var note=_sweepNotes.get(key);
+    if(note && note.measured){
+      var egress=chkEgress(saved);
+      if(egress && +egress.ts>note.egressTs) _sweepNotes.delete(key);
+    }
+    return saved;
   }
   var chkSaveWarnAt=0;
   function chkSet(tpt,name,rec,reply){
@@ -7272,14 +7713,15 @@
       if(!chkSaveWarnAt || now-chkSaveWarnAt>=5000){ logLine(msg, false); chkSaveWarnAt=now; }
       return;
     }
-    if(!reply || !checkRev(reply.rev)) return null;
+    if(!reply || !checkRev(reply.rev) || !Number.isSafeInteger(reply.ts) || reply.ts<=0) return null;
     rec.rev=reply.rev;
     rec.reason=rec.reason||'';
-    rec.ts=Number(reply.ts)||0;
+    rec.ts=reply.ts;
     var k=chkKey(tpt,name,rec.rev);
-    CHK[k]=chkMerge(CHK[k]||rec,rec);
+    if(rec.scope==='egress') _sweepNotes.delete(k);
+    var saved=chkRemember(k,rec);
     chkPaintKey(tpt,name);
-    return CHK[k];
+    return saved;
   }
   var _subTagsKnown=[], _subPremKnown=[];
   function chkDrop(tpt,name,rev){
@@ -7332,14 +7774,8 @@
         + (c.tms!=null ? '<span style="white-space:normal"> · через туннель '+c.tms+' мс</span>' : ''));
       tips.push('напрямую сервер молчит, а через работающий туннель отвечает — сервер жив, его адрес не пускает ваш провайдер');
     } else if(c.st==='dead'){
-      // Сравнить не с чем (туннеля нет), а второе мнение сказало своё — его слова вместо голого ✗ (только при включённом Cheburcheck).
-      var cb=chbParse(c.chb);
-      // An Amnezia Premium server measured through its own tunnel and silent (method `tun` with no number, cgi-bin/ping prem_ms): the
-      // KEY does not carry. Neither the relay's silence nor a second opinion about the relay — one address for every country, and it
-      // carried another country the same minute (walk 15.10.2026: DE read «из России доступен»).
+      // A silent Amnezia Premium server measured through its own tunnel has a key that does not carry.
       if(keyTunSilent(c)){ parts.push('<span style="color:var(--text-warning)">ключ не везёт</span>'); tips.push('через туннель на ключе Amnezia ответа нет — ключ не везёт; узел Amnezia тут ни при чём, он один у всех стран. Новый ключ — на экране сервера'); }
-      else if(cb && cb.v==='blocked'){ parts.push('<span style="color:var(--text-warning)">похоже, блокировка ('+cb.b+' из '+cb.n+')</span>'); tips.push('туннеля для сравнения нет, а второе мнение видит блокировку у провайдеров России'); }
-      else if(cb && cb.v==='clear'){ parts.push('<span style="color:var(--text-warning)">из России доступен</span>'); tips.push('второе мнение до сервера доходит — режет ваш провайдер или сбой на вашей стороне'); }
       else { parts.push('<span style="color:var(--text-warning)">✗</span>'+recVia(c)); tips.push(c.via ? 'через дорогу сервер не отвечает: лежит дорога или сам сервер' : (c.ncmp ? 'сервер не отвечает, и сравнить не с чем: туннеля AmneziaWG к другому серверу при проверке не было' : 'сервер не отвечает или не даёт интернета (пинг мог врать)')); }
     }
     if(c.mbps!=null){
@@ -7348,13 +7784,14 @@
       tips.push('скорость ↓ '+c.mbps+' Мбит/с через сервер (потолок канала роутер↔VPS)');
     }
     if(!parts.length) return null;
+    if(c.scope==='endpoint' && c.method!=='tun' && c.st!=='blk'){
+      tips=[tkL('Только доступность адреса. Выход не проверялся.', 'Endpoint only. Egress was not tested.')];
+    }
     return {html:parts.join('<span style="color:var(--text-tertiary)"> · </span>'), tip:tips.join(' · ')};
   }
   // Хвост «↳ выход» у числа — только у образца легенды (`viaNm`): в строке сервера дорогу пишет сама строка (serverRow), она видна
   // и до первой проверки.
   function recVia(c){ return (c && c.via && c.viaNm) ? ' <span style="color:var(--text-tertiary)">↳ '+esc(c.viaNm)+'</span>' : ''; }
-  // Второе мнение из записи кэша: «вердикт:блоков:ответили» → {v,b,n}; пусто — нет мнения.
-  function chbParse(x){ var m=/^(blocked|clear|uncertain):(\d+):(\d+)$/.exec(String(x||'')); return m ? {v:m[1], b:+m[2], n:+m[3]} : null; }
   function paintRec(s, c){
     var v=recView(c);
     s.style.color='';
@@ -7363,6 +7800,9 @@
     var dt=row && row.querySelector('.dot'); if(dt) dt.className='dot'+recDot(c);
     if(s.classList && s.classList.contains('chip')) s.classList.toggle('wr', !!(c && c.st==='dead'));
     if(!v){ s.textContent=''; s.title=''; return; }
+    if(c.scope==='endpoint' && s.getAttribute && s.getAttribute('data-tpt')==='xray' && (c.st==='ok' || c.st==='dead')){
+      v.html=tkL('Адрес','Endpoint')+' · '+v.html;
+    }
     s.innerHTML=v.html; s.title=v.tip;
   }
   // Спаны пинга/скорости КОНКРЕТНОГО сервера — ЕДИНСТВЕННОЕ место, где строится этот селектор
@@ -7373,23 +7813,27 @@
   // двойных кавычек селектора достаточно экранировать сам `"` и `\`.
   function selVal(s){ return String(s).replace(/[\\"]/g, '\\$&'); }
   function pingSpans(tpt,name){ return document.querySelectorAll('.srv-ping[data-tpt="'+selVal(tpt)+'"][data-name="'+selVal(name)+'"]'); }
-  function chkPaintKey(tpt,name){ var c=chkGet(tpt,name);
-    Array.prototype.forEach.call(pingSpans(tpt,name), function(s){ paintRec(s,c); });
+  function paintCheck(s,tpt,name){
+    var rev=cfgRev(null,tpt,name), note=_sweepNotes.get(chkKey(tpt,name,rev));
+    paintRec(s,note?null:chkGet(tpt,name,rev));
+    if(note){ s.textContent='—'; s.style.color='var(--text-secondary)'; s.title=note.text; }
+  }
+  function chkPaintKey(tpt,name){
+    Array.prototype.forEach.call(pingSpans(tpt,name), function(s){ paintCheck(s,tpt,name); });
     var body=document.getElementById('modal-body');
     if(body && body._srvRecordRefresh) body._srvRecordRefresh();
   }
   // Заполнить все спаны .srv-ping из кэша после перерисовки экрана («Серверы» и экран подписки).
   function hydrateChecks(root){ Array.prototype.forEach.call((root||document).querySelectorAll('.srv-ping[data-name]'), function(s){
-      paintRec(s,chkGet(s.getAttribute('data-tpt'), s.getAttribute('data-name'))); }); }
+      paintCheck(s,s.getAttribute('data-tpt'),s.getAttribute('data-name')); }); }
   // ЗАПИСЬ КЭША ИЗ ОТВЕТА cgi-bin/ping — одна на фоновый обход и проверку сервера. Роутер различает и говорит сам: число напрямую;
   // молчит напрямую, а через работающий туннель отвечает (`blk` — «адрес заблокирован провайдером», не «не отвечает»); сервер на
-  // дороге — число ЧЕРЕЗ НЕЁ (`via`/`vms`), прямое — рядом (`dms`); второе мнение (`chb`, только при включённом Cheburcheck);
+  // дороге — число ЧЕРЕЗ НЕЁ (`via`/`vms`), прямое — рядом (`dms`);
   // `ncmp` — the silent server had no second path to be asked through, so «dead» is not a verdict about the server.
   // Своей арифметики у панели нет.
-  function chbOf(c){ var b=c && c.chb; return (b && b.state==='done' && /^(blocked|clear|uncertain)$/.test(b.verdict||'')) ? (b.verdict+':'+(b.blocked|0)+':'+(b.online|0)) : ''; }
   function pingRec(c){
-    var r={kind:'ping', scope:c&&c.pool?'egress':'endpoint', via:'', tms:null, dms:null, chb:chbOf(c), cdn:0, ncmp:0, method:(c && c.method)||''};
-    if(endpointInapplicable(c)){ r.st='inapplicable'; r.reason=c.reason; r.ms=null; r.mbps=null; r.chb=''; r.method=''; return r; }
+    var r={kind:'ping', scope:c&&c.pool?'egress':'endpoint', via:'', tms:null, dms:null, cdn:0, ncmp:0, method:(c && c.method)||''};
+    if(endpointInapplicable(c)){ r.st='inapplicable'; r.reason=c.reason; r.ms=null; r.mbps=null; r.method=''; return r; }
     // A bound check of an idle rider (`vprobe`) also has a road RTT.
     // Дорога ПОДНЯТА (`vup`) — сервер судят через неё; лежит — пакеты к нему идут напрямую (fail-open), и честное число — прямое
     // (ревью с.118: работающий напрямую сервер рисовался ✗). Роутер старше поля `vup` — прежний путь: судим через дорогу.
@@ -7422,27 +7866,40 @@
   }
   // A TCP Xray check follows endpoint reachability with a full egress test.
   // The last callback argument identifies a measured sample whose write failed.
-  function checkOne(tpt, name, port, cb, expected){
+  function checkOne(tpt, name, port, cb, expected, endpointOnly, sendTrace){
     var decided=expected===undefined ? cfgRev(null,tpt,name) : expected;
     function remember(rec, reply){
       var record=chkSet(tpt,name,rec,reply);
-      return decided && record && record.rev===decided && record.st==='dead' ? record.rev : '';
+      return decided && rec.scope==='egress' && reply.ok===false && record && record.rev===decided && record.st==='dead' ? record.rev : '';
     }
     var fpKey=chkKey(tpt,name);
-    fetchJson('/cgi-bin/ping?one='+encodeURIComponent(name)+'&tpt='+encodeURIComponent(tpt)).then(function(d){
+    fetchJson('/cgi-bin/ping?one='+encodeURIComponent(name)+'&tpt='+encodeURIComponent(tpt)+(port?'&port='+port:'')+(endpointOnly?'&endpoint=1':'')).then(function(d){
       var c=(d.configs||[])[0]||null;
-      if(!c || (decided && c.rev!==decided)){ chkPaintKey(tpt,name); cb(false,c,null,true); return; }
+      if(d.busy){ chkPaintKey(tpt,name); cb(false,null,d,true); return; }
+      if(!c || (endpointOnly && c.pool) || (decided && c.rev!==decided)){ chkPaintKey(tpt,name); cb(false,c,null,true); return; }
       var unsaved=c.saved===false ? (c.pool ? 'pool' : 'endpoint') : '';
       if(endpointInapplicable(c)){ if(tpt==='xray') delete _srvFpTry[fpKey]; chkSet(tpt, name, pingRec(c), c); cb(false, c, c, unsaved ? true : undefined, false, '', unsaved); return; }
       // Busy or skipped endpoint probes have no verdict to store.
-      if(c && (c.method==='busy' || c.method==='idle')){ chkPaintKey(tpt, name); cb(false, c, null, true); return; }
-      if(tpt!=='xray'){                                 // awg/hy2 — только пинг эндпоинта (UDP-несущая)
+      if(c.method==='busy' || c.method==='idle'){ chkPaintKey(tpt, name); cb(false, c, c.pool || (endpointOnly && c.method==='idle') ? c : null, true); return; }
+      if((!unsaved && (!Number.isSafeInteger(c.ts) || c.ts<=0)) ||
+          (c.pool && (typeof c.ok!=='boolean' || c.ok!==(c.ms!=null)))){
+        chkPaintKey(tpt,name); cb(false,c,null,true); return;
+      }
+      if(endpointOnly || tpt!=='xray'){                 // awg/hy2 — только пинг эндпоинта (UDP-несущая)
         var ur=pingRec(c);
         chkSet(tpt, name, ur, c);
+        // Keep the durable egress verdict, even when it disagrees with
+        // the endpoint. Show this run's actual RTT in the visible row.
+        if(endpointOnly && !unsaved && tpt==='xray'){
+          Array.prototype.forEach.call(pingSpans(tpt,name),function(s){
+            paintRec(s,ur);
+            s.title=tkL('Только доступность адреса. Выход не проверялся.', 'Endpoint only. Egress was not tested.');
+          });
+        }
         cb(!unsaved && ur.st==='ok', c, null, !!unsaved, ur.st==='blk', '', unsaved); return;
       }
       var xr=pingRec(c);
-      if(c && (c.proto==='udp' || xr.st!=='ok')){
+      if((c.pool && !unsaved) || c.proto==='udp' || xr.st!=='ok'){
         delete _srvFpTry[fpKey];
         cb(!unsaved && xr.st==='ok', c, null, !!unsaved, xr.st==='blk', remember(xr,c), unsaved); return;
       }
@@ -7451,12 +7908,12 @@
         if(unsaved) chkSet('xray', name, xr, c); else chkPaintKey('xray', name);
         cb(false, c, null, true, false, '', unsaved==='endpoint' ? 'endpoint_unverified' : unsaved);
       }
-      tokPost('/cgi-bin/action', function(tok){ return 'action=test_xray_server&token='+encodeURIComponent(tok)+'&name='+encodeURIComponent(name)+(port?('&port='+port):'')+(c&&c.rev?('&rev='+encodeURIComponent(c.rev)):''); })
+      (sendTrace ? sendTrace(name) : tokPost('/cgi-bin/action', function(tok){ return 'action=test_xray_server&token='+encodeURIComponent(tok)+'&name='+encodeURIComponent(name)+(port?('&port='+port):'')+(c&&c.rev?('&rev='+encodeURIComponent(c.rev)):''); }))
         .then(function(r){
           // Keep the explicit refusal and revision handling, including the sweep's busy/nobin reasons.
           if(r && (r.busy || r.nobin || r.stale || (c.rev && r.rev && c.rev!==r.rev))){ chkPaintKey('xray', name); cb(false, c, r, true); return; }
           // The action can return JSON before reaching the egress check, e.g. during a storage move.
-          if(!r || !r.rev || typeof r.ok!=='boolean'){ egressUnavailable(); return; }
+          if(!r || !checkRev(r.rev) || typeof r.ok!=='boolean' || (r.saved!==false && (!Number.isSafeInteger(r.ts) || r.ts<=0))){ egressUnavailable(); return; }
           var ok=r.ok;
           if(!ok && r.reality_fp && r.saved!==false && checkRev(r.rev)) _srvFpTry[fpKey]=Object.assign({},r.reality_fp,{digest:r.rev});
           else delete _srvFpTry[fpKey];
@@ -7552,7 +8009,7 @@
     Array.prototype.forEach.call(pingSpans(tpt,name), function(s){ s.textContent='тест ↓…'; s.style.color='var(--text-tertiary)'; });
     tokPost('/cgi-bin/action', function(tok){ return 'action=speedtest_xray_server&token='+encodeURIComponent(tok)+'&name='+encodeURIComponent(name); })
       .then(function(r){
-        if(r && r.ok){ chkSet(tpt, name, {st:'ok', mbps:r.mbps, kind:'speed', scope:'egress'}, r); cb(true, r.mbps, null); }   // merge: прошлый пинг сохраняем
+        if(r && r.ok===true && r.saved!==false && Number.isSafeInteger(r.ts) && r.ts>0){ chkSet(tpt, name, {st:'ok', mbps:r.mbps, kind:'speed', scope:'egress'}, r); cb(true, r.mbps, null); }   // merge: прошлый пинг сохраняем
         else if(r && r.busy){ chkPaintKey(tpt, name); cb(false, null, r.msg||'временный порт занят другой проверкой', !!r.mem); }
         else { var msg=(r&&r.msg)||'не удалось';
           Array.prototype.forEach.call(pingSpans(tpt,name), function(s){ s.textContent='✗'; s.style.color='var(--text-warning)'; s.title='скорость: '+msg; });
@@ -7626,7 +8083,7 @@
   // родителю-экрану, «назад» браузера), и closeModal там не зовётся: подбор стратегии применял бы
   // стратегии на выходе невидимо, без кнопки «Стоп» (ревью шага 3a, круг 1). Поэтому зовут двое — снятие
   // экрана и показ на НОВОМ адресе в `navShow`; перерисовку того же экрана и шаг без адреса поверх не трогает.
-  function screenStop(){ if(typeof _geoCatWait!=='undefined') _geoCatWait=null; if(dsRun) dsAbort=true; if(testSweepRun) testSweepAbort=true; if(speedSweepRun) speedSweepAbort=true; if(siTimer){ clearInterval(siTimer); siTimer=null; } if(_rmTimer){ clearInterval(_rmTimer); _rmTimer=null; } if(updT){ clearTimeout(updT); updT=null; } if(supTimer){ clearInterval(supTimer); supTimer=null; } wpDevForget(); srvExpForget(); }
+  function screenStop(){ if(typeof _geoCatWait!=='undefined') _geoCatWait=null; if(dsRun) dsAbort=true; if(testSweepRun) stopSweep(); if(speedSweepRun) speedSweepAbort=true; if(siTimer){ clearInterval(siTimer); siTimer=null; } if(_rmTimer){ clearInterval(_rmTimer); _rmTimer=null; } if(updT){ clearTimeout(updT); updT=null; } if(supTimer){ clearInterval(supTimer); supTimer=null; } wpDevForget(); srvExpForget(); }
   function closeModal(){ dwGen++; screenStop(); document.getElementById('modal').classList.remove('open'); setTimeout(ovKick, 0); }
   // `closeModal` — только СНЯТИЕ экрана (фоновые прогоны, класс `open`), без адреса. Зовёт его ровно
   // один владелец — `leaveScreen` при переходе в раздел (следит C103): закрой экран кто-то ещё мимо
@@ -7643,7 +8100,7 @@
   // обнулить `_menuEl` ДО нашей проверки, и гард пропускал бы ВСЕГДА. Среди перехватчиков одного
   // узла порядок — по времени подписки, а мы подписываемся на загрузке, то есть раньше меню.
   document.addEventListener('keydown', function(e){
-    if(e.key !== 'Escape' || _menuEl) return;
+    if(e.key !== 'Escape' || _menuEl || memDialog) return;
     if(headerClose(true)){ e.preventDefault(); return; }
     navUp();
   }, true);
@@ -7966,7 +8423,31 @@
     if(link.indexOf('ss://')===0)     return parseSs(link);
     return parseProxyLink(link);
   }
+  var XRAY_H2_REASON='Сервер использует транспорт HTTP/2 — в Xray 26 его больше нет. Попросите у провайдера ссылку с XHTTP или WebSocket.';
+  function xrayTransportUnsupported(net){ return typeof net==='string' && /^(http|h2|h3)$/i.test(net); }
+  function xrayObjFields(o){
+    var f=Object.create(null);
+    if(o && typeof o==='object' && !Array.isArray(o)) Object.keys(o).forEach(function(k){
+      f[k.toLowerCase().replace(/\u017f/g,'s').replace(/\u212a/g,'k')]=o[k];
+    });
+    return f;
+  }
+  function xrayStreamTransport(f){ return typeof f.method==='string' ? f.method : f.network; }
+  function xrayStreamUnsupported(ss){
+    while(ss && typeof ss==='object' && !Array.isArray(ss)){
+      var f=xrayObjFields(ss), x=xrayObjFields(f.xhttpsettings||f.splithttpsettings);
+      if(xrayTransportUnsupported(xrayStreamTransport(f))) return true;
+      ss=('extra' in x ? xrayObjFields(x.extra) : x).downloadsettings;
+    }
+    return false;
+  }
+  function xrayRawUnsupported(raw){
+    var c; try{ c=JSON.parse(raw); }catch(e){ return false; }
+    var out=xrayObjFields(c).outbounds;
+    return Array.isArray(out) && out.some(function(o){ return xrayStreamUnsupported(xrayObjFields(o).streamsettings); });
+  }
   function xrayJson(p){
+    if(p.profile ? xrayRawUnsupported(p.profile) : xrayTransportUnsupported(p.type)) throw new Error(XRAY_H2_REASON);
     if(p.profile) return p.profile;
     var proto=p.proto||'vless', proxy=proto==='socks'||proto==='http';
     var net=p.type||'tcp', sec=p.security||'none', stream={network:net,security:sec};
@@ -7983,7 +8464,6 @@
     // (auto/packet-up/stream-up/stream-one). splithttp нормализуем в xhttp (наш бинарь 2026 — xhttp).
     else if(net==='xhttp'||net==='splithttp'){ stream.network='xhttp'; var xs={path:p.path||'/',mode:p.mode||'auto'}; if(p.hostHeader) xs.host=p.hostHeader; stream.xhttpSettings=xs; }
     else if(net==='httpupgrade'){ var hu={path:p.path||'/'}; if(p.hostHeader) hu.host=p.hostHeader; stream.httpupgradeSettings=hu; }
-    else if(net==='h2'||net==='http'){ stream.network='h2'; var h2={path:p.path||'/'}; if(p.hostHeader) h2.host=p.hostHeader.split(','); stream.httpSettings=h2; }
     // outbound по протоколу: vless/vmess держат креды в settings.vnext.users, trojan/ss — в
     // settings.servers, as do SOCKS and HTTP proxies.
     var ob={tag:'proxy',protocol:proto,streamSettings:stream};
@@ -8018,7 +8498,8 @@
     var vob=view.member;
     if(!vob) return {remark:view.remark||'',profile:raw};
     var proto=vob.protocol, ss=vob.streamSettings||{};
-    var p={proto:proto, remark:view.remark||vob.tag||'', type:ss.network||'tcp', security:ss.security||'none'};
+    var f=xrayObjFields(ss), net=xrayStreamTransport(f);
+    var p={proto:proto, remark:view.remark||vob.tag||'', type:typeof net==='string' ? net.toLowerCase() : 'tcp', security:ss.security||'none'};
     if(ss.finalmask) p.finalmask=ss.finalmask;
     p.host=vob.address; p.port=vob.port;
     p.memberIndex=vob.index;
@@ -8030,18 +8511,12 @@
     if(rs.password || rs.publicKey || rs.serverName){ p.sni=rs.serverName; p.fp=rs.fingerprint; p.pbk=rs.password||rs.publicKey; p.sid=rs.shortId||''; if(rs.spiderX) p.spx=rs.spiderX; }
     var ts=ss.tlsSettings||{};
     if(ts.serverName || ts.fingerprint || ts.alpn){ p.sni=ts.serverName||p.sni; p.fp=ts.fingerprint||p.fp; if(ts.alpn) p.alpn=(Object.prototype.toString.call(ts.alpn)==='[object Array]'?ts.alpn.join(','):String(ts.alpn)); }
-    var ws=ss.wsSettings||{};
-    if(ws.path) p.path=ws.path;
-    if(ws.headers && ws.headers.Host) p.hostHeader=ws.headers.Host;
-    var gs=ss.grpcSettings||{};
-    if(gs.serviceName) p.serviceName=gs.serviceName;
-    var xs=ss.xhttpSettings||ss.splithttpSettings||{};   // xhttp (быв. splithttp): path/host/mode
-    if(xs.path) p.path=xs.path; if(xs.host) p.hostHeader=xs.host; if(xs.mode) p.mode=xs.mode;
-    var hu=ss.httpupgradeSettings||{};
-    if(hu.path) p.path=hu.path; if(hu.host) p.hostHeader=hu.host;
-    var hs=ss.httpSettings||{};                          // h2/http: host — массив
-    if(hs.path) p.path=hs.path;
-    if(hs.host) p.hostHeader=(Object.prototype.toString.call(hs.host)==='[object Array]'?hs.host.join(','):String(hs.host));
+    var settings=(p.type==='xhttp'||p.type==='splithttp' ? f.xhttpsettings||f.splithttpsettings : f[p.type+'settings'])||{};
+    if(settings.path) p.path=settings.path;
+    if(settings.host) p.hostHeader=settings.host;
+    if(p.type==='ws' && settings.headers && settings.headers.Host) p.hostHeader=settings.headers.Host;
+    if(settings.mode) p.mode=settings.mode;
+    if(settings.serviceName) p.serviceName=settings.serviceName;
     return p;
   }
   function parseHy2(link){
@@ -8117,10 +8592,8 @@
   function xrayLink(p, remark){
     if(!p || !p.host || !p.port) return '';
     var pr=p.proto||'vless', tail=linkHost(p.host)+':'+p.port, rm=remark ? '#'+linkEnc(remark) : '';
-    // The transport by the name links use TODAY: splithttp is xhttp (xrayJson rewrites it the same way), and HTTP/2 is «http»
-    // in the query of vless:// and trojan:// while the v2rayN JSON of vmess:// keeps «h2».
     var net=p.type||'tcp'; if(net==='splithttp') net='xhttp';
-    var qnet=(net==='h2') ? 'http' : net;
+    if(xrayTransportUnsupported(net)) return '';
     // TLS WITHOUT a serverName: xray sends the server's ADDRESS as the SNI — the link says so in `sni=`. Left empty, v2rayN and
     // v2rayNG take the Host header for the SNI — another handshake, another server behind a CDN (review s.134, round 2). The vmess
     // form is refused in that case instead (xrayLinkOf): its reader here does not default the SNI.
@@ -8130,11 +8603,11 @@
     }
     if(pr==='vless'){
       if(!p.uuid) return '';
-      return 'vless://'+linkEnc(p.uuid)+'@'+tail+'?'+xrayQuery(p, ['type='+linkEnc(qnet), 'security='+linkEnc(p.security||'none'), 'encryption='+linkEnc(p.encryption||'none')])+rm;
+      return 'vless://'+linkEnc(p.uuid)+'@'+tail+'?'+xrayQuery(p, ['type='+linkEnc(net), 'security='+linkEnc(p.security||'none'), 'encryption='+linkEnc(p.encryption||'none')])+rm;
     }
     if(pr==='trojan'){
       if(!p.password) return '';
-      return 'trojan://'+linkEnc(p.password)+'@'+tail+'?'+xrayQuery(p, ['type='+linkEnc(qnet), 'security='+linkEnc(p.security||'none')])+rm;
+      return 'trojan://'+linkEnc(p.password)+'@'+tail+'?'+xrayQuery(p, ['type='+linkEnc(net), 'security='+linkEnc(p.security||'none')])+rm;
     }
     if(pr==='vmess'){
       // The v2rayN form parseVmess reads: grpc keeps its serviceName in `path`, the rest — path and Host header.
@@ -8238,7 +8711,6 @@
           ss.realitySettings.publicKey=ss.realitySettings.password; delete ss.realitySettings.password;
         }
         if(ss.network==='splithttp'){ ss.network='xhttp'; if(ss.splithttpSettings && !ss.xhttpSettings){ ss.xhttpSettings=ss.splithttpSettings; delete ss.splithttpSettings; } }
-        if(ss.network==='http') ss.network='h2';
       }
       lossWalk(m, std, '', out);
       out=out.filter(function(field){
@@ -8688,7 +9160,8 @@
         logLine(err, false); showToast(err, false); return;
       }
       if(p.security==='reality' && !p.pbk){ logLine('в ссылке нет pbk (Reality publicKey) — проверьте', false); }
-      text=xrayJson(p); defName=p.remark||p.host||p.proto||'xray'; }
+      try{ text=xrayJson(p); }catch(e){ logLine(e.message, false); showToast(e.message, false); return; }
+      defName=p.remark||p.host||p.proto||'xray'; }
     else { p=parseHy2(link); if(!p){ logLine('не разобрал hy2://-ссылку', false); return; }
       if(!p.obfs){ logLine('в ссылке нет obfs (Salamander) — для РФ желателен на сервере', false); }
       text=hy2Yaml(p); defName=p.remark||p.host||'hy2'; }
@@ -8719,6 +9192,11 @@
   // Открыт/свёрнут аккордеон подписки — UI-предпочтение (не кред) → localStorage per-browser (ОК).
   function subOpen(tag){ try{ return !!(JSON.parse(localStorage.getItem('enodia_sub_open')||'{}')[tag]); }catch(e){ return false; } }
   function subToggle(tag){ var o={}; try{o=JSON.parse(localStorage.getItem('enodia_sub_open')||'{}');}catch(e){} o[tag]=o[tag]?0:1; try{localStorage.setItem('enodia_sub_open',JSON.stringify(o));}catch(e){} return !!o[tag]; }
+  function subView(tag, count){
+    var mode;
+    try { mode=localStorage.getItem('enodia_sub_view/'+tag); } catch(e){}
+    return mode==='list'||mode==='countries' ? mode : count>50 ? 'countries' : 'list';
+  }
   // Настоящие имена серверов (эмодзи/флаги/юникод) из /cgi-bin/list (карта файл→remark);
   // заполняется в openServers, читается serverRow. Порядок групп — localStorage per-browser.
   var subNames={}, cfgNames={}, xrayMeta={}, hy2Meta={}, awgGen={}, awgEp={}, srvBin={};
@@ -9110,6 +9588,7 @@
     "строка выключена":"line disabled","строка стала задачей":"the line became a task","crontab сохранён":"crontab saved",
     "файл сохранён, прежняя версия — рядом с суффиксом .bak":"file saved, the previous version is next to it with a .bak suffix",
     "такой задачи нет":"no such task",
+    "из обзора можно запускать только свои задачи":"only your own tasks can be run from Overview",
     "задачи сейчас меняет другой запрос — повторите через минуту":"tasks are being changed by another request — try again in a minute",
     "название длиннее 80 знаков":"the name is longer than 80 characters","неверные данные задачи":"invalid task data",
     "скрипт больше 16 КБ":"the script is over 16 KB","Lua на этом роутере нет":"there is no Lua on this router",
@@ -9304,7 +9783,7 @@
     "не удалось перенести отметку избранного":"Could not move the favourite",
     "Активный закреплён сверху и не уезжает при поиске и сортировке. Бейдж собирается из самого конфига: протокол · защита · транспорт · flow.":"The active server is pinned on top and stays put when you search or sort. The badge is built from the config itself: protocol · security · transport · flow.",
     "добавлены вручную":"added manually","ещё не скачивалась":"not downloaded yet",
-    "Имя конфига берётся из ремарки ссылки, а без неё — из адреса сервера; кириллица — транслитом («Нидерланды» → «Niderlandy»), флаг страны — её кодом (🇳🇱 → NL): роутер хранит имена латиницей. В ссылке нет":"The config name comes from the link's remark, or without one from the server address; Cyrillic is transliterated (a Russian «Netherlands» becomes «Niderlandy») and a country flag becomes its code (🇳🇱 → NL): the router keeps names in Latin. If the link has no",
+    "Имя конфига берётся из ремарки ссылки, а без неё — из адреса сервера; кириллица — транслитом («Нидерланды» → «Niderlandy»): роутер хранит имена латиницей. В ссылке нет":"The config name comes from the link’s remark or, if absent, the server address. The router stores names in Latin letters, so Cyrillic is transliterated (the Russian word for the Netherlands becomes «Niderlandy»). If the link has no",
     "(Reality publicKey) — панель предупредит: без него сервер не поднимется.":"(Reality publicKey), the panel warns you: without it the server won't come up.",
     "В ссылке нет":"The link has no",
     "(Salamander) — панель скажет об этом: для российских провайдеров обфускация на сервере желательна, без неё поток узнаётся.":"(Salamander) — the panel will say so: with Russian ISPs obfuscation on the server is advisable, without it the traffic is recognizable.","Вид конфига":"Config view","Параметры":"Parameters","Сырой JSON":"Raw JSON","Сырой YAML":"Raw YAML",
@@ -9433,6 +9912,8 @@
     "[dev-names] у устройства нет MAC — метку привязать не к чему":"[dev-names] the device has no MAC — nothing to attach the name to",
     "[dev-names] в имени нет ни одного допустимого знака — кавычки и обратная косая не сохраняются":"[dev-names] the name has no allowed characters — quotes and backslashes are not kept",
     "[dev-names] имя слишком длинное: до 48 букв кириллицей или 96 латиницей — сократите":"[dev-names] the name is too long: up to 48 Cyrillic or 96 Latin letters — shorten it",
+    "Не удалось применить ограничение скорости.":"Could not apply the speed limit.",
+    "Не удалось восстановить ограничения скорости.":"Could not restore speed limits.",
     "[dev-names] имена сейчас правит другая операция — повторите":"[dev-names] names are being edited by another operation — try again",
     "[dev-names] не удалось записать имя (место на разделе?)":"[dev-names] could not save the name (space on the partition?)","— все конфиги заняты: нужен отдельный —":"— all configs are taken: a separate one is needed —",
     "Проект целиком":"The project in total",
@@ -9447,6 +9928,12 @@
     "Защищено":"Protected","Защищено · на резерве":"Protected · on a reserve",
     "VPN включён":"VPN on","VPN выключен":"VPN off","VPN не активен":"VPN not active",
     "VPN выключен вами":"You turned the VPN off","Zapret выключен вами":"You turned Zapret off",
+    "Zapret выключен":"Zapret off",
+    "VPN выключен не до конца":"The VPN was only partially turned off",
+    "Выключение восстановлено из резервной копии. Включить обратно можно этим же тумблером.":"The off setting was restored from a backup. You can switch it back on with the same toggle.",
+    "Выключение завершено автоматически. Включить обратно можно этим же тумблером.":"The shutdown was completed automatically. You can switch it back on with the same toggle.",
+    "Выключение произошло при деактивации. Включить обратно можно этим же тумблером.":"It was turned off during deactivation. You can switch it back on with the same toggle.",
+    "Выключено внешней командой. Включить обратно можно этим же тумблером.":"An external command turned it off. You can switch it back on with the same toggle.",
     "Роутер работает как обычно — весь трафик идёт напрямую. Выключение переживает перезагрузку: включить обратно можно этим же тумблером.":"The router works exactly as it did before — all traffic goes direct. The off state survives a reboot: switch it back on with the same toggle.",
     "Протокол не выбран":"No protocol selected",
     "Роутер работает как обычно, наших правил в нём нет. Откройте «Компоненты», поставьте протокол — и включите его здесь же.":"The router works exactly as it did before — none of our rules are in place. Open «Components», install a protocol, then switch it on right here.",
@@ -9592,7 +10079,7 @@
     "Что внутри":"What's inside","Версия и состояние подсистем":"Version and subsystem state",
     "что установлено и что несёт трафик: транспорт, дополнительные выходы, десинк, доступ домой, шифрованный DNS, учёт трафика по устройствам; включены ли письма и о чём; у секретных файлов — только «есть ли»":
       "what is installed and what carries traffic: transport, extra exits, desync, home access, encrypted DNS, per-device traffic accounting; whether emails are on and what about; for secret files — only whether they exist",
-    "Правила ядра":"Kernel rules","маршрутизация, метки, цепочки, наборы адресов и проба прямого пути":"routing, marks, chains, address sets and a direct-path probe",
+    "Правила ядра":"Kernel rules","маршрутизация, метки, цепочки, наборы адресов, TUN, rp_filter и проба прямого пути":"routing, marks, chains, address sets, TUN, rp_filter and a direct-path probe",
     "Клиенты сети":"Network clients","адреса домашней сети и производитель по MAC; имена из аренд заменены метками":"home network addresses and the vendor by MAC; names from leases are replaced with labels",
     "Расписания доступа":"Access schedules","сверено ли время роутера, что сейчас закрыто и правила в ядре; имена расписаний не входят":"whether the router clock is synced, what is closed now and the kernel rules; schedule names are not included",
     "сессии и паузы после неудачных входов; пароль и его хэш не читаются":"sessions and pauses after failed sign-ins; the password and its hash are not read",
@@ -9821,6 +10308,7 @@
     "кто подключён и куда идёт его трафик":"who is connected and where their traffic goes",
     "что сейчас открыто и закрыто по расписаниям":"what the schedules keep open and closed now",
     "последние записи центра уведомлений":"the latest entries from the notification centre",
+    "Все задачи":"All tasks","ваши задачи и запуск в одно касание":"your tasks and one-tap runs",
     "кто занимает оперативную память":"what takes up the RAM",
     "что панель делала в этой вкладке":"what the panel did in this tab",
     // Плашки-объяснения: жирное первое предложение и хвост — РАЗНЫЕ текстовые узлы (по паре ключей).
@@ -9861,8 +10349,26 @@
     "не проверялись":"not checked",
     "серверов пока нет — добавьте их на экране «Серверы и конфиги»":"no servers yet — add them on the «Servers & configs» screen",
     "Проверить сейчас":"Check now",
+    "Рейтинг по расписанию":"Scheduled ranking","меняется в «Проверке серверов»":"change in Server checks",
+    "Рейтинг":"Ranking","По рейтингу":"By rank","Проверять ночью":"Check overnight","Дни":"Days",
+    "Каждый день":"Every day","По будням":"Weekdays","Раз в неделю":"Weekly","Скорость — у первых":"Speed test the top",
+    "роутер сам, без открытой панели: полная проверка всех серверов, затем тест скорости у лучших":"The router checks all servers and tests the fastest ones even when the panel is closed.",
+    "Тест скорости качает до сотен МБ через каждый VPS — у провайдера с лимитом трафика ставьте 0. Скорость измеряется только у Xray. Раз в неделю — по понедельникам.":"A speed test can download hundreds of MB per VPS. Choose 0 on a metered connection. Only Xray supports speed tests. Weekly checks run on Monday.",
+    "После проверки":"After the check","Только рейтинг":"Rank only","ничего не переключать — посмотрю сам":"leave the choice to me",
+    "Лучший — активным":"Activate the best","внутри текущего протокола, не чаще раза за ночь, если выигрыш подтверждён двумя пробами":"within the current protocol, once a night at most, after two probes confirm the gain",
+    "Лучший — первым в резерве":"Best as first backup","при падении сторож перейдёт сначала на него, активный не трогается":"the watchdog tries it first on failure and leaves the active server alone",
+    "Делать его домашним":"Make it home","только для «Лучший — активным» у AmneziaWG. Выкл — домашний остаётся вашим выбором":"only when activating the best AmneziaWG server. Leave off to keep your home server",
+    "«Лучший — активным» перезапускает туннель на пару секунд ночью. Не переключит, если VPN выключен, идёт переключение или выигрыш меньше 20 % скорости (без скорости — 60 мс пинга).":"Activating the best server briefly restarts the tunnel. It skips the switch if VPN is off, a switch is in progress or the gain is below 20% in speed (60 ms in latency without speed tests).",
+    "Место · сервер":"Rank · server","7 ночей":"7 nights","Весь рейтинг на «Серверах»":"Full ranking in Servers",
+    "Проверить сейчас по тем же правилам":"Run now with the same rules","Рейтинг ещё не составлен":"No ranking yet",
+    "Не удалось получить рейтинг":"Could not load the ranking","Проверка идёт на роутере":"The router is checking servers",
+    "Запустить проверку с выбранными настройками? Тест скорости расходует трафик. В режиме «Лучший — активным» роутер может переключить сервер.":"Run with these settings? Speed tests use data. Activate the best may switch your server.",
+    "Режим проверки":"Check mode",
+    "Полная проверка":"Full check",
+    "Быстрый пинг (TCP)":"Quick ping (TCP)",
+    "Быстрый пинг проверяет только доступность адреса. Выход через Xray не проверяется, удаление не предлагается.":"Quick ping checks endpoint reachability only. It skips Xray egress checks and never suggests deletion.",
     "без списка серверов проверять нечего":"without the server list there is nothing to check",
-    "«Проверить все» — пинг всех серверов всех протоколов и реальный выход у Xray, по нескольку сразу. «Скорость всех» — только Xray и по одному: каждый сервер качает пробный файл через VPS, это реальный трафик. Уход с экрана прерывает прогон, уже измеренное остаётся. Число у каждого сервера — на экране «Серверы и конфиги».":"«Check all» pings every server of every protocol and checks the real exit for Xray, several at once. «Speed of all» is Xray only and one at a time: each server downloads a sample file through the VPS, which is real traffic. Leaving the screen stops the run; what was measured stays. Each server's number is on the «Servers & configs» screen.",
+    "«Полная проверка» проверяет выход через Xray партиями, у остальных протоколов — доступность адреса. «Скорость всех» — только Xray и по одному: каждый сервер качает пробный файл через VPS, это реальный трафик. Уход с экрана прерывает прогон, уже измеренное остаётся. Число у каждого сервера — на экране «Серверы и конфиги».":"Full check tests Xray egress in batches and endpoint reachability for the other protocols. «Speed of all» is Xray only and one at a time: each server downloads a sample file through the VPS, which is real traffic. Leaving the screen stops the run; what was measured stays. Each server's number is on the «Servers & configs» screen.",
     "Как читается результат":"How to read the result",
         "Xray на UDP или QUIC: пинга нет, а выход на такой сети не проверяется — в мёртвые не записан, но и не подтверждён":"Xray on UDP or QUIC: no ping, and the exit is not checked on such a network — not marked dead, but not confirmed either",
     "без пинга":"no ping",
@@ -9968,6 +10474,20 @@
     "Параметры сети":"Network settings","IPv6, MTU, память, ускорение Xray":"IPv6, MTU, memory, Xray acceleration",
     "Ускорение TCP для Xray":"Xray TCP acceleration",
     "Прямой перехват TCP (REDIRECT)":"Direct TCP redirect (REDIRECT)",
+    "Ограничение соединений":"Connection limit",
+    "своё число соединений":"set your own connection limit",
+    "без лимита соединений":"no connection limit",
+    "Лимит соединений hev":"hev connection limit",
+    "Применится при перезапуске VPN":"Applies when the VPN restarts",
+    "Лимит действует отдельно для основного туннеля и каждого дополнительного выхода через hev.":"The limit applies separately to the main tunnel and each extra exit that uses hev.",
+    "Пока нет запущенных экземпляров hev.":"No hev instances are running.",
+    "Не удалось проверить запущенные экземпляры hev.":"Could not check running hev instances.",
+    "Настройка появится после обновления скриптов роутера.":"This setting is available after you update the router scripts.",
+    "сохраняю ограничение соединений…":"saving the connection limit…",
+    "Введите целое число от 64 до 4096.":"Enter a whole number between 64 and 4096.",
+    "Не удалось сохранить ограничение соединений.":"Could not save the connection limit.",
+    "Ограничение соединений сохранено. Настройка применится при перезапуске VPN.":"Connection limit saved. It will apply when the VPN restarts.",
+    "Высокая нагрузка на Xray (проверки скорости, торренты, много одновременных загрузок) может исчерпать память роутера. Лимит соединений снижает этот риск, но может прервать часть соединений у самых активных клиентов.":"Heavy Xray traffic (speed tests, torrents or many simultaneous downloads) can exhaust the router’s memory. The connection limit reduces that risk but can drop some connections for the busiest clients.",
     "Работает сейчас: TCP подтверждённого Xray идёт напрямую, минуя tun2socks (UDP и DNS остаются на tun2socks).":"Active right now: forwarded TCP for the confirmed Xray path goes straight into Xray, bypassing tun2socks (UDP and DNS stay on tun2socks).",
     "Работает частично: часть экземпляров Xray уже перехватывает TCP напрямую, остальные идут через tun2socks.":"Partially active: some Xray instances already redirect TCP directly, while others use tun2socks.",
     "Включено — вступит в силу при следующем запуске Xray (сейчас запущен без перехвата).":"Enabled — takes effect on the next Xray start (currently running without redirect).",
@@ -9985,6 +10505,47 @@
     "ускорение TCP для Xray включено — вступит в силу при запуске Xray":"Xray TCP acceleration enabled — takes effect when Xray starts",
     "ускорение TCP для Xray включено — текущее состояние перехвата не подтверждено":"Xray TCP acceleration enabled — current redirect state could not be confirmed",
     "ускорение TCP для Xray выключено — новые соединения переведены на tun2socks":"Xray TCP acceleration disabled — new connections switched back to tun2socks",
+    "Защита от выхода напрямую":"Killswitch",
+    "прямой выход закрыт":"direct fallback blocked",
+    "Сайты через VPN не открываются, пока он не вернётся. Остальные сайты работают как обычно.":"VPN-routed sites are blocked until the VPN returns. Other sites are unaffected.",
+    "Не пускать напрямую, если VPN упал":"Block direct fallback if VPN drops",
+    "Включено. Если основной туннель недоступен, роутер отклоняет помеченный для него трафик устройств.":"On. If the main tunnel is unavailable, the router rejects device traffic marked for that tunnel.",
+    "После перезагрузки трафик может идти напрямую, пока роутер не восстановит правила маркировки.":"After a reboot, traffic can go direct until the router restores its marking rules.",
+    "После сохранения настроек в родном интерфейсе Xiaomi и до восстановления правил (до 2 минут) сайты через VPN могут открыться напрямую.":"After saving settings in the stock Xiaomi interface and until rules are restored (up to 2 minutes), VPN-routed sites may open directly.",
+    "Выключено: если VPN упадёт, роутер перейдёт в прямой режим (fail-open).":"Off: if the VPN drops, the router falls back to direct mode (fail-open).",
+    "Если не включена блокировка IPv6, те же сайты могут открыться напрямую по IPv6.":"If IPv6 blocking is off, the same sites may still open directly over IPv6.",
+    "Если выключен «Шифрованный DNS», провайдер всё равно видит имена доменов в DNS-запросах.":"If Encrypted DNS is off, your ISP still sees domain names in DNS queries.",
+    "Устройства в режиме «Всё в VPN» останутся совсем без интернета, пока туннель не вернётся.":"Devices in «All through VPN» mode will have no internet at all until the tunnel comes back.",
+    "включаю защиту от выхода напрямую…":"enabling killswitch…",
+    "выключаю защиту от выхода напрямую…":"disabling killswitch…",
+    "защита от выхода напрямую включена":"killswitch enabled",
+    "защита от выхода напрямую выключена":"killswitch disabled",
+    "не удалось включить защиту от выхода напрямую":"could not enable killswitch",
+    "не удалось выключить защиту от выхода напрямую":"could not disable killswitch",
+    "не удалось временно перевести роутер в прямой режим":"could not temporarily switch to direct mode",
+    "прямой выход разрешён — защита выключена до нажатия «Вернуть защиту», выключения защиты или перезагрузки роутера":"direct access allowed — protection stays off until you press «Restore protection», turn killswitch off, or reboot the router",
+    "не удалось вернуть защиту от выхода напрямую":"could not restore killswitch protection",
+    "защита от выхода напрямую возвращена":"killswitch protection restored",
+    "состояние защиты или VPN изменилось — обновляю панель":"killswitch or VPN state changed — refreshing panel",
+    "не удалось вернуть часть правил — нажмите ещё раз или «Починить правила»":"could not restore some rules — click again or run «Repair rules»",
+    "не удалось вернуть защиту полностью — нажмите ещё раз или «Починить правила»":"could not restore protection completely — click again or run «Repair rules»",
+    "разрешаю прямой выход…":"allowing direct access…",
+    "возвращаю защиту от выхода напрямую…":"restoring killswitch protection…",
+    "Пустить напрямую сейчас":"Allow direct now",
+    "Вернуть защиту":"Restore protection",
+    "VPN не работает":"VPN is down",
+    "Сайты через VPN не открываются, пока он не вернётся":"VPN-routed sites will not open until it comes back",
+    "Защита от выхода напрямую отключена вручную до нажатия «Вернуть защиту», выключения защиты или перезагрузки роутера":"Killswitch protection is manually off until you press «Restore protection», turn killswitch off, or reboot the router",
+    "Защита от выхода напрямую отключена вручную до нажатия «Вернуть защиту», выключения защиты или перезагрузки роутера.":"Killswitch protection is manually off until you press «Restore protection», turn killswitch off, or reboot the router.",
+    "Основной туннель не поднят — его трафик идёт напрямую, но отдельные выходы заблокированы защитой":"Main tunnel is down — its traffic goes direct, while individual exits are blocked by killswitch",
+    "Частичная защита от выхода напрямую: основной VPN не везёт и его трафик идёт напрямую, но отдельные выходы заблокированы.":"Partial killswitch protection: the main VPN is down and its traffic goes direct, while individual exits are blocked.",
+    "Частичная защита от выхода напрямую: заблокированы только отдельные выходы.":"Partial killswitch protection: only individual exits are blocked.",
+    "Включена защита от выхода напрямую: сайты через VPN заблокированы, обычные сайты и DNS работают.":"Killswitch is active: VPN-routed sites are blocked while regular sites and DNS keep working.",
+    "Защита от выхода напрямую: VPN сейчас не везёт, сайты через VPN заблокированы, пока он не вернётся.":"Killswitch active: VPN is down and VPN-routed sites are blocked until it comes back.",
+    "заблокированные сайты через VPS · прямой выход закрыт":"blocked sites via VPS · direct fallback blocked",
+    "весь трафик в VPN · прямой выход закрыт":"all traffic via VPN · direct fallback blocked",
+    "VPN не работает — заблокировано защитой от выхода напрямую":"VPN is down — blocked by killswitch",
+    "выход и основной VPN не работают — заблокировано защитой от выхода напрямую":"exit and main VPN are down — blocked by killswitch",
     "роутер ещё не поддерживает эту настройку (обновите скрипты)":"the router does not support this setting yet (update the scripts)",
     "не удалось включить ускорение TCP для Xray — повторите через пару секунд":"could not enable Xray TCP acceleration — try again in a few seconds",
     "не удалось выключить ускорение TCP для Xray — повторите через пару секунд":"could not disable Xray TCP acceleration — try again in a few seconds",
@@ -10512,8 +11073,9 @@
     "вход в панель по HTTPS, в том числе снаружи":"panel sign-in over HTTPS, from outside too",
     "закрывает детям выбранные категории сайтов в окнах «ограничено» расписаний доступа":"closes the chosen site categories for children in the «limited» windows of access schedules",
     "Фильтр по категориям":"Category filter","фильтр по категориям":"category filter",
-    "поставим":"will install","доставим":"will complete","снимем":"will remove",
+    "поставим":"will install","доставим":"will complete","починим":"will repair","снимем":"will remove",
     "не хватает части файлов — такой протокол не поднимется; план доставит недостающее":"some of its files are missing — such a protocol will not come up; the plan will add what is missing",
+    "программа не готова к запуску — план переустановит её":"the program is not ready to run — the plan will reinstall it",
     "установлен ≠ включён: включить протокол — здесь":"installed ≠ enabled: turn a protocol on here",
     "поимённо, где лежит каждый движок, и чистка":"where each engine lives, one by one, and cleanup",
     "Поставить":"Install","Снять":"Remove","Смена набора протоколов":"Protocol set change",   // «снять» — ниже, у действий
@@ -10539,7 +11101,13 @@
     // Строки флеша и «снять нельзя: …» — СКЛЕЙКА с числами и причиной от packages.sh ⇒ не
     // exact-ключ, а правила ниже (по-фрагментно они всё равно оставляли ru-хвост, и гард
     // «не мешать языки» откатывал ВЕСЬ узел в русский — поймано в браузере 31.07).
-    "установлен частично":"partially installed",   // «установлен»/«не установлен» уже есть выше
+    "установлен частично":"partially installed","сломан":"broken","образ":"image",   // «установлен»/«не установлен» уже есть выше
+    "встанет образом":"will be installed as an image",
+    "распакована в память целиком":"unpacked entirely into memory",
+    "Образ":"Image",
+    "— программа лежит сжатой и читается по мере надобности, памяти берёт в разы меньше.":"— the program stays compressed and loads on demand, using much less memory.",
+    "— сжатый файл, который при запуске распаковывается в память целиком. Форму выбирает роутер: образ, если ядро умеет его подключать и хватает места, иначе UPX. Скорость одинаковая.":"— a compressed file that unpacks fully into memory at startup. The router chooses an image if the kernel can mount it and there is enough space. Otherwise it uses UPX. Both run at the same speed.",
+    "не хватает места для образа":"not enough space for the image","не хватает места на флеше для образа":"not enough flash space for the image",
     // — обновление компонента (29.09.2026): строка «есть обновление», кнопка, «работает прежняя», сверка с GitHub.
     "есть обновление":"update available","обновим":"will update",
     "Поставить обновление":"Install update","Отменить обновление":"Cancel update",
@@ -11102,6 +11670,7 @@
     "команда, напр.  iptables -t mangle -S | head":"command, e.g.  iptables -t mangle -S | head",
     "Состояние режима поддержки получить не удалось.":"Couldn't get the support mode state.",
     "Временный доступ разработчику":"Temporary developer access",
+    "На роутере нет подходящего SSH-клиента (dbclient). Режим поддержки недоступен.":"Support mode is unavailable because the router has no compatible SSH client (dbclient).",
     // Шаг 7a: раздел «Панель» — двери, «Доступ к панели», «Второй фактор», «Пароль панели», «Вид».
     "Это устройство":"This device",
     "Пять неудачных попыток подряд ставят вход с того же адреса на паузу — от минуты до пятнадцати; остальные устройства это не задевает. Любой вход по HTTPS — и из дома, и снаружи — панель видит с адреса самого роутера, поэтому у всех таких входов пауза общая.":"Five failed attempts in a row pause sign-in from that address — for one to fifteen minutes; other devices aren't affected. The panel sees any sign-in over HTTPS — from home and from outside alike — as coming from the router's own address, so all such sign-ins share the pause.",
@@ -11239,9 +11808,10 @@
     "Скрыть чувствительные данные":"Hide sensitive data",
     "адреса, серверы, имена сетей и почта размываются — для записи экрана":"addresses, servers, network names and email are blurred — for screen recording",
     "Работает только в этом браузере: это защита от случайного показа на записи, а не от чтения данных с роутера.":"Works only in this browser: it guards against accidental exposure on a recording, not against reading data from the router.",
-    "Доступ открыт, соединение восстанавливается":"Access is open, the connection is being restored",
+    "подключаюсь к серверу поддержки…":"connecting to the support server…",
     "Выключен":"Off",
     "разработчик может подключиться к роутеру для диагностики":"the developer can connect to the router for diagnostics",
+    "Доступ открыт, соединение восстанавливается":"Access is open, reconnecting",
     "соединение с релеем порвалось (так бывает при смене протокола) — сторож поднимает его при своей проверке, раз в две минуты":"the connection to the relay dropped (this happens when the protocol changes) — the watchdog brings it back on its check, once every two minutes",
     "включается вручную и закрывается сам через выбранное время":"turned on by hand, it closes itself after the chosen time",
     "Закроется сам через":"Closes itself in",
@@ -11249,7 +11819,7 @@
     "Включайте только по просьбе разработчика и закройте, когда закончите. Пока доступ открыт, разработчик может подключиться к роутеру; по истечении срока доступ закроется сам, даже если вы забыли выключить.":"Turn it on only at the developer's request and close it when you're done. While access is open, the developer can connect to the router; when the time runs out, access closes by itself even if you forgot to turn it off.",
     "Доступ держится":"Access is held by",
     "одним долгоживущим соединением":"a single long-lived connection",
-    ", и его рвёт любой сброс соединений — например, смена протокола. Это не конец сессии: сторож поднимает соединение обратно при своей проверке, раз в две минуты, — обычно на том же порту.":", and any connection reset breaks it — a protocol change, for example. That's not the end of the session: the watchdog brings the connection back on its check, once every two minutes — usually on the same port.",
+    ", и его рвёт любой сброс соединений — например, смена протокола. Сторож восстанавливает соединение при проверке раз в две минуты. После переподключения порт может измениться.":", and any connection reset can break it, for example a protocol change. The watchdog reconnects on its check once every two minutes. The port may change after reconnection.",
     "длинная строка — вставьте её целиком":"a long string — paste it in full",
     "Через сколько доступ закроется сам":"How soon access closes itself",
     "код поддержки пустой — вставьте его целиком":"the support code is empty — paste it in full",
@@ -11288,7 +11858,7 @@
     "Итог":"Result",
     "Отчёт останется на роутере:":"The report stays on the router:",
     "Снятие начато в другой вкладке — жду, чем кончится.":"Taking down was started in another tab — waiting for the outcome.",
-    "Файлы, настройки и панель на месте; шапка теперь говорит «выключен вами».":"Files, settings and the panel are in place; the header now says you turned the VPN off.",
+    "Файлы, настройки и панель сохранены.":"Your files, settings and the panel were kept.",
     "Тумблер VPN в шапке делает то же самое: вернёт правила, настройки подсистем и расписание.":"The VPN switch in the header does the same: it brings back the rules, subsystem settings and schedule.",
     "Включить VPN":"Turn the VPN on",
     "Подробности проверки — в отчёте на роутере:":"The router’s report has the verification details:",
@@ -11418,7 +11988,6 @@
     "включаю…":"turning on…","выключаю…":"turning off…","удаляю…":"deleting…",
     "блокирую IPv6…":"blocking IPv6…","разрешаю IPv6…":"allowing IPv6…",
     "включаю раздельный резолв…":"turning split DNS on…","переключаю транспорт…":"switching transport…",
-    "открываю доступ…":"opening access…",
 "закрываю доступ…":"closing access…",
     "меняю расписание обновления…":"changing update schedule…",
     "меняю автообновление подписок…":"changing subscription auto-update…",
@@ -11492,6 +12061,7 @@
     "не удалось добавить":"failed to add","не удалось записать":"failed to write","не удалось записать файл":"failed to write the file",
     "не удалось сохранить":"failed to save","не удалось сохранить настройку":"failed to save the setting",
     "не удалось сохранить раскладку":"failed to save the layout","плохой формат раскладки":"bad layout format",
+    "Настройки изменились. Обновите страницу.":"Settings have changed. Refresh the page.",
     "неизвестная настройка":"unknown setting","значение 0 или 1":"value 0 or 1","значение 0/5/10/15":"value 0/5/10/15",
     "значение auto/light/dark":"value auto/light/dark","значение ru/en":"value ru/en","нужно 0|1":"0|1 required",
     // серверы/конфиги
@@ -11705,7 +12275,7 @@
     "подписка":"subscription",
     "Тест скорости ВСЕХ xray-серверов (реальный трафик через VPS, по одному)":"Speed test of ALL xray servers (real traffic via the VPS, one by one)",
     "Пере-упорядочить по УЖЕ измеренным пингу/скорости — без повторной проверки":"Reorder by the ALREADY measured ping/speed — without re-checking",
-    "Пинг серверов текущей вкладки: xray — пинг+реальный выход, awg/hy2 — пинг эндпоинта":"Ping the current tab's servers: xray — ping+real exit, awg/hy2 — endpoint ping",
+    "Проверить серверы текущей вкладки в выбранном режиме":"Check servers on the current tab in the selected mode",
     // Настройки — тултипы
 
     // Ad & IP blocking — описания пресетов каталога (бэкенд, EN-оверлей)
@@ -11738,9 +12308,9 @@
     "весь РКН-реестр доменов — тяжёлый, снимок на флеш не поместится":"the entire RKN domain registry — heavy, the snapshot will not fit on the flash",
     "минимум ложных срабатываний, базовые угрозы":"minimum false positives, basic threats",
     "заведомо враждебные сети (спам, малварь)":"known hostile networks (spam, malware)",
-    "дополнение к DROP":"a supplement to DROP",
     "+ атакующие сети и ботнеты за сутки":"+ attacking networks and botnets over the last day",
     "более широкий охват угроз":"broader threat coverage",
+    "адреса, атаковавшие ханипоты NetAPI за последние 48 часов":"addresses that attacked NetAPI honeypots in the last 48 hours",
     // ByeDPI — недостающие первые фрагменты баннеров (остальные уже в словаре)
     "Доступно только когда ByeDPI":"Available only when ByeDPI",
     "страница проекта":"project page",
@@ -11767,6 +12337,7 @@
     "не удалось обновить экран подписки":"could not refresh the subscription screen",
     "роутер не ответил — открываю список подписок":"the router did not answer — opening the subscription list",
     "пусто — обновите подписку («Обновить серверы»)":"empty — update the subscription («Update servers»)",
+    "пусто — выберите страну и протокол":"empty — select a country and protocol",
     "не удалось получить список выходов":"could not get the exit list",
     "Роутер не умеет дополнительные выходы: его скрипты старее этой возможности. Обновите систему («Роутер → Обновление»).":"The router cannot do additional exits: its scripts are older than this feature. Update the system («Router → Update»).",
     "Выходов может быть":"Exits allowed","занято":"in use",
@@ -11970,7 +12541,7 @@
     "Не удалось проверить адрес подписки.":"Could not verify the subscription URL.",
     "подписка: сбой удаления":"subscription: deletion failed",
     "нет подписок для обновления":"no subscriptions to refresh","обновляю подписки":"refreshing subscriptions",
-    "подписки обновлены":"subscriptions refreshed","обновление идёт дольше обычного":"the update is taking longer than usual",
+    "подписки обновлены":"subscriptions refreshed","обновление идёт дольше обычного":"the update is taking longer than usual","Проверить статус":"Check status",
     "→ подписки: обновляю на роутере":"→ subscriptions: updating on the router",
 
     "пусто — обновите подписку (⋮ → Обновить серверы)":"empty — refresh the subscription (⋮ → Refresh servers)",
@@ -12100,6 +12671,10 @@
     "Устройство целиком идёт мимо VPN: «→ в VPN» заводит правило для всей сети, а на него оно не подействует, пока не включено исключение «Мои правила «в VPN» действуют» на вкладке «Маршрут».":"The whole device bypasses the VPN: «→ via VPN» adds a rule for the whole network, and it will not affect this device until the «My “to VPN” rules still apply» exception is on in the «Route» tab.",
     "Устройство целиком идёт напрямую: «→ в VPN» заводит правило для всей сети, а на него оно не подействует.":"The whole device goes directly: «→ via VPN» adds a rule for the whole network, and it will not affect this device.",
     "Активные соединения (сейчас)":"Active connections (now)",
+    "Владельца адреса роутер узнаёт сам — у RIPEstat, если он не ответил, у ipapi.is. Уходит только адрес; ответ роутер помнит сутки.":"The router looks up the owner using RIPEstat, then ipapi.is if needed. Only the address is sent. The router remembers the answer for a day.",
+    "узнаю владельца…":"looking up the owner…","владелец не найден":"owner not found",
+    "Владелец":"Owner","Страна":"Country","Имя хоста":"Hostname","нет записи":"no record",
+    "по регистрации сети, сервер может стоять в другой стране":"based on network registration, the server may be in another country",
     "Список живой (обновляется каждые 2,5 с) и не требует наблюдения: показывает открытые сейчас соединения, закрытые из него пропадают. Метка «не отвечает» — пакеты туда уходят, а обратно не приходит ничего: адрес недоступен по тому пути, которым его сейчас ведут.":"The list is live (refreshed every 2.5 s) and needs no watching: it shows the connections open right now; closed ones drop out. The «not answering» mark means packets go there and nothing comes back: the address is unreachable on the path it is being routed through now.",
     "Список живой (обновляется каждые 6 с) и не требует наблюдения: показывает открытые сейчас соединения, закрытые из него пропадают. Метка «не отвечает» — пакеты туда уходят, а обратно не приходит ничего: адрес недоступен по тому пути, которым его сейчас ведут.":"The list is live (refreshed every 6 s) and needs no watching: it shows the connections open right now; closed ones drop out. The «not answering» mark means packets go there and nothing comes back: the address is unreachable on the path it is being routed through now.",
     "куда идёт":"goes to","все":"all","состояние":"state","порядок":"order","сначала молчащие":"silent first","по адресу":"by address","по порту":"by port",
@@ -12511,6 +13086,13 @@
     "Устройство, которому адрес прописали на нём самом, роутер по аренде не увидит никогда: его выдаёт только сетевая активность (таблица соседей).":"A device whose address is set on the device itself is never seen by the router through a lease: only its network activity reveals it (the neighbour table).",
     "Имени у такого устройства нет — оно приходит в DHCP-запросе, которого не было, — поэтому в списке стоит MAC.":"Such a device has no name — it comes in a DHCP request that never happened — so the list shows its MAC.",
     "По имени":"By name","По адресу":"By address","Порядок":"Order",
+    "Кто грузит канал":"Live device traffic","По загрузке":"By traffic",
+    "скорость каждого устройства сейчас":"current traffic rate per device",
+    "все устройства сейчас":"all devices now",
+    "Скорость устройств недоступна":"Device rates are unavailable","Измеряем скорость…":"Measuring traffic…",
+    "Роутер пока не видит трафика устройств":"The router sees no device traffic yet",
+    "обновляется каждые 3 с":"updates every 3 s",
+    "роутер считает скорость по устройствам, у отдельных соединений её нет из-за аппаратного ускорения":"the router measures device rates, hardware offload prevents per-connection rates",
     "Старые аренды показаны:":"Old leases shown:","спрятать":"hide",
     "считает роутер":"counted by the router",
     "страны и сервисы":"countries and services","именованные наборы":"named sets",
@@ -12899,6 +13481,18 @@
     "меняю режим сети…":"changing the network mode…","снимаю правило сети…":"removing the network rule…",
     "Wi-Fi → мимо VPN":"Wi-Fi → bypass VPN","Wi-Fi → по правилам":"Wi-Fi → by rules","Wi-Fi → целиком в VPN":"Wi-Fi → entirely via VPN",
     "гостевая сеть → мимо VPN":"guest network → bypass VPN","гостевая сеть → по правилам":"guest network → by rules","гостевая сеть → целиком в VPN":"guest network → entirely via VPN",
+    "Режим устройства: раздельно":"Device mode: split tunnel",
+    "Режим устройства: мимо VPN":"Device mode: bypass VPN",
+    "Режим устройства: целиком в VPN":"Device mode: full VPN",
+    "Режим устройства: целиком в десинк":"Device mode: desync",
+    "Правило исключения сохранено":"Exception rule saved","Правило исключения снято":"Exception rule removed",
+    "Правило по портам сохранено":"Port rule saved","Правило по портам снято":"Port rule removed",
+    "Не удалось снять правило по портам":"Could not remove the port rule",
+    "нет port-lib.sh — обновите скрипты роутера":"port-lib.sh is missing — update the router scripts",
+    "Правило для адреса: мимо VPN":"Address rule: bypass VPN","Правило для адреса: через VPN":"Address rule: via VPN",
+    "Правило для адреса снято":"Address rule removed",
+    "Включён режим полного туннеля":"Full-tunnel mode enabled","Включён раздельный режим":"Split-tunnel mode enabled",
+    "Не удалось сохранить режим туннеля":"Could not save the tunnel mode",
     "правило сети снято":"the network rule is removed","такого правила сети нет":"there is no such network rule",
     "нет имени сети":"no network name","имя сети — одной строкой":"the network name must be a single line","слишком длинное имя сети":"the network name is too long",
     // ─── Шаг 5c: «Блокировка» колодой, «Защита сети» с причинами, свои исключения адресов, расписание обновления списков.
@@ -13071,7 +13665,7 @@
     "Журнал «Событий» ведётся всегда — выбор здесь касается только писем. Письма на портах 25, 465 и 587 уходят мимо туннеля по построению: иначе при мёртвом сервере не дошло бы именно то письмо, ради которого почту и заводят.":"The “Events” log is always kept — the choice here is about emails only. Emails on ports 25, 465 and 587 bypass the tunnel by design: otherwise with a dead server the very email you set up email for would never arrive.",
     "Журнал ведёт эта вкладка браузера: он переживает перезагрузку страницы, в другой вкладке и на другом устройстве он свой, а выход из панели его стирает. На роутере его нет — история роутера в «Событиях». Новые строки — внизу, коробка докручена к ним.":"This browser tab keeps the log: it survives a page reload, another tab or device has its own, and signing out of the panel erases it. It isn't on the router — the router's history is in “Events”. New lines go at the bottom, and the box is scrolled down to them.",
     "Очистить журнал событий?\n\nИстория удалится с роутера, на работу VPN это не влияет.":"Clear the event log?\n\nThe history is deleted from the router; the VPN isn't affected.",
-    // ─── Дорога к серверу, WARP, второе мнение (10.10.2026): экраны «Серверы», сервер, выходы, «WARP от Cloudflare», «Проверка серверов» и ответы роутера ───
+    // ─── Дорога к серверу, WARP (10.10.2026): экраны «Серверы», сервер, выходы, «WARP от Cloudflare», «Проверка серверов» и ответы роутера ───
     "дорога для":"road for",
     "дорога":"road",
     "У активного конфига крестика нет — удалить то, на чём стоит несущая, нельзя. У конфига, который служит дорогой другому серверу, — тоже.":"The active config has no cross — what the carrier stands on can't be deleted. Nor can a config that serves as another server's road.",
@@ -13080,10 +13674,7 @@
     "Получить WARP":"Get WARP",
     "адрес заблокирован провайдером":"address blocked by the ISP",
     "адрес заблокирован":"address blocked",
-    "из России доступен":"reachable from Russia",
     "напрямую молчит, а через работающий туннель отвечает — сервер жив, не пускает ваш провайдер":"silent directly but answers through a working tunnel — the server is alive, your ISP doesn't let you through",
-    "туннеля для сравнения нет, а второе мнение видит блокировку у провайдеров России":"there is no tunnel to compare with, and the second opinion sees a block at Russian ISPs",
-    "второе мнение до сервера доходит — режет ваш провайдер или сбой на вашей стороне":"the second opinion reaches the server — your ISP cuts it or the fault is on your side",
     "ключ не везёт":"the key does not carry",
     "сервер Amnezia Premium: его узел на пинг не отвечает, и число — задержка через сам туннель":"an Amnezia Premium server: its relay answers no ping, and the number is the delay through the tunnel itself",
     "сервер Amnezia Premium молчит через свой туннель: ключ не везёт — новый берут на экране сервера":"an Amnezia Premium server silent through its own tunnel: the key does not carry — a new one is taken on the server's screen",
@@ -13129,39 +13720,7 @@
     "Конфиг служит дорогой:":"The config serves as a road for:",
     ". Удалить его можно, когда по нему никто не едет.":". It can be deleted once nobody rides it.",
     "Конфиг держит":"The config is held by","Удалить его можно, когда выход удалён или переведён на другой сервер.":"It can be deleted once the exit is deleted or moved to another server.",
-    "Второе мнение · Cheburcheck":"Second opinion · Cheburcheck",
-    "Роутер спрашивает второе мнение по адресу IPv4, а в конфиге сервера — имя. Страница сервиса принимает и имя.":"The router asks the second opinion by an IPv4 address, and the server's config has a name. The service's page takes a name too.",
-    "Роутер спрашивает второе мнение по адресу IPv4, а у этого сервера адрес другого вида — сервису спросить не о чем.":"The router asks the second opinion by an IPv4 address, and this server's address is of another kind — there is nothing to ask the service about.",
-    "Открыть на cheburcheck.ru":"Open on cheburcheck.ru",
-    "блокируют":"blocked by",
-    "не блокирует никто из":"blocked by none of",
-    "не ясно: блокируют":"unclear: blocked by",
-    "не смогли проверить":"could not check",
-    "Блокировка ТСПУ":"DPI (TSPU) block",
-    "не ясно":"unclear",
-    "Реестр блокировок":"Block registry",
-    "адрес в реестре":"the address is in the registry",
-    "адреса нет — блокировка ТСПУ реестра не ждёт":"not there — a DPI (TSPU) block doesn't wait for the registry",
-    "проверяю с ~30 точек российских провайдеров — до полутора минут…":"checking from ~30 points of Russian ISPs — up to a minute and a half…",
-    "нет данных:":"no data:",
-    "сервис не ответил":"the service did not answer",
-    "Ещё не спрашивали.":"Not asked yet.",
     "Проверить ещё раз":"Check again",
-    "Адрес сервера уходит на cheburcheck.ru — российский сервис, проверяет с ~30 точек российских провайдеров. Ответ он хранит до 3 ч.":"The server's address goes to cheburcheck.ru — a Russian service that checks from ~30 points of Russian ISPs. It keeps an answer up to 3 h.",
-    "Проверено":"Checked",
-    "Сервис не ответил или ответил не по форме — «нет данных», а не вердикт.":"The service didn't answer or answered off the format — «no data», not a verdict.",
-    "Карточка видна, потому что второе мнение включено в":"The card is shown because the second opinion is on in",
-    "«Проверке серверов»":"«Server checks»",
-    "Выключено — её нет вовсе.":"Off — it isn't there at all.",
-    "нет места для ответа":"no room for the answer",
-    "сервис не вернул номер проверки":"the service returned no check number",
-    "сервис ответил не потоком событий":"the service answered not with an event stream",
-    "поток проверки не дошёл до конца":"the check stream did not reach its end",
-    "сервис прислал неверные числа":"the service sent wrong numbers",
-    "сервис прислал неверный ответ точки":"the service sent a wrong point answer",
-    "сервис прислал незнакомый вердикт":"the service sent an unknown verdict",
-    "получены не все ответы точек":"not all point answers arrived",
-    "проверка оборвалась — запустите ещё раз":"the check broke off — run it again",
     "не удалось получить список серверов":"could not get the list of servers",
     "Получить":"Get",
     "Сразу подключить через него":"Connect through it right away",
@@ -13257,6 +13816,18 @@
     "нет подписки Amnezia Premium":"no Amnezia Premium subscription",
     "перезапущен":"restarted",
     "[premium] беру у Amnezia новый конфиг":"[premium] taking a new config from Amnezia",
+    "Обновить ключи всех выбранных":"Refresh all selected keys",
+    "Обновить ключи всех выбранных серверов? Роутер проверит каждый новый ключ перед заменой. Работа может занять несколько минут на сервер.":"Refresh the keys for all selected servers? The router will test each new key before replacing it. This may take a few minutes per server.",
+    "обновляю ключи":"refreshing keys",
+    "нет выбранных серверов":"no servers selected",
+    "[premium] нет выбранных серверов":"[premium] no servers selected",
+    "[premium] не удалось создать задачу":"[premium] could not create the job",
+    "[premium] не удалось запустить обновление":"[premium] could not start the refresh",
+    "не удалось прочитать список выбранных серверов":"could not read the selected servers",
+    "эта страна уже не отмечена — новый ключ ей не нужен":"this country is no longer selected",
+    "не удалось обновить ключ":"could not refresh the key",
+    "результат обновления больше недоступен":"the refresh result is no longer available",
+    "прежний конфиг на месте, не удалось сохранить новый ключ":"the old config is still in place, the new key could not be saved",
     "[premium] спрашиваю Amnezia о подписке":"[premium] asking Amnezia about the subscription",
     "[premium] освобождаю место устройства":"[premium] freeing the device's place",
     "[premium] нет AmneziaWG — поставьте его в «Компонентах»":"[premium] no AmneziaWG — install it in «Components»",
@@ -13316,7 +13887,7 @@
     "Заняты все места, а роутера среди них нет — страну он взять не сможет: Amnezia ответит «все места подписки заняты». Освободите место устройства, которым больше не пользуетесь.":"All places are taken and the router is not among them — it can't take a country: Amnezia will answer «all the subscription's places are taken». Free the place of a device you no longer use.",
     "Освободить место этого устройства? Подписка вернёт его себе; доступ у того устройства пропадёт не сразу — Amnezia гасит его ключ с задержкой.":"Free this device's place? The subscription takes it back; that device loses access not at once — Amnezia turns its key off with a delay.",
     "Конфиг выдаёт Amnezia":"Amnezia issues this config","Новый конфиг":"New config","Взять новый":"Get a new one","Сервер замолчал":"The server went silent","Убрать страну":"Remove the country",
-    "роутер возьмёт у Amnezia новый ключ этой страны и проверит его: Amnezia заводит ключ до пары минут. Повёз — встанет на место (занятый сервер поднимется на нём сам), не повёз — останется прежний":"the router takes a new key of this country from Amnezia and checks it: Amnezia brings a key into service within a couple of minutes. If it carries, it takes its place (a server in use comes up on it by itself); if not, the old one stays",
+    "Роутер возьмёт у Amnezia новый ключ этой страны и поставит его на место, когда он заработает. Если проверка не пройдёт, останется прежний ключ.":"The router will ask Amnezia for a new key for this country and install it once it works. If the check fails, the router will keep the old key.",
     "сторож уводит на резерв, как с любым сервером, и в фоне берёт новый ключ — повезёт, сервер вернётся сам":"the watchdog moves to the reserve, as with any server, and takes a new key in the background — once it carries, the server comes back by itself",
     "снимите отметку на экране подписки — сервер уйдёт, место устройства останется за роутером":"unpick it on the subscription's screen — the server goes, the device place stays the router's",
     "Править этот конфиг незачем: Amnezia выдаст его заново по кнопке выше. Адрес Endpoint — промежуточный узел Amnezia, он один у всех стран; выход в стране — за ним.":"There is no need to edit this config: Amnezia issues it anew by the button above. The Endpoint is an Amnezia relay, one for all countries; the exit in the country is behind it.",
@@ -13324,10 +13895,17 @@
     "последняя страна:":"last country:",
     "Этот конфиг — ключ роутера: на другом устройстве он заберёт у роутера соединение. Для телефона лучше вставить в приложение AmneziaVPN сам ключ подписки — это ещё одно место из семи.":"This config is the router's key: on another device it takes the connection away from the router. For a phone, paste the subscription key itself into the AmneziaVPN app — that is one more place of seven.",
     "сверяю устройства подписки":"checking the subscription's devices",
+    "прошу у Amnezia новый ключ":"asking Amnezia for a new key",
+    "Amnezia выдала новый ключ, жду, пока он заработает":"Amnezia issued a new key, waiting for it to work",
+    "обычно 1,5–3 мин, жду до {limit}":"usually 1.5–3 min, waiting up to {limit}",
+    "{minutes} мин":"{minutes} min",
+    "проверяю новый ключ":"checking the new key",
+    "оставляю прежний ключ":"keeping the old key",
+    "заменяю ключ":"replacing the key",
+    "жду, пока закончится смена сервера":"waiting for the server switch to finish",
     // review s.136: the standby key, the kinds of a subscription line, the picks Amnezia no longer names, the router's new refusals
     "пусто — страны отмечают на экране подписки":"empty — countries are picked on the subscription's screen",
     "Amnezia её больше не называет":"Amnezia no longer names it",
-    "проверяю новый ключ: Amnezia заводит его до пары минут, прежний конфиг пока на месте":"checking the new key: Amnezia brings it into service within a couple of minutes, the old config is still in place",
     "идёт обновление подписок — повторите через минуту":"the subscriptions are being updated — try again in a minute",
     "не поднялся пробный интерфейс AmneziaWG — проверьте AmneziaWG в «Компонентах»":"the AmneziaWG probe interface did not come up — check AmneziaWG in «Components»",
     "[premium] эта страна уже отмечена — новый ключ для неё берут кнопкой «Взять новый» на экране её сервера":"[premium] this country is picked already — a new key for it is taken by «Get a new one» on its server's screen",
@@ -13426,14 +14004,6 @@
     "Ереван":"Yerevan",
     "Алматы":"Almaty",
     "Прага":"Prague",
-    "Второе мнение о блокировке":"Second opinion on a block",
-    "Cheburcheck — проверка из России":"Cheburcheck — a check from Russia",
-    "сервис проверяет адрес сервера с ~30 точек российских провайдеров. Адрес уйдёт на cheburcheck.ru":"the service checks the server's address from ~30 points of Russian ISPs. The address goes to cheburcheck.ru",
-    "Спрашивать самому, когда сервер не отвечает":"Ask by itself when a server doesn't answer",
-    "не чаще раза в 3 ч на адрес":"no more than once per 3 h per address",
-    "Выключено — на экранах нет ни кнопки, ни строки о нём. Пригодится, когда сравнить не с чем: VPN выключен или сервер единственный, — и перед покупкой сервера: заблокированный адрес лучше сразу попросить заменить.":"Off — no button or line about it on any screen. Useful when there is nothing to compare with: the VPN is off or the server is the only one — and before buying a server: a blocked address is better replaced right away.",
-    "включаю второе мнение":"turning the second opinion on",
-    "выключаю второе мнение":"turning the second opinion off",
     "[road] дорога доступна для конфигов AmneziaWG, Xray, Hysteria2 и TrustTunnel":"[road] AmneziaWG, Xray, Hysteria2 and TrustTunnel configs can use a road",
     "[road] дорога к серверу доступна только по IPv4 — в конфиге адрес IPv6":"[road] server roads use IPv4 only — this config has an IPv6 address",
     "[road] Hysteria2 нужен больший MTU пути":"[road] Hysteria2 needs a larger path MTU",
@@ -13447,24 +14017,23 @@
     "[road] не удалось записать дороги (место на разделе?)":"[road] could not write the roads (space on the partition?)",
     "[road] дороги сейчас правит другая операция — повторите":"[road] another operation is editing the roads now — retry",
     "[road] правила дорог сейчас пересобирает другая операция — повторите":"[road] another operation is rebuilding the road rules now — retry",
-    "[chebur] второе мнение выключено — включите его в «Проверке серверов»":"[chebur] the second opinion is off — turn it on in «Server checks»",
-    "[chebur] нужен адрес IPv4":"[chebur] an IPv4 address is needed",
-    "[chebur] проверка уже идёт":"[chebur] a check is already running",
-    "[chebur] свежий ответ уже есть":"[chebur] a fresh answer is already there",
-    "[chebur] проверка запущена — до полутора минут":"[chebur] the check started — up to a minute and a half",
-    "[chebur] второе мнение включено":"[chebur] the second opinion is on",
-    "[chebur] второе мнение выключено":"[chebur] the second opinion is off",
-    "[chebur] сперва включите второе мнение":"[chebur] turn the second opinion on first",
-    "[chebur] спрашиваю сам, когда сервер молчит":"[chebur] I ask by myself when a server is silent",
-    "[chebur] сам не спрашиваю":"[chebur] I don't ask by myself",
-    "нужен адрес IPv4":"an IPv4 address is needed",
-    "что включить: on|off|auto_on|auto_off":"what to turn on: on|off|auto_on|auto_off",
+    "Сервер использует транспорт HTTP/2 — в Xray 26 его больше нет. Попросите у провайдера ссылку с XHTTP или WebSocket.":"The server uses HTTP/2 transport — Xray 26 no longer has it. Ask your provider for an XHTTP or WebSocket link.",
+    "HTTP/2 не поддерживается Xray 26":"HTTP/2 is not supported by Xray 26",
   };
   // Правила для составных/динамических строк (нет точного совпадения в словаре). Порядок: длинные/
   // специфичные фразы → короткие токены → единицы (с якорем на предшествующую цифру, чтобы не задеть
   // буквы внутри слов). i18nStr применяет их подряд и, если в итоге остаётся кириллица, ВОЗВРАЩАЕТ
   // оригинал (не показываем ru/en-мешанину).
   var I18N_RULES=[
+    // Older CGIs can still return these messages during a staged update.
+    [/^Не удалось сохранить причину выключения\./m,"Could not save the reason for turning the VPN off."],
+    [/^Не удалось восстановить выключенный тумблер VPN\.$/,"Could not restore the VPN off setting."],
+    [/^Вы выключили VPN\.(?= Часть правил всё ещё действует\.)/,"You turned the VPN off."],
+    [/^Выключение восстановлено из резервной копии\.(?= Часть правил всё ещё действует\.)/,"The off setting was restored from a backup."],
+    [/^Выключение завершалось автоматически\.(?= Часть правил всё ещё действует\.)/,"An automatic shutdown was in progress."],
+    [/^VPN выключен при деактивации\.(?= Часть правил всё ещё действует\.)/,"The VPN was turned off during deactivation."],
+    [/^VPN выключен внешней командой\.(?= Часть правил всё ещё действует\.)/,"An external command turned the VPN off."],
+    [/(^| )Часть правил всё ещё действует\. Попыток снятия: (\d+)\. Например, может продолжать работать десинк Zapret\. Перезагрузите роутер: оставшиеся правила будут сняты, а VPN останется выключенным\. Подробности в журнале сторожа\.$/,"$1Some rules are still active after $2 attempts to remove them. For example, Zapret desync may still be active. Restart the router to clear the remaining rules. The VPN will stay off. See the watchdog log for details."],
     [/^\[vpn-server\] у работающего сервера отсутствуют параметры AmneziaWG$/,"[vpn-server] The running server has no stored AmneziaWG parameters"],
     [/^TSO выключена: ([^—]+) — выключена$/,"TSO turned off: $1 — off"],
     [/^TSO возвращена: ([^—]+) — включена$/,"TSO restored: $1 — on"],
@@ -13565,6 +14134,8 @@
     //     and the screen's lines built from them. Whole lines — anchored; the parts of a joined line («· »-separated) — tokens. ───
     [/^\[premium\] «(.+)» — не сервер подписки Amnezia Premium$/,"[premium] «$1» is not a server of an Amnezia Premium subscription"],
     [/^\[premium\] нет подписки Amnezia Premium «(.+)»$/,"[premium] no Amnezia Premium subscription «$1»"],
+    [/^обработано (\d+) из (\d+)$/,"$1 of $2 processed"],
+    [/^обновлено ключей: (\d+) из (\d+)$/,"Keys refreshed: $1 of $2"],
     [/^подписка проверена: стран (\d+)$/,"subscription checked: $1 countries"],
     [/^сервер «(.+)» добавлен$/,"server «$1» added"],
     [/^новый конфиг «(.+)» на месте — (.+)$/,function(m, a, b){ var e=i18nStr(b); return e!==b ? "the new config «"+a+"» is in place — "+e : m; }],
@@ -13587,6 +14158,8 @@
     [/^→ беру у Amnezia конфиг: «(.+)» \((AmneziaWG|VLESS)\)$/,"→ taking the config from Amnezia: «$1» ($2)"],
     [/^Взять у Amnezia новый ключ для «(.+)»\? Роутер проверит его, пока Amnezia его заводит \(до 4 мин\), и только тогда поставит на место; прежний конфиг до тех пор работает\. Не повезёт — останется прежний\.$/,"Get a new key for «$1» from Amnezia? The router checks it while Amnezia brings it into service (up to 4 min), and only then puts it in place; the old config works until then. If it does not carry, the old one stays."],
     [/^Amnezia заводит новый ключ — жду, пока он повезёт \(до (\d+) мин\); прежний конфиг на месте$/,"Amnezia is bringing the new key into service — waiting until it carries (up to $1 min); the old config is in place"],
+    // Legacy status during a refresh started by an older router.
+    [/^проверяю новый ключ: Amnezia заводит его до пары минут, прежний конфиг пока на месте$/,"checking the new key: Amnezia brings it into service within a couple of minutes, the old config is still in place"],
     // Short of memory to probe the new key (premium.sh wait_live 3, review s.166 r3): the router's own reason follows, its rules are below.
     [/^Amnezia выдала новый ключ «(.+)» — прежний конфиг на месте, новый отложен до следующей попытки: /,"Amnezia issued a new key «$1» — the old config is in place, the new one is kept for the next try: "],
     [/^Amnezia выдала новый ключ «(.+)», но за (\d+) мин сервер на него не ответил — прежний конфиг на месте, новый отложен до следующей попытки\. Если так раз за разом — возьмите другой протокол или страну$/,"Amnezia issued a new key «$1», but the server did not answer it within $2 min — the old config is in place, the new one is kept for the next try. If this keeps happening, take another protocol or country"],
@@ -13598,6 +14171,7 @@
     [/^активный конфиг «(.+)» обновлён \(применится при переключении на awg; тёплый резерв AmneziaWG поднят на нём\)$/,"the active config «$1» is updated (it applies on switching to awg; the warm AmneziaWG reserve is raised on it)"],
     [/^активный сервер «(.+)» получил новый ключ Amnezia — перезапускаю несущую$/,"the active server «$1» got a new Amnezia key — restarting the carrier"],
     [/^активный сервер «(.+)» получил новый ключ Amnezia, но роутер сейчас сам ведёт туннель — применится при следующем подъёме$/,"the active server «$1» got a new Amnezia key, but the router is driving the tunnel itself now — it applies at the next raise"],
+    [/^активный сервер «(.+)» получил новый ключ Amnezia, но роутер сейчас сам ведёт туннель — применю при следующем обновлении$/,"the active server «$1» got a new Amnezia key — the router is managing the tunnel and will apply the key on the next update"],
     [/^активный сервер «(.+)» получил новый ключ Amnezia — VPN выключен вручную, применится при включении$/,"the active server «$1» got a new Amnezia key — the VPN is turned off by hand, it applies when it is turned on"],
     [/слот №(\d+): (имя|протокол|сервер|запасной путь|режим при выключенном VPN) обновл(?:ён|ено)(, несущая перезапущена|; VPN выключен вручную — выход поднимется при включении|, но несущая не поднялась — выход идёт по запасному пути)?(?=$| \[)/g,
       function(m, id, field, tail){
@@ -13614,6 +14188,7 @@
     // An exit restarted on the new key: «выход №N: сервер «X» получил новый ключ Amnezia — <the registry's last line>», the tail by its own rule.
     [/^выход №(\d+): сервер «(.+)» получил новый ключ Amnezia — (.+)$/,function(m, n, x, t){ var e=i18nStr(t); return e!==t ? "exit #"+n+": server «"+x+"» got a new Amnezia key — "+e : m; }],
     [/^(?=|«)(.+) — новый ключ отложен до следующей попытки$/,function(m, a){ var e=i18nStr(a); return e!==a ? e+" — the new key is kept for the next try" : m; }],
+    [/^(?=|«)(.+) — не удалось сохранить новый ключ$/,function(m, a){ return i18nStr(a)+" — the new key could not be saved"; }],
     [/^обновление подписок не отпускало свой лок (\d+) мин$/,"the subscriptions' update did not let go of its lock for $1 min"],
     [/^Amnezia выдала новый ключ «(.+)», но за (\d+) мин он так и не повёз — оставил прежний конфиг\. Бывает, что Amnezia закрепляет за страной сервер, который не берёт новый ключ: попробуйте другой протокол или страну$/,"Amnezia issued a new key «$1», but it did not carry within $2 min — the old config is kept. Amnezia sometimes assigns a country a server that does not take a new key: try another protocol or country"],
     [/^этот ключ уже добавлен — подписка «(.+)»$/,"this key is added already — subscription «$1»"],
@@ -13645,8 +14220,7 @@
     [/^Профиль с несколькими выходами роутер проверяет через сам туннель — сейчас туннель не ответил\.$/,"The router checks a multi-outbound profile through the tunnel itself — the tunnel did not answer now."],
     [/^Сервер (\S+): задержку сервера Amnezia Premium роутер меряет через сам туннель — сейчас туннель не ответил\.$/,"Server $1: the router measures an Amnezia Premium server's delay through the tunnel itself — the tunnel did not answer now."],
     ["стран пока не выбрано","no countries picked yet"],[/устройств (\d+) из (\d+)/g,"devices $1 of $2"],["Amnezia ещё не ответила","Amnezia has not answered yet"],
-    // ─── Дорога к серверу, WARP, второе мнение (10.10.2026): склейки с числами и именами, шаги и отказы роутера — ПЕРВЫМИ ───
-    [/^похоже, блокировка \((\d+) из (\d+)\)$/,"looks blocked ($1 of $2)"],
+    // ─── Дорога к серверу, WARP (10.10.2026): склейки с числами и именами, шаги и отказы роутера — ПЕРВЫМИ ───
     [/^· через туннель (\d+) мс$/,"· through the tunnel $1 ms"],
     [/^(\d+) — потолок дороги: туннелю внутри неё нужно на 80 меньше\. Ручной MTU в «Параметрах сети» выше потолка не поднимется$/,"$1 — the road's ceiling: the tunnel inside it needs 80 less. A manual MTU in «Network settings» won't go above the ceiling"],
     [/^(.+) — адрес заблокирован$/,"$1 — address blocked"],
@@ -13700,6 +14274,7 @@
     [/^\[slots\] мало свободной памяти для ещё одного (Xray|Hysteria2) \(доступно (\d+) МБ, нужно (\d+)\) — выход не поднимаю: он уронил бы основной туннель$/,"[slots] short of free memory for one more $1 (available $2 MB, needed $3) — not raising the exit: it would take the main tunnel down"],
     [/мало свободной памяти \(доступно (\d+) МБ, нужно (\d+)\)/g,"short of free memory (available $1 MB, needed $2)"],
     [": ещё один xray уронил бы туннель — проверка не начата",": one more xray would take the tunnel down — the check was not started"],
+    [" — проверка не начата"," — the check was not started"],
     [", идут другие проверки — повторите, когда они кончатся",", other checks are running — retry when they finish"],
     ["идут другие проверки — повторите, когда они кончатся","other checks are running — retry when they finish"],
     ["идёт замена программы на месте — повторите через минуту","a program is being replaced in place — retry in a minute"],
@@ -13758,6 +14333,7 @@
     [/^подписка удалена\. Оставлены как свои конфиги — они заняты \(активный сервер или выход\): (.+)$/,"subscription deleted. Kept as your own configs — they are in use (the active server or an exit): $1"],
     // …the names come in «…» (the person's data, left as they are), a long list ends with a count
     [/» и ещё (\d+)$/,"» and $1 more"],
+    [/^ещё (\d+) (?:устройство|устройства|устройств) — без трафика$/,function(m,n){ return n+' more '+(n==='1'?'device':'devices')+' — idle'; }],
     // remove_sub: a kept server's file could not leave the subscription's namespace — the subscription stays, without its link
     [/^подписка удалена не до конца: занятые серверы не удалось переименовать \((.+)\) — она осталась без ссылки; повторите удаление$/,"the subscription is not fully removed: servers in use could not be renamed ($1) — it stays without its link; remove it again"],
     // save_sub's refusal of a tag whose removed subscription left servers in use (the panel's subTagFree picks another tag first;
@@ -13770,9 +14346,6 @@
     [/^✓ «(.+)» сервер отвечает · ([0-9]+) мс$/,"✓ «$1» endpoint responded · $2 ms"],
     [/^конфиг (\S+) служит дорогой \(выход №([2-7])\) — сначала переключите дорогу его пассажиров на «напрямую»$/,"the config $1 serves as a road (exit #$2) — switch its riders' road to «direct» first"],
     [/^не удалось снять дорогу к серверу (\S+) — повторите удаление$/,"could not remove the road to server $1 — retry deleting the config"],
-    [/^сервис проверки не ответил \(HTTP ([^()]*)\)$/,"the check service did not answer (HTTP $1)"],
-    [/^сервис не ответил \(HTTP ([^()]*)\)$/,"the service did not answer (HTTP $1)"],
-    ["HTTP нет связи","HTTP no connection"],
     [/^создаю выход «([^«»]*)»$/,"creating the «$1» exit"],
     [/^Подобрать порт для «([^«»]*)» заново\? Роутер проверит порты, а если нужно — другие адреса и маскировки, пробным ключом — до трёх минут, работающий выход это не трогает\. Конфиг изменится, только если его порт больше не проходит, идёт через московский узел Cloudflare, в конфиге прежняя маскировка роутера или низкий Jc \(< 8\): тогда выход перезапустится\.$/,"Pick the port for «$1» again? The router checks the ports — and other addresses and maskings if needed — with a trial key, up to three minutes; the working exit is not touched. The config changes only if its port no longer passes, goes through Cloudflare's Moscow point, or the config has the router's old masking or a low Jc (< 8): then the exit restarts."],
     [/^Получить «([^«»]*)» заново\? Ключ станет новым, прежний перестанет работать — у всех, кто пользовался этим конфигом, и в бэкапе, снятом раньше\. Выход перезапустится, дороги через него останутся\.$/,"Get «$1» anew? The key becomes new, the old one stops working — for everyone who used this config, and in a backup taken earlier. The exit restarts, the roads through it stay."],
@@ -13953,6 +14526,7 @@
     ["нет реального выхода через этот сервер (пинг не значит рабочий)","no real exit through this server (a ping does not mean it works)"],
     ["скачивание через этот сервер не пошло","the download through this server did not start"],
     ["не удалось подготовить тест-конфиг","could not prepare the test config"],
+    [/Для этого профиля нужны геофайлы, которых нет на роутере/g,"This profile requires geodata files that are missing on the router"],
     ["xray не установлен на роутере","xray is not installed on the router"],
     ["xray не поднялся с этим конфигом: ","xray did not start with this config: "],
     [/^Меню подписки «/,"Subscription menu «"],[/^Показать или скрыть серверы подписки «/,"Show or hide the subscription's servers «"],
@@ -14330,7 +14904,7 @@
     [/скачан срез состояния \(/g,"state snapshot downloaded ("],
     // Раздел «Роутер»: подпись под дугой ЦП и подсказка чипа «Компонентов» склеены с числом.
     ["ядер:","cores:"],
-    ["Установлено компонентов:","Components installed:"],["Установлен частично:","Partially installed:"],["Есть обновление:","Update available:"],
+    ["Установлено компонентов:","Components installed:"],["Установлен частично:","Partially installed:"],["Сломан:","Broken:"],["Есть обновление:","Update available:"],
     // …и имена связок, которые packages.sh отдаёт по-русски, в склейке «Установлен частично: …» (точный ключ на склейку не ляжет).
     [/(: |, )Шифрованный DNS/g,"$1Encrypted DNS"],[/(: |, )HTTPS панели/g,"$1Panel HTTPS"],
     [/роутер ответил (\d+)/g,"the router replied $1"],
@@ -14395,6 +14969,7 @@
     ["сетевой пинг по порту","network ping by port"],["· метод:","· method:"],["· интерфейс","· interface"],
     ["→ проверка серверов (","→ checking servers ("],["→ проверка группы (","→ checking the group ("],
     ["серв.): пинг + реальный выход","srv.): ping + real exit"],
+    ["пинг: ответили","ping: responded"],
     ["проверка группы: рабочих","group check: working"],["проверка: рабочих","check: working"],
     ["проверка 0/","check 0/"],["· рабочих","· working"],
     ["→ тест скорости всех (","→ speed test of all ("],["→ тест скорости группы (","→ group speed test ("],
@@ -14449,6 +15024,8 @@
     ["· не проверено, роутеру мало памяти:","· not checked, the router is short of memory:"],
     ["неприменимы на этом роутере:","not applicable on this router:"],
     ["не сохранено на роутере:","not saved on router:"],
+    ["не ответили при проверке:","did not respond during the check:"],
+    [/^не удалось связаться с сервером поддержки \(([0-9.]+)\)$/,"could not reach the support server ($1)"],
     ["· не измерено, роутеру мало памяти:","· not measured, the router is short of memory:"],
     ["· Xray не проверялся: движок не установлен","· Xray not checked: the engine is not installed"],
     [/^скорость (\d+)\/(\d+)$/,"speed $1/$2"],
@@ -14898,6 +15475,63 @@
     ["Идёт обновление системы — компоненты не трогал; дождитесь его конца и повторите","A system update is running — components were not touched; wait for it to finish and try again"],
     ["не хватает места на флеше — снимите что-нибудь в «Роутер → Компоненты»","not enough flash space — remove something in «Router → Components»"],
     ["план пуст — нечего применять","the plan is empty — nothing to apply"],
+    ["Переставить образом","Reinstall as an image"],["Идёт переустановка","Reinstalling"],["переустанавливаю…","reinstalling…"],["Результат установки","Installation result"],
+    [/Переставить ([^\n]+) образом\?/,"Reinstall $1 as an image?"],
+    ["Компонент будет недоступен на время переустановки. Если образ не установится, роутер вернёт UPX.","The component will be unavailable during reinstallation. If the image fails to install, the router will restore UPX."],
+    ["Переустановка образом запущена","Image reinstallation started"],
+    [/(\S+) недоступен\. Восстанавливаем после сбоя…/,"$1 is unavailable. Restoring it after an interruption…"],
+    ["сначала дождитесь восстановления компонента","Wait for component recovery to finish first"],
+    ["восстановлена после сбоя","restored after an interruption"],
+    ["восстановлена UPX после сбоя","UPX restored after an interruption"],
+    ["не удалось запустить операцию с компонентами","could not start the component operation"],
+    ["недостаточно ОЗУ для резервной копии","not enough RAM for the backup"],
+    [/доступно (\d+) МБ, нужно (\d+)/,"$1 MB available, $2 MB required"],
+    ["не удалось смонтировать образ","could not mount the image"],
+    ["не прошла проверка образа","image verification failed for"],
+    ["не удалось подготовить точку монтирования","could not prepare the mount point"],
+    ["не удалось записать восстановление переустановки","could not save the reinstallation recovery record"],
+    ["не удалось закрыть запись восстановления переустановки","could not clear the reinstallation recovery record"],
+    ["не удалось восстановить образ или UPX","could not recover the image or UPX"],
+    ["не удалось восстановить компонент: прежнее хранилище недоступно","could not recover the component: original storage is unavailable"],
+    ["не удалось восстановить образ","could not recover the image"],
+    ["переустановка образом недоступна","image reinstallation is unavailable"],
+    ["Выключите VPN на минуту, чтобы переставить.","Turn off the VPN briefly to reinstall."],
+    ["осталась UPX:","remained UPX:"],["переведена в образ squashfs-xz","converted to a squashfs-xz image"],[" — проба пройдена"," — probe passed"],
+    ["образы squashfs-xz недоступны","squashfs-xz images are unavailable"],
+    ["ядро не поддерживает squashfs/loop","the kernel lacks squashfs/loop support"],
+    ["ядро без squashfs","the kernel lacks squashfs"],["ядро без loop-устройств","the kernel has no loop devices"],
+    ["нет squashfs/loop","no squashfs/loop support"],
+    ["нет образа в манифесте","the manifest has no image"],["в манифесте нет образа ","the manifest has no image "],
+    ["нет суммы образа в манифесте","the manifest has no image checksum"],
+    ["образ работает, не убран старый файл","the image works, but the old file could not be removed"],
+    ["не хватает места на флеше для образа","not enough flash space for the image"],
+    ["не хватает места на флеше (","not enough flash space ("],
+    ["программа не в форме UPX","the program is not in UPX form"],
+    ["программа не поддерживает переустановку образом","this program cannot be reinstalled as an image"],
+    ["при обновлении не было отказа из-за места для образа","the update did not report a space shortage for the image"],
+    ["программа не на своём месте (перенос — отдельно)","the program is in a different location (move it separately)"],
+    ["программа сейчас используется — повторите позже","the program is in use — try again later"],
+    ["программа недоступна:","program unavailable:"],["не удалось установить","installation failed"],
+    ["проба образа уже не прошла на ядре ","the image has already failed the probe on kernel "],
+    ["проба образа не прошла (ошибка)","the image failed the probe (error)"],
+    ["проба образа не прошла","the image failed the probe"],["истекло время ожидания перевода в образ","image conversion timed out"],
+    ["не удалось заменить на образ","could not switch to the image"],["не удалось скачать образ","could not download the image"],
+    [" — вернул прежнюю сборку"," — restored the previous build"],
+    [" — не удалось вернуть прежнюю сборку, проверьте «Компоненты»"," — could not restore the previous build, check «Components»"],
+    ["роутер сейчас сам ведёт туннель — повторите через пару минут","the router is managing the tunnel — try again in a couple of minutes"],
+    ["рабочее место недоступно","workspace unavailable"],["рабочее место занято","workspace busy"],
+    ["движок компонентов занят","the component engine is busy"],["каталог недоступен","directory unavailable"],
+    ["нет места в рабочем пространстве","not enough workspace space"],["нет места в ОЗУ","not enough RAM"],
+    [/подготовленный файл (\S+) пропал/,"the prepared $1 file is missing"],
+    ["подготовленный файл пропал","the prepared file is missing"],
+    ["файл не образ squashfs (magic)","the file is not a squashfs image (magic)"],
+    ["нет файла образа","the image file is missing"],
+    ["не создать каталог для пробы образа в /tmp","could not create the image probe directory in /tmp"],
+    ["не удалось сохранить прежнюю сборку","could not preserve the previous build"],
+    ["не удалось убрать запасную копию","could not remove the spare copy"],
+    ["неподдерживаемый BCJ или битый образ","unsupported BCJ or a corrupt image"],["в образе нет исполняемого ","the image has no executable "],
+    ["не прошёл (unsupported BCJ","failed (unsupported BCJ"],["mount отказал","mount failed"],
+    ["несёт дополнительный выход — сперва выключите его в «Дополнительных выходах»","carries an extra exit — first turn it off under «Additional exits»"],
     ["несёт трафик прямо сейчас — сперва переключите транспорт","carries traffic right now — switch the transport first"],
     ["несёт дополнительный выход — сперва уберите его в «Дополнительных выходах»","carries an extra exit — remove it under «Additional exits» first"],
     ["нужен для «доступа домой» (сервер awgs0 — тот же демон)","is needed by «home access» (the awgs0 server is the same daemon)"],
@@ -14964,6 +15598,7 @@
     // установка из файла, загруженного с компьютера (gh-update.sh::fetch_bin_staged)
     [/загруженный (\S+) не совпал с манифестом$/,"the uploaded $1 does not match the manifest"],
     [/загруженный (\S+) не ELF \(не бинарь\)$/,"the uploaded $1 is not an ELF (not a binary)"],
+    [/загруженный (\S+) не squashfs \(не образ\)$/,"the uploaded $1 is not a valid image"],
     [/(\S+): в манифесте нет суммы — загруженный файл не проверить$/,"$1: the manifest has no checksum — the uploaded file cannot be checked"],
     [/не скопировать загруженный (\S+) \(место\?\)$/,"couldn't copy the uploaded $1 (out of space?)"],
     [/^\[fetch-bin\] (\S+) <- файл, загруженный с компьютера$/,"[fetch-bin] $1 <- a file uploaded from the computer"],
@@ -14971,6 +15606,7 @@
     // то же для скачанного заранее (каталог ОЗУ движка)
     [/скачанный заранее (\S+) не совпал с манифестом$/,"the file $1 downloaded ahead does not match the manifest"],
     [/скачанный заранее (\S+) не ELF \(не бинарь\)$/,"the file $1 downloaded ahead is not an ELF (not a binary)"],
+    [/скачанный заранее (\S+) не squashfs \(не образ\)$/,"the file $1 downloaded ahead is not a valid image"],
     [/(\S+): в манифесте нет суммы — скачанный заранее файл не проверить$/,"$1: the manifest has no checksum — the file downloaded ahead cannot be checked"],
     [/не скопировать скачанный заранее (\S+) \(место\?\)$/,"couldn't copy the file $1 downloaded ahead (out of space?)"],
     [/^\[fetch-bin\] (\S+) <- скачан заранее \(ОЗУ\)$/,"[fetch-bin] $1 <- downloaded ahead (RAM)"],
@@ -14988,6 +15624,7 @@
     [/НЕТ бинаря (\S+) — поставьте Zapret в «Роутер → Компоненты»/,"NO binary $1 — install Zapret in «Router → Components»"],
     [" мал ("," too small ("],[") — обрыв закачки",") — download interrupted"],
     [" не ELF (не бинарь)"," is not ELF (not a binary)"],
+    [" не squashfs (не образ)"," is not a valid image"],
     [" байт) -> "," bytes) -> "],
     [/(\d[\d.,]*)\s*КБ\/с/g,"$1 KB/s"],
     // — Пакетное обновление (gh-update.sh apply/rollback + pkg-install.sh, 30.09.2026). ВЫШЕ блока пофайлового апдейтера: там общие
@@ -15129,6 +15766,7 @@
     ["применить: vpn-toggle.sh repair (или ребут).","apply: vpn-toggle.sh repair (or reboot)."],
     ["нет бэкапов в ","no backups in "],["не открыть ","cannot open "],
     ["НЕ вернулся: ","NOT restored: "],
+    [/^(\[(?:apply|rollback)\] )?Сначала выключите защиту от выхода напрямую — в версии ([A-Za-z0-9._+?-]+) её нет$/,"$1Turn off the direct-exit protection first — version $2 does not have it"],
     ["снимок СТАРЕЕ формы входа: в его totp.sh нет pw_verify.","the snapshot is OLDER than the sign-in form: its totp.sh has no pw_verify."],
     ["снимок СТАРЕЕ формы входа: totp.sh в нём нет, а гейт в CGI — прежний, без отказа.","the snapshot is OLDER than the sign-in form: it has no totp.sh, and the CGI gate is the old one, without refusal."],
     ["откат туда оставил бы панель открытой всей локалке до ребута, а после ребута","rolling back there would leave the panel open to the whole LAN until a reboot, and after the reboot"],
@@ -15453,6 +16091,7 @@
     [/не удалось вычислить SHA-256 для серверов подписки/g,"could not compute SHA-256 for the subscription servers"],
     [/не удалось прочитать сохранённые имена серверов/g,"could not read saved server names"],
     [/не удалось прочитать finalmask/g,"could not read finalmask"],[/прежние серверы сохранены/g,"previous servers were retained"],
+    [/часть профилей Xray отклонена/g,"some Xray profiles were rejected"],
     [/провайдер требует HWID/g,"the provider requires an HWID"],[/пропущено служебных ссылок на 127\.0\.0\.1: (\d+)/g,"loopback placeholders skipped: $1"],
     [/: не обновилась/g,": did not update"],[/: не скачалась/g,": failed to download"],["нет подписок","no subscriptions"],
     // — КАРТОЧКА «ПОДПИСКИ» (шаг 2h): строка склеена из чисел, цельным ключом быть не может.
@@ -15485,6 +16124,11 @@
     [/Наблюдать (\d+) с/g,"Watch for $1 s"],
     [/(\d+)\s*мин назад/g,"$1 min ago"],[/(\d+)\s*ч назад/g,"$1 h ago"],
     [/(\d+)\s*с назад/g,"$1 s ago"],[/(\d+)\s*дн(?:я|ей|ь)? назад/g,"$1 d ago"],
+    [/^Через LAN(?= · |$).*$/, function(line){
+      return line.replace(/^Через LAN/, 'Via LAN').replace(' · Порт ', ' · Port ')
+        .replace(' Гбит/с', ' Gbit/s').replace(' Мбит/с', ' Mbit/s')
+        .replace(' · Данные Wi-Fi устарели', ' · Wi-Fi data is stale');
+    }],
     // Десятичная запятая — русская («2,4 ГГц»); по-английски дробь пишется точкой, иначе «2,4 GHz» читается как два числа.
     [/(\d+),(\d+)(\s*)ГГц/g,function(m,a,b,sp){ return a+'.'+b+(sp||' ')+'GHz'; }],
     // Preserve the caller's number-to-unit separator (plain space vs NBSP U+00A0) in one place across all unit translations.
@@ -15598,6 +16242,10 @@
   }
   function i18nStr(s){
     if(Object.prototype.hasOwnProperty.call(I18N_EN,s)) return I18N_EN[s];
+    var mem=s.match(/^в памяти (\d+(?:,\d+)?) МБ$/);
+    if(mem) return mem[1].replace(',','.')+' MB in memory';
+    var upx=s.match(/^в форме UPX заняла бы около (\d+) МБ( на процесс)?$/);
+    if(upx) return 'about '+upx[1]+' MB as UPX'+(upx[2]?' per process':'');
     var exitPath=s.match(/^(Выход недоступен · Сейчас: |Сейчас: |Если упадёт: )?через выход №([2-7])( \(не отвечает\))?$/);
     if(exitPath) return ({'Выход недоступен · Сейчас: ':'Exit down · Now: via exit ', 'Сейчас: ':'Now: via exit ', 'Если упадёт: ':'On failure: via exit '}[exitPath[1]]||'Via exit ')+exitPath[2]+(exitPath[3]?' (not responding)':'');
     var graphError=s.match(/^(Цикл запасных выходов|Запасной выход не найден|На этот выход ссылаются): ([№2-7 →,]+)$/);
@@ -15727,6 +16375,7 @@
   function applyLang(v){
     var previousLang=LANG;
     LANG=(v==='en')?'en':'ru';
+    if(previousLang!==LANG && typeof attRows!=='undefined' && attRows.length) attPaint(attRows);
     if(previousLang!==LANG && entryResult){ updateNotice(); var body=document.getElementById('modal-body'); if(updData && document.getElementById('upd-ver') && screenAlive(body)) updPaint(body,null); }
     if(LANG==='en') _i18nActive=true;
     // Язык страницы для читалки и переносов: <html lang="ru"> в английском режиме заставлял
@@ -15737,7 +16386,9 @@
       var toast=document.getElementById('toast'), copy=toast && toast._toastCopy;
       if(copy && toast.classList.contains('show')){
         var mg=document.getElementById('toast-msg');
-        if(mg && mg.firstChild) mg.firstChild.textContent=tkL(copy.ru,copy.en);
+        if(mg && mg.firstChild && typeof copy.en==='string') mg.firstChild.textContent=tkL(copy.ru,copy.en);
+        var btn=mg && mg.querySelector('button');
+        if(btn && copy.action) btn.textContent=tkL(copy.action.label, copy.action.english);
       }
     }
     translateTree(document.body);
@@ -15840,24 +16491,30 @@
     layoutSave();
   }
   function b64toUtf8(b){ b=String(b||'').replace(/-/g,'+').replace(/_/g,'/'); while(b.length%4) b+='='; try{ return decodeURIComponent(escape(atob(b))); }catch(e){ try{ return atob(b); }catch(e2){ return ''; } } }
-  function subPost(params){
+  function subPost(params, signal){
     return tokPost('/cgi-bin/action', function(tok){
       var body='token='+encodeURIComponent(tok);
       for(var k in params) body+='&'+encodeURIComponent(k)+'='+encodeURIComponent(params[k]);
       return body;
-    });
+    }, signal);
   }
+  function subPollDeadline(){ return Date.now()+350000; }
   function pollSubRelay(job){
     return new Promise(function(resolve, reject){
-      var missed=0;
+      var missed=0, deadline=subPollDeadline();
       function poll(){
-        subPost({action:'import_sub_status', job:job}).then(function(d){
+        var left=deadline-Date.now();
+        if(left<=0){ reject(new Error(tkL('обновление идёт дольше обычного', 'the update is taking longer than usual'))); return; }
+        vpnRequest(function(signal){
+          return subPost({action:'import_sub_status', job:job}, signal);
+        }, Math.min(10000,left)).then(function(d){
           if(!d || !d.running){ resolve(d || {ok:false}); return; }
           missed=0;
           setBusy(true,'обновляю подписку…'+(d.read ? ' прочитано '+d.read : ''));
-          setTimeout(poll, 1500);
+          setTimeout(poll, Math.max(0,Math.min(1500,deadline-Date.now())));
         },function(e){
-          if(++missed>=5) reject(e); else setTimeout(poll, 1500);
+          if(++missed>=5 || Date.now()>=deadline) reject(e);
+          else setTimeout(poll, Math.min(1500,deadline-Date.now()));
         });
       }
       poll();
@@ -15895,24 +16552,29 @@
   }
   // ── Обновление подписки РОУТЕРНЫМ путём (тот же, которым ходит cron) ─────────
   // The router publishes admission and completion in the scope of this request.
+  function subsRunStatus(job, timeoutMs){
+    return vpnRequest(function(signal){
+      return fetchJson('/cgi-bin/data?section=subs_run&job='+encodeURIComponent(job), signal);
+    }, timeoutMs).then(function(s){
+      return s && s.job===job ? s : {};
+    }, function(){ return {}; });
+  }
   function subsRunPoll(job, cb){
-    var tries=0, url='/cgi-bin/data?section=subs_run&job='+encodeURIComponent(job);
+    var tries=0, deadline=subPollDeadline();
     subsRunPoll.active=poll;
-    function retry(){
-      if(subsRunPoll.active!==poll) return;
-      if(tries>=140){ subsRunPoll.active=null; cb({}, true); return; }
-      setTimeout(poll, 2500);
-    }
     function poll(){
       if(subsRunPoll.active!==poll) return;
+      var left=deadline-Date.now();
+      if(left<=0 || tries>=140){ subsRunPoll.active=null; cb({}, true); return; }
       tries++;
-      fetchJson(url).then(function(s){
+      subsRunStatus(job, Math.min(10000,left)).then(function(s){
         if(subsRunPoll.active!==poll) return;
-        if(s && s.job===job && !s.running && /^(done|refused|error)$/.test(s.state)){
+        if(!s.running && /^(done|refused|error)$/.test(s.state)){
           subsRunPoll.active=null; cb(s, false); return;
         }
-        retry();
-      }, retry);
+        if(tries>=140 || Date.now()>=deadline){ subsRunPoll.active=null; cb({}, true); return; }
+        setTimeout(poll, Math.min(2500,deadline-Date.now()));
+      });
     }
     poll();
   }
@@ -15932,24 +16594,32 @@
           throw new Error(m||'не удалось запустить обновление');
         }
         if(!/^[A-Za-z0-9]{6}$/.test(d.job||'')) throw new Error(tkL('Роутер не сообщил номер обновления.', 'The router did not return a refresh ID.'));
-        subsRunPoll(d.job, function(st, timedout){
-          setBusy(false);
+        function checkAgain(msg, en, restoreFocus){
+          showToast(msg, 'info', null, en, {label:'Проверить статус', english:'Check status', run:function(isShown){
+            subsRunStatus(d.job).then(function(st){
+              if(!isShown()) return;
+              if(!st.running && /^(done|refused|error)$/.test(st.state)){ showResult(st); subsRepaint(); }
+              else if(st.running) checkAgain('Роутер ещё обновляет подписки.', 'The router is still refreshing subscriptions.', true);
+              else checkAgain('Роутер не сообщил статус обновления.', 'The router did not return the refresh status.', true);
+            });
+          }});
+          if(restoreFocus){
+            var toast=document.getElementById('toast'), button=toast && toast.querySelector('button');
+            if(button && document.activeElement===document.body) button.focus();
+          }
+        }
+        function showResult(st){
           // КАРТОЧКА «ПОДПИСКИ» УСТАРЕВАЕТ ЗДЕСЬ, а не в момент нажатия. Прогон ФОНОВЫЙ: общий
           // `ovcInvalidate` из postAction сработал бы, когда закачки ещё не было, и карточка
           // запирала бы ДОРЕФОРМЕННЫЕ числа на весь свой срок — а он у неё десять минут. Ровно
           // та грабля «отметка обновления на другом пути»: данные свежие, подпись старая, и это
           // читается как «кнопка не сработала». Устаревание ставим и на таймауте: прогон-то идёт.
           ovcExpire('subs');
-          if(timedout){
-            logLine(who+': прогон идёт дольше обычного — итог появится на экране «Подписки»', null);
-            showToast('обновление идёт дольше обычного', 'busy'); if(done) done(false); return;
-          }
           if(st.state!=='done'){
             var err=st.msg||'Роутер не сообщил результат обновления.';
             logLine(err, false);
             showToast(err, false);
-            if(done) done(false);
-            return;
+            return false;
           }
           // Итог печатает САМ роутер (сводка .subs-last: серверов/новых/изменено/снято) —
           // панель его не пересчитывает, иначе завела бы третью версию правды. МЕТКУ сводка
@@ -15968,7 +16638,19 @@
           var notice=geoNotice(st);
           if(notice) logLine(notice, null);
           showToast(toastCut(LANG==='en'?i18nStr(line):line, 120), !!(st&&st.ok), notice);
-          if(done) done(!!(st&&st.ok));
+          return !!(st&&st.ok);
+        }
+        subsRunPoll(d.job, function(st, timedout){
+          setBusy(false);
+          if(timedout){
+            ovcExpire('subs');
+            logLine(who+': прогон идёт дольше обычного — итог появится на экране «Подписки»', null);
+            checkAgain('обновление идёт дольше обычного', 'the update is taking longer than usual');
+            if(done) done(false);
+            return;
+          }
+          var ok=showResult(st);
+          if(done) done(ok);
         });
       }).catch(function(e){
         logLine('подписка: '+(e.message||'ошибка'), false); showToast('подписка: '+(e.message||'ошибка'), false);
@@ -16057,9 +16739,7 @@
         if(cl && cl.client && cl.client!=='enodia'){ sp.client=cl.client; if(cl.client==='custom') sp.ua=cl.ua||''; }
         return subPost(prem ? {action:'save_premium', tag:tag, key:url, label:label, job:pj} : sp).then(function(d){
           if(!d || !d.ok) throw new Error((d&&d.msg)||'не удалось сохранить подписку');
-          // Saved, with a part the router could not take (the app of «Представляться как»): said, and the subscription goes on to its
-          // download and the list — it exists (review s.171 r1: a throw here left it off the screen). The toast comes AFTER the
-          // download's own: its busy toast replaced it at once (r2); the journal has it from the start.
+          // Keep the save warning in the journal so the refresh toast can keep its status action.
           if(d.warn) logLine('подписка «'+label+'»: '+d.warn, false);
           if(prem){
             // A key of Amnezia Premium presents itself as AmneziaVPN whatever the form picked — said, not dropped in silence (r2).
@@ -16073,7 +16753,7 @@
             if(navHere(np)) subScrOpen(tag);
             return;
           }
-          syncSubServers(tag, label, d.warn ? function(ok){ showToast(d.warn, false); if(done) done(ok); } : done);
+          syncSubServers(tag, label, done);
         });
       }).catch(function(e){
         logLine('подписка: '+(e.message||'ошибка'), false); showToast('подписка: '+(e.message||'ошибка'), false);
@@ -16093,6 +16773,7 @@
       // it may keep configs that are in use (the active server, one under an exit) — they stay as the person's own, and the answer
       // names them. «удалена» in green over a refusal was said here whatever came back.
       var ok=!!(d&&d.ok), m=(d&&d.msg)||(ok?'подписка удалена':'не удалось удалить подписку');
+      if(ok && _pmBatchLast && _pmBatchLast.tag===tag) _pmBatchLast=null;
       logLine((ok && m==='подписка удалена') ? ('подписка «'+(label||tag)+'» удалена') : m, ok); showToast(m, ok);
       setBusy(false); setTimeout(subsRepaint, 400);
     }).catch(function(){ logLine('подписка: сбой удаления', false); setBusy(false); });
@@ -17494,6 +18175,7 @@
   }
   // Отображаемое имя сервера подписки: срезаем префикс sub-<владелец>- → остаётся remark (страна).
   function dispName(name, subs){
+    if(/^(?:sub-[a-z0-9-]+-)?pool-[a-f0-9]{12}(?:-|$)/.test(name)) return tkL('Профиль Xray','Xray profile');
     var t=ownerTag(name, subs.map(function(s){return s.tag;}));
     if(t){ var r=name.substring(('sub-'+t+'-').length); return r||name; }
     return name;
@@ -17621,19 +18303,24 @@
       +esc(more?(LANG==='en'?'Show fewer countries':'Свернуть страны'):(LANG==='en'?'More ':'ещё ')+(main.length-visible.length)+' ▾')+'</button>';
     return h+(unknown?chip(unknown):'');
   }
-  var _srvPages=new Map(), _srvPageSeq=0;
+  var _srvPages=new Map(), _srvPageSeq=0, _srvSubViews=new Map();
   function srvPageBody(page,names,mount){
     if(!mount) return '';
     var rest=names.length-page.limit;
     return names.slice(0,page.limit).map(page.row).join('')
-      +(rest>0?'<button type="button" class="btn gh srv-page-more" translate="no" data-srv-page-more>'
+      +(rest>0?'<button type="button" class="btn sm gh srv-page-more" translate="no" data-srv-page-more>'
         +esc((LANG==='en'?'Show ':'Показать ещё ')+Math.min(rest,30)+(LANG==='en'?' more':''))+'</button>':'');
   }
-  function srvPagedRows(items,tpt,row,lazy){
-    if(items.length<=30&&!lazy) return items.map(row).join('');
-    var id=String(++_srvPageSeq), page={names:items.slice(),visible:items,limit:30,tpt:tpt,row:row};
+  function srvPagedRows(items,tpt,row,lazy,grid,autoSort){
+    // Keep even short flat subscriptions in the page model. Checks may arrive after the list.
+    if(items.length<=30&&!lazy&&!autoSort){
+      var rows=items.map(row).join('');
+      return grid?'<div class="srv-grid">'+rows+'</div>':rows;
+    }
+    if(autoSort) items=items.slice().sort(autoSort);
+    var id=String(++_srvPageSeq), page={names:items.slice(),visible:items,limit:30,tpt:tpt,row:row,autoSort:autoSort};
     _srvPages.set(id,page);
-    return '<div class="srv-page" data-srv-page="'+id+'">'+srvPageBody(page,items,!lazy)+'</div>';
+    return '<div class="srv-page'+(grid?' srv-grid':'')+'" data-srv-page="'+id+'">'+srvPageBody(page,items,!lazy)+'</div>';
   }
   function srvPageRefs(root){
     if(!root) return [];
@@ -17668,7 +18355,7 @@
   }
   function srvItemsIn(root,tpt){
     var out=new Map();
-    function add(kind,name){ if(!tpt || tpt===kind) out.set(kind+'/'+name,{tpt:kind,name:name,rev:cfgRev(null,kind,name)}); }
+    function add(kind,name){ if((!tpt || tpt===kind) && !(kind==='xray' && xrayMeta[name] && xrayMeta[name].unsupported)) out.set(kind+'/'+name,{tpt:kind,name:name,rev:cfgRev(null,kind,name)}); }
     if(root) Array.prototype.forEach.call(root.querySelectorAll('.srv[data-tpt],.srv2[data-tpt]'),function(row){
       add(row.getAttribute('data-tpt'),row.getAttribute('data-name'));
     });
@@ -17678,43 +18365,104 @@
   function srvSortPages(root,compare){
     var count=0;
     srvPageRefs(root).forEach(function(page){
-      if(page.tpt!=='xray') return;
+      if(page.tpt!=='xray'||(!compare&&!page.autoSort)) return;
+      if(compare) page.autoSort=null; // A late checks reply must respect the user's explicit sort.
       var visible=new Set(page.visible);
-      page.names.sort(compare);
+      page.names.sort(compare||page.autoSort);
       page.visible=page.names.filter(function(n){return visible.has(n);});
       srvPageUpdate(page);
       count+=page.names.length;
     });
     return count;
   }
-  function srvCountryTitle(cc,names){
+  function srvCountryTitle(kind,cc,names,grid){
     var best=Infinity, title=srvCountryFlag(cc)+' '+srvCountryLabel(cc)+' · '+names.length;
-    names.forEach(function(name){var c=chkGet('xray',name); if(srvWorking(c) && c.ms!=null) best=Math.min(best,c.ms);});
-    return title+(isFinite(best)?' · '+best+(LANG==='en'?' ms':' мс'):'');
+    names.forEach(function(name){var c=chkGet(kind,name); if(srvWorking(c,kind,name) && c.ms!=null) best=Math.min(best,c.ms);});
+    return title+(isFinite(best)?' · '+(grid?(LANG==='en'?'best ':'лучший '):'')+best+(LANG==='en'?' ms':' мс'):'');
   }
-  function srvCountryRows(items, grp, sub){
-    function row(name){ return serverCard(name,grp,cfgDisp('xray',name,[sub])); }
-    if(items.length<=50) return srvPagedRows(items,'xray',row,false);
+  function srvCountryRows(items, kind, sub, countries, row, grid){
+    if(!countries) return srvPagedRows(items,kind,row,false,grid,grid?srvFlatCompare:null);
     var groups=new Map();
     items.forEach(function(name){
-      var code=srvCountryCode(cfgDisp('xray',name,[sub]));
+      var code=srvCountryCode(cfgDisp(kind,name,[sub]));
       if(!groups.has(code)) groups.set(code,[]);
       groups.get(code).push(name);
     });
     return Array.from(groups,function(pair,i){
-      var cc=pair[0], names=pair[1], title=srvCountryTitle(cc,names);
+      var cc=pair[0], names=pair[1], title=srvCountryTitle(kind,cc,names,grid);
       return '<details class="srv-country-group" data-country="'+cc+'"'+(i?'':' open')+'>'
-        +'<summary translate="no">'+esc(title)+'</summary><div class="srv-country-rows">'+srvPagedRows(names,'xray',row,!!i)+'</div></details>';
+        +'<summary translate="no">'+esc(title)+'</summary><div class="srv-country-rows">'+srvPagedRows(names,kind,row,!!i,grid)+'</div></details>';
     }).join('');
   }
-  function srvWorking(c){ return !!(c && c.st==='ok' && c.reason!=='ipv6_unreachable'); }
+  function srvSubLayout(tag, count, render){
+    var mode=subView(tag,count);
+    _srvSubViews.set(tag,render);
+    function btn(key,label){
+      var on=key===mode;
+      return '<button type="button" class="seg click'+(on?' on':'')+'" data-sub-view="'+key+'" id="sub-view-'+esc(tag)+'-'+key+'" aria-pressed="'+on+'">'+label+'</button>';
+    }
+    return '<div class="sub-layout" data-sub-layout="'+esc(tag)+'"><div class="segbar sm sub-layout-toggle" translate="no" role="group" aria-label="'+tkL('Вид списка серверов','Server list view')+'">'
+      +btn('countries',tkL('По странам','By country'))+btn('list',tkL('Списком','List'))+'</div>'
+      +'<div class="sub-body">'+render(mode==='countries')+'</div></div>';
+  }
+  function wireSrvSubLayouts(body,d,repaint,refresh){
+    Array.prototype.forEach.call(body.querySelectorAll('[data-sub-layout]'),function(layout){
+      var tag=layout.getAttribute('data-sub-layout'), render=_srvSubViews.get(tag), rows=layout.querySelector('.sub-body');
+      var buttons=layout.querySelectorAll('[data-sub-view]');
+      if(!refresh){
+        var titleTimer=null;
+        body._srvRecordRefresh=function(){
+          if(titleTimer!==null) return;
+          titleTimer=setTimeout(function(){
+            titleTimer=null;
+            if(!screenAlive(body)) return;
+            Array.prototype.forEach.call(rows.querySelectorAll('.srv-country-group'),function(group){
+              var page=srvPageRefs(group)[0], cards=page?[]:Array.from(group.querySelectorAll('.srv,.srv2'));
+              var kind=page?page.tpt:cards[0].getAttribute('data-tpt');
+              var names=page?page.names:cards.map(function(card){ return card.getAttribute('data-name'); });
+              group.querySelector('summary').textContent=srvCountryTitle(kind,group.getAttribute('data-country')||'',names);
+            });
+          },120);
+        };
+      }
+      Array.prototype.forEach.call(buttons,function(b){
+        b.addEventListener('click',function(){
+          if(b.getAttribute('aria-pressed')==='true') return;
+          var mode=b.getAttribute('data-sub-view');
+          try { localStorage.setItem('enodia_sub_view/'+tag,mode); } catch(e){}
+          Array.prototype.forEach.call(buttons,function(other){ segMark(other,other===b); });
+          Array.prototype.forEach.call(rows.querySelectorAll('[data-srv-page]'),function(node){ _srvPages.delete(node.getAttribute('data-srv-page')); });
+          rows.innerHTML=render(mode==='countries');
+          wireSrvCards(rows,d,repaint); wireSrvPages(rows,d,repaint); hydrateChecks(rows);
+          if(refresh) refresh(undefined,true);
+        });
+      });
+    });
+  }
+  function srvSweepMiss(tpt,name){
+    var note=_sweepNotes.get(chkKey(tpt,name,cfgRev(null,tpt,name)));
+    return !!(note && note.measured);
+  }
+  function srvWorking(c,tpt,name){
+    return !!(c && (tpt!=='xray' || c.scope==='egress' && !srvSweepMiss(tpt,name)) && c.st==='ok' && c.reason!=='ipv6_unreachable');
+  }
+  function srvFlatCompare(a,b){
+    var x=chkGet('xray',a), y=chkGet('xray',b);
+    function rank(c,n){
+      if(srvSweepMiss('xray',n)) return 2;
+      return srvWorking(c,'xray',n) ? 0 : c && (c.st==='dead'||c.st==='blk') ? 2 : 1;
+    }
+    var first=rank(x,a), second=rank(y,b);
+    if(first!==second || first) return first-second;
+    return (x.ms==null?Infinity:x.ms)-(y.ms==null?Infinity:y.ms);
+  }
   function srvServerModes(key,list,mode){
     var base=key+'/', fav=0, checked=0, working=0;
     list.forEach(function(n){
       if(srvFavKeys && srvFavKeys.indexOf(base+n)>=0) fav++;
       var c=chkGet(key,n);
       if(c && (c.st || c.reason)) checked++;
-      if(srvWorking(c)) working++;
+      if(srvWorking(c,key,n)) working++;
     });
     function btn(k,label,count){
       var on=mode===k;
@@ -17732,27 +18480,38 @@
     if(!bar) return function(){};
     function chosen(){ return byTab[current]||(byTab[current]=new Set()); }
     function rows(root){ return root ? Array.from(root.querySelectorAll('.srv[data-country], .srv2[data-country]')) : []; }
-    function apply(text){
-      q=text;
+    function searchText(name,disp){
+      var meta=current==='xray'?xrayMeta[name]:current==='hy2'?hy2Meta[name]:null;
+      var parts=[disp,subLabelOf(name,d.subs||[])];
+      if(meta) parts.push(meta.host,current==='xray'?protoBadge(meta):meta.obfs);
+      if(current==='awg'){
+        if(isWarp(name)) parts.push('Cloudflare','WARP');
+        else parts.push(ownVal(awgEp,name),awgGenLbl(name));
+      }
+      return parts.join(' ').toLowerCase();
+    }
+    function apply(text, keepOpen){
+      if(text!==undefined) q=text;
       var pane=body.querySelector('.srv-tab-panel[data-tab="'+current+'"]');
       if(!pane) return;
       var selected=chosen(), mode=modes[current]||'all', filtering=!!q||selected.size>0||mode!=='all';
-      function matches(code,name,text,groupMatch,favGroup){
+      function matches(code,name,disp,groupMatch,favGroup){
         var scope=!selected.size||selected.has(code);
-        if(mode==='working') scope=scope && srvWorking(chkGet(current,name));
+        if(mode==='working') scope=scope && srvWorking(chkGet(current,name),current,name);
         if(mode==='fav') scope=scope && !!favGroup;
-        return scope && (!q||groupMatch||text.toLowerCase().indexOf(q)>=0||
+        return scope && (!q||groupMatch||searchText(name,disp).indexOf(q)>=0||
           srvCountryLabel(code).toLowerCase().indexOf(q)>=0||code.toLowerCase()===q);
       }
       function show(r, groupMatch, favGroup){
-        var hit=matches(r.getAttribute('data-country')||'',r.getAttribute('data-name'),r.textContent||'',groupMatch,favGroup);
+        var name=r.getAttribute('data-name');
+        var hit=matches(r.getAttribute('data-country')||'',name,q?cfgDisp(current,name,d.subs||[]):'',groupMatch,favGroup);
         r.style.display=hit?'':'none';
         return hit;
       }
       function pageFilter(page,labels,favGroup){
         page.visible=filtering ? page.names.filter(function(n){
-          var disp=cfgDisp(current,n,d.subs||[]), meta=(current==='xray'?xrayMeta[n]:current==='hy2'?hy2Meta[n]:null)||{};
-          return matches(srvCountryCode(disp),n,disp+' '+(meta.host||ownVal(awgEp,n)||''),labels,favGroup);
+          var disp=cfgDisp(current,n,d.subs||[]);
+          return matches(srvCountryCode(disp),n,disp,labels,favGroup);
         }) : page.names;
       }
       var grouped=new Set();
@@ -17768,7 +18527,7 @@
           if(page.group){
             if(filtering) page.group.open=page.visible.length>0;
             var title=page.group.querySelector('summary');
-            if(title) title.textContent=srvCountryTitle(page.group.getAttribute('data-country')||'',page.visible);
+            if(title) title.textContent=srvCountryTitle(page.tpt,page.group.getAttribute('data-country')||'',page.visible,true);
           }
           srvPageUpdate(page);
         });
@@ -17778,7 +18537,9 @@
         });
         Array.prototype.forEach.call(g.querySelectorAll('.srv-country-group'),function(c,i){
           var ref=srvPageRefs(c)[0];
-          var any=ref ? ref.visible.length>0 : rows(c).some(function(r){return r.style.display!=='none';});
+          var visibleRows=ref ? null : rows(c).filter(function(r){return r.style.display!=='none';});
+          var any=ref ? ref.visible.length>0 : visibleRows.length>0;
+          if(visibleRows) c.querySelector('summary').textContent=srvCountryTitle(current,c.getAttribute('data-country')||'',visibleRows.map(function(r){return r.getAttribute('data-name');}),true);
           c.hidden=!any;
           if(filtering) c.open=any;
           else if(c._srvFiltered) c.open=i===0;
@@ -17786,7 +18547,7 @@
           if(ref) srvPageUpdate(ref);
         });
         g.style.display=!filtering || visible ? '' : 'none';
-        sectOpenSet(g,filtering?visible:subOpen(g.getAttribute('data-tag')));
+        if(filtering||!keepOpen) sectOpenSet(g,filtering?visible:subOpen(g.getAttribute('data-tag')));
       });
       srvPageRefs(pane).forEach(function(page){ if(!pagesGrouped.has(page)){ pageFilter(page,false,false); srvPageUpdate(page); } });
       var pinned=new Set(rows(pane.querySelector('.srv-pinned')));
@@ -17832,11 +18593,11 @@
     if(!srvFavKeys) return '';
     var prefix=key+'/', rows=srvFavKeys.filter(function(k){ return k.indexOf(prefix)===0 && list.indexOf(k.slice(prefix.length))>=0; });
     if(!rows.length) return '';
-    return grpSectHtml({tag:'__fav_'+key+'__', label:'Избранное', kind:'fav', ic:'i-star', n:rows.length, nm:'Избранное', ds:'из всех подписок и своих',
+    return grpSectHtml({tag:'__fav_'+key+'__', label:'Избранное', kind:'fav', grid:key==='xray', ic:'i-star', n:rows.length, nm:'Избранное', ds:'из всех подписок и своих',
       body:srvPagedRows(rows.map(function(k){return k.slice(prefix.length);}),key,function(name){
         var disp=cfgDisp(key,name,subs), sub=subLabelOf(name,subs);
         return key==='xray' ? serverCard(name,grp,disp,sub) : serverRow(key,name,grp,disp,{ep:true,sub:sub});
-      },false)});
+      },false,key==='xray')});
   }
   function serverRow(key, name, grp, disp, o){
     o=o||{};
@@ -17879,7 +18640,8 @@
     meta=meta||{}; var sec=meta.security||'', net=meta.network||'tcp';
     var parts=[PROTO_LABEL[(meta.proto||'vless').toLowerCase()]||'VLESS'];
     if(sec==='reality') parts.push('Reality'); else if(sec==='tls') parts.push('TLS'); else if(sec==='xtls') parts.push('XTLS');
-    if(net && net!=='tcp') parts.push(net==='h2'?'HTTP2':net.toUpperCase());   // ws/grpc/xhttp/httpupgrade
+    if(meta.unsupported) parts.push('HTTP/2');
+    else if(net && net!=='tcp') parts.push(net.toUpperCase());   // ws/grpc/xhttp/httpupgrade
     if((meta.flow||'').indexOf('vision')>=0) parts.push('Vision');
     return parts.join(' · ');   // бейдж строки переносится по пробелам (`.srv-r .badge`), а не режется
   }
@@ -17890,15 +18652,17 @@
   function serverCard(name, grp, disp, subLabel, pinned){
     var act = name===grp.active, canAct = canActivate(grp);
     var meta=xrayMeta[name], host=meta&&meta.host||'';
+    var unsup=(meta && meta.unsupported) || (pinned && grp.active_unsupported);
     var canDel = !(act && cur.transport==='xray') && !cfgExits('xray', name).length && !isPremSrv(name);
     var ds = '<span class="mono srv-meta-host">'+esc(host)+'</span>';
     if(subLabel) ds += '<span class="srv-meta-sep"'+(host?'':' hidden')+'> · </span>↳ <span>подписка</span> «<span class="sens" translate="no">'+esc(subLabel)+'</span>»';
-    var st = !canAct ? '<span class="chip">'+(act?actLbl(false):notReadyLbl(grp))+'</span>'
+    var st = unsup ? '<span class="chip wr" title="'+esc(XRAY_H2_REASON)+'">HTTP/2 не поддерживается Xray 26</span>'
+           : !canAct ? '<span class="chip">'+(act?actLbl(false):notReadyLbl(grp))+'</span>'
            : (act&&!pinned ? '<span class="chip acc">активен</span>' : '')+'<span class="badge srv-meta-proto"'+(meta?'':' hidden')+'>'+esc(meta?protoBadge(meta):'')+'</span>';
-    return srvRowOpen('srv2', 'xray', name, act, canAct, ' data-del="'+(canDel?'1':'0')+'" data-country="'+srvCountryCode(disp||name)+'"')
+    return srvRowOpen('srv2', 'xray', name, act, canAct, (unsup?' data-unsup="h2"':'')+' data-del="'+(canDel?'1':'0')+'" data-country="'+srvCountryCode(disp||name)+'"')
       + '<div class="grow">'+srvNm(disp||name)+'<div class="ds srv-meta-detail"'+(host||subLabel?'':' hidden')+'>'+ds+'</div></div>'
       + '<span class="srv-r">'+st
-      + '<span class="chip srv-ping'+(act&&canAct?' acc':'')+'" data-tpt="xray" data-name="'+esc(name)+'"></span>'
+      + (unsup?'':'<span class="chip srv-ping'+(act&&canAct?' acc':'')+'" data-tpt="xray" data-name="'+esc(name)+'"></span>')
       + srvFavBtn('xray', name)
       + '<button type="button" class="btn sm gh srv2-menu" data-name="'+esc(name)+'" data-del="'+(canDel?'1':'0')+'" title="Действия" aria-label="'+esc('Действия с сервером «'+(disp||name)+'»')+'">⋮</button>'
       + '</span>'+srvChev('xray', name, disp)+'</div>';
@@ -17932,7 +18696,7 @@
   function subListControls(nSubs, nSrv){
     if(!(nSubs>0) && !(nSrv>0)) return '';
     return '<div class="srv-tools">'
-      + (nSrv>0 ? '<div class="inrow grow"><input class="sub-search" type="search" placeholder="Поиск сервера, страны или группы…" aria-label="Поиск сервера, страны или группы" spellcheck="false" autocomplete="off"></div>'
+      + (nSrv>0 ? '<div class="inrow grow srch"><input class="sub-search" type="search" placeholder="Поиск сервера, страны или группы…" aria-label="Поиск сервера, страны или группы" spellcheck="false" autocomplete="off"></div>'
                  + '<button type="button" class="btn gh sub-refresh-all" title="Перезабрать все подписки">'+icUse('i-refresh','s','',true)+'Обновить все</button>'
                  : '<span class="grow"></span>')
       + (nSrv>0 ? '<button id="srv-speed-btn" type="button" class="btn gh" title="Тест скорости ВСЕХ xray-серверов (реальный трафик через VPS, по одному)">Скорость всех</button>'
@@ -17942,7 +18706,7 @@
   // ГРУППА СЕРВЕРОВ — `Sect` макета: знак, имя и под ним возраст подписки, число, «⋮» и стрелка свёртки. Свёртка — КНОПКОЙ со
   // своим aria-expanded (шапке роль кнопки дать нельзя: в ней «⋮»); щелчок по остальной шапке сворачивает так же. Классы
   // `.sub-acc`/`.sub-hd`/`.sub-body`/`.sub-cnt` — крючки прогонов группы (проверка, скорость, сортировка, порядок ↑↓): строки —
-  // ПРЯМЫЕ дети `.sub-body`, сортировка переставляет их там. Открыта ли группа — память этого браузера (subOpen).
+  // Sort within each grid or its page model. The browser remembers which sections were open.
   // СЕКЦИЯ СО СВЁРТКОЙ — `Sect` макета, ОДНА разметка шапки на группы серверов и секции «Маршрутизации» (прежде — две машины с
   // двумя копиями шапки и записи «открыто», ревью пачки 3): «знак · имя · пояснение · число [действия] · свёртка». Свёртка —
   // КНОПКОЙ со своим aria-expanded (в шапке бывают свои кнопки, роль кнопки ей не дать). Память «что свёрнуто» у мест своя: группы
@@ -17958,16 +18722,17 @@
   function sectOpenSet(sc, on){
     if(!sc) return;
     sc.classList.toggle('open', !!on);
+    if(sc.classList.contains('srv-group')) sc.classList.toggle('wfull', !!on);
     var tg=sc.querySelector('.sect-tg'); if(tg) tg.setAttribute('aria-expanded', on ? 'true' : 'false');
   }
   function grpSectHtml(o){
     var open=subOpen(o.tag);
-    return '<div class="sect sub-acc'+(open?' open':'')+'" data-tag="'+esc(o.tag)+'" data-label="'+esc(o.label)+'">'
+    return '<div class="sect sub-acc'+(o.grid?' srv-group'+(open?' wfull':''):'')+(open?' open':'')+'" data-tag="'+esc(o.tag)+'" data-label="'+esc(o.label)+'">'
       + sectHeadHtml({hcls:'sub-hd', hattr:' data-tag="'+esc(o.tag)+'"', ic:o.ic, nm:o.nm, ds:o.ds, cnt:o.n, ccls:'sub-cnt', open:open,
           // Кнопки шапки называют СВОЮ группу: одинаковые «Меню подписки» в каждой шапке читалка не различала (ревью пачки 2, круг 2).
           act:o.kind==='fav'?'':'<button type="button" class="btn sm gh grp-menu sub-act" data-tag="'+esc(o.tag)+'"'+(o.kind==='sub'?' data-label="'+esc(o.label)+'"':'')+(o.prem?' data-prem="1"':'')+' data-kind="'+o.kind+'" title="'+(o.kind==='sub'?'Действия с подпиской':'Действия')+'" aria-label="'+esc(o.kind==='sub' ? 'Меню подписки «'+o.label+'»' : 'Меню своих серверов')+'">⋮</button>',
           tlabel:(o.kind==='fav' ? 'Показать или скрыть избранное' : o.kind==='sub' ? 'Показать или скрыть серверы подписки «'+o.label+'»' : 'Показать или скрыть свои серверы')})
-      + '<div class="b sub-body">'+o.body+'</div></div>';
+      + (o.layout ? '<div class="b">'+o.layout+'</div>' : '<div class="b sub-body">'+o.body+'</div>')+'</div>';
   }
   // Возраст подписки под её именем — отметки закачки из `section=subs` (их пишет роутер). Не ответила — строки нет вовсе.
   function subAgeText(si, now){
@@ -17978,17 +18743,25 @@
   }
   // An Amnezia Premium subscription's group: its servers are the countries picked on its screen — no «update the servers», no link,
   // no routing rules to fetch (review s.136, panel 4: «Изменить ссылку» wrote a URL over the key).
+  function xrayUnusableRows(grp, tag){
+    var rows=(grp.unusable||[]).filter(function(r){ return r.tag===tag; });
+    return !rows.length ? '' : noteBox(XRAY_H2_REASON,'warn')+rows.map(function(r){
+      return '<div class="lrow dis">'+srvNm(r.name)+'<span class="ds mono sens">'+esc(r.host)+'</span></div>';
+    }).join('');
+  }
   function subAccHtml(s, items, grp, si, now){
-    var prem=s.kind==='premium';
-    return grpSectHtml({tag:s.tag, label:s.label, kind:'sub', prem:prem, ic:'i-list', n:items.length,
+    var prem=s.kind==='premium', unusable=xrayUnusableRows(grp,s.tag);
+    return grpSectHtml({tag:s.tag, label:s.label, kind:'sub', grid:true, prem:prem, ic:'i-list', n:items.length,
       nm:'<span>Подписка</span> «<span class="sens" translate="no">'+esc(s.label)+'</span>»', ds:prem ? 'Amnezia Premium' : subAgeText(si, now),
-      body: items.length ? srvCountryRows(items,grp,s)
-                         : '<div class="lempty">'+(prem ? 'пусто — страны отмечают на экране подписки' : 'пусто — обновите подписку (⋮ → Обновить серверы)')+'</div>'});
+      layout:srvSubLayout(s.tag,items.length,function(countries){
+        if(!items.length && !unusable) return '<div class="lempty">'+(prem ? 'пусто — страны отмечают на экране подписки' : 'пусто — обновите подписку (⋮ → Обновить серверы)')+'</div>';
+        return srvCountryRows(items,'xray',s,countries,function(n){return serverCard(n,grp,cfgDisp('xray',n,[s]));},true)+unusable;
+      })});
   }
   // «Свои» — ручные (не-подписочные) xray-конфиги.
   function ownAccHtml(own, grp){
-    return grpSectHtml({tag:'__own__', label:'Свои', kind:'own', ic:'i-at', n:own.length, nm:'Свои', ds:'добавлены вручную',
-      body: srvPagedRows(own,'xray',function(nm){ return serverCard(nm, grp, cfgDisp('xray',nm,[])); },false)});
+    return grpSectHtml({tag:'__own__', label:'Свои', kind:'own', grid:true, ic:'i-at', n:own.length, nm:'Свои', ds:'добавлены вручную',
+      body: srvPagedRows(own,'xray',function(nm){ return serverCard(nm, grp, cfgDisp('xray',nm,[])); },false,true)});
   }
   // Серверы Xray: ЗАКРЕПЛЁННЫЙ активный — своей карточкой сверху, дальше группы по подпискам (в ручном порядке subGroupOrder) и
   // «Свои». Группировка — по владельцу sub-<tag>- (longest-prefix). info — подписки из `section=subs` (возраст), now — их часы.
@@ -18007,17 +18780,19 @@
     if(pinned){
       own=own.filter(function(n){ return n!==pinned; });
       for(var tg in byTag){ byTag[tg]=byTag[tg].filter(function(n){ return n!==pinned; }); }
-      h+='<div class="card wfull srv-pinned"><div class="ct">Активный сервер</div>'+serverCard(pinned, grp, cfgDisp('xray', pinned, subs), subLabelOf(pinned, subs), true)
+      h+='<div class="card w2 eq srv-pinned"><div class="ct">Активный сервер</div>'+serverCard(pinned, grp, cfgDisp('xray', pinned, subs), subLabelOf(pinned, subs), true)
         + '<div class="tiny" style="margin-top:9px">Активный закреплён сверху и не уезжает при поиске и сортировке. Бейдж собирается из самого конфига: протокол · защита · транспорт · flow.</div></div>';
     }
+    if(!pinned && grp.active_unsupported) h+=noteBox(XRAY_H2_REASON,'warn');
+    h+='<div class="card dz-area eq'+(pinned?'':' wfull')+'" data-kind="xray"><div class="wt">Добавить конфиг</div>'+srvAddHtml('xray')+'</div>';
     h+=srvFavGroup('xray',grp,list,subs);
     var tags=subs.map(function(s){return s.tag;}); if(own.length) tags.push('__own__');
     subGroupOrder(tags).forEach(function(t){
       if(t==='__own__') h+=ownAccHtml(own, grp);
       else if(byTagSub[t]) h+=subAccHtml(byTagSub[t], byTag[t]||[], grp, (info||{})[t], now);
     });
-    if(!list.length && !subs.length) h+='<div class="card"><div class="ct">Конфиги Xray</div><div class="lempty">нет конфигов</div></div>';
-    return h;
+    if(!list.length && !subs.length) h+='<div class="card wfull"><div class="ct">Конфиги Xray</div><div class="lempty">нет конфигов</div></div>';
+    return h+noteBox('Имя конфига берётся из ремарки ссылки, а без неё — из адреса сервера; кириллица — транслитом («Нидерланды» → «Niderlandy»): роутер хранит имена латиницей. В ссылке нет <span class="mono kw">pbk</span> (Reality publicKey) — панель предупредит: без него сервер не поднимется.','info');
   }
 
   // ВКЛАДКА ТРАНСПОРТА — `Pane` макета: ПРОЗРАЧНАЯ обёртка (`.tpane`, display:contents) над своими карточками, чтобы они вставали
@@ -18037,7 +18812,7 @@
               hy2:'Файл .yaml можно перетащить сюда — или нажать и выбрать сразу несколько.'};
   function srvAddHtml(key){
     var acc = key==='awg'?'.conf,.vpn':(key==='xray'?'.json':key==='trusttunnel'?'.toml':'.yaml,.yml');
-    var ph = key==='awg'?'vpn:// или wireguard://…':(key==='xray'?'vless:// · vmess:// · trojan:// · ss:// · socks5:// · http(s)://':key==='trusttunnel'?'tt://?…':'hy2:// или hysteria2://…');
+    var ph = key==='awg'?'vpn:// или wireguard://…':(key==='xray'?'vless:// vmess:// trojan:// ss://':key==='trusttunnel'?'tt://?…':'hy2:// или hysteria2://…');
     var h='<div class="f"><label for="lnk-in-'+key+'">Вставьте ссылку</label><div class="inrow">'
       + '<input id="lnk-in-'+key+'" class="lnk-in" data-kind="'+key+'" type="text" placeholder="'+ph+'" spellcheck="false" autocomplete="off">'
       + '<button type="button" class="btn lnk-add" data-kind="'+key+'">Добавить</button></div></div>'
@@ -18050,7 +18825,6 @@
     // Второй путь получить конфиг AmneziaWG — у роутера самого (как «Подписка» у Xray — строкой): свой WARP от Cloudflare.
     if(key==='awg') h+='<div class="kv" style="margin-top:6px"><div class="grow"><div class="k">WARP от Cloudflare</div><div class="v">бесплатная дорога к серверу, чей адрес заблокировал провайдер — роутер получит свой конфиг сам</div></div><button type="button" class="act srv-to-warp">Получить WARP</button></div>';
     if(key==='awg') h+='<div style="margin-top:11px">'+noteBox('<span class="mono kw">vpn://</span>-ссылка бывает четырёх форм, и по сжатию их не различить: панель пробует распаковать, а не вышло — читает как есть. Нативный <span class="mono kw">.conf</span>, вставленный вместо ссылки, тоже принимается. <span class="mono kw">wireguard://</span> — обычный WireGuard одной строкой: встанет в этот же список с бейджем «WireGuard».','info')+'</div>';
-    if(key==='xray') h+='<div style="margin-top:11px">'+noteBox('Имя конфига берётся из ремарки ссылки, а без неё — из адреса сервера; кириллица — транслитом («Нидерланды» → «Niderlandy»), флаг страны — её кодом (🇳🇱 → NL): роутер хранит имена латиницей. В ссылке нет <span class="mono kw">pbk</span> (Reality publicKey) — панель предупредит: без него сервер не поднимется.','info')+'</div>';
     if(key==='hy2') h+='<div style="margin-top:11px">'+noteBox('В ссылке нет <span class="mono kw">obfs</span> (Salamander) — панель скажет об этом: для российских провайдеров обфускация на сервере желательна, без неё поток узнаётся.','info')+'</div>';
     return h;
   }
@@ -18067,7 +18841,7 @@
       + '<div class="tiny" style="margin-top:10px">'+(key==='awg'
           ? 'У активного конфига крестика нет — удалить то, на чём стоит несущая, нельзя. У конфига, который служит дорогой другому серверу, — тоже.'
           : key==='trusttunnel' ? 'TrustTunnel переносит TCP и UDP через HTTP/2 или HTTP/3. DNS выбирает роутер. Для QUIC на UDP/443 нужен домен в первом пакете.' : 'Имена могут прийти из подписки вместе с флагами. «✎» — редактор конфига: форма и сырой YAML; у AmneziaWG его нет.')+'</div></div>';
-    h+='<div class="card dz-area" data-kind="'+key+'"><div class="wt">Добавить конфиг</div>'+srvAddHtml(key)+'</div>';
+    if(key!=='xray') h+='<div class="card dz-area" data-kind="'+key+'"><div class="wt">Добавить конфиг</div>'+srvAddHtml(key)+'</div>';
     if(key==='awg') h+=noteBox('<b>Редактора конфига у AmneziaWG нет</b>: <span class="mono kw">awg setconf</span> принимает конфиг только целиком, и полуправка оставила бы интерфейс без рукопожатия. Поправленный конфиг загрузите заново — панель спросит, заменить ли им прежний. Endpoint и MTU — на экране сервера.','info');
     return '<div class="tpane srv-tab-panel" data-tab="'+key+'"'+((key===tab)?'':' style="display:none"')+'>'+h+'</div>';
   }
@@ -18226,6 +19000,7 @@
     });
     Array.prototype.forEach.call(body.querySelectorAll('.srv2'), function(el){
       el.addEventListener('click', function(){
+        if(el.hasAttribute('data-unsup')){ showToast(XRAY_H2_REASON, false); return; }
         if(el.classList.contains('active')) return;
         var name=el.getAttribute('data-name');
         activateServer('xray', name, el.getAttribute('data-act')==='1', d.subs, cfgRev(d,'xray',name));
@@ -18238,14 +19013,15 @@
         var name=el.getAttribute('data-name'), canDel=el.getAttribute('data-del')==='1';
         var row=el.parentNode; while(row && !(row.classList && row.classList.contains('srv2'))) row=row.parentNode;
         var items=[];
-        if(row && !row.classList.contains('active'))
+        var usable=row && !row.hasAttribute('data-unsup');
+        if(usable && !row.classList.contains('active'))
           items.push({label:'Сделать активным', onClick:function(){ activateServer('xray', name, row.getAttribute('data-act')==='1', d.subs, cfgRev(d,'xray',name)); }});
         // An Amnezia Premium server's screen has neither an editor nor an export (its VLESS is a chain the form and a link cannot
         // carry): the menu promises neither — «Открыть сервер» leads to it (walk 14.10.2026).
         var pm=isPremSrv(name);
-        items.push({label:'Проверить', onClick:function(){ checkServer(name); }},
-                   {label:'Тест скорости', onClick:function(){ speedServer(name); }},
-                   {label:pm ? 'Открыть сервер' : 'Изменить конфиг', onClick:function(){ srvScrGo('xray', name); }});
+        if(usable) items.push({label:'Проверить', onClick:function(){ checkServer(name); }},
+                              {label:'Тест скорости', onClick:function(){ speedServer(name); }});
+        items.push({label:pm ? 'Открыть сервер' : 'Изменить конфиг', onClick:function(){ srvScrGo('xray', name); }});
         // К КАРТОЧКЕ экрана сервера (openAt): пункт открывает место, а не ключи — конфиг приходит по «Показать».
         if(!pm) items.push({label:'Экспорт конфига', onClick:function(){ openAt(function(){ srvScrGo('xray', name); }, 'srv-exp'); }});
         if(canDel) items.push({label:'Удалить конфиг', danger:true, onClick:function(){
@@ -18319,7 +19095,7 @@
              :((cur.transport==='awg'||cur.transport==='xray'||cur.transport==='hy2'||cur.transport==='trusttunnel')?cur.transport:'xray');
       _srvTabLast=tab;
       var backY=_back ? _back.y : null;
-      _srvPages.clear();
+      _srvPages.clear(); _srvSubViews.clear();
       // Вкладки — `Tabs` макета (пилюли, число серверов в подписи). «Проверить все» — справа, у ВСЕХ вкладок; прячем его, когда у
       // текущей вкладки конфигов нет: жать не по чему, а молчаливый клик («проверил ноль серверов») читается как «панель не отвечает».
       function tabBtn(k,label,n){ return '<button type="button" class="srv-tab'+(k===tab?' on':'')+'" data-tab="'+k+'" aria-pressed="'+(k===tab?'true':'false')+'">'+esc(label)+(n?' · '+n:'')+'</button>'; }
@@ -18327,7 +19103,7 @@
       body.innerHTML='<div class="vwrap">'
         + '<div class="srv-top"><div class="tabs2" role="group" aria-label="Транспорт">'+tabBtn('awg','AmneziaWG',awgN)+tabBtn('xray','Xray',xrN)+tabBtn('hy2','Hysteria2',hyN)+tabBtn('trusttunnel','TrustTunnel',ttN)+'</div>'
         +   '<span class="grow"></span>'
-        +   '<button id="srv-ping-btn" type="button" class="btn gh"'+(tabN(tab)?'':' style="display:none"')+' title="Пинг серверов текущей вкладки: xray — пинг+реальный выход, awg/hy2 — пинг эндпоинта">'+icUse('i-refresh','s','',true)+'<span class="lbl">Проверить все</span></button></div>'
+        +   '<button id="srv-ping-btn" type="button" class="btn gh"'+(tabN(tab)?'':' style="display:none"')+' title="Проверить серверы текущей вкладки в выбранном режиме">'+icUse('i-refresh','s','',true)+'<span class="lbl">Проверить все</span></button></div>'
         + '<div class="srv-country-bar wfull"></div>'
         + srvSweepHtml()
         + '<div class="tiny srv-hint" data-tab="xray"'+(tab==='xray'?'':' hidden')+'>Клик по серверу — активировать. Действия — в меню «⋮».</div>'
@@ -18336,6 +19112,7 @@
         + srvPanes('awg', d.awg, d.subs, tab, subInfo, subNow) + srvPanes('xray', d.xray, d.subs, tab, subInfo, subNow) + srvPanes('hy2', d.hy2, d.subs, tab, subInfo, subNow) + srvPanes('trusttunnel', d.trusttunnel, [], tab, subInfo, subNow)
         + noteBox('Дополнительные выходы (ещё пути наружу, до шести) живут своим экраном раздела «Соединение»: список серверов и список выходов отвечают на разные вопросы.','info')
         + '</div>';
+      if(want==='ranking' || (meta && body._ranking)) rankFull(body,d);
       var countryTab=wireSrvCountries(body,d,tab);
       // Переключение вкладок: показать выбранную, скрыть остальные; «Проверить все» — по числу конфигов выбранной.
       Array.prototype.forEach.call(body.querySelectorAll('.srv-tab'), function(tb){
@@ -18418,9 +19195,10 @@
       if(subSearch) subSearch.addEventListener('input', function(){ filterSubs(subSearch.value); });
       wireSrvCards(body, d, navIfShown('cn-servers', openServers));
       wireSrvPages(body, d, navIfShown('cn-servers', openServers));
+      wireSrvSubLayouts(body, d, navIfShown('cn-servers', openServers), body._srvCountryFilter);
       srvMetaFollow(body, d, function(list, ages, accept){ return openServers({list:list, subs:ages||sd, accept:accept}); }, sd);
       srvSweepPaint(body);
-      loadChecks(current).then(function(loaded){ if(loaded && current() && screenAlive(body) && body._srvRecordRefresh){ hydrateChecks(body); body._srvRecordRefresh(); } });
+      loadChecks(current).then(function(loaded){ if(loaded && current() && screenAlive(body) && body._srvRecordRefresh){ srvSortPages(body); hydrateChecks(body); body._srvRecordRefresh(); } });
       var pb=document.getElementById('srv-ping-btn');
       if(pb) pb.addEventListener('click', checkAllServers);
       var sb=document.getElementById('srv-speed-btn');
@@ -18430,7 +19208,8 @@
         openMenu(sortb, [
           {caption:true, label:'Сортировать по кэшу (без проверки)'},
           {label:'По пингу — быстрые вверх',   onClick:function(){ sortXrayByCache('ping'); }},
-          {label:'По скорости — быстрые вверх', onClick:function(){ sortXrayByCache('speed'); }}
+          {label:'По скорости — быстрые вверх', onClick:function(){ sortXrayByCache('speed'); }},
+          {label:'По рейтингу', onClick:function(){ rankFull(body,d); }}
         ]);
       });
       hydrateChecks(body);   // подтянуть запомненные пинг/скорость из кэша (.srv-checks на роутере)
@@ -18591,16 +19370,13 @@
   // серверы по ОБОИМ семействам, и сетка из одного Xray разошлась бы с его числом в строке.
   // `all` — подписки из ответа `section=subs`: метку соседа знает и он, даже когда /cgi-bin/list её не отдал.
   function openSub(s, now, l, all, sd){
-    _srvPages.clear();
+    _srvPages.clear(); _srvSubViews.clear();
     var tag=s.tag, label=s.label||s.tag, fsig=focusMark();
     // Заголовок — «Подписка «метка»» (макет), как у выхода: слово переводим СРАЗУ (`trNow`) — накладной перевод гасит узел, где
     // остался кириллический хвост метки (её пишет человек); метка — как есть, заголовок под меткой стримера (ревью пачки 5, круг 2).
     openModal(trNow('Подписка')+' «'+label+'»', {route:'cn-sub', arg:tag, deck:true, sens:true});
     var body=document.getElementById('modal-body');
     srvListTake(l);
-    // A subscription by an Amnezia Premium KEY: the same screen (one show of the route), its body — countries and devices instead of
-    // a server pool (premSubPaint).
-    if(s.kind==='premium') return premSubPaint(body, s, now, l, fsig);
     // Владелец — длиннейший тег из ВСЕГО известного набора (разбор у ownerTag): оба ответа и сама метка. Набор из одного
     // /cgi-bin/list, где соседней «liberty-vpn» нет, отдал бы её серверы «liberty» (поймал стенд шага 3c-1).
     var tags=[tag], gx=l.xray||{}, gh=l.hy2||{}, ga=l.awg||{};
@@ -18608,6 +19384,14 @@
     var mine=function(n){ return ownerTag(n, tags)===tag; };
     // Три семейства: роутер считает серверы подписки по всем, и список из части разошёлся бы с его числом в строке выше.
     var xs=(gx.servers||[]).filter(mine), hs=(gh.servers||[]).filter(mine), aw=(ga.servers||[]).filter(mine), n=xs.length+hs.length+aw.length;
+    var unusable=xrayUnusableRows(gx,tag);
+    var layout=srvSubLayout(tag,n,function(countries){
+      var rows=srvCountryRows(xs,'xray',s,countries,function(nm){ return serverCard(nm,gx,cfgDisp('xray',nm,[s])); })+unusable;
+      if(aw.length) rows+='<div class="wt" style="margin-top:14px">AmneziaWG</div>'+srvCountryRows(aw,'awg',s,countries,function(nm){ return serverRow('awg',nm,ga,subDisp(nm,[s]),{ep:true}); });
+      if(hs.length) rows+='<div class="wt" style="margin-top:14px">Hysteria2</div>'+srvCountryRows(hs,'hy2',s,countries,function(nm){ return serverRow('hy2',nm,gh,subDisp(nm,[s])); });
+      return rows || '<div class="lempty">'+(s.kind==='premium' ? 'пусто — выберите страну и протокол' : 'пусто — обновите подписку («Обновить серверы»)')+'</div>';
+    });
+    if(s.kind==='premium') return premSubPaint(body, s, now, l, fsig, layout, sd);
     var h='<div class="vwrap">'
       + '<div class="card wfull"><div class="wt">Подписка</div>'+subRow(s, now, null)
       + '<div class="acts">'
@@ -18627,6 +19411,8 @@
     if(s.reason==='hwid'){
       h+='<div class="card w2">'+noteBox(tkL('Провайдер требует HWID. Выберите приложение и включите отправку идентификатора устройства.', 'Your provider requires an HWID. Select an app and enable sending the device ID.'),'warn')
         +(scl?'<button type="button" class="btn sm gh" data-sa="hwid">'+tkL('Настроить HWID','Configure HWID')+'</button>':'')+'</div>';
+    } else if(s.reason==='stub' && s.reason_msg){
+      h+='<div class="card w2">'+noteBox('<span class="sens" translate="no">'+esc(s.reason_msg)+'</span>','warn')+'</div>';
     }
     h+=scl ? subClientCard(scl, spre, sdr) : subClientNone();
     // Карточка сама — группа (`.sub-acc`, развёрнута всегда): заголовок с данными (`.ct`), число — в `.sub-cnt` (его пишут прогоны).
@@ -18637,12 +19423,7 @@
       + '</div>'
       + srvSweepHtml()
       + (xs.length ? srvMetaNotice(l) : '')
-      + (n ? '' : '<div class="lempty">пусто — обновите подписку («Обновить серверы»)</div>')
-      + '<div class="sub-body">'+srvCountryRows(xs,gx,s)+'</div>'
-      // AmneziaWG (и обычный WireGuard) той же подписки — строками под своим заголовком, как Hysteria2: строка та же, что на вкладке
-      // AmneziaWG «Серверов» (точка последней проверки, бейдж поколения, «выбрать →», крестик), под именем — адрес сервера.
-      + (aw.length ? '<div class="wt" style="margin-top:14px">AmneziaWG</div>'+srvPagedRows(aw,'awg',function(nm){ return serverRow('awg', nm, ga, subDisp(nm,[s]), {ep:true}); },false) : '')
-      + (hs.length ? '<div class="wt" style="margin-top:14px">Hysteria2</div>'+srvPagedRows(hs,'hy2',function(nm){ return serverRow('hy2', nm, gh, subDisp(nm,[s])); },false) : '')
+      + layout
       // Две правды AmneziaWG, которых у Xray нет, — рядом со списком: меняет эти серверы только подписка, и что её обновление
       // делает с активным; а два адреса одной учётной записи (3x-ui отдаёт строку на каждый внешний адрес) — это ОДИН ключ.
       + (aw.length ? '<div style="margin-top:12px">'+noteBox('<b>AmneziaWG из подписки.</b> Редактора у этих серверов нет, как у любого AmneziaWG: меняет их только подписка. Активный сервер изменился — роутер сменит конфиг сам и вернёт прежний, если новый не поднялся. Два сервера с одной учётной записью и разными адресами — это один ключ: основным и выходом одновременно они не встанут, второй адрес — запасной.','info')+'</div>' : '')
@@ -18650,6 +19431,7 @@
     body.innerHTML=h+'</div>';
     wireSrvCards(body, l, navIfShown('cn-sub', subScrOpen));
     wireSrvPages(body, l, navIfShown('cn-sub', subScrOpen));
+    wireSrvSubLayouts(body, l, navIfShown('cn-sub', subScrOpen));
     srvMetaFollow(body, l, function(list, ages, current){ return ages && subScrOpen(null,{list:list,subs:ages,accept:current}); }, sd);
     srvSweepPaint(body);
     if(scl) subClientWire(body, tag, label, scl, spre, sdr);
@@ -18689,7 +19471,7 @@
   // config, free a place) run at the router in the background, ONE at a time (the router says «busy» itself); the screen polls
   // `premium_status` and says the router's words.
   var PM_NOTE='Срок, устройства и страны — учёт Amnezia: роутер спрашивает их при обновлении подписки (кнопка или автообновление). Трафик у Premium не ограничен.';
-  var _pmOwn='', _pmPoll=0, PM_NET_TRIES=3;
+  var _pmOwn='', _pmPoll=0, _pmTicket=null, _pmBatchLast=null, PM_NET_TRIES=3;
   function premJobId(){ return wpJobId(); }
   var PM_PROTO={awg:'AmneziaWG', vless:'VLESS'};
   // A country's flag by its code («us-east» → 🇺🇸): a pair of regional letters; anything else — none.
@@ -18700,6 +19482,7 @@
   }
   // What a picked server is busy with now — the words of the country's line: the main one, an exit's, or just «in the list».
   function pmRole(tpt, name, grp){
+    if(tpt==='xray' && grp && grp.meta && grp.meta[name] && grp.meta[name].unsupported) return 'HTTP/2 не поддерживается Xray 26';
     if(grp && grp.active===name) return (cur.transport===tpt && !cur.vpnOff) ? 'основной сервер' : 'выбран основным';
     var ex=cfgExits(tpt, name);
     if(ex.length) return 'выход №'+ex.join(', №');
@@ -18718,18 +19501,22 @@
     if(o.indexOf('linux')===0) return 'Linux';
     return d.os ? String(d.os) : 'устройство';
   }
-  function premSubPaint(body, s, now, l, fsig){
+  function premSubPaint(body, s, now, l, fsig, layout, sd){
     var tag=s.tag, label=s.label||s.tag, rep=navIfShown('cn-sub', subScrOpen);
     var h='<div class="vwrap" data-pmtag="'+esc(tag)+'">'
       + '<div class="card wfull"><div class="wt">Подписка</div>'+subRow(s, now, null)
       + '<div class="acts">'
       +   '<button type="button" class="btn sm gh" data-pa="account">Обновить</button>'
+      +   '<button type="button" class="btn sm gh" data-pa="refresh-all" hidden disabled>Обновить ключи всех выбранных</button>'
       +   '<button type="button" class="btn sm gh" data-pa="rename">Переименовать</button>'
       +   '<span class="grow"></span><button type="button" class="btn sm bad" data-pa="del">Удалить подписку</button>'
-      + '</div><div class="cline">'+PM_NOTE+'</div><div class="cline" id="pm-st" hidden></div></div>'
+      + '</div><div class="cline">'+PM_NOTE+'</div><div class="cline" id="pm-st" role="status" hidden></div><div id="pm-result"></div></div>'
       + '<div class="card wfull" id="pm-cn"><div class="wt">Страны</div><div class="lempty" data-loading="1">загрузка…</div></div>'
+      + '<div class="card wfull"><div class="wt">Серверы подписки</div>'+srvMetaNotice(l)+layout+'</div>'
       + '<div class="card wfull" id="pm-dv"><div class="wt">Устройства</div><div class="lempty" data-loading="1">загрузка…</div></div>';
     body.innerHTML=h+'</div>';
+    wireSrvCards(body,l,rep); wireSrvPages(body,l,rep); wireSrvSubLayouts(body,l,rep); hydrateChecks(body);
+    srvMetaFollow(body, l, function(list, ages, current){ return ages && subScrOpen(null,{list:list,subs:ages,accept:current}); }, sd);
     focusBack(body, fsig);
     var info=null, st=null;
     // A work's start: the tab's job id goes with it (the router writes it into every status line of that work), the buttons are locked
@@ -18745,6 +19532,7 @@
         if(!(a && a.ok)){ showToast((a && a.msg)||'роутер отказал', false); pmUnlock(); rep(); return; }
         logLine('→ '+line, null);
         _pmOwn=jid;
+        _pmTicket=a.ticket ? {id:a.ticket, tag:tag, job:jid, seen:{}} : null;
         premPollStart();
       }, function(){ showToast('роутер не ответил', false); pmUnlock(); rep(); });
     }
@@ -18762,6 +19550,10 @@
       } else {
         if(cn) cn.innerHTML=pmCountriesHtml(info, l, st, run);
         if(dv) dv.innerHTML=pmDevicesHtml(info);
+        var all=body.querySelector('[data-pa="refresh-all"]');
+        if(all && (info.picks||[]).length){ all.hidden=false; all.disabled=false; }
+        var last=st && st.op==='refresh-all' && st.tag===tag ? st : _pmBatchLast;
+        if(last && last.tag===tag && last.state!=='running') pmBatchShow(body, last);
       }
       if(run){ pmStShow(run); premPollStart(); }
     });
@@ -18771,6 +19563,8 @@
         if(a){
           if(el.disabled) return;
           if(a==='account') job({action:'premium_account'}, 'спрашиваю Amnezia о подписке');
+          else if(a==='refresh-all' && askConfirm('Обновить ключи всех выбранных серверов? Роутер проверит каждый новый ключ перед заменой. Работа может занять несколько минут на сервер.'))
+            job({action:'premium_refresh_all'}, 'обновляю ключи');
           else if(a==='rename'){ renameSub(tag, label); }
           else if(a==='del'){ delSub(tag, label); }
           else if(a==='redraw') rep();
@@ -18902,9 +19696,10 @@
   // The card of a Premium server's screen (openSrvScr): who issues its config and what «a new config» does. The words are the
   // router's behaviour (premium.sh refresh — the new key on standby, laid out once it carries; the watchdog's background step —
   // watchdog.sh premium_kick; the user's decisions 14.10.2026).
-  function premSrvCard(){
+  function premSrvCard(name){
     return '<div class="card wfull"><div class="wt">Конфиг выдаёт Amnezia</div>'
-      + '<div class="kv"><div class="grow"><div class="k">Новый конфиг</div><div class="v">роутер возьмёт у Amnezia новый ключ этой страны и проверит его: Amnezia заводит ключ до пары минут. Повёз — встанет на место (занятый сервер поднимется на нём сам), не повёз — останется прежний</div></div><button type="button" class="btn sm gh" data-sv="pmref">Взять новый</button></div>'
+      + '<div class="kv"><div class="grow"><div class="k">Новый конфиг</div><div class="v">Роутер возьмёт у Amnezia новый ключ этой страны и поставит его на место, когда он заработает. Если проверка не пройдёт, останется прежний ключ.</div>'
+      + '<div class="cline" id="pm-st" role="status" data-pmserver="'+esc(name)+'" hidden></div></div><button type="button" class="btn sm gh" data-sv="pmref">Взять новый</button></div>'
       + '<div class="kv"><div class="grow"><div class="k">Сервер замолчал</div><div class="v">сторож уводит на резерв, как с любым сервером, и в фоне берёт новый ключ — повезёт, сервер вернётся сам</div></div></div>'
       + '<div class="kv"><div class="grow"><div class="k">Убрать страну</div><div class="v">снимите отметку на экране подписки — сервер уйдёт, место устройства останется за роутером</div></div></div>'
       + '<div style="margin-top:11px">'+noteBox('Править этот конфиг незачем: Amnezia выдаст его заново по кнопке выше. Адрес Endpoint — промежуточный узел Amnezia, он один у всех стран; выход в стране — за ним.', 'info')+'</div></div>';
@@ -18912,15 +19707,62 @@
   // Every work switch of the screen is locked while a work runs — the router would refuse a second one anyway.
   // «Взять новый» is also under BUSY_LOCK (`data-sv`), and any setBusy(false) mid-work opened it again: its own reason (`data-na`)
   // outlives the panel's busy until the work ends (review s.136 r2, panel 6).
-  function pmLock(body){ Array.prototype.forEach.call(body.querySelectorAll('[data-pa="account"],[data-pp],[data-pd],[data-sv="pmref"]'), function(b){ b.disabled=true; if(b.getAttribute('data-sv')==='pmref') b.setAttribute('data-na','1'); }); }
+  function pmLock(body){ Array.prototype.forEach.call(body.querySelectorAll('[data-pa="account"],[data-pa="refresh-all"],[data-pp],[data-pd],[data-sv="pmref"]'), function(b){ b.disabled=true; if(b.getAttribute('data-sv')==='pmref') b.setAttribute('data-na','1'); }); }
+  function pmBatchShow(body, st){
+    var e=body.querySelector('#pm-result'); if(!e) return;
+    e.innerHTML='<div class="cline">'+esc(trNow(st.msg||'не удалось'))+'</div>'
+      +(st.results||[]).map(function(r){
+        var fam=r.p==='awg' ? 'awg' : 'xray', proto=PM_PROTO[r.p];
+        return '<div class="lrow"><span class="dot'+(r.ok?'':' warn')+'"></span><div class="grow">'
+          +'<div class="nm"><span translate="no">'+esc(cfgDisp(fam, r.name))+'</span> · '+esc(proto)+'</div>'
+          +'<div class="ds">'+esc(trNow(r.msg||'не удалось обновить ключ'))+'</div></div></div>';
+      }).join('');
+  }
+  var PM_PHASE={
+    requesting:'прошу у Amnezia новый ключ',
+    waiting:'Amnezia выдала новый ключ, жду, пока он заработает',
+    checking:'проверяю новый ключ',
+    keeping:'оставляю прежний ключ',
+    replacing:'заменяю ключ',
+    settling:'жду, пока закончится смена сервера',
+    devices:'сверяю устройства подписки'
+  };
+  function pmPhaseLine(st){
+    if(!Object.prototype.hasOwnProperty.call(PM_PHASE, st.phase)) return trNow('обновляю ключи');
+    var msg=trNow(PM_PHASE[st.phase]), item=st.item;
+    if(st.phase==='waiting' && Number.isFinite(st.elapsed)){
+      msg+=' · '+updMmss(st.elapsed);
+      if(Number.isFinite(st.wait_max) && st.wait_max>0){
+        var limit=st.wait_max%60 ? updMmss(st.wait_max) : trNow('{minutes} мин').replace('{minutes}', st.wait_max/60);
+        msg+=' ('+trNow('обычно 1,5–3 мин, жду до {limit}').replace('{limit}', limit)+')';
+      }
+    }
+    if(item && typeof item.cc==='string' && Object.prototype.hasOwnProperty.call(PM_PROTO, item.p)){
+      var flag=ccFlag(item.cc);
+      msg=(flag ? flag+' ' : '')+item.cc.toUpperCase()+' · '+PM_PROTO[item.p]+' — '+msg;
+    }
+    return msg;
+  }
   // The running work on whatever Premium screen is shown NOW (the node is looked up on every tick, never kept): the status line, the
   // switch of the work's country — «беру конфиг…» in its place, as the mockup draws it — and the work's buttons locked.
   function pmStShow(st){
     var body=document.getElementById('modal-body'); if(!body) return;
     var e=body.querySelector('#pm-st');
-    if(e){ e.hidden=false; e.textContent='⟳ '+trNow(st.msg||'работа идёт…'); }
     var pw=body.querySelector('[data-pmtag]');
-    if(st.cc && st.p && pw && pw.getAttribute('data-pmtag')===String(st.tag||'')){
+    var same=pw && pw.getAttribute('data-pmtag')===String(st.tag||'');
+    var progress=st.op==='refresh-all' && same && st.total ? ' · '+trNow('обработано '+st.completed+' из '+st.total) : '';
+    if(e){
+      var server=e.getAttribute('data-pmserver');
+      var ownServer=st.op==='refresh' && server==='sub-'+st.tag+'-'+st.cc+'-'+st.p;
+      e.hidden=!!server && !ownServer;
+      var msg=st.phase ? (same || ownServer ? pmPhaseLine(st) : trNow('обновляю ключи')) : trNow(st.msg||'работа идёт…');
+      if(!e.hidden){
+        var line='⟳ '+msg+progress;
+        if(e.textContent!==line) e.textContent=line;
+      }
+    }
+    if(st.op==='refresh-all' && same){ var result=body.querySelector('#pm-result'); if(result) result.innerHTML=''; }
+    if(st.cc && st.p && same){
       var sw=body.querySelector('[data-pp][data-cc="'+selVal(st.cc)+'"][data-p="'+selVal(st.p)+'"]');
       if(sw && !sw.getAttribute('data-run')){ sw.setAttribute('data-run','1'); sw.classList.remove('acc'); sw.textContent=trNow('беру конфиг…'); }
     }
@@ -18930,15 +19772,49 @@
   // refresh, a navigation back and forth), and a poll tied to the node it started on stopped with that node — the work ended on the
   // router, and the panel neither said so nor drew the new server. What the end draws again — premJobEnd.
   function premPollStart(){ if(_pmPoll) return; _pmPoll=1; premPollTick(0); }
-  function premPollTick(miss){
+  function premStatusOnOpen(body){
+    if(_pmPoll) return;
+    var statusLine=body.querySelector('#pm-st');
     subPost({action:'premium_status'}).then(function(st){
+      if(!_pmPoll && st && st.state==='running' && screenAlive(statusLine)){ pmStShow(st); premPollStart(); }
+    }, function(){});
+  }
+  function pmKeyChanged(fam, name){
+    var k=chkKey(fam, name);
+    chkDrop(fam, name);
+    if((_srvExp && _srvExp.k===k) || _srvExpAsk===k) srvExpClose(fam, name);
+  }
+  function premPollTick(miss){
+    var batch=_pmTicket, ticket=batch && batch.id, query={action:'premium_status'};
+    if(ticket) query.ticket=ticket;
+    subPost(query).then(function(st){
+      if(batch!==_pmTicket){ premPollTick(0); return; }
       st=st||{};
+      // Reboot or expiry can leave just the refusal, without the initiating tab's job or tag.
+      if(batch && st.ticket!==ticket){
+        st={state:'error', op:'refresh-all', tag:batch.tag, job:batch.job, ticket:ticket,
+            msg:(!st.ticket && st.msg)||'результат обновления больше недоступен'};
+      }
+      var refreshed=[];
+      if(st.op==='refresh-all'){
+        if(!batch) _pmTicket=batch={id:st.ticket, tag:st.tag, job:st.job, seen:{}};
+        // Receipts are cumulative. A later tick must leave checks and exports of the new key alone.
+        refreshed=(st.results||[]).filter(function(r){ return r.ok && PM_PROTO[r.p]; });
+        refreshed.forEach(function(r){
+          if(batch.seen[r.name]) return;
+          batch.seen[r.name]=true;
+          pmKeyChanged(r.p==='awg' ? 'awg' : 'xray', r.name);
+        });
+      }
       if(st.state==='running'){ pmStShow(st); setTimeout(function(){ premPollTick(0); }, 1500); return; }
       _pmPoll=0;
-      premJobEnd(st);
+      _pmTicket=null;
+      premJobEnd(st, refreshed);
     }, function(){
+      if(batch!==_pmTicket){ premPollTick(0); return; }
       if(miss+1<PM_NET_TRIES){ setTimeout(function(){ premPollTick(miss+1); }, 3000); return; }
       _pmPoll=0;
+      _pmTicket=null;
       // Nothing is drawn again: the work's end is unknown, and a redraw of ANY shown server screen lost the person's unsaved editor
       // (round-1 panel 3; review s.136 r2, panel 6) — the words say «обновите экран позже».
       showToast('роутер не отвечает — работа с Amnezia идёт на нём сама: обновите экран позже', false);
@@ -18949,7 +19825,7 @@
   // panel 12), and a screen locked for good offers nothing.
   function pmUnlock(){
     var body=document.getElementById('modal-body'); if(!body) return;
-    Array.prototype.forEach.call(body.querySelectorAll('[data-pa="account"],[data-pp],[data-pd],[data-sv="pmref"]'), function(b){
+    Array.prototype.forEach.call(body.querySelectorAll('[data-pa="account"],[data-pa="refresh-all"],[data-pp],[data-pd],[data-sv="pmref"]'), function(b){
       b.removeAttribute('data-na');
       // The switch that said «беру конфиг…» is its own switch again — the work is over on the router (review s.136 r2, panel 6).
       if(b.getAttribute('data-run')){ b.removeAttribute('data-run'); var un=b.getAttribute('data-pp')==='unpick'; b.classList.toggle('acc', un); b.textContent=PM_PROTO[b.getAttribute('data-p')]+(un?' ✓':''); }
@@ -18963,23 +19839,27 @@
   // redrawn, and a person editing their own server lost the edit) — and the LISTS (they have no editor; a server added or given a new
   // key was missing from «Серверы» shown at the end; review s.136 r2, panel 4). A new key of a server whose export is open: the shown
   // config is the superseded one — closed (panel 5; srvExpClose also paints the closed card and cancels a «Показать» in flight — r3).
-  function premJobEnd(st){
+  function premJobEnd(st, refreshed){
     var ok=(st.state==='done'), msg=st.msg||(ok?'готово':'не удалось'), own=!!(st.job && st.job===_pmOwn);
+    if(st.op==='refresh-all'){
+      _pmBatchLast=st;
+      ok=ok && refreshed.length===st.total;
+      var body=document.getElementById('modal-body'), pw=body && body.querySelector('[data-pmtag]');
+      if(pw && pw.getAttribute('data-pmtag')===st.tag) pmBatchShow(body, st);
+    }
     if(own) _pmOwn='';
     logLine(msg, ok); if(own) showToast(msg, ok);
     var wn=(st.tag && st.cc && st.p) ? 'sub-'+st.tag+'-'+st.cc+'-'+st.p : '', fam=st.p==='awg' ? 'awg' : 'xray';
-    if(ok && st.op==='refresh' && wn){
-      chkDrop(fam, wn);                                     // a new key: the old one's «нет ответа» is not its
-      if((_srvExp && _srvExp.k===chkKey(fam, wn)) || _srvExpAsk===chkKey(fam, wn)) srvExpClose(fam, wn);
-    }
+    if(ok && st.op==='refresh' && wn) pmKeyChanged(fam, wn);
     load(true); ovcInvalidate();
     pmUnlock();
     // The lists — only after a work that changed a server (a pick, a new key; an account ask or a freed place changes none), and at a
     // quiet moment (listWhenQuiet: nothing typed or running there is wiped).
-    if(ok && (st.op==='pick' || st.op==='refresh')) listWhenQuiet(function(){ navIfShown('cn-servers', openServers)(); navIfShown('cn-subs', openSubs)(); });
+    if(refreshed.length || (ok && (st.op==='pick' || st.op==='refresh'))) listWhenQuiet(function(){ navIfShown('cn-servers', openServers)(); navIfShown('cn-subs', openSubs)(); });
     var nk=navSplit(_navKey);
     if(nk.r==='cn-sub' && st.tag && nk.a===st.tag) navIfShown('cn-sub', subScrOpen)();
     if(nk.r==='cn-server' && wn && nk.a===fam+'/'+wn) navIfShown('cn-server', srvScrOpen)();
+    if(nk.r==='cn-server' && refreshed.some(function(r){ return nk.a===(r.p==='awg' ? 'awg' : 'xray')+'/'+r.name; })) navIfShown('cn-server', srvScrOpen)();
   }
   var EDI='width:100%;box-sizing:border-box;padding:9px 12px;font:inherit;font-size:13.5px;border:1px solid var(--line2);border-radius:11px;background:var(--paper);color:var(--ink)';
   var EDL='display:block;font-size:12px;color:var(--ink3);margin:0 0 5px';
@@ -19020,7 +19900,7 @@
     else if(proto==='shadowsocks'){ h+=edCols(
         edRow('Метод', edSel('ed-f-method',p.method||'aes-128-gcm',['aes-128-gcm','aes-256-gcm','chacha20-ietf-poly1305','2022-blake3-aes-128-gcm','2022-blake3-aes-256-gcm'])),
         edRow('Пароль', edInp('ed-f-password',p.password,'пароль')) ); }
-    h+=edCols( edRow('Транспорт', edSel('ed-f-type',net,['tcp','ws','grpc','h2','xhttp','httpupgrade'])),
+    h+=edCols( edRow('Транспорт', edSel('ed-f-type',net,['tcp','ws','grpc','xhttp','httpupgrade'])),
                edRow('Защита (TLS)', edSel('ed-f-security',sec,['none','tls','reality'])) );
     if(sec==='tls'||sec==='reality'||sec==='xtls'){
       var fps=['chrome','firefox','safari','ios','android','edge','random','randomized'];
@@ -19030,7 +19910,7 @@
     if(sec==='reality'){ h+=edRow('PublicKey (pbk)', edInp('ed-f-pbk',p.pbk,'reality public key'));
       h+=edCols( edRow('ShortId (sid)', edInp('ed-f-sid',p.sid,'')), edRow('SpiderX (spx)', edInp('ed-f-spx',p.spx,'/')) ); }
     else if(sec==='tls'){ h+=edRow('ALPN', edInp('ed-f-alpn',p.alpn,'напр. h2,http/1.1')); }
-    if(net==='ws'||net==='xhttp'||net==='httpupgrade'||net==='h2'){
+    if(net==='ws'||net==='xhttp'||net==='httpupgrade'){
       h+=edCols( edRow('Path', edInp('ed-f-path',p.path,'/')), edRow('Host-заголовок', edInp('ed-f-hostHeader',p.hostHeader,'напр. cdn.example.com')) );
       if(net==='xhttp') h+=edRow('xHTTP mode', edSel('ed-f-mode',p.mode||'auto',['auto','packet-up','stream-up','stream-one'])); }
     else if(net==='grpc'){ h+=edRow('gRPC serviceName', edInp('ed-f-serviceName',p.serviceName,'')); }
@@ -19085,6 +19965,7 @@
     } else if(isX){
       if(state.inspect || (state.p.profile && ta.value===state.raw0)) return;
       var raw=ta.value;
+      if(xrayRawUnsupported(raw)){ showToast(XRAY_H2_REASON, false); return; }
       state.inspect=true;
       subPost({action:'inspect_xray_raw',content:b64utf8(raw)}).then(function(d){
         if(!ta.isConnected || raw!==ta.value || state.tab!=='raw') return;
@@ -19111,7 +19992,10 @@
     if(busy) return; var isX=(state.tpt==='xray'), content;
     if(state.tab==='raw'){
       content=document.getElementById('ed-raw-ta').value;
-      if(isX){ try{JSON.parse(content);}catch(e){ showToast('невалидный JSON — исправьте скобки/запятые', false); return; } }
+      if(isX){
+        try{JSON.parse(content);}catch(e){ showToast('невалидный JSON — исправьте скобки/запятые', false); return; }
+        if(xrayRawUnsupported(content)){ showToast(XRAY_H2_REASON, false); return; }
+      }
       else if(state.tpt!=='trusttunnel' && !/^[ \t]*server:/m.test(content)){ showToast('в YAML нет строки server:', false); return; }
     } else {
       collectEditForm(state);
@@ -19167,6 +20051,7 @@
       if(tpt==='xray'){
         p=xrayViewParams(d.profile,raw);
         if(!p){ p={proto:'vless'}; decodeError='Не удалось разобрать параметры конфига. Исправьте сырой JSON.'; }
+        if(xrayRawUnsupported(raw)) decodeError=XRAY_H2_REASON;
       }
       else p=hy2ToParams(raw);
       var state={tpt:tpt, name:name, p:p, tab:decodeError?'raw':'form', activeCarrier:activeCarrier, repaint:repaint, raw0:raw, fpRev:d.fp_rev};
@@ -19306,10 +20191,11 @@
     else if(c && c.st==='dead' && c.kind!=='speed') ping=keyTunSilent(c) ? 'ключ не везёт' : 'нет ответа';   // `tun` silent — the Premium key does not carry (recView)
     else if(c && c.st==='ok' && c.kind==='ping') ping='✓';
     else ping='—';
-    var h=cell((tpt==='xray' || isPremSrv(name)) ? 'Пинг' : 'Пинг эндпоинта', esc(ping), !run && !!(c && c.st==='dead' && c.ms==null && c.kind!=='speed'));
+    var addressOnly=tpt==='xray' && c && c.scope!=='egress';
+    var h=cell(!addressOnly && (tpt==='xray' || isPremSrv(name)) ? 'Пинг' : 'Пинг эндпоинта', esc(ping), !run && !!(c && c.st==='dead' && c.ms==null && c.kind!=='speed'));
     if(tpt==='xray'){
-      var dead=!!(c && c.st==='dead' && c.kind==='ping');
-      var ip=_srvExit[chkKey(tpt,name,cfgRev(null,tpt,name))];
+      var dead=!!(c && c.scope==='egress' && c.st==='dead' && c.kind==='ping');
+      var ip=!addressOnly && _srvExit[chkKey(tpt,name,cfgRev(null,tpt,name))];
       h+=cell('Реальный выход', run==='check' ? 'проверяю…' : (dead ? 'нет' : (ip ? '<span class="mono sens">'+esc(ip)+'</span>' : '—')), !run && dead);
       h+=cell('Скорость', run==='speed' ? 'меряю…' : ((c && c.mbps!=null) ? esc(c.mbps+' Мбит/с') : '—'));
     }
@@ -19376,6 +20262,7 @@
     var hex=cfgDeleteExits(tpt, name, grp.held);
     var canDel=!(act && tpt===cur.transport && (tpt!=='awg' || !cur.vpnOff)) && !rdr.length;
     var meta=(tpt==='xray') ? (xrayMeta[name]||{}) : {};
+    var unsup=tpt==='xray' && (meta.unsupported || (act && grp.active_unsupported));
     if(hex.length) canDel=false;
     // AN AMNEZIA PREMIUM SERVER IS NOT DELETED HERE (user's decision 14.10.2026, mockup cn-server-prem): a country is taken away by its
     // switch on the subscription's screen — the «Конфиг выдаёт Amnezia» card says so, and there the router says why it refuses.
@@ -19401,28 +20288,29 @@
     var h='<div class="vwrap"><div class="card wfull dv-hd" id="srv-head"><div class="dv-top">'
       + '<span class="av"'+(fl.flag ? ' style="font-size:22px"' : '')+'>'+(fl.flag ? fl.flag : icUse('i-globe','','',true))+'</span>'
       + '<div class="grow"><div class="nm sens" translate="no" style="font-size:16px;font-weight:600">'+esc(fl.rest)+'</div><div class="tiny mono">'+ml+'</div></div>'
-      + (act ? '<span class="chip'+(canAct?' acc':'')+'">'+actLbl(canAct)+'</span>'
+      + (unsup ? '<span class="chip wr">HTTP/2 не поддерживается Xray 26</span>'
+             : act ? '<span class="chip'+(canAct?' acc':'')+'">'+actLbl(canAct)+'</span>'
              : hx ? '<span class="chip">занят: '+esc(slotHeldBy(hx))+'</span>'
              : '<button type="button" class="btn pri" data-sv="use">Сделать активным</button>')
       + '</div>'
+      + (unsup ? noteBox(XRAY_H2_REASON,'warn') : '')
       + '<div class="stats" id="srv-stats">'+srvStatsHtml(tpt, name, act)+'</div>'
       + (tpt==='xray' ? '<div id="srv-reality" style="margin-top:9px" hidden></div>' : '')
       + (tpt==='xray' ? '<div class="tiny" style="margin-top:9px">У Xray «проверить» — это реальный выход через временный socks на свободном порту: конфиг с живым эндпоинтом, но мёртвым outbound так не спрячется. Тест скорости — четыре потока через VPS, около 12 секунд, меряет потолок канала роутер↔VPS (телефон покажет меньше).</div>' : '')
       + '</div>';
-    // Адрес заблокирован — сразу под шапкой, за ним второе мнение (если включено, у любого сервера), за ними карточка дороги — у
-    // ЛЮБОГО сервера здесь, во всю строку. The road answers «адрес заблокирован», so it stands under it. One place for every state:
+    // The address-blocked card sits under the heading, followed by the full-width road card for supported servers.
+    // One place for every state:
     // an AWG server without a road used to get it late, after the export card (sixth on a phone, «нет дороги» — tester 22.11), and
     // a two-column card in the dense deck changed column when the check result added the block card above (it «jumped» on a PC).
     var crec=chkGet(tpt,name)||null, roadOk=srvRoadOk(tpt, name), via=roadOk && roadOf(name, tpt);
     h+=srvBlkHtml(tpt, name, crec, act);
-    h+='<div id="srv-chb" hidden></div>';
     if(roadOk) h+=srvRoadHtml(tpt, name, crec);
     var del=canDel ? '<button type="button" class="btn bad" data-sv="del">'+icUse('i-trash','s','',true)+(tpt==='awg' ? 'Удалить конфиг' : 'Удалить')+'</button>' : '';
     var why=(!canDel && !prem) ? '<div class="cline">'+(rdr.length ? '<span>Конфиг служит дорогой:</span> '+ridersHtml(rdr)+'<span>. Удалить его можно, когда по нему никто не едет.</span>'
                                    : hex.length ? '<span>Конфиг держит</span> <span class="nbr"><button type="button" class="ilink" data-cact="exit:'+hex[0]+'">выход №'+hex[0]+'</button><span>.</span></span> <span>Удалить его можно, когда выход удалён или переведён на другой сервер.</span>'
                                    : tpt==='awg' ? 'Активный конфиг AmneziaWG удалить нельзя — сначала выберите другой.' : 'Этот конфиг сейчас несёт трафик — удалить его можно, переключившись на другой.')+'</div>' : '';
-    var chk='<button type="button" class="btn gh" data-sv="check">'+icUse('i-refresh','s','',true)+'Проверить</button>';
-    var spd=(tpt==='xray') ? '<button type="button" class="btn gh" data-sv="speed">Тест скорости</button>' : '';
+    var chk=unsup?'':'<button type="button" class="btn gh" data-sv="check">'+icUse('i-refresh','s','',true)+'Проверить</button>';
+    var spd=(tpt==='xray' && !unsup) ? '<button type="button" class="btn gh" data-sv="speed">Тест скорости</button>' : '';
     // «Экспорт конфига»: закрыта; раскрытой остаётся только при перерисовке ЭТОГО же экрана (запомненное — того же сервера).
     var expO=srvExpOpts(tpt, name), expM=(_srvExp && _srvExp.k===chkKey(tpt,name)) ? _srvExp : null;
     // Чужой сервер в памяти — забыть; своего нет — забывать нечего, а запрос «Показать», который в пути у ЭТОГО экрана, его
@@ -19435,7 +20323,7 @@
       // задаёт подписка; «поправленный конфиг загрузите заново» здесь неправда (загруженное перепишет следующее обновление); удалённый
       // сервер подписка вернёт. Что обновление делает с АКТИВНЫМ — главный страх человека («роутер сам что-то переключит ночью»),
       // поэтому сказано строками, а не в подсказке. Слова — то, что делает роутер (subs-update.sh: refresh_awg, prune_stale).
-      if(prem) h+=premSrvCard();
+      if(prem) h+=premSrvCard(name);
       else if(subAwg) h+='<div class="card wfull"><div class="wt">Этим конфигом владеет подписка</div>'
         + '<div class="kv"><div class="grow"><div class="k">Имя файла</div><div class="v"><span class="mono sens">'+esc(name)+'</span> <span>— имя задаёт подписка: по нему она находит этот сервер при каждом обновлении</span></div></div></div>'
         + '<div class="kv"><div class="grow"><div class="k">Сервер изменился в подписке</div><div class="v">файл перепишется. Если сервер активный, роутер сменит конфиг сам: поднимет новый, а не поднялся — вернёт прежний. О том и о другом придёт уведомление</div></div></div>'
@@ -19456,7 +20344,7 @@
       if(via) h+=noteBox('<b>Дорога — в один шаг.</b> Выход, который служит дорогой, сам по дороге не ездит, и сервер не может ехать по выходу, который на нём же и стоит: роутер откажет словами.', 'info');
     // A Premium Xray server has no editor, and the editor's card carried the screen's actions — they stand in «Проверка» here, «Тест
     // скорости» too (the header has a «Скорость» cell); `#srv-ed` is not drawn, and nobody fills it (walk 14.10.2026: the screen threw).
-    } else if(prem) h+=premSrvCard()+'<div class="card"><div class="wt">Проверка</div><div class="rr-acts">'+chk+spd+'<span class="grow"></span>'+del+'</div>'+why+'</div>';
+    } else if(prem) h+=premSrvCard(name)+'<div class="card"><div class="wt">Проверка</div><div class="rr-acts">'+chk+spd+'<span class="grow"></span>'+del+'</div>'+why+'</div>';
     else h+='<div id="srv-ed" class="wfull"></div>';
     // У сервера AmneziaWG из подписки имя файла стоит в карточке владельца — отдельной карточки «Имя» с одним файлом не нужно.
     // У сервера Premium имя тоже задаёт подписка (страна от Amnezia).
@@ -19467,10 +20355,8 @@
     if(tpt==='hy2') h+=noteBox('Hysteria2 делит <b>один tun2socks и один socks</b> с Xray и ByeDPI: несущим может быть ровно один из них. «Сделать активным» выбирает конфиг Hysteria2, а сменить сам транспорт — в «Транспорте».', 'info');
     body.innerHTML=h+'</div>';
     _srvShown={tpt:tpt, name:name, act:act, body:body, isSub:isSub};
-    _chbEp=null;
+    if(prem) premStatusOnOpen(body);
     srvStatsRepaint(body, tpt, name, act);
-    // Second opinion: Xray and Hysteria2 know the server's address already (the list's meta); AmneziaWG learns its Endpoint below.
-    if(tpt!=='awg') srvChbLoad(body, ((tpt==='xray' ? xrayMeta[name] : tpt==='hy2' ? hy2Meta[name] : null)||{}).host||'');
     // «обновлён N назад» у сервера AmneziaWG из подписки — возраст последней УСПЕШНОЙ закачки его подписки (часы — роутера). У сервера
     // Amnezia Premium подписка ничего не закачивает: его возраст — «конфиг взят N назад», по файлу (get_config_info ниже; макет
     // cn-server-prem; review s.136, panel 10).
@@ -19499,7 +20385,7 @@
       m.loss=member ? xrayLoss(m.doc, member.params) : [];
       srvExpPaint(body, srvExpOpenHtml(m, srvExpOpts(tpt,name)), '#srv-exp-member');
     });
-    wireCacts(body);   // «Проверке серверов» в карточке второго мнения, пассажиры дороги
+    wireCacts(body);   // пассажиры дороги
     // Плитки дороги — <div role="button">: клик и Enter/пробел ведут в одно место.
     function roadPick(t){ var b=t; while(b && b!==wrap && !(b.getAttribute && b.getAttribute('data-road')!=null)) b=b.parentNode;
       if(!b || b===wrap) return false;
@@ -19539,8 +20425,6 @@
         else if(tpt==='awg') openWarp(name, rev);
         else openWarp('');
       }
-      else if(v==='chb') srvChbCheck(body);
-      else if(v==='chblink'){ var cu=chbUrl(_chbHost); if(cu) window.open(cu, '_blank', 'noopener,noreferrer'); }
       else if(v==='speed') speedServer(name);   // числа перерисует конец прогона (srvRunSet)
       else if(v==='del'){
         if(_srvRun[chkKey(tpt,name)]){ showToast('«'+disp+'» сейчас проверяется — дождитесь итога', false); return; }
@@ -19605,7 +20489,6 @@
           var pag=document.getElementById('srv-subage'), psp=document.getElementById('srv-subsep');
           if(pag && psp){ pag.textContent='конфиг взят '+fmtAge(Math.max(0, (r.now|0)-(r.at|0))); psp.hidden=false; }
         }
-        srvChbLoad(body, r.endpoint);
         srvColoLoad(body, crec, true);
       }, function(){ if(!screenAlive(body)) return; var box=document.getElementById('srv-awg'); if(box) box.innerHTML=noteBox('роутер не ответил', 'warn'); });
     } else if(!prem) srvEditorInto(document.getElementById('srv-ed'), tpt, name, carrier, rep, chk+spd+'<span class="grow"></span>'+del, expSee);
@@ -19796,7 +20679,7 @@
     var b=srvHere(tpt, name) ? document.getElementById('modal-body') : null;
     if(b && b.querySelector('#srv-exp')) srvExpPaint(b, srvExpClosedHtml(tpt, srvExpOpts(tpt, name)), '[data-sv="exp"]');
   }
-  // ==== ДОРОГА, «АДРЕС ЗАБЛОКИРОВАН» И ВТОРОЕ МНЕНИЕ НА ЭКРАНЕ СЕРВЕРА (road.sh, cgi-bin/ping, cheburcheck.sh) =================
+  // ==== ДОРОГА И «АДРЕС ЗАБЛОКИРОВАН» НА ЭКРАНЕ СЕРВЕРА (road.sh, cgi-bin/ping) =================
   // Дорога — свойство КОНФИГА (`roads`), а не выхода: один сервер едет по ней и основным транспортом, и выходом. Плитки, а не кнопка —
   // видно, какая дорога выбрана (как «Если выход упадёт»). Выходов-дорог нет — вторая плитка ведёт получить WARP, а не прячется.
   // An AWG config serving as a road cannot be a rider.
@@ -19878,95 +20761,6 @@
       if(el) el.textContent=' · '+r.colo;
     }, function(){ delete _srvColoAsk[k]; });
   }
-  // ВТОРОЕ МНЕНИЕ (cheburcheck.sh) — только при включённом (по умолчанию выкл; решение человека 10.10.2026: панель ставят не только в
-  // России — выключено, и следа нет). Вердикт выводит роутер по ответу сервиса; отклонение сервиса — «нет данных», а не вердикт.
-  // THE CARD IS AT EVERY SERVER while the switch is on (user's decision 10.10.2026; before that — AmneziaWG only, silent or blocked,
-  // not on a road): «is this address blocked across Russia» is a question about a working server too — before its road is taken
-  // off, before the address is handed to somebody else. Asking stays a person's click; by itself the router asks only for a silent
-  // server and only with `auto` on (cgi-bin/ping).
-  // The address — the host of the config's server, as the screen learns it (`ep`: AmneziaWG — the Endpoint the router read, Xray
-  // and Hysteria2 — the list's meta); the redraw of the stats calls without it. The router asks the service by IPv4 only: a name
-  // there — the card says so and still gives the link, the service's own page takes names. No address at all — no card.
-  // The slot node remembers what it asked: the switch is asked once per opening (the stats are redrawn every poll), a question in
-  // flight is not doubled, a router that did not answer is asked again by the next redraw.
-  var _chbIp='', _chbHost='', _chbEp=null;
-  // «host:port» · «host:port,from-to» (Hysteria2 port hopping) · «[v6]:port» · a bare host → the host.
-  function chbHost(ep){
-    ep=String(ep||''); var m=/^\[([^\]]*)\]/.exec(ep); if(m) return m[1];
-    m=/^([^:]+):[0-9,\-]+$/.exec(ep); return m ? m[1] : ep;
-  }
-  // The service's page for a person: it takes an IPv4 address or a name (checked 10.10.2026); anything else — no link.
-  function chbUrl(host){ return /^(?=.*\.)[A-Za-z0-9.\-]{1,253}$/.test(host) ? 'https://cheburcheck.ru/check?target='+encodeURIComponent(host) : ''; }
-  function srvChbLoad(body, ep){
-    if(ep!==undefined) _chbEp=String(ep||'');
-    var slot=body.querySelector('#srv-chb'); if(!slot || _chbEp===null) return;
-    if(!slot.hidden || slot._ask) return;
-    var host=chbHost(_chbEp); if(!host) return;
-    slot._ask=1;
-    subPost({action:'chebur_state'}).then(function(st){
-      if(!screenAlive(body) || !st || st.on!==true) return;
-      _chbHost=host;
-      if(!/^(\d{1,3}\.){3}\d{1,3}$/.test(host)){ _chbIp=''; chbPaint(body, {state:'noip'}); return; }
-      _chbIp=host; chbFetch(body, 0);
-    }, function(){ slot._ask=0; });
-  }
-  function chbFetch(body, n){
-    subPost({action:'chebur_get', ip:_chbIp}).then(function(r){
-      var slot=screenAlive(body) && body.querySelector('#srv-chb'); if(!slot) return;
-      r=r||{}; chbPaint(body, r);
-      // Проверка идёт фоном у роутера (поток до ~80 с): спрашиваем каждые 3 с, пока экран показан, с потолком.
-      if(r.state==='running' && n<40) setTimeout(function(){ chbFetch(body, n+1); }, 3000);
-    }, function(){});
-  }
-  // ONE request at a time (the mark lives on the screen's node — a new showing starts clean): the button stays open until the
-  // answer, and «проверка уже идёт» answers `ok` — a double click sent two requests and started two polling chains (review s.123, r.4).
-  function srvChbCheck(body){
-    if(!_chbIp || body._chbAsk) return;
-    body._chbAsk=true;
-    subPost({action:'chebur_check', ip:_chbIp}).then(function(r){
-      body._chbAsk=false;
-      if(r && r.ok===false){ showToast(r.msg||'не удалось', false); return; }
-      if(screenAlive(body)){ chbPaint(body, {state:'running'}); setTimeout(function(){ chbFetch(body, 0); }, 2000); }
-    }, function(){ body._chbAsk=false; showToast('роутер не ответил', false); });
-  }
-  function chbPaint(body, r){
-    var el=body.querySelector('#srv-chb'); if(!el) return;
-    // The same words — the node stays (compared with the string that drew it, not with innerHTML): a check in flight is asked
-    // every 3 s, and each answer used to replace the card under the focus on «Открыть на cheburcheck.ru».
-    var html=chbCardHtml(r); if(el._h===html) return;
-    var tmp=document.createElement('div'); tmp.innerHTML=html; var nn=tmp.firstChild; nn._h=html; el.parentNode.replaceChild(nn, el);
-  }
-  function chbCardHtml(r){
-    var st=r.state||'none', h='<div class="card" id="srv-chb"><div class="wt">Второе мнение · Cheburcheck</div>';
-    // What the page can be asked about — by the address's own form (chbUrl): a name it takes, an IPv6 address or a bare word it
-    // does not, and the card used to promise «принимает и имя» with no link under it.
-    if(st==='noip') h+='<div class="cline">'+(chbUrl(_chbHost) ? 'Роутер спрашивает второе мнение по адресу IPv4, а в конфиге сервера — имя. Страница сервиса принимает и имя.'
-                                                                : 'Роутер спрашивает второе мнение по адресу IPv4, а у этого сервера адрес другого вида — сервису спросить не о чем.')+'</div>';
-    else if(st==='done'){
-      var n=r.online|0, b=r.blocked|0, un=Math.max(0, n-(r.answered|0)), v=r.verdict;
-      var vl=(v==='blocked') ? '<span>блокируют</span> <b>'+b+'</b> <span>из</span> <b>'+n+'</b>'+(r.providers ? ' — <span translate="no">'+esc(r.providers)+'</span>' : '')
-            : (v==='clear') ? '<span>не блокирует никто из</span> <b>'+n+'</b>'
-            : '<span>не ясно: блокируют</span> <b>'+b+'</b> <span>из</span> <b>'+n+'</b>';
-      if(un) vl+=' · <b>'+un+'</b> <span>не смогли проверить</span>';
-      h+='<div class="kv"><div class="grow"><div class="k">Блокировка ТСПУ</div><div class="v">'+vl+'</div></div>'
-        + (v==='blocked' ? '<span class="chip wr">заблокирован</span>' : (v==='clear' ? '<span class="chip acc">доступен</span>' : '<span class="chip">не ясно</span>'))+'</div>'
-        + '<div class="kv"><div class="grow"><div class="k">Реестр блокировок</div><div class="v">'+(r.registry===true ? 'адрес в реестре' : 'адреса нет — блокировка ТСПУ реестра не ждёт')+'</div></div></div>';
-    }
-    else if(st==='running') h+='<div class="cline">проверяю с ~30 точек российских провайдеров — до полутора минут…</div>';
-    else if(st==='error') h+=noteBox('<span>нет данных:</span> '+esc(r.msg||'сервис не ответил'), 'warn');
-    else h+='<div class="cline">Ещё не спрашивали.</div>';
-    // The link — the service's own page for this address: every probe by region, the registry, the hoster. A person's click
-    // sends the address there, as the button does — the line below says where it goes.
-    // A BUTTON, not `<a href>`: the address in a link's `href` is shown by the browser's status bar on hover and focus — under the
-    // streamer's mark too, while the same address is blurred in the Endpoint line (review s.121). The click builds the address.
-    var url=chbUrl(_chbHost), lnk=url ? '<button type="button" class="btn gh" data-sv="chblink">Открыть на cheburcheck.ru</button>' : '';
-    if(st!=='noip' && st!=='running') h+='<div class="acts"><button type="button" class="btn gh" data-sv="chb">'+icUse('i-refresh','s','',true)+(st==='none' ? 'Проверить' : 'Проверить ещё раз')+'</button>'+lnk+'</div>';
-    else if(lnk) h+='<div class="acts">'+lnk+'</div>';
-    return h+'<div class="cline"><span>Адрес сервера уходит на cheburcheck.ru — российский сервис, проверяет с ~30 точек российских провайдеров. Ответ он хранит до 3 ч.</span>'
-      + ((r.age!=null && st==='done') ? ' <span>Проверено</span> <span>'+esc(fmtAge(r.age|0))+'</span>.' : '')   // a check in flight has no «checked … ago»
-      + ' <span>Сервис не ответил или ответил не по форме — «нет данных», а не вердикт.</span></div>'
-      + '<div style="margin-top:11px">'+noteBox('<span>Карточка видна, потому что второе мнение включено в</span> <span class="nbr"><button type="button" class="ilink" data-cact="checks">«Проверке серверов»</button><span>.</span></span> <span>Выключено — её нет вовсе.</span>', 'info')+'</div></div>';
-  }
   // КАРТОЧКИ ПО ЗАПИСИ ПРОВЕРКИ — «адрес заблокирован» и плитка «напрямую» дороги — следуют за ней: проверка, сменившая вердикт,
   // перерисовывает их на месте. Только когда текст сменился: тик статуса зовёт это раз в 10 с, а пересоздание узла уносило бы фокус
   // с кнопки (сверка — с той же строкой, что нарисовала узел, а не с innerHTML: браузер отдаёт свою сериализацию).
@@ -19987,7 +20781,6 @@
     st.innerHTML=srvStatsHtml(tpt, name, act);
     if(tpt==='xray') srvFpPaint(body, name);
     srvColoLoad(body, chkGet(tpt,name));
-    srvChbLoad(body);
     srvRecCards(body, tpt, name, act);
     // Кнопки прогона — заперты, пока идёт СВОЙ прогон этого сервера: `data-na` держит их запертыми и после конца чужой занятости.
     var run=!!_srvRun[chkKey(tpt,name)];
@@ -20149,43 +20942,228 @@
       srvScrOpen(tpt+'/'+to);
     });
   }
-  // ЕДИНЫЙ инкрементальный пул проверок: гонит checkOne по списку items ([{tpt,name}]), держа не более
-  // ports.length параллельных egress-тестов (порт из пула = temp-socks для xray-test.sh, порт-уникальный
-  // файл; awg/hy2 порт не используют). Красит каждый спан ПО МЕРЕ ГОТОВНОСТИ (chkSet). onProgress(dn,tot,okN)
-  // — тик; onFinish(okN,msOf) — итог (msOf[name]=пинг рабочего / null у мёртвого, для сортировки). Прерывание
-  // — testSweepAbort (ставит closeModal): новые не стартуют, in-flight дорисуются, посчитанное остаётся.
-  // Общий для «Проверить все» (checkAllServers) и группы (checkGroupLive) — DRY.
-  function sweepChecks(items, ports, onProgress, onFinish){
-    var free=ports.slice(), C=free.length, msOf={}, unk={}, mem={}, told={}, again={}, dead=Object.create(null);
-    var i=0,run=0,dn=0,tot=items.length,okN=0,inapplicable=0,unsavedN=0,end=false;
-    items=items.slice();   // a server refused for memory goes to the end of OUR queue, not the caller's list
-    // `mem` — the router answered «short of memory» (xray-test.sh admission, `busy` + `mem`): no verdict about the server either,
-    // but it is not «the router did not answer» — the summary names it (review s.166). `told` — the router answered with another reason
-    // (a busy port, a swap in progress, no xray): no verdict, but not «no answer» either — «не проверено: N» (review s.166 r3).
-    // The first such answer turns the sweep to ONE check at a time and puts the server back once: six side by side on a tight router
-    // waited for each other past the router's minute and were refused — a share of servers never checked (review s.166 r2). The same
-    // for `queue` (the admission held by other runs the whole minute, memory not the reason — a slow start from a drive; s.166 r3).
-    function done(){ if(end) return; end=true; onFinish(okN, msOf, unk, mem, told, inapplicable, dead, unsavedN); }
+  // One bounded job at a time. A lost receipt, stale revision, or router
+  // refusal never becomes a negative egress measurement.
+  function xrayBatch(part, finish){
+    var misses=0, cancelling=false, deadline=null;
+    // A completed receipt is the teardown barrier for port 10818.
+    // Bound cancellation even if a status request itself never returns.
+    // Only the router can release the job's port. Ignore late replies.
+    testSweepCancel=cancel;
+    function cancel(){
+      if(deadline===null) deadline=setTimeout(function(){
+        if(testSweepCancel!==cancel) return;
+        testSweepAbort=tkL('проверка на роутере не остановилась — одиночные проверки пропущены',
+                           'The router check did not stop — individual checks skipped');
+        complete([]);
+      },15000);
+    }
+    function complete(rows,lanes,job){
+      testSweepCancel=null;
+      if(deadline!==null) clearTimeout(deadline);
+      finish(rows,lanes,job);
+    }
+    function lost(){ if(testSweepCancel===cancel){ testSweepAbort=true; complete([]); } }
+    function poll(job){
+      if(testSweepCancel!==cancel) return;
+      subPost({action:'xray_batch_status',job:job,stop:testSweepAbort||cancelling?1:0}).then(function(r){
+        if(testSweepCancel!==cancel) return;
+        if(r && r.running){ misses=0; later(job); }
+        else if(r && r.busy) refused(r);
+        else if(r && r.ok && Array.isArray(r.rows)) complete(r.rows,r.lanes,cancelling?'':job);
+        else missed(job);
+      },function(){ missed(job); });
+    }
+    function missed(job){
+      if(testSweepCancel!==cancel) return;
+      if(++misses>=3){ cancelling=true; cancel(); }
+      if(misses<6) later(job); else lost();
+    }
+    function later(job){ setTimeout(function(){ poll(job); },650); }
+    function refused(r){
+      testSweepAbort=tkL(r.msg,i18nStr(r.msg));
+      complete([]);
+    }
+    subPost({action:'xray_batch',items:part.map(function(it){return it.name+'.'+it.rev;}).join(',')}).then(function(r){
+      if(r && r.ok && /^[A-Za-z0-9]{6}$/.test(r.job||'')) later(r.job);
+      else if(r && r.busy) refused(r);
+      else lost();
+    },lost);
+  }
+  function sweepEgress(it, r, cb){
+    if(!r || r.stale || r.nobin || r.busy || !checkRev(it.rev) || r.rev!==it.rev ||
+        r.ok!==true || (r.saved!==false && (!Number.isSafeInteger(r.ts) || r.ts<=0))){
+      chkPaintKey('xray',it.name); cb(false,null,r,true); return;
+    }
+    delete _srvFpTry[chkKey('xray',it.name)];
+    chkSet('xray',it.name,{scope:'egress',st:'ok',method:'tun',ms:r.ms,ncmp:0},r);
+    cb(r.saved!==false, r, r, r.saved===false, false, '', r.saved===false?'egress':'');
+  }
+  function sweepChecks(items, ports, onProgress, onFinish, mode, recheckNegatives){
+    var free=ports.slice(), C=free.length, msOf={}, unk=Object.create(null), mem=Object.create(null), told=Object.create(null), again=Object.create(null), dead=Object.create(null);
+    var i=0,run=0,dn=0,tot=items.length,okN=0,inapplicable=0,unsavedN=0,unanswered=0,end=false,throttled=false;
+    var noted=[];
+    // Keep a measured miss until a fresh egress verdict replaces it.
+    // Refusal notes are transient, never evidence of a dead server.
+    _sweepNotes.forEach(function(note,k){ if(!note.measured) _sweepNotes.delete(k); });
+    items=items.slice();
+    var batches=[], passed=Object.create(null), order=Object.create(null);
+    if(mode==='full') items=items.filter(function(it){
+      if(it.tpt!=='xray') return true;
+      if(checkRev(it.rev)){
+        if(order[it.rev]===undefined) order[it.rev]=batches.length;
+        batches.push(it);
+      }
+      else record(it,false,null,null,true);
+      return false;
+    });
+    batches.sort(function(a,b){return order[a.rev]-order[b.rev];});
+    function done(){
+      if(end) return;
+      end=true;
+      // The same bytes can be saved under several names. A passing alias
+      // in this sweep contradicts a timeout, even across batch boundaries.
+      Object.keys(dead).forEach(function(n){ if(passed[dead[n].rev]) delete dead[n]; });
+      if(mode==='full') testSweepJob='';
+      onFinish(okN, msOf, unk, mem, told, inapplicable, dead, unsavedN, unanswered);
+      noted.forEach(function(name){
+        Array.prototype.forEach.call(pingSpans('xray',name),function(s){ paintCheck(s,'xray',name); });
+      });
+    }
+    function refused(r){
+      if(!r || !r.busy || !(r.mem || r.queue)) return false;
+      throttled=true; C=1;
+      return true;
+    }
+    function record(it,ok,c,r,unknown,blocked,deadRev,unsaved){
+        if(r && r.geo && r.busy && r.msg){
+          var key=chkKey('xray',it.name,it.rev);
+          if(!_sweepNotes.has(key)) _sweepNotes.set(key,{text:tkL(r.msg,i18nStr(r.msg))});
+          noted.push(it.name);
+          logLine('«'+cfgDisp('xray',it.name)+'»: '+r.msg,false);
+        }
+        if(mode==='full' && it.tpt==='xray' && it.rev){
+          // A write failure changes the saved count, never the evidence
+          // against deleting identical bytes. Endpoint pings do not count.
+          var pass=c && c.pool && c.ok===true ? c : r;
+          if(pass && pass.rev===it.rev && pass.ok===true && !pass.busy && !pass.nobin && !pass.stale)
+            passed[it.rev]=true;
+        }
+        if(unsaved){ unsavedN++; }
+        else if(ok){ okN++; msOf[it.name]=(c&&c.ms!=null?c.ms:9e8); } else if(blocked){ msOf[it.name]=9e8; } else if(endpointInapplicable(r) || (mode==='tcp' && r && r.method==='idle')){ inapplicable++; } else { msOf[it.name]=null; if(unknown) unk[it.name]=1; if(r && r.busy && r.mem) mem[it.name]=1; else if(r && (r.busy || r.nobin)) told[it.name]=1; }
+        var failed=c && c.pool && c.saved!==false ? c : r;
+        if(mode!=='tcp' && !unsaved && !ok && !unknown && deadRev && failed && failed.ok===false &&
+            /^(direct|[2-7])$/.test(failed.road)) dead[it.name]={rev:deadRev,road:failed.road};
+        dn++; if(onProgress) onProgress(dn,tot,okN);
+    }
+    // Same bytes can have different endpoint outcomes. Wait for every
+    // precheck, then request one trace per survivor on this lane.
+    function twins(group,port,previous){
+      var left=group.length, pending=[], n=group.length;
+      function ready(){
+        if(--left && !testSweepAbort){start(group[group.length-left]);return;}
+        n-=left;
+        if(!pending.length) return;
+        if(previous) previous.then(dispatch); else dispatch();
+      }
+      function dispatch(){
+        var first=pending[0], aliases=pending.slice(1).map(function(x){return x.name;});
+        function settle(r){
+          pending.forEach(function(x,j){
+            var row=r && r.rows && r.rows[j];
+            x.resolve(aliases.length===0 || (r && r.busy) ? r :
+              row && row.name===x.name && row.rev===group[0].rev ? row : null);
+          });
+        }
+        if(testSweepAbort){settle(null);return;}
+        var finished=subPost({action:'test_xray_server',port:port,name:first.name,job:testSweepJob,aliases:aliases.join(','),rev:group[0].rev}).then(settle,function(){settle(null);});
+        // On a single-engine router overlap just the next WAN precheck.
+        // Its trace waits for teardown and uses a separate pool port.
+        if(C===1 && run===1 && free.length && Array.isArray(items[i])){
+          run++; twins(items[i++],free.pop(),finished);
+        }
+      }
+      function start(it){
+        var sent=false;
+        checkOne(it.tpt,it.name,port,function(ok,c,r,u,b,d,s){
+          if(!sent) ready();
+          if(refused(r) && !again[it.name] && !testSweepAbort){ again[it.name]=1; items.push(it); }
+          else record(it,ok,c,r,u,b,d,s);
+          if(!--n){free.push(port);run--;nx();}
+        },it.rev,false,function(name){
+          sent=true;
+          return new Promise(function(resolve){pending.push({name:name,resolve:resolve});ready();});
+        });
+      }
+      start(group[0]);
+    }
     function nx(){
       if(testSweepAbort||i>=items.length){ if(run===0) done(); return; }
       if(run>=C) return;
       var it=items[i++], port=free.pop(); run++;
-      // unknown = «спросить роутер не вышло», а не «сервер мёртв»: держим ОТДЕЛЬНО от msOf
-      // (в сортировке такой сервер всё равно уезжает вниз — замера нет, — но удалять его
-      // как мёртвый нельзя: он мог не ответить ни разу за весь свип).
-      // `blocked` — адрес заблокирован провайдером: сервер ЖИВ (ответил через туннель) — не «мёртвый» для «Удалять мёртвые»;
-      // числа нет — в сортировке он внизу, как сервер без замера (ревью с.118).
-      checkOne(it.tpt, it.name, port, function(ok, c, r, unknown, blocked, deadRev, unsaved){
+      if(Array.isArray(it)){twins(it,port);return;}
+      function complete(ok, c, r, unknown, blocked, deadRev, unsaved){
         free.push(port); run--;
-        if(!ok && r && r.busy && (r.mem || r.queue) && !again[it.name] && !testSweepAbort){ again[it.name]=1; C=1; items.push(it); nx(); return; }
-        if(unsaved){ unsavedN++; }
-        else if(ok){ okN++; msOf[it.name]=(c&&c.ms!=null?c.ms:9e8); } else if(blocked){ msOf[it.name]=9e8; } else if(endpointInapplicable(r)){ inapplicable++; } else { msOf[it.name]=null; if(unknown) unk[it.name]=1; if(r && r.busy && r.mem) mem[it.name]=1; else if(r && (r.busy || r.nobin)) told[it.name]=1; }
-        if(!unsaved && !ok && !unknown && deadRev) dead[it.name]=deadRev;
-        dn++; if(onProgress) onProgress(dn,tot,okN); nx();
-      }, it.rev);
+        if(refused(r) && !again[it.name] && !testSweepAbort){ again[it.name]=1; items.push(it); nx(); return; }
+        record(it,ok,c,r,unknown,blocked,deadRev,unsaved); nx();
+      }
+      checkOne(it.tpt,it.name,port,complete,it.rev,mode==='tcp');
     }
-    if(!tot){ done(); return; }
-    for(var k=0;k<C&&k<items.length;k++) nx();
+    function nextBatch(){
+      if(testSweepAbort){ done(); return; }
+      if(!batches.length){
+        if(!items.length){ done(); return; }
+        for(var k=0;k<C&&k<items.length;k++) nx();
+        return;
+      }
+      // Still at most 30 outbounds. Allow up to four names per digest
+      // within a bounded form (96 long names fit the 32 KiB limit).
+      var counts=Object.create(null), distinct=0, size=0;
+      while(size<batches.length && size<96){
+        var rev=batches[size].rev;
+        if(!counts[rev]){ if(++distinct>30) break; counts[rev]=0; }
+        if(++counts[rev]>4) break;
+        size++;
+      }
+      var part=batches.splice(0,Math.max(30,size));
+      xrayBatch(part,function(rows,lanes,job){
+        if(job) testSweepJob=job;
+        // Use the headroom from the most recent teardown. For deletion
+        // rechecks keep at least two requests in flight on separate ports:
+        // the next can prepare while the existing Go admission queues it.
+        // A memory or queue refusal still returns the sweep to one lane.
+        if(!throttled && Number.isSafeInteger(lanes) && lanes>0) C=Math.min(ports.length,Math.max(lanes,recheckNegatives?2:1));
+        part.forEach(function(it,k){
+          var r=rows[k];
+          if(!r || r.name!==it.name || r.rev!==it.rev) r=null;
+          var limited=refused(r);
+          var negative=r && !r.busy && !r.nobin && !r.stale && (r.single || r.ok===false);
+          // A single without a measurement still needs its first check.
+          if(negative && !recheckNegatives && (!r.single || r.measured)){
+            if(r.measured) unanswered++;
+            else told[it.name]=1;
+            var key=chkKey('xray',it.name,it.rev);
+            if(r.measured || !_sweepNotes.has(key)){
+              var egress=chkEgress(chkGet('xray',it.name,it.rev));
+              _sweepNotes.set(key,{measured:!!r.measured,egressTs:egress ? +egress.ts : 0,text:r.measured
+                ? tkL('не ответил при проверке','did not respond during the check')
+                : tkL('не проверено','not checked')});
+            }
+            noted.push(it.name);
+            record(it,false,null,r,!r.measured);
+          }
+          else if(negative && r.share && job){
+            var tail=items[items.length-1];
+            if(Array.isArray(tail) && tail.length<4 && tail[0].rev===it.rev) tail.push(it);
+            else items.push([it]);
+          }
+          else if(negative || (limited && (r.mem || recheckNegatives))){ items.push(it); }
+          else sweepEgress(it,r,function(ok,c,d,u,b,rev,unsaved){record(it,ok,c,d,u,b,rev,unsaved);});
+        });
+        nextBatch();
+      });
+    }
+    nextBatch();
   }
   // Проверить ВСЕ серверы ТЕКУЩЕЙ вкладки (awg/xray/hy2 — не все разом; на awg-вкладке пингуем только
   // awg и т.д.). xray — карточки .srv2 (пинг + реальный выход), awg/hy2 — строки .srv (пинг эндпоинта).
@@ -20214,9 +21192,9 @@
   function updQuiet(){ return Date.now()<updBusyTill; }
   function bgPingOne(tpt, name, cb){
     fetchJson('/cgi-bin/ping?auto=1&one='+encodeURIComponent(name)+'&tpt='+encodeURIComponent(tpt)).then(function(d){
-      if(d && d.dns_scan_busy){ if(cb) cb(false,true); return; }
+      if(d && (d.dns_scan_busy || d.busy)){ if(cb) cb(false,true); return; }
       var c=(d.configs||[])[0]||null, r=pingRec(c);
-      if(c && (c.method==='busy' || c.method==='idle')){ if(cb) cb(false); return; }   // the router did not measure now — no verdict (see checkOne)
+      if(!c || c.method==='busy' || c.method==='idle' || !Number.isSafeInteger(c.ts) || c.ts<=0 || (c.pool && c.ok!==(c.ms!=null))){ if(cb) cb(false); return; }   // the router did not measure now — no verdict (see checkOne)
       if(r.st==='ok') delete r.mbps;
       chkSet(tpt, name, r, c);
       if(cb) cb(r.st==='ok');
@@ -20235,7 +21213,10 @@
       if(!d){ bgSweepRun=false; return; }
       var items=[];
       ((d&&d.awg&&d.awg.servers)||[]).forEach(function(n){ items.push({tpt:'awg',name:n}); });
-      ((d&&d.xray&&d.xray.servers)||[]).forEach(function(n){ items.push({tpt:'xray',name:n}); });
+      ((d&&d.xray&&d.xray.servers)||[]).forEach(function(n){
+        var m=d.xray.meta;
+        if(m && Object.prototype.hasOwnProperty.call(m,n) && m[n] && !m[n].unsupported) items.push({tpt:'xray',name:n});
+      });
       ((d&&d.hy2&&d.hy2.servers)||[]).forEach(function(n){ items.push({tpt:'hy2',name:n}); });
       ((d&&d.trusttunnel&&d.trusttunnel.servers)||[]).forEach(function(n){ items.push({tpt:'trusttunnel',name:n}); });
       if(!items.length){ bgSweepRun=false; return; }
@@ -20281,7 +21262,7 @@
   function balReset(){ balStreak=0; balTarget=''; }
   function balancerConsider(d){
     if(!PREFS.balancer || !(PREFS.autoping_min>0)) { balReset(); return; }
-    if(busy || testSweepRun || speedSweepRun) return;              // идёт ручное действие — не лезем
+    if(busy || memChecking || testSweepRun || speedSweepRun) return; // идёт ручное действие — не лезем
     var t=cur.transport;
     if(!TPT_LABEL[t]){ balReset(); return; }
     if(Date.now()-balLastSwitch < BAL_COOLDOWN) return;            // остываем после прошлого switch
@@ -20298,6 +21279,7 @@
       // Конфиг, чей ключ держит ВЫХОД, основному не кандидат: роутер откажет (slots.sh key-holder), а балансер повторял бы
       // отказ каждые полчаса. Держатель «main» — сам основной (его конфиг или копия) — не помеха.
       if(t==='awg' && srvHeldByExit(grp.held, n)) return;
+      if(t==='xray' && ((grp.meta && grp.meta[n] && grp.meta[n].unsupported) || (n===act && grp.active_unsupported))) return;
       var rev=cfgRev(d,t,n), ms=balMs(t,n,rev);
       if(ms!=null && balTun(t,n,rev)===amt && (bm===null || ms<bm)){ bm=ms; best=n; }
     });
@@ -20323,12 +21305,34 @@
   function btnSay(b, t){ if(!b) return; var l=b.querySelector('.lbl'); (l||b).textContent=t; }
   function srvSweepText(done,total,working,stopping){
     var prefix=stopping?(LANG==='en'?'Stopping…':'Останавливаю…'):(LANG==='en'?'Checking':'Проверка идёт');
-    return prefix+' · '+done+'/'+total+' · '+(LANG==='en'?'working ':'рабочих ')+working;
+    var fast=srvCheckMode()==='tcp';
+    return prefix+' · '+done+'/'+total+' · '+(fast?(LANG==='en'?'responded ':'ответили '):(LANG==='en'?'working ':'рабочих '))+working;
   }
   var srvSweep=null;
-  function srvSweepHtml(){
-    return '<div class="srv-bulk-progress wfull" hidden><span role="status" translate="no"></span>'
+  function srvCheckMode(){
+    var el=document.getElementById('srv-check-mode');
+    return el && el.value==='tcp' ? 'tcp' : 'full';
+  }
+  function srvSweepHtml(onlyMode){
+    var picker='<div class="srv-check-picker wfull"><select id="srv-check-mode" class="inp" aria-label="Режим проверки">'
+      + '<option value="full">Полная проверка</option><option value="tcp">Быстрый пинг (TCP)</option></select>'
+      + '<span class="tiny">Быстрый пинг проверяет только доступность адреса. Выход через Xray не проверяется, удаление не предлагается.</span></div>';
+    if(onlyMode) return picker;
+    return picker+'<div class="srv-bulk-progress wfull" hidden><span role="status" translate="no"></span>'
       + '<button type="button" class="btn sm gh" id="srv-check-stop">Остановить</button></div>';
+  }
+  var testSweepJob='', testSweepCancel=null;
+  function stopSweep(){
+    testSweepAbort=true;
+    if(testSweepCancel){ testSweepCancel(); return; }
+    // During shared fallback there is no poller. Reuse the completed
+    // ticket's stop flag for all outstanding trace waves.
+    if(testSweepJob) subPost({action:'xray_batch_status',job:testSweepJob,stop:1}).catch(function(){});
+  }
+  function sweepSummary(m,ok){
+    if(typeof testSweepAbort==='string'){ m=testSweepAbort; ok=false; }
+    showToast(m,ok); logLine(m,ok);
+    return m;
   }
   function srvSweepPaint(body){
     body=body||document.getElementById('modal-body');
@@ -20337,11 +21341,13 @@
     progress.hidden=!srvSweep;
     var button=body.querySelector('#srv-ping-btn');
     if(button){ button.disabled=!!srvSweep; btnSay(button, srvSweep?'проверяю…':'Проверить все'); }
+    var picker=body.querySelector('#srv-check-mode');
+    if(picker) picker.disabled=!!srvSweep;
     var stop=progress.querySelector('#srv-check-stop');
     if(!srvSweep){ stop.onclick=null; return; }
     progress.querySelector('[role="status"]').textContent=srvSweepText(srvSweep.done,srvSweep.total,srvSweep.working,testSweepAbort);
     stop.disabled=testSweepAbort;
-    stop.onclick=function(){ testSweepAbort=true; srvSweepPaint(); };
+    stop.onclick=function(){ stopSweep(); srvSweepPaint(); };
   }
   function srvSweepProgress(done,total,working){
     srvSweep={done:done,total:total,working:working};
@@ -20357,7 +21363,9 @@
     if(srvRunRefuse()) return;
     var tabEl=document.querySelector('#modal-body .srv-tab.on');
     var tab=tabEl?tabEl.getAttribute('data-tab'):'xray';
-    if(tab==='xray' && engineMissing('xray')) return;   // xray-выход без бинаря — не гоняем, врало бы «недоступен»
+    var mode=srvCheckMode();
+    var recheckNegatives=mode==='full' && tab==='xray' && !!PREFS.del_dead_after_test;
+    if(mode!=='tcp' && tab==='xray' && engineMissing('xray')) return;   // xray-выход без бинаря — не гоняем, врало бы «недоступен»
     var panel=document.querySelector('#modal-body .srv-tab-panel[data-tab="'+tab+'"]');
     if(!panel){ showToast('нет вкладки для проверки', false); return; }
     var items=srvItemsIn(panel,tab);
@@ -20369,14 +21377,14 @@
     logLine('→ проверка серверов ('+tlabel+', '+items.length+')', null);
     sweepChecks(items, [10812,10813,10814,10815,10816,10817],
       srvSweepProgress,
-      function(okN, msOf, unk, mem, told, inapplicable, dead, unsaved){
+      function(okN, msOf, unk, mem, told, inapplicable, dead, unsaved, unanswered){
         srvSweepFinish();
         panel=document.querySelector('#modal-body .srv-tab-panel[data-tab="'+tab+'"]');
         var nUnk=0, nMem=0, nTold=0, uu; for(uu in unk){ if(mem[uu]) nMem++; else if(told[uu]) nTold++; else nUnk++; }
         // «Не ответил РОУТЕР» называем своими словами: без этого такие серверы выглядели как
         // мёртвые (и предлагались к удалению), хотя про них ничего не известно.
-        var m='проверка: рабочих '+okN+' из '+items.length+(inapplicable?(' · '+sweepInapplicable(inapplicable)):'')+(nUnk?(' · без ответа роутера: '+nUnk):'')+(nTold?(' · не проверено: '+nTold):'')+(nMem?(' · не проверено, роутеру мало памяти: '+nMem):'')+(unsaved?(' · не сохранено на роутере: '+unsaved):'')+(testSweepAbort?' (прервано)':'');
-        showToast(m, okN>0); logLine(m, okN>0);
+        var m=(mode==='tcp'?'пинг: ответили ':'проверка: рабочих ')+okN+' из '+items.length+(inapplicable?(' · '+sweepInapplicable(inapplicable)):'')+(nUnk?(' · без ответа роутера: '+nUnk):'')+(nTold?(' · не проверено: '+nTold):'')+(nMem?(' · не проверено, роутеру мало памяти: '+nMem):'')+(unsaved?(' · не сохранено на роутере: '+unsaved):'')+(testSweepAbort?' (прервано)':'');
+        sweepSummary(m+(unanswered?' · не ответили при проверке: '+unanswered:''),okN>0);
         // Сортировка «рабочие вверх» — только для xray-карточек (внутри каждой группы). Пропуск при abort.
         if(panel && PREFS.sort_after_test && !testSweepAbort && tab==='xray'){
           srvSortPages(panel,function(a,b){
@@ -20391,16 +21399,16 @@
           });
         }
         // «Удалять мёртвые» — только xray (у них есть реальный тест выхода). Пропуск при abort. Путь один с экраном проверки.
-        if(PREFS.del_dead_after_test && !testSweepAbort && tab==='xray'){
+        if(recheckNegatives && PREFS.del_dead_after_test && !testSweepAbort){
           sweepDelDead(dead, navIfShown('cn-servers', openServers));
         }
-      });
+      },mode,recheckNegatives);
   }
   // «УДАЛЯТЬ МЁРТВЫЕ» ПОСЛЕ ПРОВЕРКИ — один путь на вкладку «Серверов» и экран «Проверка серверов». Мёртвый — тот, о ком роутер
   // СКАЗАЛ «не работает». Сервер, чью проверку не удалось даже отправить (unk), в список удаления не попадает НИКОГДА: панель про
   // него ничего не знает, а удаление конфига необратимо. Активный (`act`) не трогаем. `after` — перерисовка показанного экрана.
   function sweepDelDead(observed, after){
-    var cand=Object.keys(observed).filter(function(n){ return checkRev(observed[n]) && !isPremSrv(n); });
+    var cand=Object.keys(observed).filter(function(n){ return checkRev(observed[n] && observed[n].rev) && !isPremSrv(n); });
     if(!cand.length) return;
     // АКТИВНЫЙ — ПО СВЕЖЕМУ ОТВЕТУ РОУТЕРА, а не по отрисовке: пока шёл прогон, сервер мог сменить балансер или сторож, и защита
     // прежнего активного отдала бы на удаление нынешний — обрыв туннеля (ревью шага 3c-3, круг 1). Не узнали — не удаляем ничего.
@@ -20410,7 +21418,10 @@
       // посреди проверки недопустимы (ревью шага 3c-3, круг 2).
       if(!navHere(np) || busy || testSweepRun || speedSweepRun){ showToast('мёртвые серверы не удалены: пока роутер отвечал, экран сменился или начался другой прогон', false); return; }
       if(!l || typeof l!=='object' || l.error || l.need_login || !l.xray){ showToast('не удалось узнать активный сервер — мёртвые не удалены', false); return; }
-      var act=l.xray.active||'', dead=cand.filter(function(n){ return n!==act && cfgRev(l,'xray',n)===observed[n]; });
+      var act=l.xray.active||'', dead=cand.filter(function(n){
+        return n!==act && cfgRev(l,'xray',n)===observed[n].rev && l.roads &&
+          (l.roads['xray/'+n]||'direct')===observed[n].road;
+      });
       if(!dead.length || !askConfirm('Удалить мёртвые серверы Xray ('+dead.length+')?\n\n'+dead.slice(0,15).join('\n')+(dead.length>15?'\n… и ещё '+(dead.length-15):'')+'\n\nАктивный сервер не трогается. Отменить нельзя.')) return;
       setBusy(true,'удаляю мёртвые…');
       // Удалённым считаем то, что роутер ПОДТВЕРДИЛ: отказ и сбой сети — не удаление, и кэш такого сервера не трогаем.
@@ -20420,9 +21431,9 @@
           setBusy(false);
           var m='удалено мёртвых: '+gone.length+(bad?(' · не удалось: '+bad):'');
           showToast(m, !bad); logLine(m, !bad);
-          gone.forEach(function(n){ chkDrop('xray',n,observed[n]); }); setTimeout(after, 400); return;
+          gone.forEach(function(n){ chkDrop('xray',n,observed[n].rev); }); setTimeout(after, 400); return;
         }
-        subPost({action:'del_xray_server', name:dead[j], rev:observed[dead[j]]}).then(function(r){ if(r && r.ok) gone.push(dead[j]); else bad++; delNext(j+1); }, function(){ bad++; delNext(j+1); });
+        subPost({action:'del_xray_server', name:dead[j], rev:observed[dead[j]].rev, road:observed[dead[j]].road}).then(function(r){ if(r && r.ok) gone.push(dead[j]); else bad++; delNext(j+1); }, function(){ bad++; delNext(j+1); });
       })(0);
     }, function(){ showToast('не удалось узнать активный сервер — мёртвые не удалены', false); });
   }
@@ -20448,25 +21459,25 @@
     if(!items.length){ showToast('в группе нет серверов', false); return; }
     // Бинарь спрашиваем ТОЛЬКО за Xray: его проверка — реальный выход через временный socks, а у Hysteria2 это пинг
     // эндпоинта, и он бинаря не требует. Прежний безусловный гейт запрещал проверку подписке без Xray-серверов.
-    if(items.some(function(i){ return i.tpt==='xray'; }) && engineMissing('xray')) return;
+    var mode=srvCheckMode();
+    if(mode!=='tcp' && items.some(function(i){ return i.tpt==='xray'; }) && engineMissing('xray')) return;
     Array.prototype.forEach.call(acc.querySelectorAll('.srv-ping'), function(s){ s.textContent='…'; s.style.color='var(--text-tertiary)'; s.title=''; });
     testSweepRun=true; testSweepAbort=false;
-    logLine('→ проверка группы ('+items.length+' серв.): пинг + реальный выход', null);
+    logLine('→ проверка группы ('+items.length+' серв.)', null);
     srvSweepProgress(0,items.length,0);
     sweepChecks(items, [10812,10813,10814],
       srvSweepProgress,
-      function(okN, msOf, unk, mem, told, inapplicable, dead, unsaved){
+      function(okN, msOf, unk, mem, told, inapplicable, dead, unsaved, unanswered){
         srvSweepFinish();
         acc=document.querySelector('#modal-body .sub-acc[data-tag="'+tag+'"]');
         var body=acc && acc.querySelector('.sub-body');
         var nUnk=0, nMem=0, nTold=0, uu; for(uu in unk){ if(mem[uu]) nMem++; else if(told[uu]) nTold++; else nUnk++; }
-        var m='проверка группы: рабочих '+okN+' из '+items.length+(inapplicable?(' · '+sweepInapplicable(inapplicable)):'')+(nUnk?(' · без ответа роутера: '+nUnk):'')+(nTold?(' · не проверено: '+nTold):'')+(nMem?(' · не проверено, роутеру мало памяти: '+nMem):'')+(unsaved?(' · не сохранено на роутере: '+unsaved):'')+(testSweepAbort?' (прервано)':'');
-        showToast(m, okN>0); logLine(m, okN>0);
-        if(sort && body && !testSweepAbort){ srvSortPages(acc,function(a,b){ var x=msOf[a], y=msOf[b]; return (x==null?Infinity:x)-(y==null?Infinity:y); });
-          var chips=[].slice.call(body.querySelectorAll(':scope > .srv2'));
-          chips.sort(function(a,b){ var x=msOf[a.getAttribute('data-name')], y=msOf[b.getAttribute('data-name')]; return (x==null?Infinity:x)-(y==null?Infinity:y); });
-          reorderInPlace(chips); }
-      });
+        var m=(mode==='tcp'?'пинг: ответили ':'проверка группы: рабочих ')+okN+' из '+items.length+(inapplicable?(' · '+sweepInapplicable(inapplicable)):'')+(nUnk?(' · без ответа роутера: '+nUnk):'')+(nTold?(' · не проверено: '+nTold):'')+(nMem?(' · не проверено, роутеру мало памяти: '+nMem):'')+(unsaved?(' · не сохранено на роутере: '+unsaved):'')+(testSweepAbort?' (прервано)':'');
+        sweepSummary(m+(unanswered?' · не ответили при проверке: '+unanswered:''),okN>0);
+        if(sort && body && !testSweepAbort) srvSortGroup(acc,function(a,b){
+          var x=msOf[a], y=msOf[b]; return (x==null?Infinity:x)-(y==null?Infinity:y);
+        });
+      },mode);
   }
   // ---- СОРТИРОВКА ПО КЭШУ (без повторной проверки). Ответ на «пинговал раньше, а сортировки не
   //      было» — не гоняем сеть заново, лишь пере-упорядочиваем карточки по УЖЕ измеренному в CHK.
@@ -20477,25 +21488,30 @@
       if(metric==='speed'){ var xs=(ca.mbps!=null?+ca.mbps:-1), ys=(cb.mbps!=null?+cb.mbps:-1); return ys-xs; }
       var xp=(ca.st==='ok'&&ca.ms!=null?+ca.ms:Infinity), yp=(cb.st==='ok'&&cb.ms!=null?+cb.ms:Infinity); return xp-yp;
   }
-  function cmpCache(metric){
-    return function(a,b){ return srvCacheCompare(metric,a.getAttribute('data-name'),b.getAttribute('data-name')); };
+  function sortCardsIn(par, compare){
+    if(!par) return 0;
+    var kids=Array.from(par.children).filter(function(card){ return card.classList.contains('srv2'); });
+    kids.sort(function(a,b){ return compare(a.getAttribute('data-name'),b.getAttribute('data-name')); });
+    reorderInPlace(kids);
+    return kids.length;
   }
-  function sortCardsIn(par, metric){
-    if(!par) return 0; var kids=[].slice.call(par.querySelectorAll(':scope > .srv2')); if(kids.length<2) return kids.length;
-    kids.sort(cmpCache(metric)); reorderInPlace(kids); return kids.length;
+  function srvSortGroup(acc, compare){
+    var count=srvSortPages(acc,compare);
+    Array.prototype.forEach.call(acc.querySelectorAll('.srv-grid'),function(root){ if(!root.hasAttribute('data-srv-page')) count+=sortCardsIn(root,compare); });
+    return count;
   }
   function sortGroupByCache(tag, metric){
     var acc=document.querySelector('#modal-body .sub-acc[data-tag="'+tag+'"]'); if(!acc) return;
     sectOpenSet(acc, true);
-    var n=sortCardsIn(acc.querySelector('.sub-body'), metric)+srvSortPages(acc,function(a,b){return srvCacheCompare(metric,a,b);});
-    Array.prototype.forEach.call(acc.querySelectorAll('.srv-country-rows'),function(root){n+=sortCardsIn(root,metric);});
+    var n=srvSortGroup(acc,function(a,b){ return srvCacheCompare(metric,a,b); });
     showToast('сортировка по '+(metric==='speed'?'скорости':'пингу')+(n>1?'':' — недостаточно карточек'), n>1);
   }
   function sortXrayByCache(metric){
     var panel=document.querySelector('#modal-body .srv-tab-panel[data-tab="xray"]'); if(!panel) return;
-    var seen=[], tot=srvSortPages(panel,function(a,b){return srvCacheCompare(metric,a,b);});
+    var compare=function(a,b){ return srvCacheCompare(metric,a,b); };
+    var seen=[], tot=srvSortPages(panel,compare);
     [].slice.call(panel.querySelectorAll('.srv2')).forEach(function(ch){
-      var par=ch.parentElement; if(!par||par.hasAttribute('data-srv-page')||seen.indexOf(par)>=0) return; seen.push(par); tot+=sortCardsIn(par, metric);
+      var par=ch.parentElement; if(!par||par.hasAttribute('data-srv-page')||seen.indexOf(par)>=0) return; seen.push(par); tot+=sortCardsIn(par,compare);
     });
     showToast('сортировка по '+(metric==='speed'?'скорости':'пингу')+' ('+tot+')', tot>0);
   }
@@ -20696,7 +21712,7 @@
   // canAct — из canActivate(grp): БИНАРЬ есть. Отсутствие секрет-конфига активации не мешает —
   // она его и создаёт (см. разбор у canActivate).
   function activateServer(tpt, name, canAct, subs, rev){
-    if(busy) return;
+    if(busy || memChecking) return;
     if(!canAct){
       showToast(names[tpt]+' не установлен на роутере — поставьте его в «Компонентах»', false);
       logLine(names[tpt]+': транспорт не установлен (нет бинаря) — карточка «Компоненты»', false);
@@ -20752,7 +21768,7 @@
   // который лечит повтор, а не «ответил не то» — и не выход из панели (обёртка fetch рисует форму входа только на 403).
   function fetchJson(url, signal){ return fetch(url,{cache:'no-store',signal:signal||undefined}).then(function(r){
                              if(r.status===503) throw netErr(new Error('роутер занят — повторите через несколько секунд'));
-                             if(!r.ok) throw new Error('роутер ответил '+r.status); return jsonBody(r); },
+                             if(!r.ok) throw Object.assign(new Error('роутер ответил '+r.status),{status:r.status}); return jsonBody(r); },
                            function(e){ throw netErr(e); }); }
   // `data-loading` — примета «это ещё не ответ» для подпорки высоты при перерисовке (разбор у scrHold).
   function loading(body){ body.innerHTML='<div data-loading="1" style="color:var(--text-secondary);font-size:13px">Загрузка…</div>'; }
@@ -20969,6 +21985,35 @@
     if(d && d.ok && d.sta) d.sta.forEach(function(st){ if(st.ip) by[st.ip]=st; });
     return by;
   }
+  function wiredIndex(d){
+    var by=Object.create(null);
+    if(d && Array.isArray(d.wired)) d.wired.forEach(function(link){ by[link.mac]=link; });
+    return by;
+  }
+  function devConnection(dev, st, wired, holdMismatch){
+    if(dev.self) st=null;
+    var mac=String(dev.mac||'').toLowerCase(), stationMac=String((st && st.mac)||'').toLowerCase();
+    // Independent snapshots can disagree about who owns an IP address.
+    var mismatch=mac && stationMac ? stationMac!==mac : !!holdMismatch;
+    var port=dev.online && !dev.self && !mismatch && mac && wired ? wired[mac] : null;
+    var stale=!!(port && st && wsStale(st));
+    return {st:!mismatch && !stale ? st : null, wired:port, mismatch:mismatch, stale:stale};
+  }
+  function devLinkIcon(st, wired){ return st ? 'i-wifi' : wired ? 'i-eth' : 'i-dev'; }
+  function wiredLine(link){
+    var wired=link.wired;
+    if(!wired) return '';
+    var parts=['Через LAN'];
+    var port=wired.port ? wired.port.replace(/ *\(/,' (') : wired.lan;
+    if(port) parts.push('Порт '+port);
+    else if(wired.ifc) parts.push(wired.ifc);
+    if(wired.speed>0) parts.push(wired.speed>=1000 ? (wired.speed/1000)+' Гбит/с' : wired.speed+' Мбит/с');
+    if(link.stale) parts.push('Данные Wi-Fi устарели');
+    return '<span>'+esc(parts.join(' · '))+'</span>';
+  }
+  function devLinkLine(link){
+    return link.st ? wsLine(link.st) : (link.wired ? '<div style="margin-top:2px;font-size:11px;color:var(--text-tertiary)">'+wiredLine(link)+'</div>' : '');
+  }
   // Таблица драйвера помнит УШЕДШИХ: на живом роутере замерена станция с idle 35480 с при
   // существующей строке. Прятать нельзя — сонный ТВ выглядит так же; помечаем, чтобы цифры
   // не читались как текущие.
@@ -21004,6 +22049,13 @@
   // тело заново, захваченный узел отцепляется, и цикл по нему умер бы после первого же клика. Узлы ищем заново на каждом
   // тике, поколение сверяем. Первый ответ экран уже нарисовал сам (он пришёл вместе с устройствами) — тик ждёт 5 с.
   // ОТКАЗ ОПРОСА — НЕ «УСТРОЙСТВО ОТКЛЮЧИЛОСЬ»: строка и подробности остаются прошлыми, их сменит следующий ответ.
+  function dvRefreshIdentity(L){
+    if(!(L.net && L.net.mismatch)){ L.identityRefresh=false; return; }
+    if(!L.identityRefresh){
+      L.identityRefresh=true;
+      openDevice();
+    }
+  }
   function wsTick(ip, myGen){
     if(myGen!==wsGen) return;
     if(!screenAlive(document.getElementById('dv-ws'))) return;
@@ -21011,15 +22063,19 @@
       if(myGen!==wsGen) return;
       var ln=document.getElementById('dv-ws');
       if(!screenAlive(ln)) return;
-      if(d && d.ok){
-        var st=wsIndex(d)[ip], box=document.getElementById('ws-box'), dt=document.getElementById('dv-wsd');
-        ln.innerHTML=st ? wsLine(st) : '';          // проводное или ушедшее из эфира — строки нет вовсе
-        if(box) box.innerHTML=st ? wsHtml(st) : '';
-        if(dt) dt.hidden=!st;
-        if(_dvLast && _dvLast.ip===ip && _dvLast.wf){
-          var nn=dvNet(_dvLast.dev, st||null, _dvLast.wf);
-          if(dvNetKey(nn)!==dvNetKey(_dvLast.net)){ _dvLast.net=nn; dvFactsPaint(); }
-        }
+      var L=_dvLast;
+      if(L && L.ip===ip){
+        // Polls use a single sample so a failed source cannot uncover an older, hidden link.
+        var link=devConnection(L.dev, wsIndex(d)[ip], wiredIndex(d), L.net && L.net.mismatch);
+        var box=document.getElementById('ws-box'), dt=document.getElementById('dv-wsd');
+        if(box) box.innerHTML=link.st ? wsHtml(link.st) : '';
+        if(dt) dt.hidden=!link.st;
+        var nn=dvNet(L.dev, link, L.wf, !(d && d.ok));
+        if(dvNetKey(nn)!==dvNetKey(L.net)){ L.net=nn; dvFactsPaint(); }
+        ln.innerHTML=devLinkLine(link);
+        var icon=document.getElementById('dv-link-icon');
+        if(icon) icon.innerHTML=icUse(devLinkIcon(link.st, link.wired),'','',true);
+        dvRefreshIdentity(L);
       }
       setTimeout(function(){ wsTick(ip, myGen); }, 5000);
     });
@@ -21069,11 +22125,13 @@
   // VPN» (ревью шага 4b, круг 2: экран уверенно писал «в туннель» на отказе секции, а у гостевой пропадала строка сети).
   // `wsFail` — не пришла секция СТАНЦИЙ: «станции нет» тогда не значит «кабель». Если у какого-то интерфейса своё правило (мимо или в
   // VPN), устройство может сидеть на нём — режим сети не известен (ревью шага 4b, круг 3: отказ давал уверенный вердикт кабеля).
-  function dvNet(dev, st, wf, wsFail){
+  function dvNet(dev, link, wf, wsFail){
+    if(link.mismatch) return {unk:true, mismatch:true};
+    var st=link.st;
     var wok=!!wf && !wf.__fail && !rpBadResp(wf) && Array.isArray(wf.ifaces), im=null;
     if(!wok && (dvIsGuest(dev.ip) || st)) return {guest:dvIsGuest(dev.ip), ssid:(st && st.ssid) || '', ifc:(st && st.ifc) || '', mode:null, imode:null, unk:true};
     var ruled=wok && wf.ifaces.some(function(o){ return o.bypassed===true || o.bypassed==='true' || o.forced===true || o.forced==='true'; });
-    if(!st && wsFail && ruled) return {guest:dvIsGuest(dev.ip) && (wf.guest_present===true || wf.guest_present==='true'), ssid:'', ifc:'', mode:(dvIsGuest(dev.ip) ? (wf.guest||'split') : null), imode:null, unk:true};
+    if(!st && (wsFail || link.stale) && ruled) return {guest:dvIsGuest(dev.ip) && (wf.guest_present===true || wf.guest_present==='true'), ssid:'', ifc:'', mode:(dvIsGuest(dev.ip) ? (wf.guest||'split') : null), imode:null, unk:true};
     if(wok && st && st.ifc) wf.ifaces.forEach(function(o){ if(o.ifc===st.ifc) im=(o.bypassed===true||o.bypassed==='true') ? 'bypass' : ((o.forced===true||o.forced==='true') ? 'force' : 'split'); });
     if(dvIsGuest(dev.ip) && wok && (wf.guest_present===true || wf.guest_present==='true'))
       return {guest:true, ssid:(st && st.ssid) || '', ifc:(st && st.ifc) || '', mode:wf.guest||'split', imode:im};
@@ -21088,6 +22146,7 @@
   function dvWho(dev, net){
     // Keep the stored mode for management, but never infer a LAN client's route from a router-owned address.
     if(dev.self) return 'self';
+    if(net && net.mismatch) return '?';
     var m=dev.mode, g=!!(net && net.guest), im=net ? (g ? net.imode : net.mode) : null;
     // Гостевая «мимо» известна из секции сетей и сильнее всего — неизвестный интерфейс её не отменяет.
     if(g && net.mode==='bypass') return 'guest';
@@ -21322,20 +22381,19 @@
   // ── ШАПКА ЭКРАНА ─────────────────────────────────────────────────────────────────────────────────
   // Раскрыты ли подробности Wi-Fi — вид экрана, как вкладка: перерисовка после действия их не сворачивает.
   var _dvWsOpen=false;
-  function dvHeadHtml(dev, st, nP, tab){
-    var nm=devName(dev); if(nm==='—') nm=dev.ip;
+  function dvHeadHtml(dev, link, nP, tab){
+    var nm=devName(dev), st=link.st; if(nm==='—') nm=dev.ip;
     // «Переименовать» — метка ПАНЕЛИ по MAC (dev-names.sh): у строки без MAC привязать её не к чему, и кнопки нет. Своё имя
     // стоит вместо имени из аренды, поэтому то, что устройство сообщает о себе само, показываем рядом — «в сети «…»».
     var rn=!!dev.mac;
-    return '<div class="card wfull dv-hd"><div class="dv-top'+(rn?' dv-act':'')+'"><span class="av">'+icUse('i-dev','','',true)+'</span><div class="grow">'
+    return '<div class="card wfull dv-hd"><div class="dv-top'+(rn?' dv-act':'')+'"><span class="av" id="dv-link-icon">'+icUse(devLinkIcon(st, link.wired),'','',true)+'</span><div class="grow">'
       + '<div class="dv-nm"><span class="sens" translate="no">'+esc(nm)+'</span>'+devFlags(dev)+'</div>'
       + '<div class="dv-meta"><span class="sens">'+esc(dev.ip)+'</span>'
       + (dev.mac ? ' · <span class="sens">'+esc(dev.mac.toUpperCase())+'</span>' : '')
       + ((dev.alias && dev.host && dev.alias!==dev.host) ? ' · <span>имя в сети</span> «<span class="sens" translate="no">'+esc(dev.host)+'</span>»' : '')
-      + ' · '+(dev.online ? '<span class="dv-on">● онлайн</span>' : '<span>не в сети</span>')+'</div>'
-      // Строка и подробности Wi-Fi — у станции; у проводного устройства их нет вовсе (узлы есть — их зажжёт тик, если оно
-      // появится в эфире). Заголовок «Как подключено…» над пустотой был бы хуже, чем его отсутствие.
-      + '<div id="dv-ws">'+(st ? wsLine(st) : '')+'</div></div>'
+      + ' · '+(dev.online ? '<span class="dv-on">● онлайн</span>' : '<span>не в сети</span>')
+      + (rn && !dev.stale ? '<span id="dv-load" data-mac="'+esc(dev.mac.toLowerCase())+'"></span>' : '')+'</div>'
+      + '<div id="dv-ws">'+devLinkLine(link)+'</div></div>'
       + (rn ? '<button type="button" class="btn gh" data-dva="rename">Переименовать</button>' : '')+'</div>'
       + devPinHtml(dev)
       + '<details class="dv-wsd" id="dv-wsd"'+(st?'':' hidden')+(_dvWsOpen?' open':'')+'><summary>Как подключено по Wi-Fi</summary><div id="ws-box">'+(st ? wsHtml(st) : '')+'</div></details>'
@@ -21567,7 +22625,7 @@
   // Сервер — тоже факт чипа «в туннель» (`rpDir`): сменился (вручную, откатом, резервом) — чипы обязаны назвать новый (ревью пачки 5, круг 1).
   function dvCurKey(){
     var offPaths=cur.vpnOff ? JSON.stringify([cur.exitsKeptLive, cur.exitsPaths, cur.exitsDead]) : '';
-    return [cur.live, cur.configured, cur.vpnOff, cur.dead, cur.full, cur.transport, (cur.fo||{}).standing, cur.exitsOn, cur.exitsBad, vpnSrvName(), offPaths].join('|');
+    return [cur.live, cur.configured, cur.vpnOff, cur.dead, cur.full, cur.transport, (cur.fo||{}).standing, cur.exitsOn, cur.exitsBad, vpnSrvName(), offPaths, cur.ksActive, cur.ksPartial, cur.ksDirect].join('|');
   }
   // Перерисовать ФАКТЫ экрана по `_dvLast` — поверх, не трогая форм и кнопок: строку «Весь остальной трафик», «Наследует», лестницу,
   // хвост исключения и чипы своих правил и портов (они тоже факт пути — dvDirChip).
@@ -21596,7 +22654,7 @@
   }
   // Сеть устройства — по ИНТЕРФЕЙСУ станции: станция перешла на другой (диапазон, сеть) — факты экрана другие (ревью шага 4b,
   // круг 2: подробности Wi-Fi показывали новый wlN, а сеть, лестница и строка трафика — прежний).
-  function dvNetKey(n){ return n ? [n.guest, n.ssid, n.ifc, n.mode, n.imode, n.unk].join('|') : ''; }
+  function dvNetKey(n){ return n ? [n.guest, n.ssid, n.ifc, n.mode, n.imode, n.unk, n.mismatch].join('|') : ''; }
 
   // ── ВКЛАДКА «ПОРТЫ» (цепочка VPN_PORTS) ─────────────────────────────────────────────────────────
   // Режим решает судьбу трафика устройства ЦЕЛИКОМ, здесь — исключения по портам: «устройство напрямую, а эти UDP-порты через
@@ -21722,7 +22780,7 @@
     var dd=dvSeg('data-dwx','0','все',cf.dead?'1':'0')+dvSeg('data-dwx','1','<span>не отвечают</span>'+(nd?' · '+nd:''),cf.dead?'1':'0');
     var o=dvSeg('data-dws','dead','сначала молчащие',cf.sort)+dvSeg('data-dws','ip','по адресу',cf.sort)+dvSeg('data-dws','port','по порту',cf.sort);
     function row(l, id, segs){ return '<div class="dw-f"><span class="dw-fl">'+l+'</span><div class="segbar sm" id="'+id+'">'+segs+'</div></div>'; }
-    return '<div class="dw-fs">'+row('куда идёт','dw-fr',r)+row('состояние','dw-fd',dd)+row('порядок','dw-fo',o)
+    return '<div class="dw-fs"><div class="row" style="gap:8px 18px;flex-wrap:wrap;margin-bottom:9px">'+row('куда идёт','dw-fr',r)+row('состояние','dw-fd',dd)+row('порядок','dw-fo',o)+'</div>'
       + '<div class="cline">Отбор «куда идёт» действует и на журнал «Не ответили за окно наблюдения».</div>'
       + (shown<conns.length ? '<div class="cline">показано '+shown+' из '+conns.length+'</div>' : '')+'</div>';
   }
@@ -21764,6 +22822,7 @@
     else { var g=/^группа «(.*)»$/.exec(via); h='<span>по правилу:</span> '+(g ? '<span>группа</span> «<span class="sens">'+esc(g[1])+'</span>»' : '<span>'+esc(via)+'</span>'); }
     if(dsy) h+=' + <span>'+esc(dsy)+'</span>';
     if(want && rt==='direct') h+=' · <span>'+(want==='vpn' ? 'туннель сейчас не везёт — идёт напрямую' : 'выход сейчас не везёт — идёт напрямую')+'</span>';
+    else if(want && rt==='block') h+=' · <span>'+(want==='vpn' ? 'VPN не работает — заблокировано защитой от выхода напрямую' : 'выход и основной VPN не работают — заблокировано защитой от выхода напрямую')+'</span>';
     else if(/^slot/.test(want||'') && rt==='vpn') h+=' · <span>выход сейчас не везёт — идёт основным туннелем</span>';
     if(rt==='vpn' && vpnPath()==='void') h+=' · <span>туннель сейчас не везёт — не доходит никуда</span>';
     return h;
@@ -21808,18 +22867,73 @@
       // это состав группы, её и надо править (источник назван в строке).
       + (own ? dwBtn('data-dwd', 'off|'+nm, '✕', 'снять правило: домен снова поедет как обычный трафик — по общему списку или напрямую') : '')+'</span></div>';
   }
-  function dwConnRow(c, jr){
+  // Keep only displayed addresses. The router owns the longer-lived prefix
+  // cache. A new snapshot or filter cannot start a second request in this view.
+  function dwOwners(S, rows){
+    var g=_dwG, old=S.owners||{}, next={}, ips=[], ptr='', now=Date.now();
+    rows.forEach(function(c){
+      var ip=c.ip;
+      if(!argIp(ip) || next[ip]) return;
+      if(rtBogon(ip) || /^(192\.0\.(0|2)|192\.88\.99|198\.51\.100|203\.0\.113)\./.test(ip)){ next[ip]={local:true}; return; }
+      var o=next[ip]=old[ip] && old[ip].until>now ? old[ip] : {};
+      if(!o.until && ips.length<8) ips.push(ip);
+      if(o.found && S.detail && S.detail.split('|')[1]===ip && o.host==null) ptr=ip;
+    });
+    S.owners=next;
+    if(S.ownerBusy===g || !dwAlive(g) || dvTabOf(S.ip)!=='watch' || document.hidden) return;
+    if(ptr) ips=[ptr];
+    if(!ips.length) return;
+    S.ownerBusy=g;
+    function finish(d){
+      if(!dwAlive(g) || S!==_dwS || dvTabOf(S.ip)!=='watch') return;
+      S.ownerBusy=null;
+      if(d && d.busy) return; // the regular watch tick retries contention
+      var failed=!d || !d.rows || d.error, got=false;
+      ips.forEach(function(ip){
+        var o=S.owners[ip], r=!failed && d.rows[ip];
+        if(!o || (!failed && !r)) return;
+        if(ptr){ o.host=r ? r.host||'' : '—'; o.hostSource=r && (r.source||'RIPEstat'); }
+        else {
+          o=S.owners[ip]=r||{unavailable:true};
+          o.until=Date.now()+(failed ? 30000 : 60000);
+        }
+        got=true;
+      });
+      if(got) dwPaint(S);
+    }
+    var url='/cgi-bin/data?section=ipinfo&ips='+ips.join(',')+(ptr?'&ptr=1':'');
+    vpnRequest(function(signal){ return fetchJson(url,signal); },12000).then(finish,function(){ finish(null); });
+  }
+  function dwDetails(o, country){
+    var date=new Date(o.at*1000), now=new Date();
+    function stamp(t){ return t.getFullYear()+'-'+('0'+(t.getMonth()+1)).slice(-2)+'-'+('0'+t.getDate()).slice(-2)+' '+tkTime(t.getHours(),t.getMinutes()); }
+    var when=tkWhen(stamp(date),stamp(now)).replace(tkL('сегодня ','today '),tkL('сегодня в ','today at ')).replace(tkL('вчера ','yesterday '),tkL('вчера в ','yesterday at '));
+    function sensitive(t){ return '<span class="sens">'+esc(t)+'</span>'; }
+    var fields=[['Владелец',sensitive(o.owner)],['Сеть',sensitive('AS'+o.asn+' '+(o.network||''))+(o.prefix?' · <span class="mono sens">'+esc(o.prefix)+'</span>':'')],
+      ['Страна',country ? sensitive(country)+' · <span>по регистрации сети, сервер может стоять в другой стране</span>' : '—'],
+      ['Имя хоста',o.host==null?'…':(o.host?sensitive(o.host):'<span>нет записи</span>')+(o.hostSource && o.hostSource!==o.source?' · '+esc(o.hostSource):'')]];
+    return '<div class="ipinfo" style="margin:0 0 6px 18px;padding:2px 12px;border-left:2px solid var(--line)">'
+      + '<div style="display:grid;grid-template-columns:auto 1fr;gap:5px 14px;padding:8px 0 4px;font-size:12.5px">'
+      + fields.map(function(x){ return '<span style="color:var(--ink3)">'+x[0]+'</span><span style="overflow-wrap:anywhere">'+x[1]+'</span>'; }).join('')+'</div>'
+      + '<div class="tiny" style="margin:2px 0 8px;color:var(--ink3)">'+esc(o.source)+' · '+esc(when)+' · <a href="#" data-dwa="info">Свернуть</a></div></div>';
+  }
+  function dwConnRow(c, jr, S){
     var ep=esc(c.ip)+(c.port ? (':'+c.port) : ''), k=jr ? '|d' : '';
-    var h='<div class="lrow dw-r">'+((jr || c.noreply) ? '<span class="dot bad"></span>' : '')+'<div class="grow"><div class="nm"><span class="mono sens">'+ep+'</span>'
+    var o=S.owners[c.ip]||{local:true}, country=o.cc==='US' ? tkL('США','USA') : o.cc && srvCountryLabel(o.cc);
+    var key=['info',c.ip,c.port,c.proto,jr?'d':'c'].join('|'), open=S.detail===key;
+    var more=o.local?'':o.found?' · <span class="sens">AS'+esc(o.asn)+' '+esc(o.owner)+(country?' · '+esc(country):'')+'</span>'
+      :' · <span style="color:var(--ink3)">'+(o.unavailable?'—':o.until?'владелец не найден':'узнаю владельца…')+'</span>';
+    var attr=o.found?' data-dwa="'+esc(key)+'"':'';
+    var h='<div class="lrow dw-r"'+attr.replace('data-dwa','data-dwi')+'>'+((jr || c.noreply) ? '<span class="dot bad"></span>' : '')+'<div class="grow"'+(attr?attr+' role="button" tabindex="0" aria-expanded="'+open+'"':'')+'><div class="nm"><span class="mono sens">'+ep+'</span>'
       + ((!jr && c.noreply) ? '<span class="chip wr" title="'+esc('ушло '+c.noreply+' '+unitF(c.noreply,'пакетов')+', в ответ — ничего. Адрес не отвечает по тому пути, которым его сейчас ведут (см. чип маршрута рядом).')+'">не отвечает</span>' : '')+'</div>'
-      + '<div class="ds">'+(jr ? (c.proto ? esc(c.proto)+' · ' : '')+'<span>ушло</span> '+'<span>'+(c.tx|0)+' '+unitF(c.tx|0,'пакетов')+'</span> · <span>'+esc(fmtAge(c.ago))+'</span> · ' : '')+dwWhy(c.route, c.via, c.want, c.dsy)+'</div></div>'
+      + '<div class="ds">'+(jr ? (c.proto ? esc(c.proto)+' · ' : '')+'<span>ушло</span> '+'<span>'+(c.tx|0)+' '+unitF(c.tx|0,'пакетов')+'</span> · <span>'+esc(fmtAge(c.ago))+'</span> · ' : '')+(o.local?'<span>локальная сеть</span> · ':'')+dwWhy(c.route, c.via, c.want, c.dsy)+more+'</div></div>'
       + dwChip(c.route, c.via, c.dsy)+'<span class="dw-acts">';
     // Те же три состояния, что у доменов: увести в VPN / увести мимо / снять НАШЕ правило (✕ — только если оно есть; групповое
     // и общий список отсюда не снять — источник назван в строке). Журнал — только «увести»: своё правило там не спрашивается.
     if(jr || c.rule!=='vpn') h+=dwBtn('data-dwc', 'dst_vpn|'+c.ip+k, '→ в VPN', 'завернуть адрес в туннель');
     if(jr || c.rule!=='bypass') h+=dwBtn('data-dwc', 'dst_bypass|'+c.ip+k, '→ мимо', 'увести адрес напрямую, мимо туннеля');
     if(!jr && c.rule) h+=dwBtn('data-dwc', (c.rule==='vpn' ? 'dst_unvpn' : 'dst_unbypass')+'|'+c.ip, '✕', 'снять правило — адрес снова «как все»');
-    return h+'</span></div>';
+    return h+'</span></div>'+(open && o.found ? dwDetails(o,country) : '');
   }
   function dwPaint(S){
     var L=S.last;
@@ -21842,16 +22956,18 @@
     // Разница неочевидна и выглядит как «IP не обновляются» → говорим прямо.
     dwPut('dw-cl', 'Список живой (обновляется каждые '+(L.watching ? '2,5' : '6')+' с) и не требует наблюдения: показывает открытые сейчас соединения, закрытые из него пропадают. Метка «не отвечает» — пакеты туда уходят, а обратно не приходит ничего: адрес недоступен по тому пути, которым его сейчас ведут.');
     var conns=L.conns||[], dead=L.dead||[], cl=dwApply(S.cf, conns), cd=dwApplyDead(S.cf, dead), ch='';
+    dwOwners(S,cl.concat(cd));
     // Отбор виден, пока есть что отбирать или он выбран: иначе выбранный отбор без строк нечем снять (ревью шага 4b, круг 1).
     if(conns.length || dead.length || S.cf.route || S.cf.dead) ch+=dwFilterHtml(S.cf, conns, cl.length, dead);
     // Копируем ТО, ЧТО ПОКАЗАНО (отбор), а не весь срез: смысл кнопки — «взять вот эти адреса и вставить в список правил».
     if(cl.length) ch+='<div class="acts" style="margin-top:0;margin-bottom:6px"><button type="button" class="btn sm" data-dwa="copyi" title="скопировать показанные IP (с учётом отбора) — для массовой вставки в списки исключений">📋 копировать IP</button></div>';
+    if(cl.length || cd.length) ch+='<div class="tiny" style="margin-bottom:9px;color:var(--ink3)">Владельца адреса роутер узнаёт сам — у RIPEstat, если он не ответил, у ipapi.is. Уходит только адрес; ответ роутер помнит сутки.</div>';
     if(!conns.length) ch+='<div class="lempty">нет активных соединений вне VPN-сервера</div>';
     else if(!cl.length) ch+='<div class="lempty">под текущий отбор ничего не попало</div>';
-    else cl.forEach(function(c){ ch+=dwConnRow(c, false); });
+    else cl.forEach(function(c){ ch+=dwConnRow(c, false, S); });
     dwPut('dw-cn', ch, function(){ dwFilterWire(S); });
     var dd='';
-    cd.forEach(function(c){ dd+=dwConnRow(c, true); });
+    cd.forEach(function(c){ dd+=dwConnRow(c, true, S); });
     dwPut('dw-dd', dd || '<div class="lempty">'+(dead.length ? 'под текущий отбор ничего не попало' : 'пусто: за окно наблюдения ничего не молчало — или наблюдение ещё не запускали')+'</div>');
   }
   // Отбор — перерисовка ПО ПРОШЛОМУ ОТВЕТУ, а не запрос: лишний запрос на каждый клик был бы слышен на опросе в 2,5 с.
@@ -21903,7 +23019,7 @@
   // состав ДОБАВЛЯЕМ (grp_members ЗАМЕНЯЕТ файл, поэтому сливаем текущий состав с новым здесь; set-members сам нормализует
   // и убирает повторы на роутере). Пока форма открыта, опрос этот блок не трогает.
   // Форма — у СВОЕГО устройства: ответ сохранения, пришедший после ухода на другое, чужую вкладку не трогает.
-  function dwGrpClose(S){ S.grpOpen=false; if(_dwS!==S) return; var b=document.getElementById('dw-doms'); if(!screenAlive(b)) return; b._dwH=null; dwPaint(S); dwLoad(S.ip, _dwG, false); }
+  function dwGrpClose(S){ S.grpOpen=false; if(_dwS!==S) return; var b=document.getElementById('dw-doms'); if(!screenAlive(b) || dvTabOf(S.ip)!=='watch') return; b._dwH=null; dwPaint(S); dwLoad(S.ip, _dwG, false); }
   function dwGrpOpen(S){
     S.grpOpen=true;
     var doms=dwDomNames(S.last), box=document.getElementById('dw-doms'); if(!box) return;
@@ -21980,7 +23096,7 @@
   function dvFetch(){
     return Promise.all([rpSlots(), fetchJson('/cgi-bin/data?section=devices'), wsFetch(),
                         fetchJson('/cgi-bin/data?section=wifi').then(null, function(e){ return {__fail:(e && e.net) ? 'net' : 'bad'}; })])
-      .then(function(r){ if(rpBadResp(r[1]) || !Array.isArray(r[1].devices)) throw new Error('bad'); return {d:r[1], ws:wsIndex(r[2]), wsFail:!(r[2] && r[2].ok), wf:r[3]}; });
+      .then(function(r){ if(rpBadResp(r[1]) || !Array.isArray(r[1].devices)) throw new Error('bad'); return {d:r[1], ws:wsIndex(r[2]), wsFail:!(r[2] && r[2].ok), wf:r[3], wired:wiredIndex(r[2])}; });
   }
   // ЭКРАН УСТРОЙСТВА. Без аргумента — ПЕРЕРИСОВКА показанного (после действия, `navIfShown`): адрес берётся из адреса, данные
   // спрашиваются ДО замены тела, и прежнее содержимое живёт до ответа — без «Загрузки» и прыжка прокрутки (устройства отвечают
@@ -22036,14 +23152,16 @@
     // Правила по портам всего роутера (`any`) — тот же ответ: они стоят в ядре выше режима устройства, и экран обязан их знать.
     var d=x.d, rules=(d.ports||[]).filter(function(r){ return r.src===ip; }), drules=(d.devrules||[]).filter(function(r){ return r.src===ip; });
     var rany=(d.ports||[]).filter(function(r){ return r && r.src==='any'; });
-    var st=x.ws[ip]||null, net=dvNet(dev, st, x.wf, x.wsFail), f=dvForm(ip), tab=dvTabOf(ip), gl=(_dvGlob && _dvGlob.g===_navGen) ? _dvGlob.s : null;
+    var link=devConnection(dev, x.ws[ip], x.wired);
+    var net=dvNet(dev, link, x.wf, x.wsFail), f=dvForm(ip), tab=dvTabOf(ip), gl=(_dvGlob && _dvGlob.g===_navGen) ? _dvGlob.s : null;
     var rep=navIfShown('rt-dev', openDevice), ready=(d.desync_ready===true), guest=(dvWho(dev, net)==='guest');
-    _dvLast={ip:ip, dev:dev, rules:rules, drules:drules, rany:rany, net:net, ready:ready, gl:gl, wf:x.wf};
+    var identityRefresh=!!(link.mismatch && _dvLast && _dvLast.ip===ip && _dvLast.identityRefresh);
+    _dvLast={ip:ip, dev:dev, rules:rules, drules:drules, rany:rany, net:net, ready:ready, gl:gl, wf:x.wf, identityRefresh:identityRefresh};
     _dvCurKey=dvCurKey();
     // Новая разметка — формы «в группу» больше нет; опрос вкладки начнётся заново по новому поколению.
     var S=dwState(ip); S.grpOpen=false; dwHalt();
     if(!_dvSch || _dvSch.ip!==ip) _dvSchNote='';   // another device: its schedule's note is not this one's
-    body.innerHTML='<div class="vwrap">'+dvHeadHtml(dev, st, rules.length, tab)
+    body.innerHTML='<div class="vwrap">'+dvHeadHtml(dev, link, rules.length, tab)
       + devForeignHtml(dev, rules.length, drules.length)+devSelfHtml(dev, rules.length, drules.length)+devOwnerHtml(dev, rules.length, drules.length)
       + dvModeCard(dev, ready, net, rules.concat(rany))+dvOwnCard(drules, f, guest, dev.self)
       + '<div class="'+rpSectOpen('dv-inh')+'" data-rsk="dv-inh" data-dvp="route" id="dv-inh">'+dvInhHtml(dev, net, gl, rany)+'</div>'
@@ -22051,7 +23169,7 @@
       + dvKeepCard(dev)
       + dvPortsCard(rules, guest, rany, dev.self)+(dev.self ? '' : dvPortCard(f))
       + '<div class="tpane" data-dvp="sched" id="dv-sch">'+RP_WAIT+'</div>'
-      + '<div class="tpane" data-dvp="stat" id="dv-stat">'+dvStatHtml(dev, (_dvStat && _dvStat.mac===String(dev.mac||'').toLowerCase()) ? _dvStat.d : null)+'</div>'
+      + '<div class="tpane" data-dvp="stat"><div class="card eq'+(dev.mac?'':' wfull')+'" id="dv-stat">'+dvStatHtml(dev, (_dvStat && _dvStat.mac===String(dev.mac||'').toLowerCase()) ? _dvStat.d : null)+'</div>'+(dev.mac?'<div class="card w2 eq" id="dv-cap"></div>':'')+'</div>'
       + dwCardsHtml()+'</div>';
     dvTabShow(body, tab);
     wireCacts(body);
@@ -22065,6 +23183,7 @@
     if(wsd) wsd.addEventListener('toggle', function(){ _dvWsOpen=wsd.hasAttribute('open'); });
     // Первый ответ станции экран уже нарисовал — тик начнёт через 5 с (поколение отсекает цикл прежней разметки).
     var wg=++wsGen; setTimeout(function(){ wsTick(ip, wg); }, 5000);
+    dvRefreshIdentity(_dvLast);
     if(tab==='watch') dwShow(ip);
     if(tab==='stat') dvStatLoad(dev);
     if(!gl) dvGlobPaint(ip);
@@ -22076,6 +23195,7 @@
     body.addEventListener('keydown', function(e){
       var t=e.target; if(!t || !t.getAttribute) return;
       if(e.key==='Enter' && (t.id==='dv-oval' || t.id==='dv-pports')){ e.preventDefault(); if(t.id==='dv-oval') dvOwnAdd(ip, rep); else dvPortAdd(ip, rep); return; }
+      if((e.key==='Enter' || e.key===' ') && /^info\|/.test(t.getAttribute('data-dwa')||'')){ e.preventDefault(); dwAct(t.getAttribute('data-dwa'),ip); return; }
       // Плитки — <div role="button">: Enter и пробел им даём сами.
       if((e.key==='Enter' || e.key===' ') && (t.getAttribute('data-dvm') || t.getAttribute('data-dvs') || t.getAttribute('data-dvos') || t.getAttribute('data-dvps'))){ e.preventDefault(); dvPick(t, ip, dev, rep); }
     });
@@ -22093,7 +23213,8 @@
         var a=el.getAttribute('data-dva'), wa=el.getAttribute('data-dwa'), wd=el.getAttribute('data-dwd'), wc=el.getAttribute('data-dwc'), wg2=el.getAttribute('data-dwg'), pr=el.getAttribute('data-dvpr');
         if(a){ dvAct(a, el, ip, rules, drules, rep); return; }
         if(pr!==null){ var p=DP_PRESETS[parseInt(pr,10)]; if(p){ f.proto=p.proto; f.ports=p.ports; if(p.dir){ f.dir=p.dir; f.slot=0; } dvPortFormPaint(ip); } return; }
-        if(wa){ dwAct(wa, ip); return; }
+        if(wa){ if(wa==='info') e.preventDefault(); dwAct(wa, ip); return; }
+        if(el.getAttribute('data-dwi')){ dwAct(el.getAttribute('data-dwi'),ip); return; }
         if(wd){ var i=wd.indexOf('|'), dk=wd.slice(0,i), dm=wd.slice(i+1);
           if(dk==='vpn') dvPost('domain_add', null, dm+' → в VPN', {domain:dm}, dwAfter(ip));
           else if(dk==='byp') dvPost('dom_bypass', null, dm+' → мимо VPN', {domain:dm}, dwAfter(ip));
@@ -22148,7 +23269,7 @@
   // The last answer is drawn at once on a repaint (`_dvStat`), then asked again. No daily chart: charts belong to «Трафик».
   var _dvStat=null, _dvStatGen=0;
   function dvStatHtml(dev, d){
-    var h='<div class="card w2"><div class="wt">Трафик через роутер</div>';
+    var h='<div><div class="wt">Трафик через роутер</div>';
     if(!dev.mac) return h+'<div class="cline">У этого устройства нет MAC — роутеру не по чему его считать.</div></div>';
     if(!d) return h+'<div class="lempty">загрузка…</div></div>';   // no data-loading: a hidden tab is not «the screen waits» (scrHold)
     if(d.err) return h+'<div class="cline">'+esc(noteText(d.err===2))+'</div></div>';
@@ -22168,11 +23289,146 @@
     h+='<div class="cline" style="margin-top:8px">Это трафик через роутер, а не «в интернет»: домашний обмен (показ на телевизор, NAS) в нём тоже.</div>';
     return h+'<div class="acts" style="justify-content:flex-start"><button type="button" class="btn gh" data-dva="traffic">Все устройства</button></div></div>';
   }
+  // Read the router verdict separately from accounting. A missing trafficd
+  // sample must never disable removal or turn a saved setting into "active".
+  function dvCapLoad(mac, mine){
+    var box=document.getElementById('dv-cap'), head=document.getElementById('dv-load');
+    if(!box) return;
+    // Fields and callbacks live as long as this MAC's card. Only poll
+    // responses are tied to the generation of a particular tab visit.
+    function visible(){ return screenAlive(box) && !box.parentNode.hidden && box._capMac===mac; }
+    function alive(){ return mine() && visible(); }
+    box._capMac=mac;
+    function paint(d){
+      if(!alive()) return;
+      var failed=!d || d.mac!==mac || !d.state || d.state==='failed' || d.up_state==='failed';
+      if(failed) d={state:'failed'};
+      var reasons={
+        off:tkL('Без ограничения','No limit'),
+        active:tkL('Действует','Active'),
+        split:tkL('При загрузке роутер не всегда отличает трафик через VPN от прямого. Ограничить можно только весь интернет.',
+          'The router cannot reliably tell VPN downloads from direct downloads. Only a combined limit is available.'),
+        helper:tkL('Отдачу напрямую этот роутер ограничить не может: для этого нужен модуль ядра, а совместимый с прошивкой '+(d.model||'роутера')+' не собрать. Напрямую отдача идёт без ограничения.',
+          'Limiting direct uploads requires a kernel module that cannot be built for this '+(d.model?d.model+' ':'')+'firmware. Direct uploads remain unlimited.'),
+        offline:tkL('Устройство не в сети','Device offline')+(d.down||d.up ? tkL(' · сохранено до подключения',' · saved until it reconnects') : ''),
+        pending:tkL('Сохранено · ожидаем применения','Saved · waiting for the router'),
+        failopen:tkL('При аварийном переходе на прямое соединение лимит отдачи не гарантирован',
+          'The upload limit is not guaranteed during fallback to a direct connection'),
+        waiting:tkL('Сохранено · ожидаем трафика','Saved · waiting for traffic'),
+        profile:tkL('Недоступно на этой модели или прошивке','Unavailable on this model or firmware'),
+        conflict:tkL('Недоступно · очередь занята другой службой','Unavailable · another service owns the queue'),
+        qos:tkL('Недоступно · проверьте штатный QoS','Unavailable · check the built-in QoS settings'),
+        ipv6:tkL('Недоступно · IPv6 пока не поддерживается','Unavailable · IPv6 is unsupported'),
+        wired:tkL('Недоступно · проводной порт использует штатную очередь','Unavailable · the Ethernet port uses the built-in queue'),
+        lease:tkL('Роутер не подтвердил адрес устройства по DHCP. Включите автоматическое получение адреса на устройстве.',
+          'The router could not verify the device address via DHCP. Set the device to obtain its address automatically.'),
+        deactivated:tkL('Ограничения приостановлены до включения VPN','Limits paused until VPN is reactivated'),
+        link:tkL('Недоступно для этого подключения','Unavailable on this connection'),
+        failed:tkL('Не удалось проверить ограничение','Could not verify the limit')
+      };
+      var scopes=['all','vpn','direct'], labels={all:tkL('Весь интернет','All internet'),vpn:tkL('Через VPN','Via VPN'),direct:tkL('Напрямую','Direct')};
+      var phrases={all:tkL('на весь интернет','across all internet traffic'),vpn:tkL('через VPN','via VPN'),direct:tkL('напрямую','direct')};
+      var caps=d.caps||{}, picks={down:d.down_scope,up:d.up_scope}, unit=tkL(' Мбит/с',' Mbit/s');
+      function available(id,s){ return caps[id] && caps[id][s]===''; }
+      function enabled(id){ return scopes.some(function(s){ return available(id,s); }); }
+      function message(k){ return reasons[k]||reasons.failed; }
+      function verdict(){
+        var lines=[], states=[];
+        ['down','up'].forEach(function(id){
+          if(!d[id]) return;
+          var st=id==='up'?d.up_state:d.state;
+          var line=(id==='up'?tkL('отдача ','upload '):tkL('загрузка ','download '))+d[id]/1000+unit+' '+(phrases[picks[id]]||'');
+          states.push(message(st)); lines.push(line);
+        });
+        if(!lines.length) return message(d.state);
+        if(lines.length===1 || states[0]===states[1]) return states[0]+' · '+lines.join(', ');
+        return lines.map(function(line,i){ return states[i]+' · '+line; }).join(' / ');
+      }
+      var reason=verdict(), key=JSON.stringify([caps,d.model,d.down,d.up,picks]);
+      function status(){
+        box.querySelector('#cap-state').textContent=reason;
+        box.querySelector('#cap-dot').className='dot'+((d.down||d.up)&&(!d.down||d.state==='active')&&(!d.up||d.up_state==='active')?'':' dim');
+      }
+      // Preserve the actual inputs (including focus, raw decimals and
+      // scope picks) across a failed poll. A valid reply reopens Save.
+      if(box._capKey && (failed || box._capKey===key)){
+        status();
+        box.querySelector('#cap-save').disabled=failed || !(enabled('down')||enabled('up'));
+        return;
+      }
+      box._capKey=key;
+      function field(id,title){
+        var rate=d[id], disabled=!enabled(id), why=[], name='cap-'+id;
+        var buttons=scopes.map(function(s){
+          var lock=!available(id,s), code=(caps[id]||{})[s]||d.state;
+          if(lock && why.indexOf(code)<0) why.push(code);
+          return '<button type="button" class="seg'+(s===picks[id]?' on':'')+(lock?' dis':'')+'" data-scope="'+s+'"'+(lock?' disabled':'')+'>'
+            +(lock?icUse('i-lock','s'):'')+labels[s]+'</button>';
+        }).join('');
+        return '<div><div class="row" style="align-items:center;gap:10px"><span class="grow" style="font-size:13.5px">'+esc(title)+'</span>'
+          +'<label class="sw"><input type="checkbox" id="'+name+'-on" aria-label="'+esc(title)+'"'+(disabled?' disabled':'')+(rate?' checked':'')+'><i></i></label></div>'
+          +'<div class="f" style="position:relative"><input style="padding-right:72px" id="'+name+'" inputmode="decimal" aria-label="'+esc(title+','+unit)+'" value="'+(rate?Number(rate)/1000:'')+'"><span class="tiny" style="position:absolute;right:10px;top:50%;transform:translateY(-50%)">'+unit+'</span></div>'
+          +'<div class="segbar" id="'+name+'-scope" role="group" aria-label="'+esc(title)+'">'+buttons+'</div>'
+          +(why.length?'<div class="tiny" style="margin-top:7px">'+esc(why.map(message).join(' '))+'</div>':'')+'</div>';
+      }
+      box.innerHTML='<div class="wt">'+tkL('Ограничение скорости','Speed limit')+'</div><div class="tiny" id="cap-live" style="margin-bottom:10px"></div>'
+        +'<div class="f2 cap-fields" style="gap:12px 24px;align-items:start">'+field('down',tkL('Загрузка — к устройству','Download to device'))
+        +field('up',tkL('Отдача — от устройства','Upload from device'))+'</div>'
+        +'<div class="row" style="gap:8px;margin-top:10px;justify-content:flex-start;flex-wrap:nowrap"><span id="cap-dot"></span><span id="cap-state" style="font-size:13px"></span></div>'
+        +'<div class="tiny" style="margin-top:6px">'+tkL('Обмен внутри дома (показ на телевизор, NAS) не ограничивается.',
+          'Home traffic, such as casting to a TV or using a NAS, is unlimited.')+'</div>'
+        +'<div class="tiny">'+tkL('«Через VPN» включает туннели и ByeDPI.',
+          '“Via VPN” includes tunnels and ByeDPI.')+'</div>'
+        +'<div class="acts" style="justify-content:flex-start"><button class="btn pri" id="cap-save"'+(enabled('down')||enabled('up')?'':' disabled')+'>'+tkL('Сохранить','Save')+'</button>'
+        +'<button class="btn gh" id="cap-clear"'+(d.down||d.up?'':' disabled')+'>'+tkL('Снять ограничение','Remove limit')+'</button></div>';
+      status();
+      ['down','up'].forEach(function(id){
+        var toggle=box.querySelector('#cap-'+id+'-on'), input=box.querySelector('#cap-'+id);
+        wireSeg(box.querySelector('#cap-'+id+'-scope'),'data-scope',function(s){ picks[id]=s; });
+        function sync(){
+          input.disabled=!enabled(id)||!toggle.checked;
+          input.placeholder=toggle.checked?'1–500':tkL('без ограничения','unlimited');
+        }
+        toggle.onchange=sync; sync();
+      });
+      function save(clear){
+        var data={mac:mac,down:0,up:0,down_scope:picks.down,up_scope:picks.up};
+        if(!clear && !['down','up'].every(function(id){
+          if(id==='down' && d.state==='conflict'){ data.down=d.down||0; return true; }
+          if(!box.querySelector('#cap-'+id+'-on').checked) return true;
+          var value=box.querySelector('#cap-'+id).value.trim().replace(',','.'), rate=Math.round(Number(value)*1000);
+          if(!available(id,picks[id]) || !/^\d+(\.\d{1,3})?$/.test(value) || rate<1000 || rate>500000) return false;
+          data[id]=rate; return true;
+        })){
+          showToast(tkL('Укажите от 1 до 500 Мбит/с','Enter 1 to 500 Mbit/s'),false); return;
+        }
+        dvPost('speed_cap', null, tkL('сохраняю ограничение скорости','saving speed limit'), data, function(){
+          if(visible()) dvStatLoad(_dvLast.dev);
+        });
+      }
+      box.querySelector('#cap-save').onclick=function(){ save(false); };
+      box.querySelector('#cap-clear').onclick=function(){ save(true); };
+      if(head){
+        head._capRate=function(d){
+          if(visible()) box.querySelector('#cap-live').innerHTML=tkL('сейчас ','now ')+(d&&!d.pending ? devLoadRateHtml(d) : '—');
+        };
+        head._capRate(null);
+      }
+    }
+    function poll(){
+      if(!alive()) return;
+      function done(d){ paint(d); if(alive()) setTimeout(poll,6000); }
+      if(document.hidden){ setTimeout(poll,6000); return; }
+      fetchJson('/cgi-bin/traffic?cap='+mac).then(done,function(){ done(null); });
+    }
+    poll();
+  }
   function dvStatLoad(dev){
     var mac=String(dev.mac||'').toLowerCase(), g=++_dvStatGen;
     if(!mac) return;
     // …and the answer is drawn only while the screen is still THIS device's (its hidden pane of another device stays alive)
     function mine(){ return g===_dvStatGen && !!_dvLast && String(_dvLast.dev.mac||'').toLowerCase()===mac; }
+    dvCapLoad(mac,mine);
     fetchJson('/cgi-bin/traffic?dmac='+mac).then(function(d){
       var b=document.getElementById('dv-stat');
       if(!mine() || !screenAlive(b)) return;
@@ -22288,6 +23544,7 @@
   }
   function dwAct(a, ip){
     var S=dwState(ip);
+    if(a==='info' || a.indexOf('info|')===0){ S.detail=a==='info'||S.detail===a?'':a; dwPaint(S); return; }
     if(a==='start' || a==='stop') dwToggle(ip, a==='start');
     else if(a==='grp') dwGrpOpen(S);
     else if(a==='copyd'){ var dn=dwDomNames(S.last); copyToClip(dn.join('\n'), dn.length+' '+unitF(dn.length,'доменов')+' скопировано'); }
@@ -22319,7 +23576,12 @@
   }
   function dvPortAdd(ip, rep){
     var f=dvForm(ip), inp=document.getElementById('dv-pports'), raw=inp ? inp.value : f.ports, pts=dpNormPorts(raw);
-    if(!pts){ showToast('укажите порты', false); return; }
+    var bad=rnPortsBad(raw);
+    if(bad){
+      showToast(bad==='empty' ? 'укажите порты' : bad==='range' ?
+        'Порт бывает от 1 до 65535, а в диапазоне первый номер меньше второго.' : 'Порты: 443, 3478-3480 или «все».', false);
+      return;
+    }
     f.ports=raw; f.slot=dvFormSlot(f.slot);
     // slot=0 («Основной») остаётся направлением vpn — доп-выход кодируется s<N>
     var dir=(f.dir==='vpn' && f.slot) ? ('s'+f.slot) : f.dir;
@@ -22417,8 +23679,8 @@
   // Выбранная область и отбор «только онлайн» — удобство ЭТОГО браузера (как тема), а не настройка роутера.
   var _rpSc=(function(){ var v=rpLs('enodia_rt_scope'); return RP_SC.indexOf(v)>=0 ? v : 'all'; })();
   var _rpGen={all:0, net:0, dev:0}, _rpDropping=false, _rpSel=false, _rpDir='vpn', _rpBk='domain', _rpStale=false, _rpOnline=(rpLs('enodia_dev_online')==='1'), _rpPinned=false, _rpSearch='';
-  // Порядок списка устройств (макет: «По имени · По адресу»; «По активности» у макета помечено «скоро» — его нет). Память браузера.
-  var _rpSort=(rpLs('enodia_dev_sort')==='ip') ? 'ip' : 'name';
+  // Keep the person's saved choice. New lists open in live-load order.
+  var _rpSort=(function(){ var v=rpLs('enodia_dev_sort'); return v==='ip'||v==='name' ? v : 'load'; })();
   function ipNum(ip){ var p=String(ip||'').split('.'); return p.length===4 ? (((+p[0])*256+(+p[1]))*256+(+p[2]))*256+(+p[3]) : 0; }
   var RP_WAIT='<div class="card"><div class="lempty" data-loading="1">Загрузка…</div></div>';
   // ЧИП — ФАКТ ПУТИ, а не направление правила (решение человека 26.09.2026, макет): куда трафик уходит на деле — «Напрямую»,
@@ -22621,7 +23883,7 @@
     // access schedules beside the list, not inside it (schDevRepaint): the rows repaint when their schedules' states change
     else { schDevRepaint('rp', function(){ if(_rpLast.dev && document.getElementById('rp-dev')) rpRepaint('dev'); });
       p=soft(Promise.all([rpSlots(), fetchJson('/cgi-bin/data?section=devices'), rpSta(),
-                             rpWifi().then(function(x){ return x; }, function(){ return {__fail:true}; })]).then(function(r){ var d=r[1]; if(d && typeof d==='object'){ d.__ws=wsIndex(r[2]); d.__wsOk=!!(r[2] && r[2].ok); d.__wf=r[3]; } return d; })); }
+                             rpWifi().then(function(x){ return x; }, function(){ return {__fail:true}; })]).then(function(r){ var d=r[1]; if(d && typeof d==='object'){ d.__ws=wsIndex(r[2]); d.__wsOk=!!(r[2] && r[2].ok); d.__wf=r[3]; d.__wired=wiredIndex(r[2]); } return d; })); }
     p.then(function(d){
       if(g!==_rpGen[sc]) return;        // пока ждали, ушёл запрос новее — его ответ и нарисует
       var b=document.getElementById('rp-'+sc); if(!b) return;
@@ -22663,6 +23925,7 @@
     }
     // У Zapret несущей нет, а NFQUEUE стоит с --queue-bypass: мёртвый nfqws пропускает пакеты мимо себя — напрямую всегда.
     else if(isZ){ txt='Zapret выбран, но не работает — всё идёт напрямую, без десинка.'; k='direct'; }
+    else if(cur.ksActive){ txt='Сайты через VPN не открываются, пока он не вернётся'; k=''; }
     else if(fs==='boot'){ txt='VPN поднимается — пока весь трафик идёт напрямую.'; k='direct'; }
     else if(fs && fs!=='direct'){ txt='Туннель сейчас не везёт трафик, а прямой режим сторож не объявлял — правила «в VPN» сейчас не работают.'; k=''; }
     // «Выйдет ли САМ» — вердикт сторожа (`back_why=mode`, тот же, что у «Возврата» экрана «Режим и резервирование»): при нём
@@ -23174,30 +24437,52 @@
   // state). Not synced or switched off — the schedule acts on nothing, the route chip stays.
   function devSchOf(dev){ var it=dev && dev.mac ? schOfMac(dev.mac) : null; return it ? {it:it, act:!!(_sch.clock && it.on && (it.st!=='open' || schOver(it, dev.mac)))} : null; }
   function devSchDs(s){ return s ? ' · <span>'+esc(tkL('расписание','schedule'))+'</span> «<span translate="no">'+esc(s.it.name)+'</span>»' : ''; }
-  function devRow(dev, nP, nD, full, ws, net, ready, ports){
+  function devRow(dev, nP, nD, full, st, wf, ready, ports, wired, wsFail, rate){
     var nm=devName(dev), sc=devSchOf(dev);
-    // СТРОКА «ОБЗОРА» — КАК В МАКЕТЕ: знак устройства, имя, адрес и сеть, справа — состояние устройства (`devChip`). Тип устройства
-    // роутер не знает — знак общий.
+    var link=devConnection(dev, st, wired), net=dvNet(dev, link, wf, wsFail);
+    var icon=icUse(devLinkIcon(link.st, link.wired),'s','',true), cable=link.st ? '' : wiredLine(link);
+    // The connection icon describes the medium. The chip still describes the route.
     if(!full){
-      var rest=dvRest(dev, net||null, !!ready, ports), ss=(ws && ws.ssid) ? String(ws.ssid) : '';
+      var rest=dvRest(dev, net, !!ready, ports), ss=(link.st && link.st.ssid) || '';
       return lrowGo('dev:'+dev.ip, 'открыть правила устройства')
-        + '<div class="av">'+icUse('i-dev','s','',true)+'</div>'
+        + '<div class="av">'+icon+'</div>'
         + '<div class="grow"><div class="nm"><span class="sens" translate="no">'+esc(nm)+'</span></div>'
-        + '<div class="ds"><span class="sens">'+esc(dev.ip)+'</span>'+(ss ? ' · <span class="sens">'+esc(ss)+'</span>' : '')+devSchDs(sc)+'</div></div>'
+        + '<div class="ds"><span class="sens">'+esc(dev.ip)+'</span>'+(ss ? ' · <span class="sens">'+esc(ss)+'</span>' : '')+(cable ? ' · '+cable : '')+devSchDs(sc)+'</div></div>'
         + (sc && sc.act ? schDevChip(sc.it, dev.mac, _sch) : devChip(rest)) + CHEV + '</div>';
     }
     // СТРАНИЦА «МАРШРУТИЗАЦИИ» — та же строка (макет): знак, имя, адрес и сводка, справа — тот же чип состояния (`devChip`). Режим
     // словами в описании не повторяем — его несёт чип; своих правил — числом. MAC рядом с именем — ради
     // заметки «сверяйте по MAC»; не в сети — приглушено; бейджи адреса — `devFlags`. Прежде вместо знака стояла точка «в сети»,
     // режим был словом, а чипа не было вовсе (сверка 26.09.2026).
-    var rs=dvRest(dev, net||null, !!ready, ports), nR=(nP|0)+(nD|0), dim=dev.online ? '' : ' style="opacity:.7"';
+    var rs=dvRest(dev, net, !!ready, ports), nR=(nP|0)+(nD|0), dim=dev.online ? '' : ' style="opacity:.7"';
     return lrowGo('dev:'+dev.ip, 'открыть правила устройства')
-      + '<div class="av"'+dim+'>'+icUse('i-dev','s','',true)+'</div>'
+      + '<div class="av"'+dim+'>'+icon+'</div>'
       + '<div class="grow"'+dim+'><div class="nm"><span class="sens" translate="no">'+esc(nm)+'</span>'
       + ((dev.mac && devNamed(dev)) ? '<span class="mono sens rp-mac">'+esc(dev.mac.toUpperCase())+'</span>' : '')+'</div>'
-      + '<div class="ds"><span class="sens">'+esc(dev.ip)+'</span>'+((!dev.mode || dev.mode==='split') ? ' · <span>наследует сеть</span>' : '')
-      + (nR ? ' · <span>+'+nR+' '+unitF(nR, 'правил')+'</span>' : '')+devSchDs(sc)+devFlags(dev)+'</div></div>'
+      + '<div class="ds"><span class="sens">'+esc(dev.ip)+'</span>'+(cable ? ' · '+cable : '')+((!dev.mode || dev.mode==='split') ? ' · <span>наследует сеть</span>' : '')
+      + (nR ? ' · <span>+'+nR+' '+unitF(nR, 'правил')+'</span>' : '')+devSchDs(sc)+devFlags(dev)
+      + (rate && !rate.pending && (rate.rx || rate.tx) ? ' · <b>'+devLoadRateHtml(rate, true)+'</b>' : '')
+      + ['down','up'].map(function(id){
+          var rate=dev['cap_'+id], scope=dev['cap_'+id+'_scope'];
+          return rate>0 ? ' · '+(id==='down'?'↓':'↑')+tkL(' не быстрее ',' up to ')+(rate/1000)+tkL(' Мбит/с',' Mbit/s')
+            +(scope==='vpn'?tkL(' через VPN',' via VPN'):scope==='direct'?tkL(' напрямую',' direct'):'') : '';
+        }).join('')+'</div></div>'
       + (sc && sc.act ? schDevChip(sc.it, dev.mac, _sch) : devChip(rs)) + CHEV + '</div>';
+  }
+  function devLoadSort(list, sort, rates){
+    return list.slice().sort(function(a,b){
+      if(sort==='ip') return ipNum(a.ip)-ipNum(b.ip);
+      if(sort==='load'){
+        var ar=!a.stale && rates[String(a.mac||'').toLowerCase()];
+        var br=!b.stale && rates[String(b.mac||'').toLowerCase()];
+        var x=ar && !ar.pending ? ar : {rx:0, tx:0}, y=br && !br.pending ? br : {rx:0, tx:0};
+        var diff=y.rx-x.rx || y.tx-x.tx;
+        if(diff) return diff;
+      }
+      var dd=(b.online?1:0)-(a.online?1:0); if(dd) return dd;
+      var an=devNamed(a), bn=devNamed(b); if(an&&!bn) return -1; if(bn&&!an) return 1;
+      return (an||a.ip).localeCompare(bn||b.ip);
+    });
   }
   function rpPaintDev(box, d){
     rqDevFill();   // «для кого спрашиваем» у проверялки — из этого же ответа, второго запроса нет
@@ -23205,10 +24490,12 @@
     if(!d || d.__fail || rpBadResp(d) || !Array.isArray(d.devices)){
       var error=noteBox(rpFail(d, 'Список устройств не получен'),'warn');
       if(input){
-        input._rpPaintResults=null;
+        input._rpPaintResults=input._rpRefreshCaps=null;
         top=box.querySelector('.rp-devtop');
         rpPut(top, ''); top.hidden=true;
-        rpPut(box.querySelector('#rp-dlist'), error);
+        var previous=box.querySelector('#rp-dlist');
+        previous._rpDevHtml=null;
+        rpPut(previous, error);
       } else rpPut(box, '<div class="card">'+error+'</div>');
       rpCount('dev', null);
       return;
@@ -23217,14 +24504,6 @@
     (d.ports||[]).forEach(function(r){ pBy[r.src]=(pBy[r.src]||0)+1; });
     (d.devrules||[]).forEach(function(r){ dBy[r.src]=(dBy[r.src]||0)+1; });
     var nOn=0; list.forEach(function(x){ if(x.online) nOn++; });
-    // Онлайн выше, затем именованные, затем по имени/адресу. Старые аренды без правил прячем (это тот же телефон под
-    // прежним адресом), со своими правилами — показываем: иначе правило есть, а снять его негде.
-    // «По адресу» — числом по октетам: строкой 192.168.31.100 встал бы раньше 192.168.31.20.
-    var rows=list.slice().sort(_rpSort==='ip' ? function(a,b){ return ipNum(a.ip)-ipNum(b.ip); } : function(a,b){
-      var dd=(b.online?1:0)-(a.online?1:0); if(dd) return dd;
-      var an=devNamed(a), bn=devNamed(b); if(an&&!bn) return -1; if(bn&&!an) return 1;
-      return (an||a.ip).localeCompare(bn||b.ip);
-    });
     var ws=d.__ws||{};
     var nHid=0; list.forEach(function(x){ if(x.stale && !devHasRules(x, pBy[x.ip]||0, dBy[x.ip]||0)) nHid++; });
     // Keep the mounted search field through data refreshes so the browser can finish an IME composition.
@@ -23251,8 +24530,28 @@
     box.querySelector('#rp-dclear').hidden=!_rpSearch;
     top=box.querySelector('.rp-devtop'); top.hidden=false;
     var card=box.querySelector('#rp-dlist');
-    input._rpPaintResults=function(){
+    // Keep search and sort mounted. Accept only the latest answer for
+    // this list, keyed by MAC even when an IP has a new tenant.
+    var seq=0;
+    input._capNext=Date.now()+12000;
+    input._rpRefreshCaps=function refresh(){
+      var request=++seq;
+      function update(fresh){
+        if(request!==seq || input._rpRefreshCaps!==refresh || !box.contains(input)) return;
+        var devices=fresh && Array.isArray(fresh.devices) ? fresh.devices : [];
+        if(fresh && Array.isArray(fresh.saved_caps)) d.saved_caps=fresh.saved_caps;
+        list.forEach(function(dev){
+          var row=devices.find(function(x){ return dev.mac && dev.mac===x.mac && dev.ip===x.ip; });
+          ['cap_down','cap_up','cap_down_scope','cap_up_scope'].forEach(function(k){ dev[k]=row && row[k]; });
+        });
+        input._rpPaintResults(true);
+      }
+      fetchJson('/cgi-bin/data?section=devices').then(update,function(){ update(null); });
+    };
+    input._rpPaintResults=function(ratesOnly){
       var q=_rpSearch.trim().toLowerCase(), stale=0, c='';
+      var sample=devLoadCurrent(), rates=sample ? sample.devices : {};
+      var rows=devLoadSort(list, _rpSort, rates);
       rows.forEach(function(dev){
         if(_rpPinned && !(dev.pinned || dev.pinned_stock)) return;
         if(_rpOnline && !dev.online) return;
@@ -23262,7 +24561,8 @@
           stale++;
           if(!_rpStale) return;
         }
-        c+=devRow(dev, nP, nD, true, ws[dev.ip], dvNet(dev, ws[dev.ip], d.__wf, !d.__wsOk), d.desync_ready===true, d.ports||[]);
+        c+=devRow(dev, nP, nD, true, ws[dev.ip], d.__wf, d.desync_ready===true, d.ports||[], d.__wired, !d.__wsOk,
+          !dev.stale && rates[String(dev.mac||'').toLowerCase()]);
       });
       var empty=!list.length ? 'роутер не видит ни одного устройства'
         : q && stale && !_rpStale ? 'По запросу нашлись только старые аренды — они спрятаны'
@@ -23270,6 +24570,7 @@
         : _rpPinned ? 'нет закреплённых устройств'
         : (_rpOnline ? 'нет онлайн-устройств' : 'в списке только старые аренды — они спрятаны');
       var controls='<div class="segbar sm" id="rp-dsort" role="group" aria-label="Порядок">'
+        + '<div class="seg'+(_rpSort==='load'?' on':'')+'" data-rds="load">По загрузке</div>'
         + '<div class="seg'+(_rpSort==='name'?' on':'')+'" data-rds="name">По имени</div>'
         + '<div class="seg'+(_rpSort==='ip'?' on':'')+'" data-rds="ip">По адресу</div></div>'
         + '<div class="segbar sm" id="rp-don">'
@@ -23279,11 +24580,29 @@
         + '<span class="grow"></span>'
         + (stale && !_rpStale ? '<span class="tiny"><span>Скрыто старых аренд:</span> '+stale+' — <button type="button" class="act mut" data-rstg="1" data-rstale="1">показать</button></span>'
           : stale ? '<span class="tiny"><span>Старые аренды показаны:</span> '+stale+' — <button type="button" class="act mut" data-rstg="1" data-rstale="0">спрятать</button></span>' : '');
-      rpPut(top, controls, function(){
+      if(!ratesOnly) rpPut(top, controls, function(){
         wireSeg('rp-don', 'data-rdon', function(v){ _rpOnline=(v==='1'); _rpPinned=(v==='pinned'); rpLs('enodia_dev_online', _rpOnline?'1':'0'); rpRepaint('dev'); });
-        wireSeg('rp-dsort', 'data-rds', function(v){ _rpSort=(v==='ip') ? 'ip' : 'name'; rpLs('enodia_dev_sort', _rpSort); rpRepaint('dev'); });
+        wireSeg('rp-dsort', 'data-rds', function(v){ _rpSort=v; rpLs('enodia_dev_sort', _rpSort); rpRepaint('dev'); });
       });
-      rpPut(card, c || '<div class="lempty">'+empty+'</div>');
+      var html=c || '<div class="lempty">'+empty+'</div>';
+      (d.saved_caps||[]).forEach(function(mac){
+        if(!/^[a-f0-9]{2}(:[a-f0-9]{2}){5}$/i.test(mac) || (q && mac.toLowerCase().indexOf(q)<0)) return;
+        if(list.some(function(x){ return !x.stale && String(x.mac||'').toLowerCase()===mac; })) return;
+        html+='<div class="lrow"><div class="grow"><div class="nm mono sens" translate="no">'+esc(mac.toUpperCase())+'</div>'
+          +'<div class="ds">'+tkL('Сохранено ограничение скорости','Saved speed limit')+'</div></div>'
+          +'<button type="button" class="btn sm gh" data-cap-remove="'+mac+'">'+tkL('Снять ограничение','Remove limit')+'</button></div>';
+      });
+      if(!ratesOnly || card._rpDevHtml!==html){
+        card._rpDevHtml=html; rpPut(card, html);
+        Array.prototype.forEach.call(card.querySelectorAll('[data-cap-remove]'),function(btn){
+          btn.onclick=function(){
+            var mac=btn.getAttribute('data-cap-remove');
+            postAction('speed_cap',tkL('Снять ограничение скорости для ','Remove speed limit for ')+mac.toUpperCase()+'?',
+              tkL('снимаю ограничение скорости','removing speed limit'),{mac:mac,down:0,up:0,down_scope:'all',up_scope:'vpn'},
+              function(){ rpReload('dev'); });
+          };
+        });
+      }
     };
     input._rpPaintResults();
     rpCount('dev', list.length-nHid);
@@ -23367,10 +24686,6 @@
     var L=rqDevs()||[];
     for(var i=0;i<L.length;i++) if(L[i].ip===ip) return L[i];
     return null;
-  }
-  function rqIfc(ip){
-    var d=_rpLast.dev, ws=(d && d.__ws) || {};
-    return (ws[ip] && ws[ip].ifc) || '';
   }
   // Список «для кого спрашиваем» — из того же ответа. Роутер называет и СВОЙ адрес клиента (`you`):
   // лестница считается ДЛЯ ИСТОЧНИКА, и по умолчанию человек спрашивает про устройство, с которого
@@ -23473,11 +24788,19 @@
     if(!/^[A-Za-z0-9._-]+$/.test(v) || /^[-.]/.test(v)){ showToast('не похоже ни на домен, ни на адрес', false); return; }
     var port=parseInt((document.getElementById('rq-port')||{}).value, 10);
     if(!(port>0 && port<=65535)){ showToast('порт — число от 1 до 65535', false); return; }
-    var ip=sel.value || _rqDev;
-    if((rqDev(ip)||{}).self){ showToast('Это адрес самого роутера — правила устройства не применяются.', false); return; }
+    var ip=sel.value || _rqDev, dev=rqDev(ip), d=_rpLast.dev || {};
+    if(dev && dev.self){ showToast('Это адрес самого роутера — правила устройства не применяются.', false); return; }
     // Совет обязан быть ВЫПОЛНИМЫМ: при пустом списке выбирать нечего, и «выберите устройство» —
     // тупик (кнопку гейт запер, а Enter в поле мимо него проходит).
     if(!ip){ showToast(rqDevs() ? 'роутер не видит ни одного устройства' : 'список устройств ещё не получен', false); return; }
+    var link=devConnection(dev || {}, dev && d.__ws && d.__ws[ip], d.__wired);
+    if(link.mismatch || link.stale){
+      _rqLast=null; rqPaint();
+      t('rq-wait', 'Режим сети не получен — куда идёт остальной трафик, сказать нельзя.');
+      rpReload('dev');
+      return;
+    }
+    var ifc=link.st && link.st.ifc;
     // Спрашиваем про ДРУГОЙ вопрос — прежний ответ убираем: он висел бы полным вердиктом (с чипом и
     // подписью «Ответ роутера ЧЧ:ММ») под строкой «Спрашиваю роутер…», и отличить старое от нового
     // можно было бы только по имени в первой строке.
@@ -23495,7 +24818,7 @@
     // (для этого и поколение: иначе прошлый вопрос затёр бы ответ на нынешний).
     setTimeout(function(){ if(g===_rqGen && _rqBusy){ _rqGen++; rqBusy(false); t('rq-wait', 'Роутер не ответил за 20 секунд — спросите ещё раз.'); } }, RQ_CEIL);
     fetchJson('/cgi-bin/data?section=rt_route&t='+encodeURIComponent(v)+'&ip='+encodeURIComponent(ip)
-              + (rqIfc(ip) ? '&ifc='+encodeURIComponent(rqIfc(ip)) : '')
+              + (ifc ? '&ifc='+encodeURIComponent(ifc) : '')
               + '&port='+port+'&proto='+_rqProto)
       .then(null, function(e){ return {__fail:(e && e.net) ? 'net' : 'bad'}; })
       .then(function(d){
@@ -23994,8 +25317,7 @@
   function rnGuest(f){
     if(f.area!=='dev') return false;
     var dv=rnDev(f); if(!dv) return false;
-    var ws=(_rnD && _rnD.ws) || {};
-    return dvWho(dv, dvNet(dv, ws[dv.ip], _rnD && _rnD.wf, !!(_rnD && _rnD.wsFail)))==='guest';
+    return dvWho(dv, dvNet(dv, {}, _rnD && _rnD.wf))==='guest';
   }
   // ── ЧТО ПОЛУЧИТСЯ ───────────────────────────────────────────────────────────────────────────────────
   // Кому адресовано правило — своим узлом: имя устройства и имя сети пишет человек, и они под меткой стримера.
@@ -24924,7 +26246,7 @@
   var SLOT_FB=[['main','через основной','его сайты вернутся в главный туннель','i-shield'],['direct','напрямую','мимо VPN, без шифрования','i-globe']];
   function slotPathLabel(path,dead){
     if(/^[2-7]$/.test(path)) return 'через выход №'+path+(dead?' (не отвечает)':'');
-    return path==='main' ? SLOT_FB[0][1] : path==='direct' ? SLOT_FB[1][1] : '';
+    return path==='main' ? SLOT_FB[0][1]+(dead && (cur.ksActive || cur.ksPartial) ? ' (не отвечает)' : '') : path==='direct' ? SLOT_FB[1][1] : '';
   }
   function slotFallbackOptions(self, tpt){
     if(tpt==='zapret') return SLOT_FB;
@@ -25119,7 +26441,7 @@
       var list=cfgByTpt[t];
       if(!list){ sel.innerHTML='<option value="">— загрузка… —</option>'; return; }
       if(!list.length){ sel.innerHTML='<option value="">— нет конфигов ('+esc(SLOT_TPT_LABEL[t]||t)+') —</option>'; return; }
-      sel.innerHTML=slotCfgOpts(list, t, cfgHeld, null, '');
+      sel.innerHTML=slotCfgOpts(list, t, cfgHeld, null, '', cfgByTpt.xrayMeta);
     }
     // Zapret УЖЕ основной транспорт — отдельный выход на нём дубль: демон nfqws один на роутер
     // (очередь 212), стратегия у слота и у основных пулов общая, десинкуется тот же ПРЯМОЙ путь.
@@ -25177,22 +26499,33 @@
       // Настоящие имена — из ЭТОГО ответа: экраны выходов «Серверы» не открывают, и кэш имён был бы пуст или устарел (ревью с.96, круг 3).
       listNamesTake(d);
       return {awg:((d&&d.awg&&d.awg.servers)||[]), xray:((d&&d.xray&&d.xray.servers)||[]), hy2:((d&&d.hy2&&d.hy2.servers)||[]), trusttunnel:((d&&d.trusttunnel&&d.trusttunnel.servers)||[]),
-              held:((d&&d.awg&&d.awg.held&&typeof d.awg.held==='object')?d.awg.held:{})};
+              held:((d&&d.awg&&d.awg.held&&typeof d.awg.held==='object')?d.awg.held:{}),
+              xrayMeta:d&&d.xray&&d.xray.meta};
     }).catch(function(){ return {awg:[],xray:[],hy2:[],trusttunnel:[],held:{}}; });
   }
   // ПУНКТЫ ВЫБОРА КОНФИГА ВЫХОДА. Конфиг, чей ключ держит ДРУГОЙ (основной канал или другой выход), — выключенный пункт с причиной:
   // роутер такое назначение всё равно отвергнет, а узнать до клика дешевле (прогрессивное раскрытие вместо вердикта постфактум).
   // `self` — номер выхода (свой конфиг не «занят»), у формы создания — null. Только AmneziaWG: у VLESS/Hysteria ключ так не делят.
   // Все заняты — первым пустой пункт со словами: иначе браузер показал бы первый выключенный как выбранный.
-  function slotCfgOpts(list, tpt, held, self, cur){
-    var mine=(self==null)?'':('s'+self), free=0;
+  function slotCfgOpts(list, tpt, held, self, cur, meta){
+    var mine=(self==null)?'':('s'+self), free=0, pending=false;
     var h=list.map(function(n){
+      // The exit's CURRENT profile stays selected while its metadata is pending: disabling it made the browser preselect the next one
+      // and «Сохранить» changed the server (review V2-2).
+      if(tpt==='xray' && n!==cur && !(meta && Object.prototype.hasOwnProperty.call(meta,n) && meta[n])){
+        pending=true;
+        return '<option value="'+esc(n)+'" disabled>«'+esc(cfgDisp(tpt,n))+'» — '+tkL('проверяется совместимость','checking compatibility')+'</option>';
+      }
+      if(tpt==='xray' && meta && meta[n] && meta[n].unsupported)
+        return '<option value="'+esc(n)+'" disabled>«'+esc(cfgDisp(tpt,n))+'» — '+tkL('HTTP/2 не поддерживается Xray 26','HTTP/2 is not supported by Xray 26')+'</option>';
       var hs=(tpt==='awg' && held && held[n]) ? String(held[n]).split(',').filter(function(x){ return x && x!==mine; }) : [];
       if(!hs.length) free++;
       // Свободный конфиг — одно имя человека: вне перевода. У занятого в строке ещё и наше «— занят:» — его переводить надо.
       return '<option value="'+esc(n)+'"'+(hs.length?' disabled':' translate="no"')+(n===cur&&!hs.length?' selected':'')+'>'+(hs.length ? '«'+esc(cfgDisp(tpt, n))+'»' : esc(cfgDisp(tpt, n)))+(hs.length?(' — занят: '+esc(slotHeldBy(hs[0]))):'')+'</option>';
     }).join('');
-    return (free ? '' : '<option value="" selected>— все конфиги заняты: нужен отдельный —</option>')+h;
+    var empty=tpt==='xray' ? tkL('— нет совместимых конфигов Xray —','— no compatible Xray configs —') : '— все конфиги заняты: нужен отдельный —';
+    if(pending) empty=tkL('— проверяется совместимость —','— checking compatibility —');
+    return (free ? '' : '<option value="" selected>'+empty+'</option>')+h;
   }
   // Инлайн-редактор «сервер / конфиг» под рядом кнопок экрана выхода (вид как у пикера в форме создания).
   // Открыт всегда ОДИН (id один на панель). `after` — перерисовка экрана выхода после сохранения.
@@ -25210,7 +26543,7 @@
     slotCfgList().then(function(m){
       var list=m[tpt]||[], sel=document.getElementById('slot-cfged-sel'); if(!sel) return;
       if(!list.length){ sel.innerHTML='<option value="">— нет конфигов ('+esc(SLOT_TPT_LABEL[tpt]||tpt)+') —</option>'; return; }
-      sel.innerHTML=slotCfgOpts(list, tpt, m.held, id, cur);
+      sel.innerHTML=slotCfgOpts(list, tpt, m.held, id, cur, m.xrayMeta);
     });
     var no=document.getElementById('slot-cfged-no');
     if(no) no.addEventListener('click', function(){ if(box.parentNode) box.parentNode.removeChild(box); });
@@ -27079,11 +28412,14 @@
         curName=esc(TNAMES[cur]||cur)+(cur==='awg'&&st.config&&st.config!=='?' ? ' · <span class="sens">'+esc(st.config)+'</span>' : '');
     if(s==='none')   return kv2(P+'Протокол не выбран — резервировать пока нечего.'+E);
     if(s==='off')    return kv2(W+'VPN выключен тумблером: сторож не проверяет серверы, и возврата не будет — ни по протоколу, ни по серверу.'+E);
-    if(s==='boot')   return kv2(P+STAND_BOOT+E, N+'Сторож включит VPN сам, как только AmneziaWG поднимется.'+E);
+    if(s==='boot')   return kv2(P+(st.killswitch_active ? 'Сайты через VPN не открываются, пока он не вернётся' : STAND_BOOT)+E, N+'Сторож включит VPN сам, как только AmneziaWG поднимется.'+E);
     // «Выйдет ли САМ» говорит вердикт (`back_why` в прямом режиме): туннель при резервировании «Выкл» и без AmneziaWG тик снимает и
     // больше не поднимает, и безусловное «вернёт сам» обещало бы то, чего сторож не сделает (ревью пачки 5, круг 2). Незнакомая
     // причина — не «вернёт»: сторож новее панели.
-    if(s==='direct') return kv2(W+'Прямой режим: VPN сейчас не везёт, трафик идёт напрямую, мимо VPN.'+E,
+    if(s==='direct') return kv2(W+(st.killswitch_active===true
+      ? 'Защита от выхода напрямую: VPN сейчас не везёт, сайты через VPN заблокированы, пока он не вернётся.'
+      : st.killswitch_partial===true ? 'Частичная защита от выхода напрямую: основной VPN не везёт и его трафик идёт напрямую, но отдельные выходы заблокированы.'
+      : 'Прямой режим: VPN сейчас не везёт, трафик идёт напрямую, мимо VPN.')+E,
       N+(st.back_why==='mode' ? 'Сам не вернётся: резервирование выключено, а AmneziaWG не установлен или не настроен — поднимите протокол снова кнопкой «Починить правила» («Роутер» → «Диагностика»).'
         // `noprog` — программы активного протокола на роутере нет: этот гейт тика стоит раньше всей лестницы, и выйти из прямого
         // режима сторож сможет, только когда компонент поставят (хвост (2) ревью dev233).
@@ -27603,11 +28939,9 @@
 
   /* ---- ЭКРАН «РЕЖИМ ПОДДЕРЖКИ» (`rr-support`, шаг 6d) — КОЛОДОЙ ----
      Временный удалённый доступ разработчику (support.sh): статус — `data?section=support`, действия — `support_open` (код
-     поддержки от разработчика) / `support_off`. ЧЕТЫРЕ СОСТОЯНИЯ, а не два (`supState`): открыт · открыт, но соединение с релеем
-     порвалось (его рвёт любой сброс conntrack — смена транспорта; до тика сторожа демона нет, роутер отвечает `pending`) · срок
-     вышел, а туннель ещё не снят (роутер отвечает `active:1, expires_in:0`, пока его не погасит `timeout` самого туннеля или сторож)
-     · выключен. «Выключено» вместо второго предлагало бы открыть доступ поверх открытого и прятало закрытие; третье, нарисованное
-     отсчётом, переоткрывало экран каждые две секунды (ревью шага 6d, круг 1). Отсчёт — ПО КРАЙНЕМУ СРОКУ (`expires_in` роутера +
+     поддержки от разработчика) / `support_off`. Pending means the relay connection is being established or recovered. Closing keeps
+     the close action available until the router has verified teardown. An older router can report `active:1, expires_in:0` during the
+     same expiry transition. Отсчёт — ПО КРАЙНЕМУ СРОКУ (`expires_in` роутера +
      часы этого устройства), а не счётом тиков, и гаснет вместе с экраном; роутер экран переспрашивает раз в 10 секунд В ЛЮБОМ
      состоянии и перерисовывается, только когда состояние сменилось (ревью шага 6d, круг 2).
      БАЗА64-КОД — ЕДИНСТВЕННЫЙ путь (одинаково на приватной и широкой сборке: разработчик проверяет ровно то, что видит тестер;
@@ -27618,8 +28952,10 @@
   var SUP_RECHECK=10;               // раз во сколько секунд переспрашивать роутер, пока экран показан
   function supFmt(s){ if(s<0)s=0; var m=Math.floor(s/60), ss=s%60; return m+':'+(ss<10?'0':'')+ss; }
   function supState(d){
+    if(d.closing===1 || d.closing==='1') return 'closing';
     if(d.active===1 || d.active==='1') return (d.expires_in|0)>0 ? 'on' : 'exp';
-    return (d.pending===1 || d.pending==='1') ? 'pend' : 'off';
+    if(d.pending===1 || d.pending==='1') return (d.reconnecting===1 || d.reconnecting==='1') ? 'reconnect' : 'pend';
+    return (d.client_available===0 || d.client_available==='0') ? 'unavailable' : 'off';
   }
   function openSupport(){
     var fsig=focusMark();
@@ -27637,16 +28973,20 @@
   // Кнопки — `data-busy`: занятость панели (чужое действие) запирает их на время и ОТПИРАЕТ по концу (`setBusy`). Нарисованная просто
   // `disabled` во время чужого действия оставалась запертой навсегда — закрыть открытый доступ было нечем (ревью шага 6d, круг 1).
   function supHtml(d){
-    var st=supState(d), open=(st!=='off');
+    var st=supState(d);
+    if(st==='unavailable') return supErrHtml('На роутере нет подходящего SSH-клиента (dbclient). Режим поддержки недоступен.');
+    var open=(st!=='off');
     var W={on:['', 'Доступ открыт', 'разработчик может подключиться к роутеру для диагностики'],
-           pend:[' warn', 'Доступ открыт, соединение восстанавливается', 'соединение с релеем порвалось (так бывает при смене протокола) — сторож поднимает его при своей проверке, раз в две минуты'],
+           pend:[' warn', 'подключаюсь к серверу поддержки…', ''],
+           reconnect:[' warn', 'Доступ открыт, соединение восстанавливается', 'соединение с релеем порвалось (так бывает при смене протокола) — сторож поднимает его при своей проверке, раз в две минуты'],
            exp:[' warn', 'Срок вышел — доступ закрывается', 'туннель ещё не снят; закрыть его можно и сейчас'],
+           closing:[' warn', 'закрываю доступ…', 'туннель ещё не снят; закрыть его можно и сейчас'],
            off:[' off', 'Выключен', 'включается вручную и закрывается сам через выбранное время']}[st];
     var h='<div class="vwrap"><div class="card w2" id="sup-card"><div class="wt">Временный доступ разработчику</div>'
-      + '<div class="lrow"><span class="dot'+W[0]+'"></span><div class="grow"><div class="nm">'+W[1]+'</div><div class="ds">'+W[2]+'</div></div></div>';
+      + '<div class="lrow"><span class="dot'+W[0]+'"></span><div class="grow"><div class="nm">'+W[1]+'</div>'+(W[2] ? '<div class="ds">'+W[2]+'</div>' : '')+'</div></div>';
     if(open){
-      h+='<div class="kv sep"><div class="grow"><div class="k">Порт релея</div><div class="v"><span class="mono">'+esc(String(d.port || '?'))+'</span></div></div></div>'
-        + (st==='exp' ? '' : '<div class="kv"><div class="grow"><div class="k">Закроется сам через</div><div class="v"><b id="sup-left">'+supFmt(d.expires_in|0)+'</b></div></div></div>')
+      h+=(st==='on' ? '<div class="kv sep"><div class="grow"><div class="k">Порт релея</div><div class="v"><span class="mono">'+esc(String(d.port || '?'))+'</span></div></div></div>' : '')
+        + (st==='exp' || st==='closing' || d.expires_in==null ? '' : '<div class="kv"><div class="grow"><div class="k">Закроется сам через</div><div class="v"><b id="sup-left">'+supFmt(d.expires_in|0)+'</b></div></div></div>')
         + '<div class="acts"><div class="grow"></div><button type="button" class="btn bad" data-sup="off" data-busy="1"'+(busy ? ' disabled' : '')+'>Закрыть доступ</button></div>';
     } else {
       h+='<label class="dsfld">Код поддержки от разработчика<textarea id="sup-code" class="inp mono" rows="4" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" data-nwd="sup-code" placeholder="длинная строка — вставьте её целиком">'+esc(nwDraftGet('sup-code', ''))+'</textarea></label>'
@@ -27656,7 +28996,7 @@
         + '<div class="acts"><div class="grow"></div><button type="button" class="btn pri" data-sup="on" data-busy="1"'+(busy ? ' disabled' : '')+'>Открыть доступ</button></div>';
     }
     return h+'<div style="margin-top:12px">'+noteBox('Включайте только по просьбе разработчика и закройте, когда закончите. Пока доступ открыт, разработчик может подключиться к роутеру; по истечении срока доступ закроется сам, даже если вы забыли выключить.','warn')+'</div>'
-      + '<div style="margin-top:9px">'+noteBox('Доступ держится <b>одним долгоживущим соединением</b>, и его рвёт любой сброс соединений — например, смена протокола. Это не конец сессии: сторож поднимает соединение обратно при своей проверке, раз в две минуты, — обычно на том же порту.','info')+'</div>'
+      + '<div style="margin-top:9px">'+noteBox('Доступ держится <b>одним долгоживущим соединением</b>, и его рвёт любой сброс соединений — например, смена протокола. Сторож восстанавливает соединение при проверке раз в две минуты. После переподключения порт может измениться.','info')+'</div>'
       + '</div></div>';
   }
   function supWire(body, d){
@@ -27678,7 +29018,7 @@
           var code=(nwVal('sup-code')||'').replace(/\s+/g, '');
           if(!code){ showToast('вставьте код поддержки', false); var ta=document.getElementById('sup-code'); if(ta) ta.focus(); return; }
           // Успех стирает черновик (в нём ключ доступа) и переходит к закрытию; отказ оставляет код в поле — поправить и повторить.
-          if(postAction('support_open', 'Открыть удалённый доступ разработчику к роутеру на '+supMin+' мин?', 'открываю доступ…', {code:code, ttl:supMin*60},
+          if(postAction('support_open', 'Открыть удалённый доступ разработчику к роутеру на '+supMin+' мин?', 'подключаюсь к серверу поддержки…', {code:code, ttl:supMin*60},
                         function(r){ if(r && r.ok) nwDraftDrop(['sup-code']); openSupport(); }, openSupport))
             _nwFocus={s:['[data-sup="off"]', '#sup-code'], g:_navGen};
         }
@@ -27708,7 +29048,7 @@
     }, 1000);
   }
   // Что показано: состояние и порт — смена любого из них перерисовывает экран.
-  function supKey(d){ var st=supState(d); return st==='off' ? st : st+':'+(d.port|0); }
+  function supKey(d){ var st=supState(d); return st==='off' || st==='unavailable' ? st : st+':'+(d.port|0); }
 
   // ==== «ДОСТУП ДОМОЙ» И ЭКРАН УСТРОЙСТВА — КОЛОДОЙ (шаг 3c-3 переноса; роутер — vpn-server.sh) ============
   // Направление обратное всей остальной панели: не роутер идёт к VPS, а телефон снаружи приходит
@@ -28649,34 +29989,32 @@
     var h='', now=Math.floor(Date.now()/1000);
     ['awg','xray','hy2','trusttunnel'].forEach(function(t){
       var names=(l[t]&&l[t].servers)||[]; if(!names.length) return;
-      var okN=0, dead=0, none=0, nop=0, blk=0, inapplicable=0, ts=0;
+      var okN=0, dead=0, none=0, nop=0, blk=0, inapplicable=0, endpoint=0, ts=0;
       names.forEach(function(n){
         var c=chkGet(t,n);
         // ✓ без пинга и без скорости — не «рабочий»: выход у Xray на UDP-сети не проверялся (разбор у recView). Заблокированный
         // адрес — не «не отвечает»: сервер жив, не пускает провайдер.
         if(endpointInapplicable(c)) inapplicable++;
+        else if(t==='xray' && c && c.scope!=='egress' && c.st!=='blk') endpoint++;
         else if(c && c.st==='ok' && (c.ms!=null || c.mbps!=null)) okN++; else if(c && c.st==='ok') nop++; else if(c && c.st==='blk') blk++; else if(c && c.st==='dead') dead++; else none++;
         if(c && c.ts>ts) ts=c.ts;
       });
       h+='<div class="lrow"><span class="dot'+(okN?'':((dead||blk)?' warn':' off'))+'"></span>'
         + '<div class="grow"><div class="nm">'+TPT_LABEL[t]+'</div>'
-        + '<div class="ds"><span>рабочих</span> '+okN+(blk?(' · <span>адрес заблокирован</span> '+blk):'')+' · <span>не отвечают</span> '+dead+(nop?(' · <span>без пинга</span> '+nop):'')+(none?(' · <span>не проверялись</span> '+none):'')+(inapplicable?(' · '+esc(trNow(sweepInapplicable(inapplicable)))):'')+'</div></div>'
+        + '<div class="ds"><span>рабочих</span> '+okN+(endpoint?(' · '+tkL('только пинг адреса','endpoint only')+' '+endpoint):'')+(blk?(' · <span>адрес заблокирован</span> '+blk):'')+' · <span>не отвечают</span> '+dead+(nop?(' · <span>без пинга</span> '+nop):'')+(none?(' · <span>не проверялись</span> '+none):'')+(inapplicable?(' · '+esc(trNow(sweepInapplicable(inapplicable)))):'')+'</div></div>'
         + '<span class="chip">'+(ts ? esc(fmtAge(Math.max(0, now-ts))) : 'не проверялись')+'</span></div>';
     });
     return h || '<div class="lempty">серверов пока нет — добавьте их на экране «Серверы и конфиги»</div>';
   }
   // Как ЧИТАЕТСЯ число у сервера — образцы рисует ТОТ ЖЕ `paintRec`, что и у настоящих серверов: легенда, нарисованная своей
   // разметкой, разошлась бы с живой на первой правке цвета или порога.
-  function ckLegendHtml(chbOn){
+  function ckLegendHtml(){
     function smp(rec){ var v=recView(rec); return '<span class="srv-ping" title="'+esc(v.tip)+'">'+v.html+'</span>'; }
     return [
       [smp({st:'ok', ms:57, method:'net:443'}), 'зелёное — быстрее '+REC_FAST+' мс, жёлтое — от '+REC_SLOW+'; в скобках то, чем ответил сервер: icmp или порт'],
       [smp({st:'ok', ms:null}), 'Xray на UDP или QUIC: пинга нет, а выход на такой сети не проверяется — в мёртвые не записан, но и не подтверждён'],
       [smp({st:'dead', ms:null}), 'не отвечает или не даёт интернета — пинг мог и врать'],
-      // «Не отвечает» распалось на три ответа — по тому, что роутер СМОГ сравнить; два последних — только при включённом Cheburcheck.
       [smp({st:'blk', ms:null}), 'напрямую молчит, а через работающий туннель отвечает — сервер жив, не пускает ваш провайдер'],
-      [smp({st:'dead', ms:null, chb:'blocked:23:30'}), 'туннеля для сравнения нет, а второе мнение видит блокировку у провайдеров России', 'chb'],
-      [smp({st:'dead', ms:null, chb:'clear:0:30'}), 'второе мнение до сервера доходит — режет ваш провайдер или сбой на вашей стороне', 'chb'],
       [smp({st:'ok', ms:39, via:'4', viaNm:'WARP'}), 'сервер едет по дороге — число меряно через неё'],
       // Amnezia Premium — only when such a subscription is on the router (its servers' number and silence are read differently).
       [smp({st:'ok', ms:64, method:'tun'}), 'сервер Amnezia Premium: его узел на пинг не отвечает, и число — задержка через сам туннель', 'prem'],
@@ -28684,7 +30022,7 @@
       [smp({mbps:480}), 'мегабиты последнего теста скорости; стоит рядом с пингом через точку'],
       [smp({st:'ok', ms:40, cdn:1}), 'ответил не ваш сервер, а сеть доставки — число к вашему VPS отношения не имеет'],
       ['<span class="lempty">пусто</span>', 'сервер не проверялся: пустое место честнее подписи']
-    ].filter(function(x){ return x[2]==='chb' ? chbOn : x[2]==='prem' ? _subPremKnown.length>0 : true; }).map(function(x){ return '<div class="lrow"><div class="grow"><div class="nm">'+x[0]+'</div><div class="ds">'+x[1]+'</div></div></div>'; }).join('');   // образец — именем строки над пояснением (макет)
+    ].filter(function(x){ return x[2]!=='prem' || _subPremKnown.length>0; }).map(function(x){ return '<div class="lrow"><div class="grow"><div class="nm">'+x[0]+'</div><div class="ds">'+x[1]+'</div></div></div>'; }).join('');   // образец — именем строки над пояснением (макет)
   }
   function ckBtns(l){
     var all=0, xr=((l.xray&&l.xray.servers)||[]).length;
@@ -28694,6 +30032,7 @@
   }
   function ckProgress(txt){
     _ckProg=txt;
+    var rank=document.getElementById('rk-run'); if(rank) rank.disabled=true;
     // Кнопку ищем В ДОКУМЕНТЕ на каждом шаге: перерисовка экрана во время прогона подменяет узел.
     var b=document.getElementById(_ckRun==='speed'?'ck-speed':'ck-all');
     if(b) b.textContent=txt;
@@ -28702,6 +30041,125 @@
   // `/cgi-bin/list` на роутере со сотней серверов отвечает ~2,5 с (замер BE7000, 122 сервера) — экран мигал «Загрузкой» на каждом
   // тумблере. Удаление мёртвых список меняет — там полная перерисовка (`openChecks`).
   var _ckList=null;
+  function rankTable(data, list, full){
+    var rows=(list ? data.rows : []).filter(function(r){ return checkRev(r.rev) && cfgRev(list,r.kind,r.name)===r.rev; });
+    var result={
+      rank:tkL('ничего не переключал','no switch'), skip:tkL('условия переключения не выполнены','switch conditions not met'),
+      active:tkL('сервер переключён','server switched'), home:tkL('выбран новый домашний сервер','new home server selected'),
+      reserve:tkL('обновлён порядок резерва','backup order updated'), failed:tkL('переключить не удалось','switch failed')
+    };
+    var h='<div class="wt"><span>Рейтинг</span><span class="sp"></span><span class="chip">'+rows.length+'</span></div>';
+    if(data.running) h+='<div class="cline" role="status">Проверка идёт на роутере</div>';
+    if(data.omitted>0) h+='<div class="cline" translate="no">'+tkL('Не поместилось в историю: ','Outside the history limit: ')+(+data.omitted)+'</div>';
+    if(!list) return h+'<div class="cline">список серверов не получен: роутер не ответил</div>';
+    if(!rows.length) return h+(data.running?'':'<div class="cline">Рейтинг ещё не составлен</div>');
+    var ok=rows.filter(function(r){ return r.st==='ok'; }).length, speeds=rows.filter(function(r){ return r.mbps!=null; }).length;
+    h+='<div class="tiny" translate="no" style="margin:-2px 0 10px;color:var(--ink2)">'+esc(impFmtTime(data.ts))+' · '
+      +tkL('проверено ','checked ')+rows.filter(function(r){ return r.st!=='unknown'; }).length+' · '+Math.ceil(data.duration/60)+tkL(' мин',' min')
+      +' · '+tkL('рабочих ','working ')+ok+' · '+tkL('скорость у ','speed tested ')+speeds+' · '+esc(result[data.result]||'')+'</div>';
+    return h+'<div class="tbl"><table><thead><tr><th>Место · сервер</th><th>Протокол</th><th>Пинг</th><th>Скорость</th><th>7 ночей</th></tr></thead><tbody>'
+      +rows.slice(0,full?rows.length:6).map(function(r,i){
+        var active=!cur.vpnOff && cur.transport===r.kind && list[r.kind] && list[r.kind].active===r.name;
+        var dots=r.dots.split('').map(function(c){
+          return '<span style="color:var(--'+(c==='1'?'acc-deep':c==='0'?'warn':'ink3')+')">'+(c==='-'?'○':'●')+'</span>';
+        }).join('');
+        return '<tr'+(!i && r.st==='ok'?' class="on"':'')+'><td><b>'+(i+1)+'</b>&nbsp; <span class="sens" translate="no">'+esc(cfgDisp(r.kind,r.name,list.subs))+'</span>'
+          +(active?' <span class="chip acc">активен</span>':'')+'</td><td>'+esc(TPT_LABEL[r.kind])+'</td><td>'
+          +(r.ms!=null ? (+r.ms)+tkL(' мс',' ms') : r.st==='dead'?'✗':'—')+'</td><td>'+(r.mbps!=null?'↓ '+(+r.mbps):'—')
+          +'</td><td><span class="mono" style="white-space:nowrap;letter-spacing:1px">'+dots+'</span></td></tr>';
+      }).join('')+'</tbody></table></div>';
+  }
+  function rankFull(body,d){
+    body._ranking=true;
+    var wrap=body.querySelector('.vwrap'), box=body.querySelector('#srv-ranking');
+    if(!box){ box=document.createElement('div'); box.className='card wfull'; box.id='srv-ranking'; wrap.insertBefore(box,wrap.firstChild); }
+    fetchJson('/cgi-bin/data?section=ranking').then(function(data){
+      if(!screenAlive(box)) return;
+      box.innerHTML=rankTable(data,d,true);
+      box.scrollIntoView({block:'nearest'});
+    }).catch(function(){ if(screenAlive(box)) box.textContent=trNow('Не удалось получить рейтинг'); });
+  }
+  function rankMount(body,list){
+    var card=body.querySelector('#ck-sched'), table=body.querySelector('#ck-rank'), saving=false;
+    function sw(id,title,ds,on){
+      return '<div class="kv swrow"><div class="grow"><div class="k">'+title+'</div><div class="v">'+ds+'</div></div>'
+        +'<label class="sw"><input type="checkbox" id="rk-'+id+'" aria-label="'+title+'"'+(on?' checked':'')+'><i></i></label></div>';
+    }
+    function seg(id,title,opts,v){
+      return '<div class="f" style="margin:0;max-width:100%"><label>'+title+'</label><div class="segbar sched" id="rk-'+id+'">'+opts.map(function(x){
+        return '<div class="seg'+(String(v)===x[0]?' on':'')+'" data-rk="'+x[0]+'">'+x[1]+'</div>';
+      }).join('')+'</div></div>';
+    }
+    function form(d){
+      card.innerHTML='<div class="wt">Рейтинг по расписанию</div>'
+        +sw('enabled','Проверять ночью','роутер сам, без открытой панели: полная проверка всех серверов, затем тест скорости у лучших',d.enabled)
+        +'<div style="display:flex;align-items:end;gap:9px;flex-wrap:wrap;margin:4px 0 10px">'
+        +'<div class="f" style="margin:0"><label for="rk-time">Когда</label><div class="inrow"><input id="rk-time" value="'+esc(d.time)+'" style="width:86px" maxlength="5" spellcheck="false"></div></div>'
+        +seg('days','Дни',[['daily','Каждый день'],['weekdays','По будням'],['weekly','Раз в неделю']],d.days)
+        +seg('top','Скорость — у первых',[['0','0'],['10','10'],['30','30']],d.top)+'</div>'
+        +'<div class="tiny" style="margin:-2px 0 10px;color:var(--ink3)">Тест скорости качает до сотен МБ через каждый VPS — у провайдера с лимитом трафика ставьте 0. Скорость измеряется только у Xray. Раз в неделю — по понедельникам.</div>'
+        +'<div class="wt">После проверки</div><div class="opt c3">'
+        +optTile('data-mode','rank',d.mode==='rank','i-list','Только рейтинг','ничего не переключать — посмотрю сам')
+        +optTile('data-mode','active',d.mode==='active','i-zap','Лучший — активным','внутри текущего протокола, не чаще раза за ночь, если выигрыш подтверждён двумя пробами')
+        +optTile('data-mode','reserve',d.mode==='reserve','i-route','Лучший — первым в резерве','при падении сторож перейдёт сначала на него, активный не трогается')+'</div>'
+        +sw('home','Делать его домашним','только для «Лучший — активным» у AmneziaWG. Выкл — домашний остаётся вашим выбором',d.home)
+        +'<div class="cline">«Лучший — активным» перезапускает туннель на пару секунд ночью. Не переключит, если VPN выключен, идёт переключение или выигрыш меньше 20 % скорости (без скорости — 60 мс пинга).</div>';
+      var home=card.querySelector('#rk-home'), time=card.querySelector('#rk-time'), enabled=card.querySelector('#rk-enabled');
+      home.disabled=d.mode!=='active';
+      function save(field,v){
+        if(saving || String(d[field])===String(v)) return;
+        var p={enabled:d.enabled,days:d.days,time:d.time,top:d.top,mode:d.mode,home:d.home};
+        p[field]=v;
+        if(p.mode!=='active') p.home=0;
+        saving=true; card.inert=true;
+        function done(ok){
+          saving=false; if(!screenAlive(card)) return;
+          card.inert=false;
+          if(ok){ form(p); return; }
+          showToast('расписание не записано',false);
+          loadRank(true);
+        }
+        tkPost('ranking_save',p).then(function(r){done(r && r.ok);},function(){done(false);});
+      }
+      time.onchange=function(){ save('time',time.value.trim()); };
+      time.onkeydown=function(e){ if(e.key==='Enter') time.blur(); };
+      enabled.onchange=function(){save('enabled',+enabled.checked);};
+      home.onchange=function(){save('home',+home.checked);};
+      ['days','top'].forEach(function(k){wireSeg('rk-'+k,'data-rk',function(v){save(k,v);});});
+      Array.prototype.forEach.call(card.querySelectorAll('[data-mode]'),function(el){
+        el.onclick=function(){ save('mode',el.getAttribute('data-mode')); };
+        el.onkeydown=function(e){ if(e.key==='Enter'||e.key===' '){e.preventDefault();el.click();} };
+      });
+    }
+    function loadRank(first){
+      if(!screenAlive(table)) return;
+      fetchJson('/cgi-bin/data?section=ranking').then(function(data){
+        if(!screenAlive(table)) return;
+        if(!Array.isArray(data.rows)) throw Error();
+        // A completed selection invalidates the active name in the list
+        // captured before the worker started. Read it again on this screen.
+        if(!first && !data.running && (data.result==='active' || data.result==='home')){
+          navIfShown('cn-checks',openChecks)(); return;
+        }
+        if(first) form(data);
+        ['ck-all','ck-speed'].forEach(function(id){
+          var button=body.querySelector('#'+id);
+          if(!button) return;
+          if(data.running && !button.disabled){ button.disabled=true; button._rankHeld=true; }
+          if(!data.running && button._rankHeld && !_ckRun){ button.disabled=false; button._rankHeld=false; }
+        });
+        table.innerHTML=rankTable(data,list,false)+'<div class="acts" style="justify-content:flex-start;gap:9px;margin-top:11px">'
+          +'<button class="btn gh" id="rk-all">Весь рейтинг на «Серверах»</button>'
+          +'<button class="btn gh" id="rk-run"'+(data.running||data.probing||_ckRun||testSweepRun||speedSweepRun?' disabled':'')+'>Проверить сейчас по тем же правилам</button></div>';
+        table.querySelector('#rk-all').onclick=function(){_srvTabWant='ranking';openServers();};
+        table.querySelector('#rk-run').onclick=function(){
+          if(!saving && !this.disabled) postAction('ranking_run','Запустить проверку с выбранными настройками? Тест скорости расходует трафик. В режиме «Лучший — активным» роутер может переключить сервер.','Рейтинг',{},function(){loadRank(false);});
+        };
+        if(data.running || data.probing || testSweepRun || speedSweepRun) setTimeout(function(){loadRank(false);},5000);
+      }).catch(function(){if(screenAlive(table)) table.textContent=trNow('Не удалось получить рейтинг');});
+    }
+    loadRank(true);
+  }
   function ckRepaint(){ openChecks(true); }
   // `keep` — строго `true`: экран открывают и обработчики событий, и событие вторым смыслом не подменит «взять прежний список».
   function openChecks(keep){
@@ -28713,11 +30171,8 @@
     var lp=(keep===true && _ckList) ? Promise.resolve(_ckList) : fetchJson('/cgi-bin/list').then(null, function(){ return null; });
     // Read the router's records when opening the screen. A sweep updates its own view.
     var cp=(keep!==true && !testSweepRun && !speedSweepRun && !bgSweepRun) ? loadChecks() : Promise.resolve(null);
-    // Второе мнение о блокировке — его переключатели (выкл по умолчанию); не ответил — карточка говорит «роутер не сообщил».
-    var chp=subPost({action:'chebur_state'}).then(function(x){ return (x && typeof x.on==='boolean') ? x : null; }, function(){ return null; });
-    Promise.all([loadPrefs(), lp, cp, chp]).then(function(r){
+    Promise.all([loadPrefs(), lp, cp]).then(function(r){
       if(!screenAlive(body)) return;
-      var chb=r[3];
       var fresh=(_prefsAt>=t0), l=r[1], lok=!!(l && typeof l==='object' && !l.error && !l.need_login);
       // Список не пришёл — прежний не воскрешаем: перерисовка после тумблера нарисовала бы утренний список как текущий.
       if(lok){ srvListTake(l); _ckList=l; } else if(keep!==true) _ckList=null;
@@ -28733,11 +30188,12 @@
               : !_chkOk ? '<div class="cline">кэш проверок не получен: роутер не ответил</div>'
               : ckSumHtml(l) + (r[2]===false ? '<div class="cline">кэш проверок не обновился: роутер не ответил — числа по прошлому ответу</div>' : '');
       h+='<div class="card"><div class="wt">Что известно сейчас</div><div id="ck-sum">'+sum+'</div></div>';
-      h+='<div class="card"><div class="wt">Проверить сейчас</div>'
-        + (lok ? '<div class="acts" style="margin-top:0">'+ckBtns(l)+'</div>' : '<div class="cline">без списка серверов проверять нечего</div>')
+      h+='<div class="card eq"><div class="wt">Проверить сейчас</div>'
+        + (lok ? srvSweepHtml(true)+'<div class="acts">'+ckBtns(l)+'</div>' : '<div class="cline">без списка серверов проверять нечего</div>')
         + (_ckLast ? '<div class="cline lead">'+esc(_ckLast)+'</div>' : '')
-        + '<div class="cline">«Проверить все» — пинг всех серверов всех протоколов и реальный выход у Xray, по нескольку сразу. «Скорость всех» — только Xray и по одному: каждый сервер качает пробный файл через VPS, это реальный трафик. Уход с экрана прерывает прогон, уже измеренное остаётся. Число у каждого сервера — на экране «Серверы и конфиги».</div></div>';
-      h+='<div class="card" id="ck-leg"><div class="wt">Как читается результат</div>'+ckLegendHtml(!!(chb && chb.on))+'</div>';
+        + '<div class="cline">«Полная проверка» проверяет выход через Xray партиями, у остальных протоколов — доступность адреса. «Скорость всех» — только Xray и по одному: каждый сервер качает пробный файл через VPS, это реальный трафик. Уход с экрана прерывает прогон, уже измеренное остаётся. Число у каждого сервера — на экране «Серверы и конфиги».</div></div>';
+      h+='<div class="card w2 eq" id="ck-sched"><div class="wt">Рейтинг по расписанию</div></div><div class="card wfull" id="ck-rank"></div>';
+      h+='<div class="card" id="ck-leg"><div class="wt">Как читается результат</div>'+ckLegendHtml()+'</div>';
       h+='<div class="card"><div class="wt">Автоматически</div>';
       if(!fresh) h+='<div class="cline">роутер не сообщил настройки</div>';
       else {
@@ -28753,17 +30209,6 @@
           +   '<label class="sw"><input type="checkbox" id="ck-bal" aria-label="Сам выбирать лучший сервер"'+(bl?' checked':'')+'><i></i></label></div>'
           + '<div style="margin-top:11px">'+noteBox('Результаты проверок хранятся на роутере, а не в браузере: открыв панель с телефона, вы видите те же числа. Упавший сервер переключает сторож на роутере — балансер лишь выбирает быстрый из живых и только внутри текущего протокола.','info')+'</div>';
       }
-      h+='</div>';
-      // ВТОРОЕ МНЕНИЕ О БЛОКИРОВКЕ — сторонний российский сервис ⇒ по умолчанию ВЫКЛ (решение человека 10.10.2026: панель ставят не
-      // только в России). Выключено — ни кнопки, ни строки о нём нигде. «Спрашивать самому» — второй переключатель, не чаще раза в 3 ч
-      // на адрес (столько сервис хранит ответ; троттл — у роутера).
-      h+='<div class="card"><div class="wt">Второе мнение о блокировке</div>';
-      if(!chb) h+='<div class="cline">роутер не сообщил настройки</div>';
-      else h+='<div class="kv swrow"><div class="grow"><div class="k">Cheburcheck — проверка из России</div><div class="v">сервис проверяет адрес сервера с ~30 точек российских провайдеров. Адрес уйдёт на cheburcheck.ru</div></div>'
-        +   '<label class="sw"><input type="checkbox" id="ck-chb" aria-label="Cheburcheck — проверка из России"'+(chb.on?' checked':'')+'><i></i></label></div>'
-        + '<div class="kv swrow"><div class="grow"><div class="k">Спрашивать самому, когда сервер не отвечает</div><div class="v">не чаще раза в 3 ч на адрес</div></div>'
-        +   '<label class="sw"><input type="checkbox" id="ck-chba" aria-label="Спрашивать самому, когда сервер не отвечает"'+(chb.auto?' checked':'')+(chb.on?'':' disabled')+'><i></i></label></div>'
-        + '<div class="cline">Выключено — на экранах нет ни кнопки, ни строки о нём. Пригодится, когда сравнить не с чем: VPN выключен или сервер единственный, — и перед покупкой сервера: заблокированный адрес лучше сразу попросить заменить.</div>';
       h+='</div>';
       h+='<div class="card w2"><div class="wt">После «Проверить все»</div>';
       if(!fresh) h+='<div class="cline">роутер не сообщил настройки</div>';
@@ -28782,6 +30227,7 @@
         + '<div class="lnkrow" style="margin:11px 0 0"><input id="ck-egress" class="inp" spellcheck="false" aria-label="Проба внешнего адреса" value="'+esc(PREFS.egress_url)+'"><button type="button" class="btn" data-ck="egress">Сохранить</button></div>';
       h+='</div>';
       body.innerHTML=h+'</div>';
+      rankMount(body,lok?l:null);
       // Сегмент отмечает выбранным сам `wireSeg`; возвращаем отметку на значение РОУТЕРА при любом исходе (разбор у openSubs).
       wireSeg('ck-ap', 'data-ap', function(v){
         if(v===String(PREFS.autoping_min||0)) return;
@@ -28793,19 +30239,6 @@
       // Фокус — ПОСЛЕ wireSeg: `tabindex` сегментам ставит он, а на div без tabindex браузер фокус не ставит — перерисовка теряла
       // фокус на сегменте интервала (поймано ужесточённой моделью DOM стендов, ревью шага 6b).
       focusBack(body, fsig);
-      var ce=document.getElementById('ck-chb'), ca=document.getElementById('ck-chba');
-      // Выключили — ни следа: вердикты сервиса уходят и из кэша проверок этой вкладки (роутер их больше не отдаёт — cgi-bin/data).
-      if(ce) ce.addEventListener('change', function(){ swPost(ce, 'chebur_set', null, ce.checked ? 'включаю второе мнение' : 'выключаю второе мнение', {what:ce.checked ? 'on' : 'off'}, function(d){
-        if(d && d.ok && !ce.checked){
-          var dirty=false;
-          Object.keys(CHK).forEach(function(k){
-            var row=CHK[k];
-            [row,row.egress,row.endpoint].forEach(function(sample){ if(sample && sample.chb){ sample.chb=''; dirty=true; } });
-          });
-          if(dirty) hydrateChecks();
-        }
-        rep(); }); });
-      if(ca) ca.addEventListener('change', function(){ swPost(ca, 'chebur_set', null, 'сохраняю настройку…', {what:ca.checked ? 'auto_on' : 'auto_off'}, rep); });
       [['ck-bal','balancer'],['ck-sort','sort_after_test'],['ck-dead','del_dead_after_test']].forEach(function(x){
         var el=document.getElementById(x[0]); if(!el) return;
         // Настройки перечитываются и у ушедшего: выключенный балансер иначе продолжал бы переключать серверы из памяти вкладки.
@@ -28831,15 +30264,18 @@
     if(busy || _ckRun) return;
     if(testSweepRun || speedSweepRun){ showToast('идёт групповая проверка — дождитесь окончания',false); return; }
     if(srvRunRefuse()) return;
-    var skipX=(srvBin.xray===false), groups=[], tot=0;
+    var skipX=srvBin.xray===false && srvCheckMode()!=='tcp', groups=[], tot=0, mode=srvCheckMode();
+    var recheckNegatives=mode==='full' && !!PREFS.del_dead_after_test;
     ['awg','xray','hy2','trusttunnel'].forEach(function(t){
       var names=(l[t]&&l[t].servers)||[];
+      if(t==='xray' && l[t] && l[t].meta) names=names.filter(function(n){ return !(l[t].meta[n]||{}).unsupported; });
       if(!names.length || (t==='xray' && skipX)) return;
       groups.push({t:t, items:names.map(function(n){ return {tpt:t, name:n, rev:cfgRev(l,t,n)}; })}); tot+=names.length;
     });
     if(!tot){ showToast(skipX?'движок Xray не установлен на роутере — поставьте в «Компонентах»':'нет серверов для проверки', false); return; }
     var res={}, done=0, gi=0;
     _ckRun='all'; testSweepRun=true; testSweepAbort=false;
+    var picker=document.getElementById('srv-check-mode'); if(picker) picker.disabled=true;
     ckProgress('проверка 0/'+tot);
     var b=document.getElementById('ck-all'); if(b && screenAlive(b)) b.disabled=true;
     var sb=document.getElementById('ck-speed'); if(sb && screenAlive(sb)) sb.disabled=true;
@@ -28849,18 +30285,18 @@
       var g=groups[gi++], base=done;
       sweepChecks(g.items, CK_PORTS,
         function(dn){ done=base+dn; ckProgress('проверка '+done+'/'+tot); },
-        function(okN, msOf, unk, mem, told, inapplicable, dead, unsaved){ var nU=0, nM=0, nT=0, u; for(u in unk){ if(mem[u]) nM++; else if(told && told[u]) nT++; else nU++; } res[g.t]={ok:okN, n:g.items.length, unk:nU, mem:nM, told:nT, inapplicable:inapplicable, dead:dead, unsaved:unsaved}; next(); });
+        function(okN, msOf, unk, mem, told, inapplicable, dead, unsaved, unanswered){ var nU=0, nM=0, nT=0, u; for(u in unk){ if(mem[u]) nM++; else if(told && told[u]) nT++; else nU++; } res[g.t]={ok:okN, n:g.items.length, unk:nU, mem:nM, told:nT, inapplicable:inapplicable, dead:dead, unsaved:unsaved, unanswered:unanswered}; next(); },mode,recheckNegatives);
     })();
     function finish(){
       testSweepRun=false;
       var okAll=0, parts=[];
-      groups.forEach(function(g){ var x=res[g.t]; if(!x) return; okAll+=x.ok; parts.push(TPT_LABEL[g.t]+' '+x.ok+'/'+x.n+(x.inapplicable?(' ('+sweepInapplicable(x.inapplicable)+')'):'')+(x.unk?(' (без ответа роутера: '+x.unk+')'):'')+(x.told?(' (не проверено: '+x.told+')'):'')+(x.mem?(' (не проверено, роутеру мало памяти: '+x.mem+')'):'')+(x.unsaved?(' (не сохранено на роутере: '+x.unsaved+')'):'')); });
-      var m='проверка: рабочих '+okAll+' из '+tot+(testSweepAbort?' (прервано)':'')+(parts.length?(' · '+parts.join(' · ')):'')+(skipX?' · Xray не проверялся: движок не установлен':'');
-      showToast(m, okAll>0); logLine(m, okAll>0);
+      groups.forEach(function(g){ var x=res[g.t]; if(!x) return; okAll+=x.ok; parts.push(TPT_LABEL[g.t]+' '+x.ok+'/'+x.n+(x.inapplicable?(' ('+sweepInapplicable(x.inapplicable)+')'):'')+(x.unk?(' (без ответа роутера: '+x.unk+')'):'')+(x.told?(' (не проверено: '+x.told+')'):'')+(x.mem?(' (не проверено, роутеру мало памяти: '+x.mem+')'):'')+(x.unsaved?(' (не сохранено на роутере: '+x.unsaved+')'):'')+(x.unanswered?(' (не ответили при проверке: '+x.unanswered+')'):'')); });
+      var m=(mode==='tcp'?'пинг: ответили ':'проверка: рабочих ')+okAll+' из '+tot+(testSweepAbort?' (прервано)':'')+(parts.length?(' · '+parts.join(' · ')):'')+(skipX?' · Xray не проверялся: движок не установлен':'');
+      m=sweepSummary(m,okAll>0);
       var aborted=testSweepAbort;
       ckDone(m);
       // «Удалять мёртвые» — только Xray (у него есть реальный тест выхода) и не после прерванного прогона.
-      if(PREFS.del_dead_after_test && !aborted && res.xray) sweepDelDead(res.xray.dead, navIfShown('cn-checks', openChecks));
+      if(recheckNegatives && PREFS.del_dead_after_test && !aborted && res.xray) sweepDelDead(res.xray.dead, navIfShown('cn-checks', openChecks));
     }
   }
   function ckSpeedAll(l){
@@ -28878,7 +30314,7 @@
 
   // ---- карточка «Настройки»: собранные knob'ы панели (вид, доступ к панели, DNS, сеть). Сохранение — verb set_pref (пишет
   // .prefs), чтение — data section=prefs; PREFS-кэш обновляем сразу, чтобы проверки серверов видели свежее значение. ----
-  var PREFS={egress_url:'https://1.1.1.1/cdn-cgi/trace', sort_after_test:false, del_dead_after_test:false, split_runet:false, ipv6_block:false, ipv6_uplink:false, tun_mtu:1376, go_memlimit:{mode:'auto',value:0,total:0}, xray_tcp:{requested:false,state:'off',active:0,running:0}, autoping_min:0, theme:'auto', lang:'ru', snow:'auto', live_src:'tun', balancer:false, update_interval:'daily', subs_interval:'off', subs_count:0, subs_last:null};
+  var PREFS={egress_url:'https://1.1.1.1/cdn-cgi/trace', sort_after_test:false, del_dead_after_test:false, split_runet:false, ipv6_block:false, ipv6_uplink:false, killswitch:false, tun_mtu:1376, go_memlimit:{mode:'auto',value:0,total:0}, xray_tcp:{requested:false,state:'off',active:0,running:0,lowmem:false}, autoping_min:0, theme:'auto', lang:'ru', snow:'auto', live_src:'tun', balancer:false, update_interval:'daily', subs_interval:'off', subs_count:0, subs_last:null};
   function prBool(v){ return v===true||v==='true'||v===1||v==='1'; }
   // Тема (auto|light|dark). auto = снять data-theme и отдать решение prefers-color-scheme.
   // Зеркалим в localStorage — следующая загрузка красится сразу (см. скрипт в <head>).
@@ -29020,10 +30456,12 @@
       PREFS.split_runet=prBool(d.split_runet);
       PREFS.ipv6_block=prBool(d.ipv6_block);
       PREFS.ipv6_uplink=prBool(d.ipv6_uplink);   // детект реального провайдерского v6 (для контекстной подсказки)
+      PREFS.killswitch=prBool(d.killswitch);
       if(d.tun_mtu!=null && (d.tun_mtu+0)>0) PREFS.tun_mtu=parseInt(d.tun_mtu,10);
       PREFS.tun_mtu_set=typeof d.tun_mtu_set==='boolean' ? d.tun_mtu_set : undefined;
       if(d.go_memlimit) PREFS.go_memlimit=d.go_memlimit;   // режим/действующее значение/ОЗУ — считает роутер
-      if(xgen===(loadPrefs._xg|0)) PREFS.xray_tcp=(d.xray_tcp && typeof d.xray_tcp==='object')?{requested:prBool(d.xray_tcp.requested),state:String(d.xray_tcp.state||'off'),active:parseInt(d.xray_tcp.active,10)||0,running:parseInt(d.xray_tcp.running,10)||0}:{requested:false,state:'off',active:0,running:0};
+      if(xgen===(loadPrefs._xg|0)) PREFS.hev_cap=d.hev_cap && typeof d.hev_cap==='object' ? d.hev_cap : null;
+      if(xgen===(loadPrefs._xg|0)) PREFS.xray_tcp=(d.xray_tcp && typeof d.xray_tcp==='object')?{requested:prBool(d.xray_tcp.requested),state:String(d.xray_tcp.state||'off'),active:parseInt(d.xray_tcp.active,10)||0,running:parseInt(d.xray_tcp.running,10)||0,lowmem:prBool(d.xray_tcp.lowmem)}:{requested:false,state:'off',active:0,running:0,lowmem:false};
       if(d.autoping_min!=null) PREFS.autoping_min=parseInt(d.autoping_min,10)||0;
       apStart();   // интервал автопроверки меняется ответом настроек, кто бы их ни спросил (таймер пересоздаётся только при смене)
       PREFS.balancer=prBool(d.balancer);
@@ -30768,6 +32206,7 @@
         nwDirtyShow('nt-mtu-dirty', mtu!==ntMtuCur());
         nwDirtyShow('nt-mtu-v6', ntMtuBelowV6(mtu));
         nwDirtyShow('nt-gm-dirty', nwVal('nt-gm')!==ntGmCur());
+        nwDirtyShow('nt-hc-dirty', nwVal('nt-hc')!==ntHevCur());
       });
       ntWire(body, rep);
     });
@@ -30796,6 +32235,40 @@
   function ntMtuCur(){ return String(PREFS.tun_mtu||1376); }
   function ntMtuBelowV6(mtu){ var s=String(mtu||'').trim(); return /^\d+$/.test(s) && Number(s)>=1000 && Number(s)<1280; }
   function ntGmCur(){ return String(((PREFS.go_memlimit||{}).value|0)||64); }
+  function ntHevCur(){ var cap=PREFS.hev_cap||{}; return String(cap.value||cap.default||''); }
+  function ntHevRisk(){
+    return 'Высокая нагрузка на Xray (проверки скорости, торренты, много одновременных загрузок) может исчерпать память роутера. Лимит соединений снижает этот риск, но может прервать часть соединений у самых активных клиентов.';
+  }
+  function ntHevLiveHtml(rows){
+    if(!Array.isArray(rows)) return '<span>Не удалось проверить запущенные экземпляры hev.</span>';
+    if(!rows.length) return '<span>Пока нет запущенных экземпляров hev.</span>';
+    return rows.map(function(row){
+      var id=row.id|0, name=id===1 ? tkL('Основной туннель','Main tunnel') : tkL('Выход №','Exit #')+id;
+      var value=row.value===null ? tkL('не удалось определить','unknown') : (row.value|0) || tkL('без ограничения','unlimited');
+      return '<div translate="no">'+name+' · <b>'+value+'</b></div>';
+    }).join('');
+  }
+  function ntHevHtml(){
+    var hc=PREFS.hev_cap, h='<div class="card w2 eq" id="nt-hev"><div class="wt">Ограничение соединений</div>';
+    if(hc){
+      h+='<div class="opt c3">'
+        + optTile('data-nth', 'auto', hc.mode==='auto', 'i-shield', 'Авто', 'считает роутер по своей памяти')
+        + optTile('data-nth', 'manual', hc.mode==='manual', 'i-sliders', 'Вручную', 'своё число соединений')
+        + optTile('data-nth', 'off', hc.mode==='off', 'i-ban', 'Не ограничивать', 'без лимита соединений')+'</div>';
+      if(hc.mode==='manual'){
+        var saved=ntHevCur(), draft=nwDraftGet('nt-hc', saved);
+        h+='<div class="lnkrow num" style="margin:11px 0 0"><input id="nt-hc" class="inp" type="number" min="64" max="4096" value="'+esc(draft)+'" aria-label="Лимит соединений hev" data-nwd="nt-hc" data-nwgo="nta=hc"><button type="button" class="btn" data-nta="hc">Применить</button></div>'
+          + '<div class="cline wr" id="nt-hc-dirty"'+(draft!==saved?'':' style="display:none"')+'>Значение ещё не применено — нажмите «Применить».</div>';
+      }
+      h+='<div class="kv"><div class="grow"><div class="k">Применится при перезапуске VPN</div><div class="v">'
+        + ((hc.value|0)>0 ? '<b>'+(hc.value|0)+'</b>' : '<span>без ограничения</span>')+'</div></div></div>'
+        + '<div class="kv"><div class="grow"><div class="k">Сейчас</div><div class="v" id="nt-hev-live">'+ntHevLiveHtml(hc.live)+'</div></div></div>'
+        + '<div class="cline">Лимит действует отдельно для основного туннеля и каждого дополнительного выхода через hev.</div>';
+    }else{
+      h+='<div class="cline">Настройка появится после обновления скриптов роутера.</div>';
+    }
+    return h+'<div class="cline" id="nt-hev-lowmem"'+((PREFS.xray_tcp||{}).lowmem?'':' style="display:none"')+'>'+ntHevRisk()+'</div></div>';
+  }
   var _ntXrdBusy=false;
   function ntXrdView(){
     var xt=PREFS.xray_tcp||{}, req=!!xt.requested, st=req?(xt.state||'unknown'):'off';
@@ -30824,6 +32297,10 @@
       if(!r || !c || !screenAlive(r)) return;
       var x=ntXrdView(), v=r.querySelector('.v');
       if(v && v._xk!==x.key){ v.className='v'+x.cls; v.textContent=x.msg; v._xk=x.key; }
+      var hint=document.getElementById('nt-hev-lowmem');
+      if(hint) hint.style.display=(PREFS.xray_tcp||{}).lowmem?'':'none';
+      var live=document.getElementById('nt-hev-live'), rows=(PREFS.hev_cap||{}).live, key=JSON.stringify(rows);
+      if(live && live._hc!==key){ live.innerHTML=ntHevLiveHtml(rows); live._hc=key; }
       if(c.checked!==x.req) c.checked=x.req;
     }, function(){ _ntXrdBusy=false; });
   }
@@ -30868,21 +32345,21 @@
     v.className='v'+view.cls; v.innerHTML=view.html;
     if(!_ntWtState.label) document.getElementById('nt-tso-on').checked=!wt.off;
   }
-  function ntWtPoll(wantOff, left){
+  function ntWtPoll(wantOff, left, overview){
     return new Promise(function(resolve){ setTimeout(resolve, 1500); }).then(function(){
-      if(!navShows('nw-tune')) return null;
+      if(!overview && !navShows('nw-tune')) return null;
       return ntWtRead().then(function(wt){
         if(wt) _ntWtState.status=wt;
         if(wt && wt.off===wantOff && wt.ready===true){
           return {ok:true, msg:wantOff?'TSO выключена':'TSO возвращена'};
         }
-        if(left>1) return ntWtPoll(wantOff, left-1);
+        if(left>1) return ntWtPoll(wantOff, left-1, overview);
         return {ok:false, msg:wt?'Роутер не подтвердил изменение TSO — проверьте состояние и повторите.'
           :'Роутер не ответил — проверьте соединение и обновите страницу.'};
       });
     });
   }
-  function ntWtToggle(cb){
+  function ntWtToggle(cb, overview){
     var wantOff=!cb.checked, label=wantOff?'Выключаю…':'Возвращаю…', state=_ntWtState;
     // Успех — во всплывашке (postAction), а строка карточки возвращается к обычной подписи «порты — состояние», как только
     // состояние портов СВЕЖЕЕ (глаз пользователя 04.12: «TSO выключена: … — выключена» висела в строке до перезагрузки). До
@@ -30896,7 +32373,7 @@
       if(!d){
         state.label='Порт переподключается…';
         setBusy(true, state.label); ntWtPaintRow();
-        return ntWtPoll(wantOff, 20).then(function(v){ return finish(v, true); });
+        return ntWtPoll(wantOff, 20, overview).then(function(v){ return finish(v, true); });
       }
       if(state.status && typeof d.off==='boolean') state.status=Object.assign({}, state.status, {off:d.off});
       finish(d);
@@ -30976,6 +32453,20 @@
         : 'Туннель со следующего запуска будет без потолка: со временем его демоны займут сотни мегабайт, и ядро начнёт их убивать — VPN будет пропадать на пару минут. Рекомендуем «Авто».')+'</div>';
     h+='<div class="cline">Действует на демоны туннеля: AmneziaWG (основной туннель, его дополнительные выходы и «доступ домой»), Xray и Hysteria — и на проверку скорости Xray. Понижать вручную ниже 48 МиБ не стоит: памяти освободится немного, а процессор нагрузится заметно.</div>'
       + '<div style="margin-top:11px">'+noteBox('Демону туннеля память нужна тем больше, чем больше через него прошло, и сам он её не возвращает. Потолок заставляет его прибираться. Новое значение вступит в силу при следующем подъёме туннеля, а не сразу.','info')+'</div></div>';
+    // Keep MTU and the memory ceiling paired as in the mockup before adding the panel-only killswitch card.
+    h+=ntHevHtml();
+    var ksOn=!!PREFS.killswitch;
+    var ksMsg=ksOn
+      ? 'Включено. Если основной туннель недоступен, роутер отклоняет помеченный для него трафик устройств.'
+      : 'Выключено: если VPN упадёт, роутер перейдёт в прямой режим (fail-open).';
+    h+='<div class="card w2 eq" id="nt-ks"><div class="wt">Защита от выхода напрямую</div>'
+      + '<div class="kv swrow" id="nt-ks-row"><div class="grow"><div class="k">Не пускать напрямую, если VPN упал</div><div class="v">'+ksMsg+'</div></div>'
+      + '<label class="sw"><input type="checkbox" id="nt-ks-on" aria-label="Не пускать напрямую, если VPN упал"'+(ksOn?' checked':'')+'><i></i></label></div>'
+      + '<div class="cline">После перезагрузки трафик может идти напрямую, пока роутер не восстановит правила маркировки.</div>'
+      + '<div class="cline">После сохранения настроек в родном интерфейсе Xiaomi и до восстановления правил (до 2 минут) сайты через VPN могут открыться напрямую.</div>'
+      + '<div class="cline">Если не включена блокировка IPv6, те же сайты могут открыться напрямую по IPv6.</div>'
+      + '<div class="cline">Если выключен «Шифрованный DNS», провайдер всё равно видит имена доменов в DNS-запросах.</div>'
+      + '<div class="cline">Устройства в режиме «Всё в VPN» останутся совсем без интернета, пока туннель не вернётся.</div></div>';
     return h+'</div>';
   }
   function ntWire(body, rep){
@@ -30988,28 +32479,50 @@
     var wt=document.getElementById('nt-tso-on');
     if(wt) wt.addEventListener('change', function(){ ntWtToggle(wt); });
     var xr=document.getElementById('nt-xrd-on');
-    if(xr) xr.addEventListener('change', function(){ loadPrefs._xg=(loadPrefs._xg|0)+1; swPost(xr, xr.checked?'xray_tcp_on':'xray_tcp_off', null, xr.checked?'включаю ускорение TCP для Xray…':'выключаю ускорение TCP для Xray…', {}, rep); });
+    if(xr) xr.addEventListener('change', function(){
+      var warning=xr.checked && (PREFS.xray_tcp||{}).lowmem
+        ? memoryWarningTitle()+'.\n\n'+(LANG==='en'?i18nStr(ntHevRisk()):ntHevRisk())+' '+tkL('Включить ускорение?','Enable acceleration?')
+        : null;
+      if(swPost(xr, xr.checked?'xray_tcp_on':'xray_tcp_off', warning, xr.checked?'включаю ускорение TCP для Xray…':'выключаю ускорение TCP для Xray…', {}, rep))
+        loadPrefs._xg=(loadPrefs._xg|0)+1;
+    });
+    var ks=document.getElementById('nt-ks-on');
+    if(ks) ks.addEventListener('change', function(){ swPost(ks, ks.checked?'killswitch_on':'killswitch_off', null, ks.checked?'включаю защиту от выхода напрямую…':'выключаю защиту от выхода напрямую…', {}, rep); });
     function pick(v){
       var now=(PREFS.go_memlimit && PREFS.go_memlimit.mode)||'auto';
       if(busy || v===now) return;
       if(v==='manual') v=String((PREFS.go_memlimit && PREFS.go_memlimit.value|0)||64);
       postAction('set_go_memlimit', null, 'сохраняю потолок памяти…', {value:v}, rep, rep);
     }
+    function saveHev(v){
+      postAction('set_hev_cap', null, 'сохраняю ограничение соединений…', {value:v}, function(r){
+        if(r && r.ok){ nwDraftDrop(['nt-hc']); rep(); }
+      }, rep);
+    }
+    function pickHev(v){
+      if(!busy && PREFS.hev_cap && v!==PREFS.hev_cap.mode) saveHev(v==='manual'?ntHevCur():v);
+    }
     body.addEventListener('click', function(ev){
       for(var x=ev.target; x && x!==body; x=x.parentNode){
         if(!x.getAttribute) continue;
         var m=x.getAttribute('data-ntm'); if(m){ pick(m); return; }
+        var hc=x.getAttribute('data-nth'); if(hc){ pickHev(hc); return; }
         var a=x.getAttribute('data-nta'); if(!a) continue;
         if(a==='mtu'){ var mv=val('nt-mtu-v'); if(!mv){ showToast('введите MTU', false); return; } postAction('set_tun_mtu', null, 'применяю MTU…', {mtu:mv}, function(r){ if(r && r.ok){ nwDraftDrop(['nt-mtu']); loadTech(true); rep(); } }, rep); }
         else if(a==='gm'){ var g=val('nt-gm'); if(!g){ showToast('введите значение', false); return; } postAction('set_go_memlimit', null, 'сохраняю потолок памяти…', {value:g}, function(r){ if(r && r.ok){ nwDraftDrop(['nt-gm']); rep(); } }, rep); }
+        else if(a==='hc'){
+          var n=val('nt-hc');
+          if(!/^[1-9]\d*$/.test(n) || +n<64 || +n>4096){ showToast('Введите целое число от 64 до 4096.', false); return; }
+          saveHev(n);
+        }
         return;
       }
     });
     body.addEventListener('keydown', function(ev){
       if(ev.key!=='Enter' && ev.key!==' ') return;
       var m=ev.target && ev.target.getAttribute && ev.target.getAttribute('data-ntm');
-      if(!m) return;
-      ev.preventDefault(); pick(m);
+      var hc=ev.target && ev.target.getAttribute && ev.target.getAttribute('data-nth');
+      if(m || hc){ ev.preventDefault(); if(m) pick(m); else pickHev(hc); }
     });
   }
 
@@ -31559,8 +33072,12 @@
       else if(rulesAsk) h+=dkLine('Правила примените кнопкой «Починить правила» или перезагрузкой роутера.');
       if(stale || rulesAsk) h+='<div class="acts">'+(stale ? updBtn('reload', 'Обновить страницу', true, false) : '')
         + (rulesAsk ? '<button type="button" class="btn gh" data-repair="1"'+(busy ? ' disabled' : '')+'>Починить правила</button>' : '')+'</div>';
-    } else if(fail) h+='<div class="cline wr">'+esc(why)+'</div>'+(rb ? '' : dkLine(updMixWords(a, canRollback))
-      +dkLine('Если на GitHub та же версия, нажмите «Проверить обновления», затем «Повторить установку».'));
+    } else if(fail){
+      h+='<div class="cline wr">'+esc(why)+'</div>';
+      if(!rb && why.indexOf('Сначала выключите защиту от выхода напрямую — в версии ')!==0){
+        h+=dkLine(updMixWords(a, canRollback))+dkLine('Если на GitHub та же версия, нажмите «Проверить обновления», затем «Повторить установку».');
+      }
+    }
     else if(st==='RBRUN') h+=dkLine('Откат оборвали на полпути — перезагрузкой роутера или нехваткой памяти. Часть файлов могла вернуться, часть — нет.', true)
       +(canRollback ? dkLine('Повторите откат.') : '');
     else if(st==='RUNNING') h+=a.boot_restored===true
@@ -31764,7 +33281,7 @@
     });
     return {ins:ins, del:del};
   }
-  function pkgStateLabel(s){ return s==='installed'?'установлен':(s==='partial'?'установлен частично':'не установлен'); }
+  function pkgStateLabel(s){ return s==='installed'?'установлен':(s==='partial'?'установлен частично':(s==='broken'?'сломан':'не установлен')); }
   // ОДНА полоса-носитель на флеш роутера и на внешний накопитель: когда на экране два
   // хранилища, человек обязан сравнивать ЧИСЛА, а не оформление. Вид — макет: «том — свободно X из Y»
   // строкой «ключ над значением» и полоса одним цветом (порог цвета — общий `meterLevel`). Резерв флеша
@@ -32495,7 +34012,7 @@
   // ЧТО ДЕЛАЛИ — своими текстовыми узлами: глагол, имена и итог переводятся каждый своим ключом, а склейка «Поставить Xray —
   // готово» одной строкой не совпала бы ни с одним ключом словаря (имена связок — переменные). Смена набора из CLI плана не
   // оставляет — тогда общими словами.
-  function pkgOpTitle(ins, del, tail, upd, rst){
+  function pkgOpTitle(ins, del, tail, upd, rst, reimage){
     var nm=function(ids){ return ids.map(function(id){ return '<span>'+esc(pkgLabelOf(id))+'</span>'; }).join(', '); }, h=[];
     // «Обновить» — те из «ставим», что роутер назвал обновлением (третье поле плана, `upd`): по окончании связка «установлена» в
     // обоих случаях, и задним числом их не отличить.
@@ -32508,6 +34025,7 @@
     // «Перезапуск» — живые процессы на установленную сборку (четвёртое поле плана, `rst`): у этой операции нет ни «ставим», ни «снимаем».
     rst=rst||[];
     if(rst.length) h.push('<span>'+(h.length ? 'перезапуск' : 'Перезапуск')+'</span> '+nm(rst));
+    if(reimage) h.push('<span>Переставить образом</span> '+nm([reimage]));
     return '<span class="pk-t">'+(h.length ? h.join(' · ') : '<span>Смена набора протоколов</span>')+(tail||'')+'</span>';
   }
   // МЕСТО ЖИТЕЛЬСТВА связки. Полный вес и его часть на томе кода приходят разными числами: пока накопителя нет, они равны и
@@ -32524,6 +34042,7 @@
   // установку, и чип честно говорит «доставим»: именно половинная установка («демон есть, CLI нет») врала «готов».
   function pkgDelta(p){
     var sel=!!pkgSel[p.id], was=(p.state!=='absent');
+    if(sel && p.state==='broken') return {sz:'+ '+humanBytes(Number(p.add_b)||0), c:' in', chip:'починим', k:'acc'};
     if(sel && p.state!=='installed') return {sz:'+ '+humanBytes(Number(p.add_b)||0), c:' in', chip:was ? 'доставим' : 'поставим', k:'acc'};
     // Обновление: вес — новых сборок устаревших файлов (add_b стоящей связки считает роутер тем же кодом, что и план).
     if(pkgIsUpd(p)) return {sz:'+ '+humanBytes(Number(p.add_b)||0), c:' in', chip:'обновим', k:'acc'};
@@ -32542,6 +34061,16 @@
     var lock=pkgRunning || (!was && p.available===false) || (was && !!p.hold);
     if(PKG_DS[p.id]) ds.push(PKG_DS[p.id]);
     ds.push(pkgStateLabel(p.state));
+    var fm=programFormChip(p.form), detail=[];
+    if(p.form==='upx') detail.push('распакована в память целиком');
+    if(fm && Number.isInteger(p.anon_kb) && p.anon_kb>=0){
+      var mb=String(Math.round(p.anon_kb*10/1024)/10);
+      detail.push('в памяти '+mb.replace('.',',')+' МБ');
+    }
+    if(p.form==='image' && Number.isInteger(p.upx_mb) && p.upx_mb>0){
+      var ref=p.upx_mb;
+      detail.push('в форме UPX заняла бы около '+ref+' МБ'+(p.instances>1 ? ' на процесс' : ''));
+    }
     var wh=pkgWhere(p); if(wh) ds.push(wh);
     // Строка целиком кликабельна мышью (`cl`): попасть по переключателю на строке в три текста труднее, чем по ней самой.
     // Для клавиатуры и читалки управление одно — сам переключатель с именем связки.
@@ -32550,10 +34079,18 @@
       +   '<span class="chip sm '+(dl.k||'acc')+'" data-pkch="'+id+'"'+(dl.chip ? '' : ' hidden')+'>'+esc(dl.chip)+'</span></div>'
       + '<div class="ds">'+ds.map(function(x){ return '<span>'+esc(x)+'</span>'; }).join(' · ')+'</div>'
       + (p.state==='partial' ? '<div class="ds"><span class="wr">не хватает части файлов — такой протокол не поднимется; план доставит недостающее</span></div>' : '')
+      + (p.state==='broken' ? '<div class="ds"><span class="wr">программа не готова к запуску — план переустановит её</span></div>' : '')
       + oldNote
       // Запрет снятия (hold) обновление НЕ запирает: обновить включённое — ровно тот случай, ради которого кнопка (dot-proxy у
       // включённого DoH); держит его только идущая операция.
       + pkgUpdHtml(p, pkgRunning)
+      + (fm ? '<div class="ds">'+fm+' '+detail.map(function(t){ return '<span>'+esc(t)+'</span>'; }).join(' · ')+'</div>' : '')
+      + (!was ? '<div class="ds" data-pkform="'+id+'" hidden></div>' : '')
+      + (p.reimage_pending===true ? '<div class="ds"><span role="status">'+lb+' недоступен. Восстанавливаем после сбоя…</span></div>' : '')
+      + (p.img_note ? '<div class="ds"><span>Результат установки</span> · <span>'+esc(p.img_note)+'</span></div>' : '')
+      + (p.img_gate && p.img_gate!==p.hold ? '<div class="ds"><span class="wr">'+esc(p.img_gate)+'</span></div>' : '')
+      + (p.form==='upx' && p.reimage===true
+          ? '<div class="ds pk-upd"><button type="button" class="btn sm gh" data-pkreimage="'+id+'" data-busy="1"'+(pkgRunning ? ' data-na="1"' : '')+((pkgRunning||busy) ? ' disabled' : '')+'>Переставить образом</button></div>' : '')
       // Файл уже заменён, а живой демон исполняет прежний (роутер видит это по процессу, `run_old`): «обновил, а ничего не изменилось».
       // Кнопка — только когда роутер назвал, ЧТО перезапуск затронет (`rst_units`): иначе (прежний роутер, процесс без живого хозяина
       // или не наш) остаётся прежний совет. `data-busy` — под общим замком занятости (BUSY_LOCK): чужое действие запирает её и отпирает
@@ -32613,8 +34150,8 @@
     if(!pkgRunning) return '';
     var op=pkgOp||{ins:'', del:'', log:[]}, last=pkgProgText((op.log||[]).length ? op.log[op.log.length-1] : lastProtoMsg);
     var rs=pkgIds(op.rst).length>0;
-    return '<div class="card wfull" id="pkg-run"><div class="wt">'+(rs ? 'Идёт перезапуск' : 'Идёт установка')+'</div>'
-      + '<div class="lrow"><div class="grow"><div class="nm" id="pkg-run-now" role="status" tabindex="-1">'+pkgOpTitle(pkgIds(op.ins), pkgIds(op.del), '', pkgIds(op.upd), pkgIds(op.rst))+'</div>'
+    return '<div class="card wfull" id="pkg-run"><div class="wt">'+(rs ? 'Идёт перезапуск' : (op.reimage ? 'Идёт переустановка' : 'Идёт установка'))+'</div>'
+      + '<div class="lrow"><div class="grow"><div class="nm" id="pkg-run-now" role="status" tabindex="-1">'+pkgOpTitle(pkgIds(op.ins), pkgIds(op.del), '', pkgIds(op.upd), pkgIds(op.rst), op.reimage)+'</div>'
       + '<div class="ds one" id="pi-progress" aria-live="polite">'+esc(last||'')+'</div></div><span class="chip wr">идёт</span></div>'
       // Срок — от ПОСЛЕДНЕГО ПРОГРЕССА, а не от нажатия (разбор у pollProto): «замолчит» здесь значит ровно это. Перенос на накопитель
       // не ждёт, а ОТКАЗЫВАЕТ, пока идёт установка (usb-offload.sh смотрит на тот же лок) — так и говорим (ревью шага 6c, круг 1).
@@ -32625,6 +34162,7 @@
   function pkgListHtml(d){
     var h='<div class="card w2 r2" id="pkg-list"><div class="wt">Что должно стоять</div>';
     (d.pkgs||[]).forEach(function(p){ h+=pkgRowHtml(p); });
+    h+='<div class="tiny" style="margin-top:10px"><b style="font-weight:600;color:var(--ink2)">Образ</b> — программа лежит сжатой и читается по мере надобности, памяти берёт в разы меньше. <b style="font-weight:600;color:var(--ink2)">UPX</b> — сжатый файл, который при запуске распаковывается в память целиком. Форму выбирает роутер: образ, если ядро умеет его подключать и хватает места, иначе UPX. Скорость одинаковая.</div>';
     h+=DK_SEP+pkgCheckRow()+DK_SEP+pkgUpRow(d);
     // Установлен ≠ активен — и дверь туда, где включают: «поставил, а ничего не изменилось» — вопрос, который здесь задают первым.
     return h+DK_SEP+lrowGo('transport')+'<div class="grow"><div class="nm">Транспорт</div><div class="ds">установлен ≠ включён: включить протокол — здесь</div></div>'+CHEV+'</div></div>';
@@ -32645,7 +34183,7 @@
   // Арку, принятое и недостающее называет роутер (`arch`, `staged`, `need` в list-json) — своей таблицы файлов у панели нет.
   function pkgUpCovered(p){
     var st=((pkgData||{}).staged)||[], nd=p.need||[];
-    return nd.length>0 && nd.every(function(n){ return st.indexOf(n)>=0; });
+    return nd.length>0 && nd.every(function(n){ return st.indexOf(n)>=0 || st.indexOf(n+'.sqfs')>=0; });
   }
   // Все ставимые связки берут файлы из загруженного — тексты плана и вопроса не обещают «закачку с GitHub», которой не будет.
   function pkgFromUp(ids){
@@ -32653,8 +34191,8 @@
     return ids.length>0 && ids.every(function(id){ return byId[id] && pkgUpCovered(byId[id]); });
   }
   function pkgUpPath(n){
-    var d=pkgData||{};
-    return 'bin/'+((d.arch_files||{})[n]||d.arch||'<арка>')+'/'+n+'.user';
+    var d=pkgData||{}, base=String(n||'').replace(/\.sqfs$/, '');
+    return 'bin/'+((d.arch_files||{})[n]||(d.arch_files||{})[base]||d.arch||'<арка>')+'/'+n+'.user';
   }
   function pkgUpRow(d){
     var st=d.staged||[], dis=pkgRunning ? ' disabled' : '';
@@ -32678,7 +34216,7 @@
     var one=function(i){
       if(i>=list.length) return Promise.resolve();
       var f=list[i], nm=String(f.name||'').replace(/^.*[\\\/]/, '').replace(/\.user$/, '');
-      if(!/^[a-z0-9-]+$/.test(nm)){ bad.push(String(f.name||'?')+': '+trNow('это не файл компонента — нужен файл <имя>.user из папки bin архива проекта')); return one(i+1); }
+      if(!/^[a-z0-9-]+(\.sqfs)?$/.test(nm)){ bad.push(String(f.name||'?')+': '+trNow('это не файл компонента — нужен файл <имя>.user из папки bin архива проекта')); return one(i+1); }
       // Потолок роутера (24 МБ) — здесь же: отказ по потолку роутер отдаёт, не дочитав тела, и соединение может оборваться раньше ответа.
       if(Number(f.size)>25165824){ bad.push(nm+': '+trNow('файл больше 24 МБ — это не бинарь проекта')); return one(i+1); }
       return tokSend(function(tok){
@@ -32737,9 +34275,9 @@
     var st=op.state, v=(st==='OK') ? {d:'', w:'готово'} : (st==='FAIL') ? {d:' bad', w:'не удалось'} : (st==='RUNNING') ? {d:' warn', w:'прервана'} : {d:' off', w:''};
     var last=String(op.log[op.log.length-1]||'').replace(/^\[\d\d:\d\d:\d\d\] /, '');
     var h='<div class="card wfull" id="pkg-last"><div class="wt">Последняя операция</div>'
-      + '<div class="lrow"><span class="dot'+v.d+'"></span><div class="grow"><div class="nm" id="pkg-last-now" tabindex="-1">'+pkgOpTitle(pkgIds(op.ins), pkgIds(op.del), v.w ? ' — <span>'+v.w+'</span>' : '', pkgIds(op.upd), pkgIds(op.rst))
+      + '<div class="lrow"><span class="dot'+v.d+'"></span><div class="grow"><div class="nm" id="pkg-last-now" tabindex="-1">'+pkgOpTitle(pkgIds(op.ins), pkgIds(op.del), v.w ? ' — <span>'+v.w+'</span>' : '', pkgIds(op.upd), pkgIds(op.rst), op.reimage)
       + '</div><div class="ds"><span>'+esc(fmtAge(Math.max(0, (Number(op.now)||0)-(Number(op.at)||0))))+'</span></div></div></div>';
-    if(st==='FAIL') h+='<div class="cline wr">'+esc(last)+'</div>';
+    if(st==='FAIL' || op.reimage) h+='<div class="cline'+(st==='FAIL' ? ' wr' : '')+'">'+esc(last)+'</div>';
     // НЕ СКАЧАЛОСЬ — ДВЕРЬ, а не только причина: у кого GitHub закрыт, повтор кнопки не поможет никогда. Имена — у роутера (`need`).
     // Только у отказа ЗАКАЧКИ (причина называет GitHub или «не скачал»): у «не хватает места» или «снять нельзя» совет загрузить файл —
     // не по делу (ревью с.88).
@@ -32787,6 +34325,7 @@
         if(a==='unstage'){ if(!x.disabled) pkgUnstage(); return; }
         var u=x.getAttribute('data-pku'); if(u){ if(!x.disabled) pkgUpdPick(b, u); return; }
         var rs=x.getAttribute('data-pkrs'); if(rs){ if(!x.disabled) pkgRestart(rs); return; }
+        var ri=x.getAttribute('data-pkreimage'); if(ri){ if(!x.disabled) pkgReimage(ri); return; }
         var c=x.getAttribute('data-pkc'); if(c){ pkgCand(b, c); return; }
         // Сам переключатель (и его подпись) шлёт change — второй раз строка его не переключает.
         if(x.tagName==='LABEL' || x.tagName==='INPUT' || x.tagName==='BUTTON' || x.tagName==='A' || x.tagName==='SUMMARY') return;
@@ -32824,6 +34363,7 @@
     // ПОКОЛЕНИЕ — на КАЖДЫЙ пересчёт, и без запроса тоже: «Сбросить», нажатое, пока считается прежний план, иначе получало поверх
     // «Ничего не меняется» опоздавший ответ того плана — с живой кнопкой «Применить» (ревью шага 6c, круг 1).
     pkgPlanInpl='';   // an older plan's «in place» must not reach the question for this one
+    document.querySelectorAll('[data-pkform]').forEach(function(n){ n.hidden=true; n.textContent=''; });
     var seq=++pkgPlanSeq;
     if(pkgRunning){ el.innerHTML=pkgPlanNow(pkgIds((pkgOp||{}).rst).length ? 'Пока идёт перезапуск, план не меняется.' : 'Пока идёт установка, план не меняется.'); keep(); return; }
     var df=pkgDiff();
@@ -32845,6 +34385,9 @@
     // «На месте» — слово РОУТЕРА (план): его же читает вопрос перед «Применить», чтобы не обещать «несущую не переключает» там,
     // где замена остановит её на секунды (ревью с.166).
     pkgPlanInpl=(p && typeof p.inplace==='string') ? p.inplace : '';
+    if(p && p.ok===true && Array.isArray(p.images)) document.querySelectorAll('[data-pkform]').forEach(function(n){
+      if(p.images.indexOf(n.getAttribute('data-pkform'))>=0){ n.textContent='встанет образом'; n.hidden=false; }
+    });
     var foc=(document.activeElement && document.activeElement.id==='pkg-plan-now');
     var back=function(){ if(foc){ var n=document.getElementById('pkg-plan-now'); if(n){ try{ n.focus({preventScroll:true}); }catch(e){} } } };
     if(!p || typeof p.ok!=='boolean'){ el.innerHTML=pkgPlanNow('План посчитать не удалось: роутер ответил не то. Если вход в панель истёк — обновите страницу.', true); back(); return; }
@@ -32915,6 +34458,14 @@
     filter:'фильтр по категориям — на секунду, устройства с «ограничено» переспросят имена'
   };
   function pkgRstCut(u){ var m=/^slot([2-7])$/.exec(u); return m ? 'дополнительный выход №'+m[1]+' — на несколько секунд, его трафик пока пойдёт запасным путём' : (PKG_RST_CUT[u]||u); }
+  function pkgReimage(id){
+    if(busy || pkgRunning) return;
+    var p=((pkgData||{}).pkgs||[]).find(function(q){ return q.id===id; });
+    if(!p || p.form!=='upx' || p.reimage!==true) return;
+    if(!askConfirm('Переставить '+pkgLabelOf(id)+' образом?\n\nКомпонент будет недоступен на время переустановки. Если образ не установится, роутер вернёт UPX.')) return;
+    pkgLaunch('pkg_reimage', 'p='+encodeURIComponent(id),
+      {busy:'переустанавливаю…', log:'→ Переставить образом: '+pkgLabelOf(id), toast:'Переустановка образом запущена', keepOk:true, failFocus:['[data-pkreimage="'+id+'"]', '#pkg-plan-now']});
+  }
   function pkgRestart(id){
     if(busy || pkgRunning) return;
     var p=null; ((pkgData||{}).pkgs||[]).forEach(function(q){ if(q.id===id) p=q; });
@@ -33083,8 +34634,10 @@
         if(x.disabled) return;
         if(a==='go') unGo(b);
         else if(a==='again'){ unRun=null; unPaintDo(b, '#un-phrase'); }
-        else if(a==='on'){ if(postAction('vpn_on', null, 'Включаю VPN…', null, function(r){ if(r && r.ok) unRun=null; openUninstall(); }))
-          _nwFocus={s:['[data-unm="deactivate"]'], g:_navGen}; }
+        else if(a==='on') vpnOn(function(r){ if(r && r.ok) unRun=null; if(navShows('rr-uninstall')) openUninstall(); }, function(){
+          // The memory question comes first: by its answer the person may have left this screen.
+          if(navShows('rr-uninstall')) _nwFocus={s:['[data-unm="deactivate"]'], g:_navGen};
+        });
         return;
       }
     });
@@ -33211,7 +34764,7 @@
     // «Настроен ли протокол» — ответом статуса (`cur.configured` ← `transport.sh configured`), а не сырым `.transport` плана: у
     // легаси-установки файл пуст, а тумблер VPN включается (ревью шага 6d, круг 2). Статуса ещё нет — тогда словами плана.
     else if(r.st==='OK') h+=((cur.configured===true || cur.configured===false) ? cur.configured : !!(unPlan && unPlan.transport))
-      ? row('', 'VPN снят — интернет идёт напрямую через провайдера.', 'Файлы, настройки и панель на месте; шапка теперь говорит «выключен вами».')
+      ? row('', 'VPN снят — интернет идёт напрямую через провайдера.', 'Файлы, настройки и панель сохранены.')
         + '<div class="acts"><div class="grow cline" style="margin:0">Тумблер VPN в шапке делает то же самое: вернёт правила, настройки подсистем и расписание.</div>'
         + '<button type="button" class="btn pri" data-una="on" data-busy="1"'+(busy ? ' disabled' : '')+'>Включить VPN</button></div>'
       : row('', 'Снято — интернет идёт напрямую через провайдера.', 'Файлы, настройки и панель на месте. Протокол не выбран — туннеля и не было, но то, что работало без него (блокировка, свои имена, «доступ домой»), снято вместе с расписанием.')
@@ -33247,7 +34800,7 @@
       unPolling=false; unRun.st=st; unRun.at=Date.now();
       unRepaint('#un-now');
       var t=UN_TOAST[st]; if(t) showToast(t[0], t[1]);
-      // Шапка узнаёт о снятии сразу, а не с очередным опросом: у деактивации она теперь «выключен вами».
+      // Refresh the header as soon as deactivation completes.
       load(true);
     }
     function poll(){
@@ -33459,7 +35012,7 @@
     else if(st==='IDLE'){ dot=''; nm='Роутер перезагрузился посреди применения'; ds='восстановленные файлы на месте, и при загрузке роутер применил их сам'; }
     else if(st==='DONE'){
       dot=''; nm='Правила применены'; ds=(Number(s.at)>0 && Number(s.now)>0) ? esc(fmtAge(Math.max(0, Number(s.now)-Number(s.at)))) : '';
-      if(s.stock && (s.stock.skipped || s.stock.failed)){
+      if(s.caps_failed || (s.stock && (s.stock.skipped || s.stock.failed))){
         dot=' warn'; nm=tkL('Импорт выполнен частично','Import completed with exceptions');
       }
     }
@@ -33468,6 +35021,7 @@
     var stock=s.stock, stockLine=stock ? tkL('Службы прошивки · применено '+Number(stock.changed)+', пропущено '+Number(stock.skipped)+', ошибок '+Number(stock.failed),
       'Firmware services · applied '+Number(stock.changed)+', skipped '+Number(stock.skipped)+', failed '+Number(stock.failed)) : '';
     return '<div class="lrow"><span class="dot'+dot+'"></span><div class="grow"><div class="nm" id="bk-run-now" role="status" tabindex="-1">'+nm+'</div><div class="ds">'+ds+'</div>'
+      +(s.caps_failed?'<div class="ds">'+tkL('Не удалось восстановить ограничения скорости.','Speed limits could not be restored.')+'</div>':'')
       +(stockLine?'<div class="ds">'+esc(stockLine)+'</div>':'')+'</div></div>';
   }
   // Панель после применения — перечитать ВСЁ, что импорт мог поменять: статус, IP, карточки и СВОИ настройки (язык, тема —
@@ -33503,7 +35057,7 @@
     var s=bkRun||{};
     // Импорт, отвергнутый словами «ещё идёт», следил за ЧУЖИМ применением: его конец — не «ваши настройки применены» (ревью шага 6d, круг 3).
     var refused=!!(bkRes && bkRes.ok===false && !bkRes.net && !bkRes.lost);
-    var partial=!!(s.stock && (s.stock.skipped || s.stock.failed));
+    var partial=!!(s.caps_failed || (s.stock && (s.stock.skipped || s.stock.failed)));
     if(s.state==='DONE' || s.state==='IDLE'){ showToast(refused ? 'Прошлый импорт применён — теперь можно восстановить свой файл' :
         partial ? tkL('Импорт выполнен частично. Итог на экране «Бэкап настроек».','Import completed with exceptions. See the backup screen for details.') :
         s.state==='DONE' ? 'Настройки применены' : 'Роутер перезагрузился — настройки он применил при загрузке', !partial);
@@ -34439,6 +35993,23 @@
     el.style.display=show ? '' : 'none';
     if(show) wireCacts(el);
   }
+  function ovKsBarPaint(){
+    var el=document.getElementById('ov-ks-bar'); if(!el) return;
+    var sp=cur.ksActive===true ? ['Включена защита от выхода напрямую: сайты через VPN заблокированы, обычные сайты и DNS работают.','allow-direct','Пустить напрямую сейчас']
+      : cur.ksPartial===true ? ['Частичная защита от выхода напрямую: заблокированы только отдельные выходы.','allow-direct','Пустить напрямую сейчас']
+      : cur.ksDirect===true ? ['Защита от выхода напрямую отключена вручную до нажатия «Вернуть защиту», выключения защиты или перезагрузки роутера.','clear-direct','Вернуть защиту'] : null;
+    var html=sp ? noteBox('<span>'+sp[0]+'</span><div class="acts"><button type="button" class="btn sm" data-ks-act="'+sp[1]+'" data-busy="1">'+sp[2]+'</button></div>', 'warn') : '';
+    if(el._h!==html){ el._h=html; el.innerHTML=html; }
+    el.style.display=sp ? '' : 'none';
+    if(sp && !el._ksWired){
+      el._ksWired=true;
+      el.addEventListener('click', function(ev){
+        var b=ev.target && ev.target.closest && ev.target.closest('[data-ks-act]'); if(!b || busy) return;
+        var cd=b.getAttribute('data-ks-act')==='clear-direct';
+        postAction(cd?'killswitch_clear_direct':'killswitch_allow_direct', null, cd?'возвращаю защиту от выхода напрямую…':'разрешаю прямой выход…', {});
+      });
+    }
+  }
   // Во время проверки этой цели экран не перерисовываем (разбор у bpStateRepaint).
   function zpStateRepaint(){
     var n=document.getElementById('zp-now'); if(!n || !n._d || !screenAlive(n) || dsRunHere('zp')) return;
@@ -34458,6 +36029,26 @@
   // Посреди набора в форме пула (менеджер источников) — ждёт конца набора: черновик набранное сохранит, а фокус и буквы,
   // пришедшиеся на перерисовку, — нет (ревью шага 5c, круг 3).
   function zpReopen(){ nwWhenIdle(function(){ if(navShows('cn-zapret')) openZapret(); }); }
+  // Выкл — zapret_off (бэкенд сам уходит на готовый не-zapret транспорт, иначе в прямой режим);
+  // прежний хардкод switch_awg ронял ошибку «awg не готов» на установках без AmneziaWG.
+  // При ВЫКЛЮЧЕННОМ VPN кнопка меняет только намерение: роутер выбирает туннель, а VPN остаётся выключенным — «выключить» снимает
+  // лишь человек (с 28.09.2026 автоматический switch при флаге отказывает, и CGI в этом случае переключения не зовёт). Прежде
+  // уход на туннель снимал `.vpn-off`, и вопрос предупреждал «переключение включит его» (ревью шага 3c-2, круг 2).
+  // Включение — тот же `transport.sh switch`: при выключенном тумблере «туннель погаснет» неправда (туннеля нет), а VPN включится (круг 3).
+  function zapretToggle(on,back,label,after){
+    if(busy || memChecking) return;
+    var prompt=on ? (back ? 'Выключить Zapret и вернуться на '+label+'?'+
+      (cur.vpnOff?' VPN сейчас выключен и останется выключенным — туннель поднимется, когда вы его включите.':'') :
+      'Выключить Zapret? Готового туннеля нет — трафик пойдёт напрямую.') : (cur.vpnOff
+      ? 'Включить Zapret как транспорт?\n\nVPN сейчас выключен — переключение включит его: трафик пойдёт напрямую (провайдер увидит ваш IP), а заблокированные категории пробьёт nfqws.'
+      : 'Включить Zapret как транспорт?\n\nТуннель погаснет — ВЕСЬ трафик пойдёт напрямую (провайдер увидит ваш IP), а заблокированные категории пробьёт nfqws. Интернет не пропадёт (fail-open).');
+    if(!askConfirm(prompt)) return;
+    function run(){
+      postAction(on?'zapret_off':'switch_zapret',null,on?'выключаю Zapret…':'включаю Zapret…',null,after);
+    }
+    if(on && cur.vpnOff) run();
+    else mainCarrierAction(on?'zapret-off':'switch',on?'':'zapret',run);
+  }
   function renderZapret(body,d,zc,zd){
     zpAppliedArgs = bpNorm(d.isdefault ? (d.default||'') : (d.args||''));
     zpPresets = d.presets || [];
@@ -34569,7 +36160,9 @@
     // стратегии отвергало их целиком — на кавычках, `%BIN%` и бэкслешах. Разбор делает РОУТЕР
     // (`zapret.sh import`): фронт не знает ни про winws-флаги, ни про то, что наш перехват
     // ловит только 443. Результат кладётся в поле — применяет его человек кнопкой «Сохранить».
-    h+='<div class="card"><div class="wt">Конфиг с десктопа</div>'
+    // The blocker and each source card change whether the desktop import has a partner in the two-column deck.
+    var extraCards=[!d.installed || zNoNfq, zd && zd.cat, zc && zc.cat].filter(Boolean).length;
+    h+='<div class="card'+(extraCards%2?' fill2':'')+'"><div class="wt">Конфиг с десктопа</div>'
       + '<div class="cline">Вставьте содержимое .bat или .cmd от winws — роутер переведёт его в свои флаги. Результат подставляется в поле стратегии и не применяется сам: сохраняете вы.</div>'
       + '<textarea id="zp-imp-txt" class="inp" rows="4" spellcheck="false" placeholder="сюда — содержимое .bat/.cmd от winws (Flowseal и подобные)" style="margin-top:10px;font-family:var(--font-mono);resize:vertical"></textarea>'
       + '<div class="acts"><button id="zp-imp-go" type="button" class="btn sm pri">Разобрать</button></div>'
@@ -34610,18 +36203,7 @@
       badLog:'Zapret: недопустимые символы (только флаги nfqws)', badMsg:'недопустимые символы — только флаги nfqws',
       busySave:'сохраняю стратегию…', busyReset:'сбрасываю на дефолт…'});
     var tg=document.getElementById('zp-toggle');
-    if(tg) tg.addEventListener('click', function(){
-      // Выкл — zapret_off (бэкенд сам уходит на готовый не-zapret транспорт, иначе в прямой режим);
-      // прежний хардкод switch_awg ронял ошибку «awg не готов» на установках без AmneziaWG.
-      // При ВЫКЛЮЧЕННОМ VPN кнопка меняет только намерение: роутер выбирает туннель, а VPN остаётся выключенным — «выключить» снимает
-      // лишь человек (с 28.09.2026 автоматический switch при флаге отказывает, и CGI в этом случае переключения не зовёт). Прежде
-      // уход на туннель снимал `.vpn-off`, и вопрос предупреждал «переключение включит его» (ревью шага 3c-2, круг 2).
-      if(d.on){ postAction('zapret_off', zBack ? ('Выключить Zapret и вернуться на '+zBackLbl+'?'+(cur.vpnOff?' VPN сейчас выключен и останется выключенным — туннель поднимется, когда вы его включите.':'')) : 'Выключить Zapret? Готового туннеля нет — трафик пойдёт напрямую.', 'выключаю Zapret…', null, zpReopen); }
-      // Включение — тот же `transport.sh switch`: при выключенном тумблере «туннель погаснет» неправда (туннеля нет), а VPN включится (круг 3).
-      else    { postAction('switch_zapret', cur.vpnOff
-                  ? 'Включить Zapret как транспорт?\n\nVPN сейчас выключен — переключение включит его: трафик пойдёт напрямую (провайдер увидит ваш IP), а заблокированные категории пробьёт nfqws.'
-                  : 'Включить Zapret как транспорт?\n\nТуннель погаснет — ВЕСЬ трафик пойдёт напрямую (провайдер увидит ваш IP), а заблокированные категории пробьёт nfqws. Интернет не пропадёт (fail-open).', 'включаю Zapret…', null, zpReopen); }
-    });
+    if(tg) tg.addEventListener('click', function(){ zapretToggle(d.on,zBack,zBackLbl,zpReopen); });
     // Выбор категорий = экран «Гео» (там живёт поиск по каталогу и все четыре действия). Своего
     // списка категорий у Zapret больше нет — иначе получились бы две расходящиеся таблицы.
     var zcp=document.getElementById('zp-cats-pick');
@@ -34936,7 +36518,9 @@
     exits:   'состояние дополнительных путей наружу',
     subs:    'остаток трафика и срок действия',
     devices: 'кто подключён и куда идёт его трафик',
+    devload: 'скорость каждого устройства сейчас',
     sched:   'что сейчас открыто и закрыто по расписаниям',
+    tasks:   'ваши задачи и запуск в одно касание',
     events:  'последние записи центра уведомлений',
     ram:     'кто занимает оперативную память',
     log:     'что панель делала в этой вкладке'
@@ -35209,7 +36793,8 @@
     var cfg=(cur.configured && d.config) ? String(d.config) : '';
     t('cn-now-cs', cfg ? ' · ' : '');
     t('cn-now-c', cfg);
-    t('cn-now-st', cur.configured ? hw[0] : hw[1]);
+    if(cur.configured) t('cn-now-st', hw[0]);
+    else heroSub(hw, 'cn-now-st');
     t('cn-now-sub', (cur.configured && d.sub_label) ? ' · ↳ '+d.sub_label : '');
     var srv=document.getElementById('cn-now-srv');
     if(srv) srv.style.display=(cur.configured && cur.transport!=='byedpi' && cur.transport!=='zapret') ? '' : 'none';
@@ -35324,13 +36909,16 @@
     if(!run && !(pk && pk.engine!==false)) return;   // сказать нечего — чип как был
     var list=(pk && pk.pkgs) || [], n=0, part=[], up=[];
     list.forEach(function(x){ if(x.state==='installed') n++; else if(x.state==='partial') part.push(x.label||x.id); if(pkgHasUpd(x)) up.push(x.label||x.id); });
+    var brk=list.filter(function(x){ return x.state==='broken'; }).map(function(x){ return x.label||x.id; });
     // Обновление — после «частично»: половинная связка не поднимется вовсе, а устаревшая работает; о ней скажет экран за дверью.
     // Перезапуск — не установка (`install_rst`: четвёртое поле плана, прочитанное движком).
     var rs=run && _rrUpd.install_rst===true;
     var tx=run ? (rs ? 'идёт перезапуск' : 'идёт установка') : part.length ? 'установлен частично' : up.length ? 'есть обновление' : n ? String(n) : 'ничего не установлено';
     var tt=run ? (rs ? 'Идёт перезапуск компонентов' : 'Идёт установка или снятие компонентов') : part.length ? 'Установлен частично: '+part.join(', ')
       : up.length ? 'Есть обновление: '+up.join(', ') : n ? 'Установлено компонентов: '+n : 'Не установлено ни одного компонента';
+    if(!run && brk.length){ tx='сломан'; tt='Сломан: '+brk.join(', '); }
     c.textContent=tx; c.className='chip'+((run || part.length) ? ' wr' : up.length ? ' acc' : ''); c.style.display='';
+    if(!run && brk.length) c.className='chip wr';
     if(c._tt!==tt){ c.title=tt; c.setAttribute('aria-label', tt); c._tt=tt; }   // по своей записи (разбор у gaugeSet)
   }
   function rebootRun(confirmMsg){
@@ -35819,6 +37407,7 @@
   // неоткрываемый исправляем на месте. `_navGen++` — чтобы асинхронное открытие, начатое до
   // перехода (экран пира ждёт роутер), не выдернуло человека обратно.
   function navOnPop(){
+    if(memDialog) memDialog('cancel');
     var n=navResolve(location.hash);
     if(location.hash && '#'+n.key!==location.hash) navReplace(n.key);
     _navGen++; _navBoot=null; _navBackDir=true;
@@ -36105,11 +37694,16 @@
   var _hlRz=null;
   window.addEventListener('resize', function(){ if(_hlRz) clearTimeout(_hlRz); _hlRz=setTimeout(function(){ _hlRz=null; liveHeroPaint(); }, 150); });
   // КАРТОЧКИ «ОБЗОРА» — один тик на всю колоду (реестр OVC): период объявляет карточка, а тик
-  // раз в 10 с лишь проверяет, кому пора и кто сейчас виден. Отдельного таймера на карточку нет
+  // проверяет, кому пора и кто сейчас виден. Live load gets the 3 s pulse, ordinary cards keep their 10 s pulse.
   // намеренно — см. комментарий у планировщика. Возврат на вкладку тикаем сразу: пока она была
   // в фоне, мы не спрашивали ничего, и человек увидел бы цифры той минуты, когда уходил.
   // Первый тик уже был — из `paintSec` в порядке старта.
-  _ovcTimer=setInterval(ovcTick, 10000);
+  var ovcPulse=0;
+  _ovcTimer=setInterval(function(){
+    ovcPulse++;
+    if(ovcPulse%3===0){ ovcTick(true); devLoadScreenTick(); }
+    if(ovcPulse%10===0) ovcTick(false);
+  }, 1000);
   document.addEventListener('visibilitychange', function(){ if(!document.hidden) ovKick(); });
   // Переключатели карточки «Трафик»: источник (VPN/напрямую/всего) и окно графика (7д/30д/год).
   // Обработчик — общий (`wireSeg`): он же чинит доступность с клавиатуры у обоих.
@@ -36396,6 +37990,7 @@
     // Панель удалена — входить некуда: purge стирает сессии раньше кода, и гейт, ещё живой, ответил бы need_login поверх
     // терминальной страницы (ревью шага 8a).
     if(_loginOpen || _panelGone) return;
+    if(memDialog) memDialog('cancel');
     // СЕССИЯ МОЖЕТ УМЕРЕТЬ ПОСРЕДИ ОКНА КОДА (истекла; отозвали с другого устройства; нажали
     // «выйти на всех»). Код тогда вводить НЕКУДА — нужен пароль. Прежний гард `|| _2faOpen`
     // молча выходил, и человек оставался на экране кода с надписью «нужен вход в панель» и без
@@ -36503,6 +38098,7 @@
   // заново с валидной сессией, вместо ручного восстановления половины состояния.
   function show2fa(){
     if(_2faOpen || _panelGone) return;
+    if(memDialog) memDialog('cancel');
     if(_loginOpen) loginClose();
     hideToast();
     splashOff();   // разбор — в showLogin

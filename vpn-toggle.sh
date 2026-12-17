@@ -12,7 +12,8 @@
 #
 # Использование:
 #   vpn-toggle.sh status              — текущее состояние
-#   vpn-toggle.sh off                 — выключить VPN для всех (трафик через провайдера)
+#   vpn-toggle.sh off [<who>]         — выключить VPN для всех (трафик через провайдера)
+#   vpn-toggle.sh off-note <who> [<token>] — record attribution for an already published off flag
 #   vpn-toggle.sh on                  — включить + восстановить правила (идемпотентно)
 #   vpn-toggle.sh repair              — только восстановить правила (mangle/NAT/FORWARD)
 #   vpn-toggle.sh rules               — то же БЕЗ несущей: после своего firewall reload, когда несущая не поднялась
@@ -37,6 +38,8 @@ ENODIA_BOOT=${ENODIA_BOOT:-/data/usr/app/enodia-boot}   # только для П
 # снимают ДВОЕ — `on` здесь и `transport.sh switch` (выбор транспорта и есть включение).
 # Решение пользователя 02.09.2026: off — это СОСТОЯНИЕ.
 VPN_OFF_FLAG="$ENODIA_STATE/.vpn-off"
+VPN_OFF_BY="$ENODIA_STATE/.vpn-off-by"
+if [ -f "$ENODIA_DIR/label-lib.sh" ]; then . "$ENODIA_DIR/label-lib.sh"; fi
 # Сброс УЖЕ УСТАНОВЛЕННЫХ соединений — только через ct-lib.sh: на ядре 4.4 (AX3600/BE3600)
 # утилиты conntrack в прошивке НЕТ ВООБЩЕ, и прежний `conntrack -F || true` был тихим no-op —
 # правило стояло, а поток шёл по-старому через NSS/ECM. Шим = прежнее поведение (частичный
@@ -122,7 +125,9 @@ cmd_status() {
     # выключил» — разные вопросы, и расхождение между ними (флаг есть, а правила стоят) как раз
     # и есть та поломка, которую надо увидеть глазами.
     [ -f "$VPN_OFF_FLAG" ] && echo "Тумблер: ВЫКЛЮЧЕН человеком (переживает ребут; вернуть — vpn-toggle.sh on)"
-    if ip rule show | grep -q "fwmark $MARK"; then
+    _vt_rules=$(ip rule show 2>/dev/null); _vt_ks=0
+    if command -v ks_present >/dev/null 2>&1 && ks_present "$ENODIA_STATE" "$_vt_rules"; then _vt_ks=1; fi
+    if { [ "$_vt_ks" = 1 ] && carrier_rule_present; } || { [ "$_vt_ks" = 0 ] && printf '%s\n' "$_vt_rules" | grep -q "fwmark $MARK"; }; then
         echo "VPN: ON (глобально)"
     else
         echo "VPN: OFF (глобально)"
@@ -130,7 +135,8 @@ cmd_status() {
     # Доп-выходы (слоты) — ОТДЕЛЬНАЯ строка, а не молчание: у каждого своя марка 0x2..0x7 и свой
     # ip rule, поэтому по одной лишь марке основного туннеля судить о них нельзя (ревью 04.08.2026 —
     # раньше `off` их не снимал, а status показывал «OFF» при живых выходах).
-    _slr=$(ip rule show 2>/dev/null | grep -c 'fwmark 0x[2-7]')
+    if [ "$_vt_ks" = 1 ]; then _slr=$(printf '%s\n' "$_vt_rules" | grep -cE "fwmark 0x[2-7]$PBR_READ (lookup|table) 100[02-7]")
+    else _slr=$(printf '%s\n' "$_vt_rules" | grep -c 'fwmark 0x[2-7]'); fi
     case "$_slr" in ''|*[!0-9]*) _slr=0 ;; esac   # busybox: grep -c при нуле даёт код 1
     [ "$_slr" -gt 0 ] && echo "Доп-выходы: правил маршрутизации активно: $_slr"
     echo
@@ -139,6 +145,25 @@ cmd_status() {
     echo
     echo "Исключённые IP (трафик идёт мимо VPN):"
     iptables -t mangle -L "$EXCLUDE_CHAIN_PRE" -n 2>/dev/null | awk '/ACCEPT/{print "  " $4}'
+}
+
+off_cause() {
+    case "$1" in user|backup|settle|deactivate|tool) printf '%s\n' "$1" ;; *) printf '%s\n' "$2" ;; esac
+}
+off_cause_now() {
+    if _oc_note=$(cat "$VPN_OFF_BY" 2>/dev/null) && _oc_token=$(stat -c '%Y:%s:%i' "$VPN_OFF_FLAG" 2>/dev/null) && [ -n "$_oc_token" ]; then
+        _oc_suffix=$(printf '\t%s' "$_oc_token")
+        case "$_oc_note" in *"$_oc_suffix") off_cause "${_oc_note%"$_oc_suffix"}" unknown; return ;; esac
+    fi
+    printf '%s\n' unknown
+}
+
+cmd_off_note() {
+    case "$1" in user|backup|settle|deactivate|tool) ;; *) return 2 ;; esac
+    [ -f "$VPN_OFF_FLAG" ] || return 1
+    _note_token=$(stat -c '%Y:%s:%i' "$VPN_OFF_FLAG" 2>/dev/null) && [ -n "$_note_token" ] || return 1
+    [ "$_note_token" = "${2-$_note_token}" ] || return 1
+    command -v lbl_commit >/dev/null 2>&1 && lbl_commit "$VPN_OFF_BY" "$(printf '%s\t%s' "$1" "$_note_token")"
 }
 
 # Снимаем PBR ВСЕХ выходов: основного (0x1) и доп-выходов (0x2..0x7). Раньше уходила только марка
@@ -151,11 +176,25 @@ cmd_off() {
     # середине (uhttpd режет затянувшийся CGI), человек всё равно получит выключенный VPN
     # после ребута, а не половину снятых правил и полное возвращение через две минуты.
     mkdir -p "$ENODIA_STATE" 2>/dev/null
+    _off_token=''
     # Доводчик (off-settle) момент выключения не переписывает: он доводит ТО ЖЕ нажатие.
     if [ "$OFF_SETTLE" != 1 ]; then
         settle_lock_take 5 || return 1
-        date +%s > "$VPN_OFF_FLAG" 2>/dev/null && sync
+        _off_by=$(off_cause "$1" tool)
+        [ "${VPN_OFF_RESTORE:-}" != 1 ] || _off_by=$(off_cause_now)
+        # A fresh inode distinguishes consecutive writes of the same timestamp.
+        if command -v lbl_commit_out >/dev/null 2>&1; then
+            lbl_commit_out "$VPN_OFF_FLAG" date +%s
+        else
+            date +%s > "$VPN_OFF_FLAG" 2>/dev/null
+        fi
         _intent_rc=$?
+        if [ "$_intent_rc" = 0 ]; then
+            if command -v udp_generation >/dev/null 2>&1; then udp_generation >/dev/null || :; fi
+            _off_token=$(stat -c '%Y:%s:%i' "$VPN_OFF_FLAG" 2>/dev/null) || _off_token=''
+            sync
+            _intent_rc=$?
+        fi
         settle_lock_drop
         [ "$_intent_rc" = 0 ] || return 1
     fi
@@ -168,7 +207,7 @@ cmd_off() {
     # `down` и к концу был уже не виден (ревью ветки, круг 2). Свой switching-лок ниже ещё не взят — всё, что видно, чужое.
     _busy0=0; settle_busy && _busy0=1
     _offkept=''; [ ! -f "$ENODIA_DIR/slots.sh" ] || _offkept=$(sh "$ENODIA_DIR/slots.sh" list-admitted 2>/dev/null)
-    ip rule del fwmark $MARK table $TABLE 2>/dev/null
+    ip rule del fwmark $MARK/0xffffffff table $TABLE 2>/dev/null; ip rule del fwmark $MARK$PBR_SUFFIX table $TABLE 2>/dev/null
     if [ -f "$ENODIA_DIR/mark-core.sh" ]; then
         if [ -n "$_offkept" ]; then sh "$ENODIA_DIR/mark-core.sh" slot-rules >/dev/null 2>&1
         else sh "$ENODIA_DIR/mark-core.sh" slot-unrules >/dev/null 2>&1; fi
@@ -282,6 +321,7 @@ cmd_off() {
             daemon_fork_sh "" "$ENODIA_DIR/vpn-toggle.sh" off-settle "$_offfail"
         fi
     fi
+    [ -z "$_off_token" ] || cmd_off_note "$_off_by" "$_off_token" >/dev/null 2>&1 || :
     if [ "$_offfail" = 1 ]; then
         echo "Выключение сохранено, но часть правил пока не снята. Доводчик повторит попытку."
         return 1
@@ -329,11 +369,12 @@ cmd_off_settle() {
             else
                 echo "$(date '+%Y-%m-%d %H:%M:%S') vpn-toggle: довожу выключение (ждал ${_osw} с)" >> "$WD_LOG" 2>/dev/null
                 OFF_SETTLE=1
-                ENODIA_SETTLE_OWNER=$$ cmd_off >/dev/null 2>&1 || _osagain=1
+                ENODIA_SETTLE_OWNER=$$ cmd_off >/dev/null 2>&1 || { _osagain=1; _oswhy=$(off_cause_now); }
             fi
             settle_lock_drop
         elif [ -f "$VPN_OFF_FLAG" ]; then
             _osagain=1
+            _oswhy=$(off_cause_now)
         fi
         [ "$_osagain" = 1 ] || break
         _ostry=$((_ostry + 1))
@@ -341,8 +382,8 @@ cmd_off_settle() {
             echo "$(date '+%Y-%m-%d %H:%M:%S') vpn-toggle: выключение не доведено за $_ostry попыток — оставляю до перезагрузки" >> "$WD_LOG" 2>/dev/null
             # The way out named is one the person HAS: with VPN off the header offers «Включить», not «Отключить», and a reboot
             # with the off flag raises nothing of the VPN (heal), so what the refusing owner kept is gone with the RAM.
-            [ -f "$ENODIA_DIR/events.sh" ] && sh "$ENODIA_DIR/events.sh" add vpn-off-fail 3600 "VPN выключен не до конца" \
-                "Часть правил после «Отключить VPN» не снята: их владелец отказал $_ostry раз подряд, и что-то из выключенного может ещё работать (например, десинк Zapret). Перезагрузите роутер: VPN останется выключенным, а остатки уйдут. Разбор — в журнале сторожа." >/dev/null 2>&1
+            [ -f "$VPN_OFF_FLAG" ] && [ -f "$ENODIA_DIR/events.sh" ] &&
+                sh "$ENODIA_DIR/events.sh" add vpn-off-fail 3600 "$_ostry" "$_oswhy" >/dev/null 2>&1
             break
         fi
         # The pause at the top releases the flag lock between retries, so a new explicit ON can cancel us.
@@ -378,7 +419,7 @@ cmd_flag_clear() {
         echo "Выключение ещё завершается — включение не выполнено. Повторите попытку."
         return 1
     fi
-    rm -f "$VPN_OFF_FLAG" 2>/dev/null
+    rm -f "$VPN_OFF_FLAG" "$VPN_OFF_BY" 2>/dev/null
     rm -f "$ENODIA_STATE/.vpn-deactivated" 2>/dev/null
     settle_lock_drop
     return 0
@@ -492,16 +533,15 @@ cmd_repair() {
         # которых на этом роутере не заводили).
         echo "транспорт не настроен — ядро маркировки и несущую пропускаю"
     elif [ -f "$ENODIA_DIR/mark-core.sh" ]; then
-        sh "$ENODIA_DIR/mark-core.sh" >/dev/null 2>&1
+        sh "$ENODIA_DIR/mark-core.sh" >/dev/null 2>&1 || repair_failed=1
     else
-        ip rule del fwmark $MARK table $TABLE 2>/dev/null
-        ip rule add fwmark $MARK table $TABLE pref 99
+        pbr_main_ensure || return 1
         for set in "$ENODIA_LIST" "$IPLIST_SET"; do
             if ipset list -n 2>/dev/null | grep -qx "$set"; then
-                iptables -t mangle -C PREROUTING -m set --match-set "$set" dst -j MARK --set-mark $MARK 2>/dev/null || \
-                    iptables -t mangle -A PREROUTING -m set --match-set "$set" dst -j MARK --set-mark $MARK
-                iptables -t mangle -C OUTPUT -m set --match-set "$set" dst -j MARK --set-mark $MARK 2>/dev/null || \
-                    iptables -t mangle -A OUTPUT -m set --match-set "$set" dst -j MARK --set-mark $MARK
+                iptables -t mangle -C PREROUTING -m set --match-set "$set" dst -j MARK --set-mark $MARK$PBR_SUFFIX 2>/dev/null || \
+                    iptables -t mangle -A PREROUTING -m set --match-set "$set" dst -j MARK --set-mark $MARK$PBR_SUFFIX
+                iptables -t mangle -C OUTPUT -m set --match-set "$set" dst -j MARK --set-mark $MARK$PBR_SUFFIX 2>/dev/null || \
+                    iptables -t mangle -A OUTPUT -m set --match-set "$set" dst -j MARK --set-mark $MARK$PBR_SUFFIX
             fi
         done
     fi
@@ -761,7 +801,6 @@ cmd_excluded() {
 
 if [ -f "$ENODIA_DIR/panel-job-lib.sh" ]; then
     . "$ENODIA_DIR/panel-job-lib.sh"
-    if [ -f "$ENODIA_DIR/label-lib.sh" ]; then . "$ENODIA_DIR/label-lib.sh"; fi
     if [ -f "$ENODIA_DIR/clock-lib.sh" ]; then . "$ENODIA_DIR/clock-lib.sh"; fi
 fi
 vpn_intent() {
@@ -773,7 +812,8 @@ vpn_off_intent() {
 
 case "$1" in
     status|"")    cmd_status ;;
-    off)          vpn_off_intent cmd_off ;;
+    off)          vpn_off_intent cmd_off "$2" ;;
+    off-note)     shift; cmd_off_note "$@" ;;
     off-settle)   cmd_off_settle "$2" ;;     # внутренний: фон доводчика выключения (cmd_off)
     flag-clear)   vpn_intent cmd_flag_clear ;;     # внутренний: снять флаг выключения под локом доводчика (transport.sh switch --home)
     select-accept) cmd_select_accept "$2" ;;

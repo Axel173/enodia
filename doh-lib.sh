@@ -1101,11 +1101,17 @@ doh_resolver_mark() {
 	for _ip in $(doh_resolver_ips "$2"); do
 		case "$1" in
 			add) _prt=$_drmp
-				iptables -t mangle -C OUTPUT -d "$_ip" -p "$_drml" --dport "$_prt" -j MARK --set-mark $DOH_MARK 2>/dev/null || \
-				iptables -t mangle -A OUTPUT -d "$_ip" -p "$_drml" --dport "$_prt" -j MARK --set-mark $DOH_MARK ;;
+				# An older exact write ahead of ours would still clear the class.
+				while iptables -t mangle -C OUTPUT -d "$_ip" -p "$_drml" --dport "$_prt" -j MARK --set-mark $DOH_MARK 2>/dev/null; do
+					iptables -t mangle -D OUTPUT -d "$_ip" -p "$_drml" --dport "$_prt" -j MARK --set-mark $DOH_MARK || return 1
+				done
+				iptables -t mangle -C OUTPUT -d "$_ip" -p "$_drml" --dport "$_prt" -j MARK --set-mark $DOH_MARK$PBR_SUFFIX 2>/dev/null || \
+				iptables -t mangle -A OUTPUT -d "$_ip" -p "$_drml" --dport "$_prt" -j MARK --set-mark $DOH_MARK$PBR_SUFFIX ;;
 			del) for _prt in $_drma; do for _drmq in tcp udp; do
-				while iptables -t mangle -C OUTPUT -d "$_ip" -p "$_drmq" --dport "$_prt" -j MARK --set-mark $DOH_MARK 2>/dev/null; do
-					iptables -t mangle -D OUTPUT -d "$_ip" -p "$_drmq" --dport "$_prt" -j MARK --set-mark $DOH_MARK 2>/dev/null || break
+				for _drmm in "$DOH_MARK" "$DOH_MARK$PBR_SUFFIX"; do
+					while iptables -t mangle -C OUTPUT -d "$_ip" -p "$_drmq" --dport "$_prt" -j MARK --set-mark $_drmm 2>/dev/null; do
+						iptables -t mangle -D OUTPUT -d "$_ip" -p "$_drmq" --dport "$_prt" -j MARK --set-mark $_drmm 2>/dev/null || break
+					done
 				done
 			done; done ;;
 		esac
@@ -1182,7 +1188,7 @@ doh_anchor_state() {
 	for _das_q in "$_das_l" tcp udp; do
 		for _das_p in "$_das_act" $(doh_all_ports "$1"); do
 			iptables -t mangle -C OUTPUT -d "$_das_ip" -p "$_das_q" --dport "$_das_p" -j RETURN 2>/dev/null && { echo bypass; return 0; }
-			iptables -t mangle -C OUTPUT -d "$_das_ip" -p "$_das_q" --dport "$_das_p" -j MARK --set-mark $DOH_MARK 2>/dev/null && { echo mark; return 0; }
+			iptables -t mangle -C OUTPUT -d "$_das_ip" -p "$_das_q" --dport "$_das_p" -j MARK --set-mark $DOH_MARK$PBR_SUFFIX 2>/dev/null && { echo mark; return 0; }
 		done
 	done
 	echo none
@@ -1571,7 +1577,7 @@ doh_wire_ok() {
 # путём, которым пойдёт прокси.
 # $5 — the transport (tcp, the default; udp for a QUIC probe).
 doh_probe_rule() {
-	case "$2" in mark) _dprj="MARK --set-mark $DOH_MARK"; _dpra="-A OUTPUT" ;; bypass) _dprj=RETURN; _dpra="-I OUTPUT 1" ;; *) return 0 ;; esac
+	case "$2" in mark) _dprj="MARK --set-mark $DOH_MARK$PBR_SUFFIX"; _dpra="-A OUTPUT" ;; bypass) _dprj=RETURN; _dpra="-I OUTPUT 1" ;; *) return 0 ;; esac
 	_dprq=${5:-tcp}
 	for _dpri in ${4:-$(doh_resolver_ips)}; do
 		# $_dprj/$_dpra — без кавычек намеренно: цель и место — по нескольку слов.

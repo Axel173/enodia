@@ -420,8 +420,8 @@ if [ "$_tcfg" = 1 ] || [ "$_voff" = 1 ]; then
     else
         echo "транспорт не настроен (установка «только панель») — правило маркировки не ставлю"
     fi
-elif ! iptables -t mangle -C PREROUTING -m set --match-set "$SET" dst -j MARK --set-mark 0x1 2>/dev/null; then
-    iptables -t mangle -A PREROUTING -m set --match-set "$SET" dst -j MARK --set-mark 0x1
+elif ! iptables -t mangle -C PREROUTING -m set --match-set "$SET" dst -j MARK --set-mark 0x1$PBR_SUFFIX 2>/dev/null; then
+    iptables -t mangle -A PREROUTING -m set --match-set "$SET" dst -j MARK --set-mark 0x1$PBR_SUFFIX
     echo "mangle rule added for $SET"
 fi
 

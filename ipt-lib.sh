@@ -91,6 +91,13 @@ _ipt_wait_probe() {                  # $1 — бинарь, $2 — файл кэ
 : "${IP6T_WOPT:=}"
 : "${IP6T_WREADY:=}"
 
+# Advisory writers have no retry budget. Bound the binary itself even
+# after it has acquired xtables. $1 is -t for old BusyBox, empty otherwise.
+ipt_try_once() {
+    _ito_t=$1; shift
+    timeout -s KILL $_ito_t 1 "${IPT_BIN:-iptables}" -w 1 "$@"
+}
+
 if [ -n "$IPT_BIN" ]; then
 iptables() {
 	if [ -z "$IPT_WREADY" ]; then
@@ -650,7 +657,7 @@ xrd_route_run() {
 xrd_ingress_rule() {   # operation, carrier id, interface, address/prefix, live MAC hook
     _xrir_op=$1; _xrir_id=$2; _xrir_if=$3; _xrir_net=$4; _xrir_mf=$5; _xrir_port=$(xrd_port "$2") || return 1
     # The OUTPUT proof covers this client prefix. Other addresses on the bridge use hev.
-    set -- -i "$_xrir_if" -s "$_xrir_net" -d "${_xrir_net%/*}" -p tcp -m mark --mark "0x$_xrir_id" -m conntrack --ctstate DNAT --ctdir ORIGINAL
+    set -- -i "$_xrir_if" -s "$_xrir_net" -d "${_xrir_net%/*}" -p tcp -m mark --mark "0x$_xrir_id$PBR_SUFFIX" -m conntrack --ctstate DNAT --ctdir ORIGINAL
     if [ "$_xrir_mf" = 1 ]; then
         iptables "$_xrir_op" "VPN_XRI$_xrir_id" "$@" -m comment --comment enodia-xray-macfilter -j macfilter_wan || return 1
     fi
@@ -659,7 +666,7 @@ xrd_ingress_rule() {   # operation, carrier id, interface, address/prefix, live 
         iptables "$_xrir_op" "VPN_XRO$_xrir_id" -o "$_xrir_if" -s "${_xrir_net%/*}" -p tcp \
             -m conntrack --ctstate DNAT --ctdir REPLY -m comment --comment "xray-rx-$_xrir_id-$_xra_gen" &&
         iptables -t nat "$_xrir_op" "VPN_XRN$_xrir_id" -i "$_xrir_if" -s "$_xrir_net" -p tcp -m multiport ! --dports "53,853,$_xrir_port" \
-            -m addrtype --dst-type UNICAST -m mark --mark "0x$_xrir_id" -m conntrack --ctstate NEW --ctdir ORIGINAL \
+            -m addrtype --dst-type UNICAST -m mark --mark "0x$_xrir_id$PBR_SUFFIX" -m conntrack --ctstate NEW --ctdir ORIGINAL \
             -j REDIRECT --to-ports "$_xrir_port"
 }
 xrd_rules() {   # -C or -A, carrier id, LAN interface, LAN prefix, guest prefix

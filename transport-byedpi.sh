@@ -275,6 +275,11 @@ legacy_socks_down() {
     rm -f "$base.pid" "$base.log"
 }
 
+spawn_hev() {
+    _byedpi_hev_yaml=$(hev_main_yaml "$HEV_YAML") || { log "не удалось записать конфиг hev"; return 1; }
+    daemon_exec_nofile start-stop-daemon -S -b -m -p "$HEV_PID" -x "$HEV" -- "$_byedpi_hev_yaml"
+}
+
 start_daemons() {
     [ -x "$CIADPI" ] || { log "НЕТ бинаря $CIADPI — поставьте его в панели: «Компоненты»"; return 1; }
     [ -x "$HEV" ]    || { log "НЕТ бинаря $HEV"; return 1; }
@@ -292,7 +297,7 @@ start_daemons() {
     socks_ours || { log "socks $SOCKS_PORT держит ЧУЖОЙ демон — наш ciadpi не забиндил (не поднимаю несущую поверх чужого socks)"; return 1; }
     if ! proc_alive "$HEV_PID"; then
         log "запускаю hev (tun2socks)…"
-        daemon_exec_nofile start-stop-daemon -S -b -m -p "$HEV_PID" -x "$HEV" -- "$HEV_YAML"
+        spawn_hev || return 1
     fi
     daemon_wait_dev "$HEV_PID" hev 6 "$TUN" || {
         log "tun $TUN не создан: $DAEMON_WAIT_WHY. Лог hev:"; tail -n 15 "$HEV_LOG" 2>/dev/null; return 1; }
@@ -343,7 +348,7 @@ reup_carrier() {
     socks_ours || { log "reup: socks $SOCKS_PORT держит чужой демон — несущую не считаю поднятой"; return 1; }
     if ! proc_alive "$HEV_PID"; then
         log "reup: hev мёртв — перезапускаю"
-        daemon_exec_nofile start-stop-daemon -S -b -m -p "$HEV_PID" -x "$HEV" -- "$HEV_YAML"
+        spawn_hev || return 1
         daemon_wait_dev "$HEV_PID" hev 6 "$TUN" || log "reup: $DAEMON_WAIT_WHY"
     fi
     ip link show "$TUN" >/dev/null 2>&1 || { log "reup: нет $TUN"; return 1; }
@@ -755,6 +760,7 @@ SLOTS_SH="$ENODIA_DIR/slots.sh"
 # Под `[ -f ]`: провалившийся `.` убил бы весь плагин (вместе с ОСНОВНОЙ несущей) из-за отсутствия
 # слотового слоя. Нет файла ⇒ деградация по контракту: слот-вербы отвечают «не умею» (код 2).
 if [ -f "$ENODIA_DIR/slot-tun-lib.sh" ]; then . "$ENODIA_DIR/slot-tun-lib.sh"; else SLOT_LIB_MISSING=1; fi
+command -v hev_main_yaml >/dev/null 2>&1 || hev_main_yaml() { printf '%s\n' "$1"; }
 slot_lib_ok() { [ -z "$SLOT_LIB_MISSING" ] && return 0
     echo "[byedpi] слот-слой недоступен: нет $ENODIA_DIR/slot-tun-lib.sh — обновите скрипты" >&2; return 1; }
 # Сверка «порт держит НАШ pid» нужна и ОСНОВНОМУ пути (socks_ours в шапке), а единственная

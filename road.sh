@@ -50,7 +50,6 @@ ENODIA_DIR=${ENODIA_DIR:-/data/usr/app/enodia}
 ENODIA_STATE=${ENODIA_STATE:-/data/usr/app/enodia-state}
 STORE="$ENODIA_STATE/.cfg-via"
 LOCK=/tmp/enodia-road.lock          # store writes
-ROAD_HOLDERS='road\.sh|cgi-bin/backup'
 WLOCK=/tmp/enodia-road-wire.lock    # kernel rebuild: carriers, the panel and heal call it concurrently; `ip rule add` doesn't dedupe
 OVERHEAD=80                         # WireGuard over IPv6 outer: 40 IP + 8 UDP + 32 WG (1500 − 80 = WireGuard's own 1420)
 TAB=$(printf '\t')
@@ -398,13 +397,20 @@ cmd_probe_wire() (
     lbl_lock_take "$WLOCK" 'road\.sh' || exit 3
     trap 'lbl_lock_drop "$WLOCK"' EXIT
     trap 'exit 3' HUP INT TERM PIPE
-    _rpw_key=$1; shift
+    _rpw_key=$1; _rpw_expected=$2; shift 2
     _rpw_paths=$(cmd_probe_paths "$_rpw_key" temporary "$@") || exit "$?"
+    # DNS ran outside WLOCK. Check every selected table (including a
+    # permanent rule that won) before installing any temporary rules.
+    while IFS="$TAB" read -r _rpw_ip _rpw_id _rpw_src; do
+        [ "$_rpw_id" = "$_rpw_expected" ] || exit 6
+    done <<EOF
+$_rpw_paths
+EOF
     _rpw_dns=$(road_resolver_anchors)
     _rpw_n=0
     while IFS="$TAB" read -r _rpw_ip _rpw_id _rpw_src; do
         [ "$_rpw_src" = saved ] || continue
-        printf '%s\n' "$_rpw_dns" | tr ' ' '\n' | grep -qxF "$_rpw_ip" && continue
+        printf '%s\n' "$_rpw_dns" | tr ' ' '\n' | grep -qxF "$_rpw_ip" && exit 6
         ip rule add to "$_rpw_ip/32" iif lo lookup "100$_rpw_id" pref 88 2>/dev/null || exit 5
         _rpw_n=$((_rpw_n + 1))
     done <<EOF
@@ -522,7 +528,7 @@ cmd_mtu_cap() {   # $1 = kind, $2 = file
     fi
     road_ok "$_rmv" "$_rm_slots" "$_rma" || return 0
     _rmu=$(cat "/sys/class/net/awg$_rmv/mtu" 2>/dev/null | tr -cd '0-9'); [ -n "$_rmu" ] || return 0
-    _rms=$(grep -E '^[[:space:]]*S4[[:space:]]*=' "$ENODIA_STATE/configs/$2.conf" 2>/dev/null | head -n1 | sed 's/^[^=]*=//' | tr -cd '0-9')
+    _rms=$(lbl_conf_s4 "$ENODIA_STATE/configs/$2.conf") || return 0
     _rmc=$((_rmu - OVERHEAD - ${_rms:-0}))
     [ "$_rmc" -ge 576 ] 2>/dev/null || _rmc=576
     printf '%s\n' "$_rmc"
@@ -648,7 +654,9 @@ EOF
         # A live carrier that GETS a road needs nothing here: `wire` above has moved its flow and lowered its MTU.
         for _rsr in $(runners "$2"); do
             case "$_rsr" in
-                main) [ -n "$3" ] || sh "$ENODIA_DIR/transport.sh" restart >/dev/null 2>&1 ;;
+                main)
+                    if [ -z "$3" ]; then sh "$ENODIA_DIR/transport.sh" restart >/dev/null 2>&1
+                    elif command -v udp_post_up >/dev/null 2>&1; then udp_post_up; fi ;;
                 warm) [ -n "$3" ] || sh "$ENODIA_DIR/transport.sh" rewarm awg >/dev/null 2>&1 ;;
                 *)  if [ ! -e "/sys/class/net/awg$_rsr" ]; then
                         sh "$ENODIA_DIR/transport.sh" slot-probe "$_rsr" >/dev/null 2>&1
@@ -735,8 +743,10 @@ cmd_import() (
         }')
     _ri_next=$(printf '%s\n' "$_ri_rows" | awk -F "$TAB" '$1=="keep"' | cut -f2-)
     [ "$_ri_next" = "$_ri_local" ] || lbl_commit "$_ri_stage" "$_ri_next" || exit 1
+    _ri_off_token=''
     if [ -f "$1/.slots" ] || [ -n "$_ri_before" ]; then
         sh "$ENODIA_DIR/slots.sh" restore-registry "$1/.slots" "$_ri_before" "$1/.vpn-off" "$1" "${2:-}" || exit 1
+        [ ! -f "$1/.vpn-off" ] || _ri_off_token=$(stat -c '%Y:%s:%i' "$ENODIA_STATE/.vpn-off" 2>/dev/null) || _ri_off_token=''
     elif [ -n "${2:-}" ] && [ -f "$ENODIA_DIR/subs-import.sh" ]; then
         sh "$ENODIA_DIR/subs-import.sh" restore-lock "$2" || exit 1
     fi
@@ -745,6 +755,10 @@ cmd_import() (
     fi
     trap - EXIT HUP INT TERM PIPE
     [ "$_ri_mine" != 1 ] || lbl_lock_drop "$LOCK"
+    if [ -n "$_ri_off_token" ]; then
+        ENODIA_DIR="$ENODIA_DIR" ENODIA_STATE="$ENODIA_STATE" \
+            sh "$ENODIA_DIR/vpn-toggle.sh" off-note backup "$_ri_off_token" >/dev/null 2>&1 || :
+    fi
     cmd_wire >/dev/null || true
     printf '%s\n' "$_ri_rows" | awk -F "$TAB" '$1=="drop"' | cut -f2-
 )
@@ -777,6 +791,11 @@ cmd_remove_saved() (   # delete-config|prune-sub, kind, file, [expected digest]
     }
     trap 'road_remove_cleanup' EXIT
     trap 'exit 1' HUP INT TERM PIPE
+    # The road may have changed while the confirmation was open.
+    if [ "$1" = delete-config ] && [ "$2" = xray ] && [ -n "$ENODIA_DELETE_ROAD" ]; then
+        _rda_via=$(via_of "$2/$3")
+        [ "${_rda_via:-direct}" = "$ENODIA_DELETE_ROAD" ] || { echo 'Конфиг изменился. Обновите список серверов.'; exit 1; }
+    fi
     lbl_stage_drop "$STORE" "$2/$3" "$_rda_stage" || { echo 'Не удалось подготовить удаление дороги к серверу.'; exit 1; }
     _rda_wire=''
     [ ! -f "$_rda_stage" ] || _rda_wire=$$
@@ -809,7 +828,7 @@ case "$1" in
     installed) have_rules; exit 0 ;;
     paths)   cmd_paths ;;
     probe-paths) lbl_cfg_key "$2" && [ "$#" -ge 4 ] && { shift; cmd_probe_paths "$@"; } ;;
-    probe-wire) lbl_cfg_key "$2" && [ "$#" -ge 3 ] && { shift; cmd_probe_wire "$@"; } ;;
+    probe-wire) lbl_cfg_key "$2" && [ "$#" -ge 4 ] && { shift; cmd_probe_wire "$@"; } ;;
     main-path) cmd_main_path "$2" "$3" ;;
     mtu-cap) cmd_mtu_cap "$2" "$3"; exit 0 ;;
     hy2-mtu-ok) case "$2" in [2-7]) hy2_mtu_ok "$2" ;; *) exit 1 ;; esac ;;

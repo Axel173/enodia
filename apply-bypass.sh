@@ -470,7 +470,7 @@ ensure_vpn_dst_set() {
 # зовём mark-core (он идемпотентен). Есть → живой mangle зря не трогаем. Один в один с
 # ensure_mark_rule из groups.sh — та же ситуация, то же лечение.
 ensure_vpn_dst_mark() {
-    iptables -t mangle -C PREROUTING -m set --match-set "$VPN_DST_SET" dst -j MARK --set-mark $FWMARK 2>/dev/null \
+    iptables -t mangle -C PREROUTING -m set --match-set "$VPN_DST_SET" dst -j MARK --set-mark $FWMARK$PBR_SUFFIX 2>/dev/null \
         || sh "$ENODIA_DIR/mark-core.sh" >/dev/null 2>&1 || true
 }
 vpn_dst_add() { ensure_vpn_dst_set; ipset add "$VPN_DST_SET" "$1" 2>/dev/null; ensure_vpn_dst_mark; }
@@ -629,7 +629,7 @@ endpoint_rebuild() {
     for _epb_ip in $_epb_union; do
         # Reset a preceding device/port mark, then terminate mangle traversal.
         # Never leave a MARK without its ACCEPT after a completed reconcile.
-        iptables -t mangle -A "$ENDPOINT_CHAIN" -d "$_epb_ip" -j MARK --set-mark 0x0 || return 1
+        iptables -t mangle -A "$ENDPOINT_CHAIN" -d "$_epb_ip" -j MARK --set-mark 0x0$PBR_SUFFIX || return 1
         iptables -t mangle -A "$ENDPOINT_CHAIN" -d "$_epb_ip" -j ACCEPT || return 1
     done
     # Migration from the former shared inline rules is itself repeatable after
@@ -751,7 +751,7 @@ vpn_mark_pair() {
     if [ "$VPN_POLICY_OP" = -C ]; then
         iptables -t mangle -C PREROUTING -j "$_vmp_chain" 2>/dev/null || return 1
     fi
-    iptables -t mangle "$VPN_POLICY_OP" "$_vmp_chain" "$@" -j MARK --set-mark "$_vmp_mark" 2>/dev/null &&
+    iptables -t mangle "$VPN_POLICY_OP" "$_vmp_chain" "$@" -j MARK --set-mark "$_vmp_mark$PBR_SUFFIX" 2>/dev/null &&
         iptables -t mangle "$VPN_POLICY_OP" "$_vmp_chain" "$@" -j ACCEPT 2>/dev/null
 }
 VPN_POLICY_OP=-A
@@ -841,7 +841,7 @@ rebuild_force() {
         while IFS= read -r iface || [ -n "$iface" ]; do
             [ -n "$iface" ] || continue
             for _ffi in $(wifi_resolve "$iface"); do
-                iptables -t mangle -A "$FORCE_CHAIN" -m physdev --physdev-in "$_ffi" -j MARK --set-mark $FWMARK || continue
+                iptables -t mangle -A "$FORCE_CHAIN" -m physdev --physdev-in "$_ffi" -j MARK --set-mark $FWMARK$PBR_SUFFIX || continue
                 iptables -t mangle -A "$FORCE_CHAIN" -m physdev --physdev-in "$_ffi" -j ACCEPT
                 n_fif=$((n_fif+1))
             done
@@ -849,14 +849,14 @@ rebuild_force() {
     fi
     # 4) гостевая целиком в VPN (по источнику-подсети)
     if ! main_vpn_off && [ -f "$STORE_FORCE_GUEST" ]; then
-        iptables -t mangle -A "$FORCE_CHAIN" -s "$GUEST_SUBNET" -j MARK --set-mark $FWMARK
+        iptables -t mangle -A "$FORCE_CHAIN" -s "$GUEST_SUBNET" -j MARK --set-mark $FWMARK$PBR_SUFFIX
         iptables -t mangle -A "$FORCE_CHAIN" -s "$GUEST_SUBNET" -j ACCEPT
         fg=on
     fi
     # 5) ГЛОБАЛЬНО: весь остальной (нелокальный) форвард — в VPN. Должен идти
     #    ПОСЛЕДНИМ, после локалки-RETURN и точечных правил.
     if ! main_vpn_off && [ -f "$FULLTUNNEL_FLAG" ]; then
-        iptables -t mangle -A "$FORCE_CHAIN" -j MARK --set-mark $FWMARK
+        iptables -t mangle -A "$FORCE_CHAIN" -j MARK --set-mark $FWMARK$PBR_SUFFIX
         iptables -t mangle -A "$FORCE_CHAIN" -j ACCEPT
         ft=on
     fi
@@ -1046,7 +1046,7 @@ rebuild_keep() {
         grep -qxF "$_kip" "$STORE_IPS" 2>/dev/null || continue
         for _ks in $KEEP_SETS; do
             ipset list -n 2>/dev/null | grep -qx "$_ks" || { case "$_kskip" in *" $_ks"*) ;; *) _kskip="$_kskip $_ks" ;; esac; continue; }
-            iptables -t mangle -A "$KEEP_CHAIN" -s "$_kip" -m set --match-set "$_ks" dst -j MARK --set-mark $FWMARK 2>/dev/null || continue
+            iptables -t mangle -A "$KEEP_CHAIN" -s "$_kip" -m set --match-set "$_ks" dst -j MARK --set-mark $FWMARK$PBR_SUFFIX 2>/dev/null || continue
             iptables -t mangle -A "$KEEP_CHAIN" -s "$_kip" -m set --match-set "$_ks" dst -j ACCEPT 2>/dev/null
             _kn=$((_kn+1))
         done

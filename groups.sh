@@ -452,7 +452,7 @@ dev_wire() {
 # а mark-core ставит правило только для СУЩЕСТВУЮЩЕГО сета → после создания сета правила ещё нет.
 # Поэтому: правила нет → зовём mark-core (идемпотентен). Есть → не трогаем живой mangle зря.
 wire_rules() {
-	iptables -t mangle -C PREROUTING -m set --match-set "$SET_VPN" dst -j MARK --set-mark 0x1 2>/dev/null \
+	iptables -t mangle -C PREROUTING -m set --match-set "$SET_VPN" dst -j MARK --set-mark 0x1$PBR_SUFFIX 2>/dev/null \
 		|| iptables -t mangle -C PREROUTING -m set --match-set "$SET_VPN" dst -j ACCEPT 2>/dev/null \
 		|| sh "$ENODIA_DIR/mark-core.sh" >/dev/null 2>&1 || true
 	# ACCEPT по grp_out в VPN_EXCLUDE — хозяин цепочки apply-bypass.sh (идемпотентно, он же

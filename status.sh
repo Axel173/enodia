@@ -22,6 +22,7 @@ IPLIST_NAME="iplist_set"
 # Общий примитив «внешний IPv4» (ip-lib.sh): IP-литерал-проба, DNS-free — чинит пустой egress на
 # ядре 4.4 (hostname api.ipify.org там молча пустел). Шим на случай частичной установки без lib.
 if [ -f "$ENODIA_DIR/ip-lib.sh" ]; then . "$ENODIA_DIR/ip-lib.sh"; fi
+[ ! -f "$ENODIA_STATE/.killswitch" ] || ks_notice
 command -v probe_ext_ip >/dev/null 2>&1 || probe_ext_ip() { curl -s $1 --max-time "${2:-7}" https://api.ipify.org 2>/dev/null; }
 command -v wan_iface >/dev/null 2>&1 || wan_iface() { ip route show default 2>/dev/null | awk '/^default/{d=""; for(i=1;i<=NF;i++) if($i=="dev") d=$(i+1); if(d!="" && d !~ /^(awg|xtun|tt[0-9])/){print d; exit}}'; }
 command -v carrier_iface >/dev/null 2>&1 || carrier_iface() { ip route show table "100${1:-0}" 2>/dev/null | awk '/^default/{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}'; }
@@ -33,6 +34,10 @@ command -v age_since >/dev/null 2>&1 || age_since() {
     case "$1" in ''|*[!0-9]*) echo 999999; return ;; esac
     [ "$1" -gt 0 ] && echo $(( $(date +%s) - $1 )) || echo 999999
 }
+if [ -f "$ENODIA_DIR/store-lib.sh" ]; then . "$ENODIA_DIR/store-lib.sh"; fi
+command -v bin_form    >/dev/null 2>&1 || bin_form()    { [ -x "$ENODIA_BIN/$1" ] && printf 'upx'; }
+command -v img_capable >/dev/null 2>&1 || img_capable() { return 1; }
+command -v img_mounted >/dev/null 2>&1 || img_mounted() { return 1; }
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -105,6 +110,10 @@ detect_binary_version() {
 # (awg0<->xtun). Без этой секции статус показывал бы handshake awg0, даже когда
 # реально активен xray, а awg0 — лишь тёплый резерв (вводило в заблуждение).
 header "Транспорт VPN"
+if [ -f "$ENODIA_DIR/net-tune.sh" ]; then
+    ENODIA_DIR="$ENODIA_DIR" ENODIA_STATE="$ENODIA_STATE" sh "$ENODIA_DIR/net-tune.sh" hev-cap-status 2>/dev/null |
+        sed -n '/^hev max-session-count /s/^/  /p'
+fi
 TRANSPORT=$(cat "$ENODIA_STATE/.transport" 2>/dev/null | tr -d ' \r\n')
 # Пусто = либо роутер старше флага (там несущая awg — историческое умолчание), либо установка
 # «только панель», где транспорта нет ВООБЩЕ. Диагностику присылают при разборе, и «Активный
@@ -213,13 +222,22 @@ esac
 # вовсе). Тот же класс, что чинили в диаг-дампе: секция обязана СПРОСИТЬ владельца, а не
 # пересказать флаг. Ответ у оркестратора; РОВНО код 1 = «нет» — код 2 значит «старая копия
 # скрипта, верба не знает», и тогда молчим, как раньше.
+_stb=
+case "$TRANSPORT" in xray) _stb=xray ;; hy2) _stb=hysteria ;; trusttunnel) _stb=trusttunnel-client ;; esac
+if [ -n "$_stb" ]; then
+    _stf=$(bin_form "$_stb")
+    if [ "$_stf" = image ]; then
+        if img_mounted "$_stb"; then status "Форма бинаря ($_stb):" "образ (смонтирован)" "$GREEN"
+        else status "Форма бинаря ($_stb):" "образ (НЕ СМОНТИРОВАН)" "$RED"; fi
+    elif [ -n "$_stf" ]; then status "Форма бинаря ($_stb):" "UPX" "$BLUE"; fi
+fi
 COMP_MISSING=0
 if [ "$TRANSPORT" != "none" ] && [ -f "$ENODIA_DIR/transport.sh" ]; then
     sh "$ENODIA_DIR/transport.sh" installed "$TRANSPORT" >/dev/null 2>&1
     if [ "$?" = 1 ]; then
         COMP_MISSING=1
         status "Компонент:" "НЕ УСТАНОВЛЕН — бинарей этого транспорта на роутере нет" "$RED"
-        status "Что делать:" "панель :8088 → «Компоненты» (поставить); до этого весь трафик идёт напрямую" "$YELLOW"
+        status "Что делать:" "панель :8088 → «Компоненты» (поставить); ${KS_RU:-до этого весь трафик идёт напрямую}" "$YELLOW"
     fi
 fi
 
@@ -375,7 +393,13 @@ fi
 
 # ==================== 5. ПРАВИЛА ====================
 header "Правила маршрутизации"
-fwmark_rules=$(ip rule 2>/dev/null | grep -c "fwmark 0x1")
+_st_rules=$(ip rule 2>/dev/null)
+if command -v ks_present >/dev/null 2>&1 && ks_present "$ENODIA_STATE" "$_st_rules"; then
+    fwmark_rules=$(printf '%s\n' "$_st_rules" | grep -cE "$PBR_MAIN_RE")
+    [ -n "$KS_RU" ] || ks_notice
+else
+    fwmark_rules=$(printf '%s\n' "$_st_rules" | grep -c "fwmark 0x1")
+fi
 mangle_awg=$(iptables -t mangle -L PREROUTING -v -n 2>/dev/null | grep -c "match-set $ENODIA_LIST_NAME")
 mangle_ipl=$(iptables -t mangle -L PREROUTING -v -n 2>/dev/null | grep -c "match-set $IPLIST_NAME")
 mangle_total=$((mangle_awg + mangle_ipl))
@@ -413,6 +437,9 @@ elif [ "$TRANSPORT" = "zapret" ]; then
     # в секции «Транспорт VPN». Требовать здесь маршрут значило бы красить рабочий zapret КРАСНЫМ.
     status "Маркировка в туннель:" "у Zapret её нет и быть не должно — проводка проверена выше" "$BLUE"
     _rc="$BLUE"
+elif [ -n "$KS_RU" ] && { [ "$route_dst" = 0 ] || [ "$fwmark_rules" = 0 ]; }; then
+    status "Защита от выхода напрямую:" "$KS_RU" "$YELLOW"
+    _rc="$YELLOW"
 elif [ "$TRANSPORT" = "none" ] || [ "$COMP_MISSING" = 1 ]; then
     if [ "$mangle_total" = 0 ] && [ "$fwmark_rules" = 0 ]; then
         status "Наших правил нет:" "норма — транспорт не выбран/не установлен, роутер работает как сток" "$BLUE"
@@ -429,7 +456,7 @@ else
 fi
 status "iptables-метки PREROUTING:" "$mangle_awg ($ENODIA_LIST_NAME) + $mangle_ipl ($IPLIST_NAME)" "$_rc"
 status "ip rule с fwmark 0x1:" "$fwmark_rules шт." "$_rc"
-status "default в table 1000:" "$([ "$route_dst" = 1 ] && echo "есть → $carrier_dev" || echo "НЕТ (метка холостая)")" "$_rc"
+status "default в table 1000:" "$([ "$route_dst" = 1 ] && echo "есть → $carrier_dev" || echo "НЕТ (${KS_MODE_RU:-метка холостая})")" "$_rc"
 status "MASQUERADE на awg0:" "$nat_rules шт." "$_rc"
 
 # ==================== 6. СПИСКИ ДОМЕНОВ ====================

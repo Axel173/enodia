@@ -162,7 +162,10 @@ dp_rule() {
 	set -- -d "$_dp_ip" -p "$_dp_l4" --dport "$_dp_port" -m owner --uid-owner "$DS_UID" -m comment --comment "enodia-dns-scan:$DS_ID"
 	[ "$_dp_hook" != POSTROUTING ] || set -- "$@" -o "$_dp_iface"
 	case "$_dp_target" in
-		MARK) set -- "$@" -j MARK --set-xmark "$_dp_mark/0xff" ;;
+		MARK)
+			# The persistent cell recipe predates the mask. Only deletion tries both generations.
+			if [ "$_dp_action" = del ]; then dp_ipt del "$_dp_hook" "$@" -j MARK --set-xmark "$_dp_mark/0xff" || :; fi
+			set -- "$@" -j MARK --set-xmark "$_dp_mark$PBR_SUFFIX" ;;
 		RETURN) set -- "$@" -j RETURN ;;
 		TCPMSS) set -- "$@" --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$_dp_mss" ;;
 		*) return 1 ;;

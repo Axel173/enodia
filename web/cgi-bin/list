@@ -115,6 +115,7 @@ meta_xray() {
 		$1 == "F" { nm = $2; sub(/^.*\//, "", nm); sub(/\.json$/, "", nm); gsub(/["\\]/, "", nm); name[$2] = nm; ord[++n] = $2; next }
 		$1 == "P" { pool[$2] = 1; next }
 		$1 == "R" { relay[$2] = $3; next }
+		$1 == "U" { unsup[$2] = 1; next }
 		$1 == "K" {
 			v = $4; gsub(/[[:cntrl:]"\\]/, "", v)
 			# Protocol of the FIRST dialer member: xp_meta_file reads outbounds only, the own inbound socks of the router never gets here,
@@ -125,13 +126,19 @@ meta_xray() {
 		END {
 			for (i = 1; i <= n; i++) {
 				p = ord[i]; pp = (p in pr) ? pr[p] : "vless"
-				if(p in pool){ printf "%s\"%s\":{\"proto\":\"xray\",\"host\":\"multi-outbound pool\",\"pool\":true}", (i>1?",":""), name[p]; continue }
+				u = (p in unsup) ? ",\"unsupported\":\"h2\"" : ""
+				if(p in pool){ printf "%s\"%s\":{\"proto\":\"xray\",\"host\":\"multi-outbound pool\",\"pool\":true%s}", (i>1?",":""), name[p], u; continue }
 				if (p in relay) val[p "\taddress"] = relay[p]
-				printf "%s\"%s\":{\"proto\":\"%s\",\"sni\":\"%s\",\"fp\":\"%s\",\"host\":\"%s\",\"network\":\"%s\",\"security\":\"%s\",\"flow\":\"%s\"}", \
-					(i > 1 ? "," : ""), name[p], pp, val[p "\tserverName"], val[p "\tfingerprint"], val[p "\taddress"], val[p "\tnetwork"], val[p "\tsecurity"], val[p "\tflow"]
+				printf "%s\"%s\":{\"proto\":\"%s\",\"sni\":\"%s\",\"fp\":\"%s\",\"host\":\"%s\",\"network\":\"%s\",\"security\":\"%s\",\"flow\":\"%s\"%s}", \
+					(i > 1 ? "," : ""), name[p], pp, val[p "\tserverName"], val[p "\tfingerprint"], val[p "\taddress"], val[p "\tnetwork"], val[p "\tsecurity"], val[p "\tflow"], u
 			}
 			if (cached) printf "},\"meta_pending\":%d", pending
 		}'
+}
+unusable_xray() {
+	[ -s "$DS/.sub-unusable" ] || return 0
+	tr -d '\000-\010\013-\037' < "$DS/.sub-unusable" | sed 's/\\/\\\\/g; s/"/\\"/g' |
+		awk -F"$TAB" 'NF>=2 { printf "%s{\"tag\":\"%s\",\"name\":\"%s\",\"host\":\"%s\"}", (c++?",":""), $1,$2,$3 }'
 }
 meta_hy2() {
 	# Batch paths through xargs and emit each config, including an empty file, without building one large shell variable.
@@ -253,7 +260,12 @@ printf '{"transport":"%s",' "$t"
 printf '"revisions":{'; cfg_revisions; printf '},'
 printf '"awg":{"active":"%s","ready":%s,"bin":%s,"servers":[%s],"held":{%s},"gen":{%s},"ep":{%s}},'  "${aw_active:-?}" "$(is_ready awg)"  "$(bin_present awg)"  "$(list_dir "$DS/configs" conf)" "$(awg_held)" "$(awg_gen)" "$(awg_ep)"
 printf '"xray":{"active":"%s","ready":%s,"bin":%s,"servers":[' "${xr_active:-?}" "$(is_ready xray)" "$(bin_present xray)"
-list_dir "$DS/xray-configs" json; printf '],"meta":{'; meta_xray --cached; printf '},'
+list_dir "$DS/xray-configs" json; printf '],"unusable":['; unusable_xray; printf '],'
+if [ "$t" = xray ] && [ -f "$D/xray-profile-lib.sh" ] &&
+   ( . "$D/xray-profile-lib.sh"; command -v xp_file_unsupported_transport >/dev/null 2>&1 && xp_file_unsupported_transport "$DS/xray.json" ); then
+	printf '"active_unsupported":"h2",'
+fi
+printf '"meta":{'; meta_xray --cached; printf '},'
 tt_active=$(head -n1 "$DS/.trusttunnel-active" 2>/dev/null | tr -cd 'A-Za-z0-9_.-')
 printf '"trusttunnel":{"active":"%s","ready":%s,"bin":%s,"servers":[' "${tt_active:-?}" "$(is_ready trusttunnel)" "$(bin_present trusttunnel)"
 list_dir "$DS/trusttunnel-configs" toml; printf ']},'

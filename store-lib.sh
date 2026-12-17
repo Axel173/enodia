@@ -142,8 +142,8 @@ bin_exec_mode() {
 }
 
 bin_check_exec() {   # $1 = binary name, $2 = final or staged program path
+    [ -f "$2" ] && [ -x "$2" ] || return 1
     [ "$1" = byedpi ] || return 0
-    [ -x "$2" ] || return 1
     [ "$(id -u)" = 0 ] || return 0
     # The empty pidfile makes this a foreground exec with no PID matching or state to write.
     start-stop-daemon -S -p /dev/null -c nobody -x /bin/sh -- -c '[ -x "$1" ]' sh "$2"
@@ -182,8 +182,10 @@ harden_bin_tree() {
     bin_reap_install_junk "$1"
     # Generated AWG exit configs live alongside executables. Set their private mode before allowing traversal.
     find "$1" -type f -name 'awg[0-9]*.conf' -exec chmod 600 {} ';' 2>/dev/null || :
+    # Squashfs-xz program images are read-only data containers mounted via loop, never executed directly.
+    find "$1" -type f -name '*.sqfs' -exec chmod 644 {} ';' 2>/dev/null || :
     harden_tree "$1" 755 -
-    find "$1" -type f ! -name 'awg[0-9]*.conf' -exec chmod 755 {} ';' 2>/dev/null || :
+    find "$1" -type f ! -name 'awg[0-9]*.conf' ! -name '*.sqfs' -exec chmod 755 {} ';' 2>/dev/null || :
     harden_bin_access "$1"
 }
 
@@ -253,6 +255,9 @@ UPDATE_WS_MAX_B=67108864
 # AX code staging needs about 10 MiB even with a saved prior archive. Leave
 # growth room while limiting overlap with a concurrent Go launch.
 UPDATE_WS_CODE_RAM_B=25165824
+# One squashfs-xz image (xray ~9.65 MB) on models above the 128 MiB floor;
+# 128 MiB models keep the 8 MiB baseline, and two large components together still refuse.
+UPDATE_WS_IMG_RAM_B=10485760
 UPDATE_WS_RAM=${UPDATE_WS_RAM_DIR:-/tmp}
 UPDATE_RECOVERY_FILE="$ENODIA_STATE/.gh-update.recovery"
 UPDATE_RESTORED_FILE="$ENODIA_STATE/.gh-update.restored"
@@ -359,6 +364,8 @@ update_ws_reap_dir() {   # $1 = dir path, $2 = expected update_ws_id (optional f
     [ -n "$_uwrd_d" ] && [ -d "$_uwrd_d" ] && [ ! -L "$_uwrd_d" ] || return 0
     case "${_uwrd_d##*/}" in enodia-pkg.??????|enodia-pkg-inst.??????) ;; *) return 0 ;; esac
     [ ! -e "$_uwrd_d/.keep" ] && [ ! -e "$_uwrd_d/.pending" ] || return 0
+    _uwrd_rescue=$(sed -n '4p' "$ENODIA_STATE/.proto-install.reimage" 2>/dev/null)
+    [ "$_uwrd_d" != "${_uwrd_rescue%/*}" ] || return 0
     if [ -n "$_uwrd_id" ]; then
         [ "$(update_ws_id "$_uwrd_d")" = "$_uwrd_id" ] || return 0
     else
@@ -423,7 +430,7 @@ update_ws_used() {
 update_ws_round() { printf '%s\n' "$(( ($1 + 4095) / 4096 * 4096 ))"; }
 update_ws_room() {    # directory, RAM|data|store, remaining bytes, current RAM workspace bytes
     _uwr_need=$3; _uwr_used=${4:-0}; _uwr_res=; _uwr_free=; _uwr_admit=; _uwr_run=
-    UPDATE_WS_BOUND=counter
+    UPDATE_WS_BOUND=counte
     DAEMON_RAM_WHY=
     case "$_uwr_need:$_uwr_used" in *[!0-9:]*|:*|*:) return 1 ;; esac
     _uwr_free=$(fs_free_b "$1")
@@ -434,9 +441,13 @@ update_ws_room() {    # directory, RAM|data|store, remaining bytes, current RAM 
             if [ "$_uwr_peak" -gt "$UPDATE_WS_RAM_B" ]; then
                 # Code can outgrow the baseline when its unpacked tree and rescue
                 # overlap. Keep the 128 MiB model budget and the component limit.
-                [ -n "${UPDATE_WS_CODE_KB:-}" ] && [ "$_uwr_peak" -le "$UPDATE_WS_CODE_RAM_B" ] &&
+                if { [ -n "${UPDATE_WS_CODE_KB:-}" ] && [ "$_uwr_peak" -le "$UPDATE_WS_CODE_RAM_B" ]; } ||
+                    { [ "${UPDATE_WS_IMG_RAM:-0}" = 1 ] && [ "$_uwr_peak" -le "$UPDATE_WS_IMG_RAM_B" ]; }; then
                     awk '$1=="MemTotal:" && $2 ~ /^[0-9]+$/ && $2 > 131072 { large=1 }
                          END { exit !large }' "${MEMINFO:-/proc/meminfo}" 2>/dev/null || return 1
+                else
+                    return 1
+                fi
             fi
             UPDATE_WS_BOUND=tmpfs_free
             [ "$_uwr_free" -ge "$((_uwr_need + UPDATE_WS_OVERHEAD_B))" ] || return 1
@@ -445,7 +456,16 @@ update_ws_room() {    # directory, RAM|data|store, remaining bytes, current RAM 
             # A published test/import admission can still launch a Go child.
             _uwr_admit=24576
             _uwr_run=/tmp/enodia-xray-test.admit
-            if pid_runs "$(cat "$_uwr_run/pid" 2>/dev/null)" 'xray-test|xray-profile|packages' ||
+            _uwr_pid=$(cat "$_uwr_run/pid" 2>/dev/null)
+            _uwr_self=0
+            if [ -n "${REIMAGE_BIN:-}" ]; then
+                # Keep the normal daemon reserve before the rescue copy. Only a
+                # token held by this reimage can rule out a second Go launch.
+                _uwr_admit=$DAEMON_RAM_RESERVE_KB
+                if [ "${INPL_MINE:-0}:$_uwr_pid" = "1:$$" ] && [ -n "${INPL_TOK:-}" ] &&
+                    [ "$(cat "$_uwr_run/tok" 2>/dev/null)" = "$INPL_TOK" ]; then _uwr_self=1; fi
+            fi
+            if { [ "$_uwr_self" = 0 ] && pid_runs "$_uwr_pid" 'xray-test|xray-profile|packages'; } ||
                 pid_runs "$(cat "$_uwr_run/sup.pid" 2>/dev/null)" 'sh|ash|bash'; then
                 _uwr_admit=$((_uwr_admit + DAEMON_GO_NEED_KB))
             fi
@@ -491,7 +511,14 @@ update_ws_store_private() {
 update_ws_parent_select() {
     _uwp_plan=$1; _uwp_data=${2:-0}; _uwp_store=${3:-0}; _uwp_res="${ENODIA_BOOT%/*}"
     _uwp_pers=${4:-$1}
-    if [ "${UPDATE_WS_SKIP_STORE:-0}" != 1 ] && store_ready && path_on_store "$STORE_DIR" &&
+    if [ "${UPDATE_WS_IMG_RAM:-0}" = 1 ]; then
+        # D3 image probe candidates must stay in RAM (never flash) and obey the 128 MiB floor; refusal falls back to UPX.
+        if update_ws_room "$UPDATE_WS_RAM" RAM "$_uwp_plan" "${UPDATE_WS_RAM_BASE:-0}"; then
+            UPDATE_WS_PARENT=$UPDATE_WS_RAM UPDATE_WS_KIND=RAM
+        else
+            return 1
+        fi
+    elif [ "${UPDATE_WS_SKIP_STORE:-0}" != 1 ] && store_ready && path_on_store "$STORE_DIR" &&
         update_ws_store_private "$STORE_DIR" && update_ws_id "$STORE_DIR" >/dev/null &&
         update_ws_room "$STORE_DIR" store "$((_uwp_pers + _uwp_store))"; then
         UPDATE_WS_PARENT=$STORE_DIR UPDATE_WS_KIND=store
@@ -570,7 +597,7 @@ update_ws_write_sync() {   # target path, body
         # Durable BEFORE the next state step: /data is not mounted sync, and a power cut (AX, `reboot -n -f` mid-swap, 01.12.2026)
         # kept renamed code files but lost the unsynced journal — a mixed set with no recovery and no event.
         sync 2>/dev/null
-        return 0
+        return $?
     fi
     rm -f "$_uww_tmp" 2>/dev/null
     return 1
@@ -608,7 +635,7 @@ update_ws_restore_swap() {   # $1 = code_dir, $2 = snap (empty when fresh=1), $3
     return 0
 }
 # Single snapshot copy-back core (pkg-install.sh::pi_abort_snapshots and update_ws_recover).
-update_ws_restore_snaps() {   # $1 = snap_dir, $2 = work_dir
+update_ws_restore_snaps() {   # $1 = snap_dir, $2 = work_di
     _uwrc_sdir=$1; _uwrc_work=$2; _uwrc_rc=0
     [ -n "$_uwrc_work" ] && [ -f "$_uwrc_work/save-list" ] || return 1
     sync 2>/dev/null
@@ -625,7 +652,7 @@ update_ws_restore_snaps() {   # $1 = snap_dir, $2 = work_dir
     sync 2>/dev/null
     return "$_uwrc_rc"
 }
-update_ws_verify_restore() (   # code dir, swap work dir
+update_ws_verify_restore() (   # code dir, swap work di
     _uwvr_sums="$1/.pkg-sums"
     [ -f "$_uwvr_sums" ] && [ ! -L "$_uwvr_sums" ] && [ -s "$_uwvr_sums" ] && [ -s "$2/new" ] && cd "$1" || return 1
     # The full incoming list was synced with the journal. Appends to the unlink list might have been lost.
@@ -787,16 +814,43 @@ update_ws_recover() {
     fi
     return 0
 }
-update_ws_clean() {
-    if [ "${UPDATE_WS_CREATED:-0}" = 1 ] && [ "${UPDATE_WS_KEEP:-0}" != 1 ] &&
-        [ "$(update_ws_id "$UPDATE_WS_DIR")" = "$UPDATE_WS_ID" ] &&
-        [ ! -e "$UPDATE_WS_DIR/.keep" ] && [ ! -e "$UPDATE_WS_DIR/.pending" ] &&
-        update_ws_no_submounts "$UPDATE_WS_DIR"; then
-        rm -rf "$UPDATE_WS_DIR"
+update_ws_reap_work() {
+    update_ws_lease_ok || return 0
+    if [ -f "$UPDATE_WORK_LOCK/work" ] && [ ! -L "$UPDATE_WORK_LOCK/work" ]; then
+        _uwc_w=; _uwc_wid=
+        read -r _uwc_w < "$UPDATE_WORK_LOCK/work" 2>/dev/null || :
+        read -r _uwc_wid < "$UPDATE_WORK_LOCK/work_id" 2>/dev/null || :
+        [ -z "$_uwc_w" ] || [ -z "$_uwc_wid" ] || [ "$_uwc_w" = "$(update_ws_journal_path work)" ] || update_ws_reap_dir "$_uwc_w" "$_uwc_wid"
+        if [ -z "$_uwc_w" ] || [ ! -e "$_uwc_w" ]; then
+            daemon_admit_write "$UPDATE_WORK_LOCK" "$UPDATE_WS_TOKEN" work "" 5 >/dev/null 2>&1 || :
+            daemon_admit_write "$UPDATE_WORK_LOCK" "$UPDATE_WS_TOKEN" work_id "" 5 >/dev/null 2>&1 || :
+        fi
     fi
+    if [ -f "$UPDATE_WORK_LOCK/pkg_lock" ] && [ ! -L "$UPDATE_WORK_LOCK/pkg_lock" ] &&
+        [ -f "$UPDATE_WORK_LOCK/pkg_owner" ] && [ ! -L "$UPDATE_WORK_LOCK/pkg_owner" ]; then
+        _uwc_pl=; _uwc_po=
+        read -r _uwc_pl < "$UPDATE_WORK_LOCK/pkg_lock" 2>/dev/null || :
+        read -r _uwc_po < "$UPDATE_WORK_LOCK/pkg_owner" 2>/dev/null || :
+        if [ -n "$_uwc_pl" ] && [ -n "$_uwc_po" ] &&
+            command -v proc_ref_alive >/dev/null 2>&1 &&
+            ! proc_ref_alive "${_uwc_po%%.*}" "${_uwc_po#*.}"; then
+            # Serialize even if the worker has not renamed its private dir
+            # yet. A failed drop may also report success but leave our token.
+            daemon_admit_drop "$_uwc_pl" "$_uwc_po" >/dev/null 2>&1 || return 1
+            if [ -d "$_uwc_pl" ]; then
+                [ ! -L "$_uwc_pl" ] && [ -f "$_uwc_pl/tok" ] && [ ! -L "$_uwc_pl/tok" ] &&
+                    [ "$(cat "$_uwc_pl/tok" 2>/dev/null)" != "$_uwc_po" ] || return 1
+            fi
+            daemon_admit_write "$UPDATE_WORK_LOCK" "$UPDATE_WS_TOKEN" pkg_lock "" 5 >/dev/null 2>&1 || :
+            daemon_admit_write "$UPDATE_WORK_LOCK" "$UPDATE_WS_TOKEN" pkg_owner "" 5 >/dev/null 2>&1 || :
+        fi
+    fi
+}
+update_ws_clean() {
+    [ "${UPDATE_WS_CREATED:-0}:${UPDATE_WS_KEEP:-0}" != 1:0 ] || update_ws_reap_dir "$UPDATE_WS_DIR" "$UPDATE_WS_ID"
     if [ "${UPDATE_WS_OWNER:-0}" = 1 ]; then
-        daemon_admit_drop "$UPDATE_WORK_LOCK" "$UPDATE_WS_TOKEN"
-        UPDATE_WS_OWNER=
+        update_ws_reap_work || return 1
+        daemon_admit_drop "$UPDATE_WORK_LOCK" "$UPDATE_WS_TOKEN"; UPDATE_WS_OWNER=
     fi
 }
 
@@ -892,9 +946,300 @@ if [ "$ENODIA_DIR" = "$_bres_here/enodia" ] && [ "$ENODIA_STATE" = "$_bres_here/
 fi
 unset _bres_here
 
-# bin_path <имя> — путь, по которому бинарь НАДО ЗАПУСКАТЬ. Хранилище имеет приоритет; нет
-# файла там (или хранилища вовсе) — резидентный путь, даже если и его нет: «нет бинаря» —
-# это ответ, который вызывающие уже умеют обрабатывать.
+# --- SQUASHFS-XZ PROGRAM IMAGES (/tmp/enodia-img/<name>/<name>) ----------------------------
+IMG_ROOT=${IMG_ROOT:-/tmp/enodia-img}
+IMG_LOCK_PFX=${IMG_LOCK_PFX:-${IMG_ROOT}-lock}
+IMG_LOG=${IMG_LOG:-/tmp/enodia-img.log}
+IMG_FAIL_PFX=${IMG_FAIL_PFX:-${IMG_ROOT}-fail}
+IMG_MOUNTS=${ENODIA_MOUNTS:-/proc/mounts}
+IMG_FILESYSTEMS=${ENODIA_FILESYSTEMS:-/proc/filesystems}
+IMG_DEV_DIR=${ENODIA_DEV_DIR:-/dev}
+
+img_mount_dir() { printf '%s/%s' "$IMG_ROOT" "$1"; }
+
+img_mounted() {
+    [ -r "$IMG_MOUNTS" ] || return 1
+    while read -r _imm_d _imm_m _imm_f _imm_r; do
+        if [ "$_imm_m" = "$IMG_ROOT/$1" ] && [ "$_imm_f" = squashfs ]; then unset _imm_d _imm_m _imm_f _imm_r; return 0; fi
+    done < "$IMG_MOUNTS"
+    unset _imm_d _imm_m _imm_f _imm_r; return 1
+}
+
+img_host_capable() {
+    IMG_WHY=; _ihc_sq=0
+    if [ -r "$IMG_FILESYSTEMS" ]; then
+        while read -r _ihc_a _ihc_b _ihc_r; do
+            if [ "$_ihc_a" = squashfs ] || [ "$_ihc_b" = squashfs ]; then _ihc_sq=1; break; fi
+        done < "$IMG_FILESYSTEMS"
+    fi
+    unset _ihc_a _ihc_b _ihc_r
+    if [ "$_ihc_sq" != 1 ]; then unset _ihc_sq; IMG_WHY="ядро без squashfs (/proc/filesystems)"; return 1; fi
+    unset _ihc_sq
+    if [ -c "$IMG_DEV_DIR/loop-control" ] || { [ "$IMG_DEV_DIR" != /dev ] && [ -e "$IMG_DEV_DIR/loop-control" ]; }; then return 0; fi
+    for _ihc_l in "$IMG_DEV_DIR"/loop[0-9]*; do
+        if [ -b "$_ihc_l" ] || { [ "$IMG_DEV_DIR" != /dev ] && [ -e "$_ihc_l" ]; }; then unset _ihc_l; return 0; fi
+    done
+    unset _ihc_l; IMG_WHY="ядро без loop-устройств (/dev/loop*)"; return 1
+}
+
+_img_timeout() {   # $1 = secs, $2... = cmd (BusyBox 1.25 -t vs GNU/newer BusyBox)
+    _it_s=$1; shift
+    if timeout -t 1 true >/dev/null 2>&1; then timeout -t "$_it_s" "$@"
+    elif command -v timeout >/dev/null 2>&1; then timeout "$_it_s" "$@"
+    else "$@"; fi
+}
+img_version_ok() {   # $1 = program name, $2 = executable path
+    case "$1" in
+        trusttunnel-client) _ivo_a=--version; _ivo_re='trusttunnel_client [0-9]' ;;
+        hysteria)           _ivo_a=version;   _ivo_re='Version:[[:space:]]*v?[0-9]' ;;
+        xray)               _ivo_a=version;   _ivo_re='Xray [0-9]' ;;
+        *)                  _ivo_a=version;   _ivo_re='.' ;;
+    esac
+    # A ceiling against a hang, not a measure of the start: the process ends by itself. The first run from an xz
+    # image decompresses the whole binary: BE3600 took 5.06 s from RAM (16.12.2026), more from flash; 5 s refused a good image.
+    _ivo_out=$(_img_timeout 60 "$2" "$_ivo_a" 2>&1)
+    [ "$?" = 0 ] && printf '%s\n' "$_ivo_out" | grep -qE "$_ivo_re"
+    _ivo_ok=$?; unset _ivo_a _ivo_re _ivo_out; return "$_ivo_ok"
+}
+
+img_probe() {   # D3 fact probe: $1 = name, $2 = .sqfs path -> 0 pass, 1 fail (reason in IMG_WHY)
+    IMG_WHY=; IMG_VERDICT=
+    img_host_capable || return 1
+    if [ ! -f "$2" ] || [ -L "$2" ]; then IMG_WHY="нет файла образа"; return 1; fi
+    if [ "$(head -c 4 "$2" 2>/dev/null)" != hsqs ]; then IMG_WHY="файл не образ squashfs (magic)"; return 1; fi
+    _ip_dir=$(umask 077; mktemp -d /tmp/enodia-img-probe.XXXXXX 2>/dev/null) || { IMG_WHY="не создать каталог для пробы образа в /tmp"; return 1; }
+    _ip_err=$(mount -o loop,ro -t squashfs "$2" "$_ip_dir" 2>&1)
+    if [ "$?" != 0 ]; then
+        rmdir "$_ip_dir" 2>/dev/null || :
+        IMG_VERDICT=deny; IMG_WHY="mount отказал${_ip_err:+: $_ip_err}"; unset _ip_dir _ip_err; return 1
+    fi
+    _ip_rc=0
+    if [ ! -x "$_ip_dir/$1" ]; then IMG_VERDICT=deny; IMG_WHY="в образе нет исполняемого $1"; _ip_rc=1
+    elif ! img_version_ok "$1" "$_ip_dir/$1"; then IMG_VERDICT=deny; IMG_WHY="$1 version не прошёл (неподдерживаемый BCJ или битый образ)"; _ip_rc=1; fi
+    umount "$_ip_dir" 2>/dev/null || umount -l "$_ip_dir" 2>/dev/null || _ip_rc=1
+    rmdir "$_ip_dir" 2>/dev/null || :
+    unset _ip_dir _ip_err; return "$_ip_rc"
+}
+
+_img_admit() {
+    if command -v daemon_admit_try >/dev/null 2>&1; then "$@"
+    elif [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then sh -c '. "$1" && shift && "$@"' _ "$ENODIA_DIR/daemon-lib.sh" "$@"
+    else return 1; fi
+}
+
+IMG_LOCK_HELD=""; IMG_LOCK_TOK=""
+img_lock_take() {   # $1 = name, [$2 = wait secs (default 10)]; re-entrant when already held
+    if [ "${IMG_LOCK_HELD:-}" = "$1" ] && [ -n "${IMG_LOCK_TOK:-}" ]; then return 0; fi
+    _ilt_st=$(_img_admit proc_start_id "$$") && [ -n "$_ilt_st" ] || return 1
+    _ilt_tok="$$.$_ilt_st"; _ilt_w=0; _ilt_max=${2:-10}
+    while ! _img_admit daemon_admit_try "${IMG_LOCK_PFX}.$1" '' "$_ilt_tok" nosleep proc-ref; do
+        [ "$_ilt_w" -ge "$_ilt_max" ] && { unset _ilt_st _ilt_tok _ilt_w _ilt_max; return 1; }
+        _ilt_w=$((_ilt_w + 1)); sleep 1
+    done
+    IMG_LOCK_HELD="$1"; IMG_LOCK_TOK="$_ilt_tok"; unset _ilt_st _ilt_tok _ilt_w _ilt_max; return 0
+}
+img_lock_drop() {
+    if [ "${IMG_LOCK_HELD:-}" = "$1" ] && [ -n "${IMG_LOCK_TOK:-}" ]; then
+        _img_admit daemon_admit_drop "${IMG_LOCK_PFX}.$1" "$IMG_LOCK_TOK" >/dev/null 2>&1 || :
+        IMG_LOCK_HELD=""; IMG_LOCK_TOK=""
+    fi
+    return 0
+}
+
+# Timestamp equality alone misses atomic replacements on coarse filesystems.
+img_id() { stat -c '%d:%i:%s:%Y' "$1" 2>/dev/null; }
+img_gen_ok() {
+    [ -r "$IMG_ROOT/.gen.$1" ] && [ -x "$IMG_ROOT/$1/$1" ] && img_mounted "$1" &&
+        IFS= read -r _igo_gen < "$IMG_ROOT/.gen.$1" &&
+        _igo_id=$(img_id "$2") && [ -n "$_igo_id" ] && [ "$_igo_gen" = "$2 $_igo_id" ]
+}
+
+_img_dir_prepare() {
+    _idp_me=$(id -u 2>/dev/null)
+    if [ -L "$IMG_ROOT" ] || { [ -e "$IMG_ROOT" ] && { [ ! -d "$IMG_ROOT" ] || [ "$(stat -c %u "$IMG_ROOT" 2>/dev/null)" != "$_idp_me" ]; }; }; then
+        _idp_q=$(mktemp -d /tmp/enodia-img-foreign.XXXXXX 2>/dev/null) && mv -f "$IMG_ROOT" "$_idp_q/" 2>/dev/null || { unset _idp_me _idp_q; return 1; }
+        unset _idp_q
+    fi
+    [ -d "$IMG_ROOT" ] || mkdir -m 755 "$IMG_ROOT" 2>/dev/null || { unset _idp_me; return 1; }
+    if [ -L "$IMG_ROOT/$1" ] || { [ -e "$IMG_ROOT/$1" ] && [ ! -d "$IMG_ROOT/$1" ]; }; then
+        rm -f "$IMG_ROOT/$1" 2>/dev/null || { unset _idp_me; return 1; }
+    fi
+    [ -d "$IMG_ROOT/$1" ] || mkdir -m 755 "$IMG_ROOT/$1" 2>/dev/null || { unset _idp_me; return 1; }
+    unset _idp_me; return 0
+}
+
+_img_fail_note() {   # $1 = name, $2 = image file, $3 = reason (logged once per boot)
+    if [ ! -f "${IMG_FAIL_PFX}.$1" ]; then
+        printf '%s\n' "$3" > "${IMG_FAIL_PFX}.$1" 2>/dev/null || :
+        printf '[%s] %s: не смонтирован образ (%s -> %s/%s): %s\n' \
+            "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "$1" "$2" "$IMG_ROOT" "$1" "$3" >> "$IMG_LOG" 2>/dev/null || :
+    fi
+}
+
+# Writers pass the published path under the lock. A generation becomes visible to
+# readers (including the restarting transport) only after its executable passed.
+img_mount_locked() {
+    IMG_WHY="не удалось подготовить точку монтирования"
+    [ "$IMG_LOCK_HELD" = "$1" ] && [ -f "$2" ] || return 1
+    img_gen_ok "$1" "$2" && { IMG_WHY=; return 0; }
+    img_unmount "$1" && _img_dir_prepare "$1" || return 1
+    _iml_id=$(img_id "$2") && [ -n "$_iml_id" ] || return 1
+    _iml_err=$(mount -o loop,ro -t squashfs "$2" "$IMG_ROOT/$1" 2>&1) &&
+        img_mounted "$1" && [ -x "$IMG_ROOT/$1/$1" ] && img_version_ok "$1" "$IMG_ROOT/$1/$1" &&
+        [ "$_iml_id" = "$(img_id "$2")" ] &&
+        printf '%s %s\n' "$2" "$_iml_id" > "$IMG_ROOT/.gen.$1" && { IMG_WHY=; return 0; }
+    img_unmount "$1"
+    IMG_WHY=${_iml_err:-не прошла проверка образа $1}
+    _img_fail_note "$1" "$2" "$IMG_WHY"
+    return 1
+}
+img_ensure() {
+    img_capable "$1" || return 1
+    _bin_locate "$1"
+    [ "$_BL_FORM" = image ] || return 1
+    img_gen_ok "$1" "$_BL_FILE" && return 0
+    _ie_mine=0
+    if [ "$IMG_LOCK_HELD" != "$1" ]; then
+        img_lock_take "$1" || return 1
+        _ie_mine=1
+    fi
+    _bin_locate "$1"
+    [ "$_BL_FORM" = image ] && img_mount_locked "$1" "$_BL_FILE"
+    _ie_rc=$?
+    [ "$_ie_mine" != 1 ] || img_lock_drop "$1"
+    return "$_ie_rc"
+}
+
+img_unmount() {   # reports failure honestly (refuses without lock or if mount remains)
+    _iu_n=$1; _iu_mine=0
+    if [ "${IMG_LOCK_HELD:-}" != "$_iu_n" ]; then
+        img_lock_take "$_iu_n" || { unset _iu_n _iu_mine; return 1; }
+        _iu_mine=1
+    fi
+    _iu_rc=0
+    if img_mounted "$_iu_n"; then
+        if ! { umount "$IMG_ROOT/$_iu_n" 2>/dev/null || umount -l "$IMG_ROOT/$_iu_n" 2>/dev/null; } || img_mounted "$_iu_n"; then
+            _iu_rc=1
+        fi
+    fi
+    if [ "$_iu_rc" = 0 ]; then
+        rm -f "$IMG_ROOT/.gen.$1" 2>/dev/null || _iu_rc=1
+        rmdir "$IMG_ROOT/$_iu_n" 2>/dev/null || :
+    fi
+    [ "$_iu_mine" != 1 ] || img_lock_drop "$_iu_n"
+    unset _iu_n _iu_mine
+    return "$_iu_rc"
+}
+
+img_sync_mounts() {
+    for _ism_n in $IMG_BINS; do
+        if img_mounted "$_ism_n" || [ -f "$IMG_ROOT/.gen.$_ism_n" ]; then
+            img_lock_take "$_ism_n" || return 1
+            _bin_locate "$_ism_n"
+            if [ "$_BL_FORM" != image ] || ! img_gen_ok "$_ism_n" "$_BL_FILE"; then
+                img_unmount "$_ism_n" || { img_lock_drop "$_ism_n"; return 1; }
+            fi
+            img_lock_drop "$_ism_n"
+        fi
+    done
+    unset _ism_n; return 0
+}
+
+img_unmount_all() {
+    _iua_rc=0
+    for _iua_n in $IMG_BINS; do img_unmount "$_iua_n" || _iua_rc=1; done
+    if [ -r "$IMG_MOUNTS" ]; then
+        _iua_list=
+        while read -r _iua_dev _iua_mp _iua_fs _iua_rest; do
+            case "$_iua_mp" in "$IMG_ROOT"/*) _iua_list="$_iua_list $_iua_mp" ;; esac
+        done < "$IMG_MOUNTS"
+        for _iua_mp in $_iua_list; do
+            if umount "$_iua_mp" 2>/dev/null || umount -l "$_iua_mp" 2>/dev/null; then rmdir "$_iua_mp" 2>/dev/null || :; else _iua_rc=1; fi
+        done
+        unset _iua_list _iua_dev _iua_mp _iua_fs _iua_rest
+    fi
+    rm -f "$IMG_ROOT"/.gen.* 2>/dev/null || :; rmdir "$IMG_ROOT" 2>/dev/null || :
+    unset _iua_n; return "$_iua_rc"
+}
+
+img_mount_all() {
+    for _ima_n in $IMG_BINS; do
+        _bin_locate "$_ima_n"
+        if [ "$_BL_FORM" = image ]; then img_ensure "$_ima_n" >/dev/null 2>&1 || :; fi
+    done
+    unset _ima_n; return 0
+}
+
+# Parse one `ls -l <proc>/[0-9]*/exe` snapshot for live/detached image processes: `<pid> <name>`.
+img_procs_from_ls() {   # $1 = proc dir; argv fallback only for IMG_BINS basenames outside BIN_RESIDENT/BIN_DIR
+    _ipl_root=${IMG_ROOT:-/tmp/enodia-img}; _ipl_proc=${1:-/proc}
+    while read -r _ipl_line; do
+        _ipl_line=${_ipl_line%" (deleted)"}
+        case "$_ipl_line" in *' -> '*) ;; *) continue ;; esac
+        _ipl_tgt=${_ipl_line#*' -> '}; _ipl_lhs=${_ipl_line%%' -> '*}; _ipl_lhs=${_ipl_lhs##* }
+        _ipl_pid=${_ipl_lhs#"$_ipl_proc/"}; _ipl_pid=${_ipl_pid%/exe}
+        case "$_ipl_pid" in ''|*[!0-9]*) continue ;; esac
+        _ipl_nm=
+        case "$_ipl_tgt" in
+            "$_ipl_root"/*/*) _ipl_b=${_ipl_tgt##*/}; img_capable "$_ipl_b" && _ipl_nm=$_ipl_b ;;
+            "$BIN_RESIDENT"/*|"$BIN_DIR"/*) ;;
+            *) _ipl_b=${_ipl_tgt##*/}
+               if img_capable "$_ipl_b" && [ -r "$_ipl_proc/$_ipl_pid/cmdline" ]; then
+                   _ipl_a0=$(tr '\000' '\n' 2>/dev/null < "$_ipl_proc/$_ipl_pid/cmdline" | head -n 1)
+                   case "$_ipl_a0" in "$_ipl_root"/*/*) _ipl_nm=${_ipl_a0##*/} ;; esac
+               fi ;;
+        esac
+        [ -n "$_ipl_nm" ] && printf '%s %s\n' "$_ipl_pid" "$_ipl_nm"
+    done
+    unset _ipl_root _ipl_proc _ipl_line _ipl_tgt _ipl_lhs _ipl_pid _ipl_nm _ipl_b _ipl_a0; return 0
+}
+
+# A running program can outlive a swap. Use the same argv fallback as the
+# update engine when a lazy detach leaves exe outside the mount tree.
+bin_proc_form() {   # /proc/pid, exe target; sets BIN_PROC_NAME and BIN_PROC_FORM
+    _bpf_exe=${2% (deleted)}
+    BIN_PROC_NAME=${_bpf_exe##*/}; BIN_PROC_FORM=
+    img_capable "$BIN_PROC_NAME" || return 1
+    case "$_bpf_exe" in
+        "$BIN_RESIDENT/$BIN_PROC_NAME"|"$BIN_DIR/$BIN_PROC_NAME") BIN_PROC_FORM=upx ;;
+        "$IMG_ROOT/$BIN_PROC_NAME/$BIN_PROC_NAME") BIN_PROC_FORM=image ;;
+        *) [ "$(printf '%s/exe -> %s\n' "$1" "$_bpf_exe" | img_procs_from_ls "${1%/*}")" = "${1##*/} $BIN_PROC_NAME" ] || return 1
+           BIN_PROC_FORM=image ;;
+    esac
+}
+
+# One form selector for the resolver, mover and reconciliation.
+_bin_dir_key() {
+    _BD_KEY=
+    if img_capable "$2" && [ -f "$1/$2.sqfs" ]; then _BD_KEY=$2.sqfs
+    elif [ -f "$1/$2" ]; then _BD_KEY=$2; fi
+}
+bin_dir_key() { _bin_dir_key "$@"; printf '%s' "$_BD_KEY"; }
+
+_bin_locate() {
+    _BL_FORM=upx; _BL_WHERE=; _BL_FILE=$BIN_RESIDENT/$1
+    if [ "$BIN_DIR" != "$ENODIA_BIN" ]; then
+        _bin_dir_key "$BIN_DIR" "$1"
+        if [ "$_BD_KEY" = "$1.sqfs" ] || bin_use_store "$1"; then
+            _BL_FILE=$BIN_DIR/$_BD_KEY; _BL_WHERE=store
+        fi
+    fi
+    if [ -z "$_BL_WHERE" ]; then
+        _bin_dir_key "$BIN_RESIDENT" "$1"
+        if [ "$_BD_KEY" = "$1.sqfs" ]; then _BL_FILE=$BIN_RESIDENT/$_BD_KEY; _BL_WHERE=router
+        elif [ -x "$_BL_FILE" ]; then _BL_WHERE=router; fi
+    fi
+    case "$_BL_FILE" in *.sqfs) _BL_FORM=image ;; esac
+    return 0
+}
+
+bin_file() { _bin_locate "$1"; printf '%s' "$_BL_FILE"; }
+bin_form() { _bin_locate "$1"; [ -z "$_BL_WHERE" ] || printf '%s' "$_BL_FORM"; }
+
+# bin_path <имя> — путь, по которому бинарь НАДО ЗАПУСКАТЬ. Хранилище имеет приоритет; если
+# стоит образ `<имя>.sqfs`, отдаёт `/tmp/enodia-img/<имя>/<имя>` и идемпотентно монтирует его
+# (без форков, когда уже смонтирован); при сбое монтирования путь неисполняем, причина в логе
+# раз за загрузку. Нет файла там (или хранилища вовсе) — резидентный путь, даже если и его нет.
 #
 # ГРАБЛЯ (set -e, install.sh): условие вынесено в `if`, а НЕ в `[ … ] && printf`.
 # Цепочка `&&` как простая команда пробрасывает код 1 наружу и роняет вызывающего под set -e —
@@ -906,21 +1251,20 @@ bin_use_store() {
 }
 
 bin_path() {
-    if bin_use_store "$1"; then
-        printf '%s' "$BIN_DIR/$1"
+    _bin_locate "$1"
+    if [ "$_BL_FORM" = image ]; then
+        img_ensure "$1" >/dev/null 2>&1 || { printf '%s/.unavailable/%s' "$IMG_ROOT" "$1"; return 1; }
+        printf '%s/%s/%s' "$IMG_ROOT" "$1" "$1"
     else
-        printf '%s/%s' "$BIN_RESIDENT" "$1"
+        printf '%s' "$_BL_FILE"
     fi
 }
 
 # bin_where <имя> — `store` | `router` | пусто (бинаря нет вовсе). Для диагностики и панели:
 # им нужен не путь, а место жительства. Отдельная функция, чтобы никто не парсил bin_path.
 bin_where() {
-    if bin_use_store "$1"; then
-        printf 'store'
-    elif [ -x "$BIN_RESIDENT/$1" ]; then
-        printf 'router'
-    fi
+    _bin_locate "$1"
+    printf '%s' "$_BL_WHERE"
 }
 
 # bin_on_store <имя> — лежит ли бинарь на ВНЕШНЕМ НАКОПИТЕЛЕ (0 = да). Это НЕ то же, что
@@ -928,11 +1272,12 @@ bin_where() {
 # ХРАНИЛИЩЕ ли он», а в раскладке `full` на накопитель уехал САМ $ENODIA_BIN — каталоги там
 # совпадают, и bin_where честно печатает «router» ПРО ФАЙЛ НА ФЛЕШКЕ. Кто спрашивает про
 # НОСИТЕЛЬ (сроки старта демона — daemon-lib.sh: с накопителя 8-МБ бинарь читается 18 с), обязан
-# спрашивать про ТОМ, а не про каталог.
+# спрашивать про ТОМ, а не про каталог. Спрашиваем про ФАЙЛ-НОСИТЕЛЬ (`bin_file`), а не про
+# точку монтирования образа (`/tmp/enodia-img/...` всегда tmpfs/squashfs, вне /data).
 # Метод тот же, что у packages.sh::disk_on_store (там вопрос соседний — «куда ляжет НОВЫЙ файл»):
 # сравниваем точку монтирования с точкой БУТСТРАПА, а не с литералом `/data`, — на BE10000 `/data`
 # и `/data/usr` РАЗНЫЕ тома, и сравнение с литералом объявило бы накопителем собственный флеш.
-bin_on_store() { path_on_store "$(bin_path "$1")"; }
+bin_on_store() { path_on_store "$(bin_file "$1")"; }
 # path_on_store <path> — does this path live on the EXTERNAL drive (0 = yes): the question behind bin_on_store, asked of any path.
 # The snapshots of lists and geo categories carry a cap that is the router FLASH's, not the list's (lists-lib.sh::snap_room): in the
 # layout `full` they live on the drive, and the cap made a 29-GB drive refuse a 10-MB snapshot (BE7000, 26.10.2026).
@@ -959,6 +1304,14 @@ path_on_store() {
 STORE_MOVABLE="xray hysteria trusttunnel-client hev byedpi nfqws"
 
 store_movable() { case " $STORE_MOVABLE " in *" $1 "*) return 0 ;; esac; return 1; }
+
+# Programs that also ship as a loop-mounted squashfs-xz image (`<name>.sqfs.user`).
+# Kept right next to STORE_MOVABLE: a new program with an image form = one word here.
+# amneziawg-go/awg stay UPX so the base carrier never depends on loop mounts.
+IMG_BINS="xray hysteria trusttunnel-client"
+
+img_present() { img_capable "$1" && { [ -f "$BIN_RESIDENT/$1.sqfs" ] || [ -f "$BIN_DIR/$1.sqfs" ] || img_mounted "$1"; }; }
+img_capable() { case " $IMG_BINS " in *" $1 "*) return 0 ;; esac; return 1; }
 
 # --- КТО ИЗ НИХ ОСТАЁТСЯ НА РОУТЕРЕ — ПОИМЁННО ----------------------------------------------
 # STORE_MOVABLE отвечает на вопрос ПРОЕКТА: «кого вообще допустимо селить на съёмный носитель».
@@ -1011,21 +1364,30 @@ bin_dest() {
     fi
 }
 
-# bin_prune <имя> — снести копию, лежащую НЕ по bin_dest. Зовут все, кто положил бинарь сам
-# (packages.sh после fetch-bin, установщик после mv): инвариант «копия РОВНО ОДНА» держится
-# только так. Иначе обновление кладёт новый файл рядом со старым, а bin_path (он предпочитает
-# накопитель) продолжает отдавать СТАРЫЙ — «обновил и ничего не изменилось».
-bin_prune() {
+# bin_prune <имя> [image|upx] — снести копию, лежащую НЕ по bin_dest, и парную форму
+# (UPX при установленном образе или образ при установленном UPX). Инвариант D4: на программу
+# ровно одна копия (`<name>` ИЛИ `<name>.sqfs`, в одном месте).
+bin_prune() (
     _bd=$(bin_dest "$1")
-    if ! bin_check_exec "$1" "$_bd"; then unset _bd; return 0; fi
-    if [ "$_bd" = "$BIN_RESIDENT/$1" ]; then
-        if store_ready && [ "$BIN_DIR" != "$BIN_RESIDENT" ]; then rm -f "$BIN_DIR/$1" 2>/dev/null; fi
+    if img_present "$1"; then
+        [ "$IMG_LOCK_HELD" = "$1" ] || { img_lock_take "$1" || exit 1; trap 'img_lock_drop "$1"' EXIT; }
+        if [ "$2" = image ] || { [ -z "$2" ] && [ ! -x "$_bd" ]; }; then
+            _bd=$_bd.sqfs
+            img_mount_locked "$1" "$_bd" || exit 1
+        else
+            bin_check_exec "$1" "$_bd" && img_version_ok "$1" "$_bd" && img_unmount "$1" || exit 1
+        fi
     else
-        rm -f "$ENODIA_BIN/$1" 2>/dev/null
+        [ "$2" != image ] && bin_check_exec "$1" "$_bd" || exit 1
     fi
-    unset _bd
-    return 0                    # best-effort: под set -e чистка не имеет права ронять вызывающего
-}
+    for _bp_d in "$BIN_RESIDENT" "$BIN_DIR"; do
+        [ "$_bp_d" = "$BIN_RESIDENT" ] || store_ready || continue
+        for _bp_file in "$_bp_d/$1" "$_bp_d/$1.sqfs"; do
+            [ "$_bp_file" = "$_bd" ] || rm -f "$_bp_file" || exit 1
+        done
+    done
+    [ -f "$_bd" ]
+)
 
 # The manifest owner supplies the closed list of program names and a byte verdict.
 # Look at both copies: bin_path would hide the flash copy behind a USB executable.
@@ -1034,17 +1396,27 @@ store_purge_dir() {   # $1 = owned bin directory, $2 = keep callback, then names
     [ ! -L "$1" ] || { echo "soft-float: linked bin directory skipped: $1" >&2; return 1; }
     _spd_dir=$1; _spd_keep=$2; shift 2
     for _spd_name do
-        _spd_path="$_spd_dir/$_spd_name"
-        if [ ! -L "$_spd_path" ]; then
-            [ -f "$_spd_path" ] || continue
-            if "$_spd_keep" "$_spd_name" "$_spd_path"; then continue
-            elif [ "$?" != 1 ]; then
-                echo "soft-float: cannot read digest: $_spd_path" >&2; return 1
+        for _spd_sfx in "" ".sqfs"; do
+            if [ "$_spd_sfx" = ".sqfs" ]; then img_capable "$_spd_name" || continue; fi
+            _spd_key="${_spd_name}${_spd_sfx}"
+            _spd_path="$_spd_dir/$_spd_key"
+            if [ ! -L "$_spd_path" ]; then
+                [ -f "$_spd_path" ] || continue
+                if "$_spd_keep" "$_spd_key" "$_spd_path"; then continue
+                elif [ "$?" != 1 ]; then
+                    echo "soft-float: cannot read digest: $_spd_path" >&2; return 1
+                fi
             fi
-        fi
-        rm -f "$_spd_path" || return 1
-        echo "soft-float: removed incompatible binary: $_spd_path"
-        _sp_changed=1
+            _spd_lk=0
+            if [ "$_spd_sfx" = ".sqfs" ]; then
+                [ "$IMG_LOCK_HELD" = "$_spd_name" ] || { img_lock_take "$_spd_name" || return 1; _spd_lk=1; }
+                img_unmount "$_spd_name" || { [ "$_spd_lk" != 1 ] || img_lock_drop "$_spd_name"; return 1; }
+            fi
+            rm -f "$_spd_path" || { [ "$_spd_lk" != 1 ] || img_lock_drop "$_spd_name"; return 1; }
+            [ "$_spd_lk" != 1 ] || img_lock_drop "$_spd_name"
+            echo "soft-float: removed incompatible binary: $_spd_path"
+            _sp_changed=1
+        done
     done
 }
 
@@ -1097,6 +1469,5 @@ bin_install() {
     [ "$_bimoved" = 1 ] || rm -f "$1" 2>/dev/null || :
     rmdir "$_bidir" 2>/dev/null || :
     unset _bid _bidir _bistage _bimoved
-    bin_prune "$2"
-    return 0
+    bin_prune "$2" upx
 }

@@ -25,6 +25,7 @@
 # ВЕРБЫ:
 #   json            — машинный срез ОЗУ для панели. Ничего не меняет.
 #   procs-json      — единый срез ЦП, ОЗУ и всех процессов (включая потоки ядра) для экрана «Память и процессы».
+#   program-ram     — executable, live form and RssAnon (KiB) for Components.
 #   cpu             — текстовый отчёт по ЦП (SSH/мессенджер, на базе procs_run).
 #   (без аргумента) — текстовый отчёт по ОЗУ (SSH/мессенджер).
 
@@ -48,7 +49,7 @@ if [ -f "$ENODIA_DIR/clock-lib.sh" ]; then . "$ENODIA_DIR/clock-lib.sh"; fi
 command -v uptime_s >/dev/null 2>&1 || uptime_s() { _cl_u=$(awk '{print int($1)}' /proc/uptime 2>/dev/null); case "$_cl_u" in ''|*[!0-9]*) _cl_u=999999999 ;; esac; echo "$_cl_u"; }
 
 # Второе сито: имена НАШИХ демонов, чья командная строка может не содержать наших путей.
-OUR_BINS="amneziawg-go awg xray hysteria trusttunnel-client hev byedpi ciadpi nfqws panel-tls https-dns-proxy dot-proxy quic-dns-proxy dnsq dns-filter"
+OUR_BINS="amneziawg-go awg xray hysteria trusttunnel-client hev byedpi ciadpi nfqws panel-tls https-dns-proxy dot-proxy quic-dns-proxy dnsq dns-filter stun-probe"
 
 TOPN=8            # столько чужих процессов показываем поимённо, остальные — одной строкой
 
@@ -108,7 +109,7 @@ proc_classify() {
     fi
     _pc_kind=other
     case "$_pc_cl" in
-        *"$ENODIA_DIR/"*|*"$ENODIA_BIN/"*) _pc_kind=our ;;
+        *"$ENODIA_DIR/"*|*"$ENODIA_BIN/"*|*"${IMG_ROOT:-/tmp/enodia-img}/"*) _pc_kind=our ;;
     esac
     if [ "$_pc_kind" = other ] && [ "$BIN_DIR" != "$ENODIA_BIN" ]; then
         case "$_pc_cl" in *"$BIN_DIR/"*) _pc_kind=our ;; esac
@@ -150,6 +151,28 @@ proc_classify() {
                 *) _pc_lbl=$(printf '%s' "$_pc_lbl" | jtxt 128) ;;
             esac ;;
     esac
+}
+
+# A replaced executable can still be running. Tag the live file, not the
+# current installation. Do not mount an image just to display a process.
+proc_program() {   # /proc/pid
+    command -v bin_proc_form >/dev/null 2>&1 || return 1
+    _pp_exe=$(readlink "$1/exe" 2>/dev/null) || return 1
+    bin_proc_form "$1" "$_pp_exe"
+}
+
+# No CPU sample or sleep on the packages path. Filter by comm (15 bytes)
+# before forking, then verify the executable. Older kernels may lack RssAnon.
+program_ram() {
+    command -v img_capable >/dev/null 2>&1 || return 0
+    for _pa_dir in /proc/[0-9]*; do
+        read -r _pa_key _pa_comm 2>/dev/null < "$_pa_dir/status" || continue
+        case " $IMG_BINS " in *" $_pa_comm"*) ;; *) continue ;; esac
+        proc_program "$_pa_dir" || continue
+        awk -v b="$BIN_PROC_NAME" -v f="$BIN_PROC_FORM" '
+            /^RssAnon:/ && $2 ~ /^[0-9]+$/ {print b, f, $2; exit}
+        ' "$_pa_dir/status" 2>/dev/null
+    done
 }
 
 # --- ОБХОД ПРОЦЕССОВ ------------------------------------------------------------------------
@@ -582,6 +605,7 @@ procs_run() {   # procs_run [json|text]
             [ -n "$_pr_pid" ] || continue
             _pr_cl=""
             _pr_go=""
+            _pr_form=""
             if [ "$_pr_isk" = 1 ]; then
                 _pr_own=kern
                 _pr_lbl="$_pr_nm"
@@ -598,6 +622,10 @@ procs_run() {   # procs_run [json|text]
                 _pr_lbl="$_pc_lbl"
                 if [ "$_pc_kind" = our ]; then
                     _pr_own=our
+                    if command -v img_capable >/dev/null 2>&1 && img_capable "$_pc_full" &&
+                       proc_program "$_pr_root/$_pr_pid" && [ "$BIN_PROC_NAME" = "$_pc_full" ]; then
+                        _pr_form=$BIN_PROC_FORM
+                    fi
                     case "$_pc_full" in
                         amneziawg-go|xray|hysteria|trusttunnel-client)
                             if [ -r "$_pr_root/$_pr_pid/environ" ]; then
@@ -621,8 +649,8 @@ procs_run() {   # procs_run [json|text]
                     fi
                 fi
             fi
-            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-                "$_pr_pid" "$_pr_lbl" "$_pr_own" "$_pr_dtp" "$_pr_rss" "$_pr_hwm" "$_pr_thr" "$_pr_nice" "$_pr_age" "$_pr_go" "$_pr_cl"
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+                "$_pr_pid" "$_pr_lbl" "$_pr_own" "$_pr_dtp" "$_pr_rss" "$_pr_hwm" "$_pr_thr" "$_pr_nice" "$_pr_age" "$_pr_go" "$_pr_cl" "$_pr_form"
         done <<EOF
 $_pr_raw
 EOF
@@ -638,7 +666,7 @@ EOF
         NF >= 10 && $1 ~ /^[0-9]+$/ {
             n++
             pid[n]=$1; nm[n]=$2; own[n]=$3; cp[n]=$4+0; rk[n]=$5+0; hk[n]=$6+0
-            th[n]=$7+0; ni[n]=$8+0; ag[n]=$9+0; gm[n]=$10; cm[n]=$11
+            th[n]=$7+0; ni[n]=$8+0; ag[n]=$9+0; gm[n]=$10; cm[n]=$11; form[n]=$12
             if ($3 == "our") ours_k += ($5 + 0)
             else if ($3 == "fw") fw_k += ($5 + 0)
         }
@@ -696,7 +724,7 @@ EOF
             for (i = 1; i <= n; i++) {
                 printf "%s{\"pid\":%s,\"name\":\"%s\",\"owner\":\"%s\",\"cpu_t\":%.0f,\"rss_b\":%.0f,\"hwm_b\":%.0f,\"thr\":%d,\"nice\":%d,\"age_s\":%d,\"cmd\":\"%s\"%s}", \
                     (i > 1 ? "," : ""), pid[i], nm[i], own[i], cp[i], rk[i]*1024, hk[i]*1024, th[i], ni[i], ag[i], cm[i], \
-                    (gm[i] != "" ? ",\"gomem\":\"" gm[i] "\"" : "")
+                    (gm[i] != "" ? ",\"gomem\":\"" gm[i] "\"" : "") (form[i] != "" ? ",\"form\":\"" form[i] "\"" : "")
             }
             printf "]}\n"
         }'
@@ -704,6 +732,7 @@ EOF
 }
 
 case "${1:-}" in
+    program-ram) program_ram; exit $? ;;
     procs-json) procs_run json; exit $? ;;
     cpu)        procs_run text; exit $? ;;
     stock)      stock_scan "${2:-}"; exit $? ;;

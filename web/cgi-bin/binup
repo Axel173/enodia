@@ -64,7 +64,8 @@ if [ "$(qs op)" = clear ]; then
 	sh "$ENODIA_DIR/gh-update.sh" bin-unstage >/dev/null 2>&1
 	printf '{"ok":true,"msg":"загруженные файлы убраны"}\n'; exit 0
 fi
-case "$name" in ''|*[!a-z0-9-]*) fail "имя компонента не по форме" ;; esac
+_bn_base=${name%.sqfs}
+case "$_bn_base" in ''|*[!a-z0-9-]*) fail "имя компонента не по форме" ;; esac
 { [ "$len" -gt 0 ] && [ "$len" -le "$LIMIT" ]; } || fail "пустой или слишком большой файл (больше 24 МБ) — это не бинарь проекта"
 [ -f "$ENODIA_DIR/gh-update.sh" ] || fail "нет gh-update.sh — обновите панель"
 # Времянки ОБОРВАННЫХ приёмов: uhttpd, потеряв клиента (закрыли вкладку, моргнул Wi-Fi), бьёт CGI SIGKILL — `trap` молчит, и до

@@ -26,7 +26,8 @@ command -v bin_path >/dev/null 2>&1 || bin_path() { printf '%s' "$ENODIA_BIN/$1"
 # Нет файла (частичный apply-scripts) — шим повторяет ПРЕЖНИЙ путь: фиксированный срок.
 if [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi
 command -v daemon_exec_nofile >/dev/null 2>&1 || daemon_exec_nofile() { "$@"; }
-command -v go_launch >/dev/null 2>&1 || { go_launch() { daemon_exec_nofile "$@"; }; go_handoff_code() { :; }; }
+command -v go_launch >/dev/null 2>&1 || { go_launch() { daemon_exec_nofile "$@"; }; go_handoff_code() { :; }; go_test_oom_code() { :; }; }
+command -v go_test_oom_code >/dev/null 2>&1 || go_test_oom_code() { :; }
 command -v daemon_wait_port >/dev/null 2>&1 || daemon_wait_port() {
     DAEMON_WAIT_WHY=''; _dwi=0; while [ "$_dwi" -lt "$3" ]; do netstat -ltn 2>/dev/null | grep -q "$4:$5 " && return 0; sleep 1; _dwi=$((_dwi+1)); done
     netstat -ltn 2>/dev/null | grep -q "$4:$5 " && return 0
@@ -90,9 +91,21 @@ _lk=0
 command -v pid_runs >/dev/null 2>&1 || pid_runs() { [ -n "$1" ] && [ -r "/proc/$1/cmdline" ] && tr '\000' ' ' 2>/dev/null < "/proc/$1/cmdline" | grep -qE "$2"; }
 _xt_tok=''
 _xt_seq=0
+# Keep the partial-install shim compatible with daemon-lib's process refs.
+command -v proc_start_id >/dev/null 2>&1 || proc_start_id() {
+	awk '{sub(/^.*\) /,""); if ($1!="Z") print $20}' "/proc/$1/stat" 2>/dev/null
+}
+command -v proc_ref_alive >/dev/null 2>&1 || proc_ref_alive() { [ -n "$2" ] && [ "$(proc_start_id "$1")" = "$2" ]; }
+_xt_birth=$(proc_start_id "$$")
+xt_cancelled() {
+	[ -z "$XRAY_TEST_JOB" ] || { [ -d "$XRAY_TEST_JOB" ] && [ ! -f "$XRAY_TEST_JOB/stop" ]; } || return 0
+	[ "$MODE" = batch ] || return 1
+	[ -f "$XRAY_BATCH_DIR/../stop" ] || [ ! -d "$XRAY_BATCH_DIR" ] ||
+		{ [ -n "$XRAY_BATCH_OWNER" ] && ! proc_ref_alive "$XRAY_BATCH_OWNER" "$XRAY_BATCH_START"; }
+}
 xt_lock() {   # $1 = lock dir, $2 = who may hold it alive (regex, default a test run) → 0 taken (our pid in it); 1 held by a live run
 	_xt_seq=$((_xt_seq+1))
-	_xt_t="$$:$_xt_seq"
+	_xt_t="$$:$_xt_birth:$_xt_seq"
 	if (
 		_xt_fd="$(dirname "$1")/.enodia-flock.d"; _xt_fb=$(basename "$1")
 		_xt_fu=$(id -u 2>/dev/null)
@@ -122,6 +135,9 @@ xt_lock() {   # $1 = lock dir, $2 = who may hold it alive (regex, default a test
 		fi
 		if [ -d "$1" ]; then
 			if ! command -v lbl_lock_live >/dev/null 2>&1 || lbl_lock_live "$1" "${2:-xray-test}"; then
+				exit 1
+			fi
+			if [ -f "$1/guard" ] && read -r _xt_gp _xt_gs < "$1/guard" && proc_ref_alive "$_xt_gp" "$_xt_gs"; then
 				exit 1
 			fi
 			if [ -f "$1/sup.pid" ]; then
@@ -162,24 +178,28 @@ xt_road_drop() {
 	_xt_road_lock=0
 }
 xt_road_prepare() {
-	[ -f "$ENODIA_DIR/road.sh" ] || return 0
 	_xt_via=''
-	# A published profile already follows the live kernel path.
-	if [ -s "$ENODIA_STATE/.cfg-via" ] && { [ "$src" != "$ENODIA_STATE/xray-configs/$name.json" ] ||
-	    [ "$(lbl_endpoint_key "$ENODIA_STATE/.endpoint-bypass")" != "xray/$name" ]; }; then
-		_xt_via=$(sh "$ENODIA_DIR/road.sh" get xray "$name")
-	fi
-	if [ -z "$_xt_via" ]; then
-		if ip rule show 2>/dev/null | grep -q '^88:'; then
-			xt_lock "$XT_ROAD_LOCK" || return 3
-			_xt_road_lock=1
-			xt_road_drop
+	if [ "$MODE" = batch ]; then
+		# Preserve even stale pref 88 destinations for single attribution.
+		ip rule show > "$XRAY_BATCH_DIR/roads" 2>/dev/null || return 3
+	elif [ -z "$XRAY_TEST_ALIASES" ]; then
+		[ -f "$ENODIA_DIR/road.sh" ] || return 0
+		# A published profile already follows the live kernel path.
+		if [ -s "$ENODIA_STATE/.cfg-via" ]; then
+			_xt_via=$(sh "$ENODIA_DIR/road.sh" get xray "$name")
 		fi
-		return 0
+		[ -z "$XRAY_TEST_ROAD" ] || [ "$XRAY_TEST_ROAD" = "${_xt_via:-direct}" ] || return 6
+		if [ -n "$_xt_via" ] && [ "$src" = "$ENODIA_STATE/xray-configs/$name.json" ] &&
+		    [ "$(lbl_endpoint_key "$ENODIA_STATE/.endpoint-bypass")" = "xray/$name" ]; then _xt_via=''; fi
+		if [ -z "$_xt_via" ] && ! ip rule show 2>/dev/null | grep -q '^88:'; then return 0; fi
 	fi
+	# Hold through every batch and shared trace wave, even with no
+	# initial rules. A rider could redirect later dials after admission.
 	xt_lock "$XT_ROAD_LOCK" || return 3
 	_xt_road_lock=1
 	xt_road_sweep
+	[ "$MODE" != batch ] && [ -z "$XRAY_TEST_ALIASES" ] || return 0
+	[ -n "$_xt_via" ] || { xt_road_drop; return 0; }
 	[ ! -f "$ENODIA_DIR/dns-lib.sh" ] || . "$ENODIA_DIR/dns-lib.sh"
 	_xt_ips=$(
 		xp_members "$TCONF" hosts | while IFS= read -r _xt_host; do
@@ -189,7 +209,7 @@ xt_road_prepare() {
 			printf '%s\n' "$_xt_addrs"
 		done
 	) && [ -n "$_xt_ips" ] || return 4
-	_xt_rules=$(sh "$ENODIA_DIR/road.sh" probe-wire "xray/$name" $_xt_ips)
+	_xt_rules=$(sh "$ENODIA_DIR/road.sh" probe-wire "xray/$name" "$_xt_via" $_xt_ips)
 }
 lock_take() { xt_lock "$TLOCK" && _lk=1; }
 # RAM FOR ONE MORE XRAY (BE6500 tester, OOM 24.10.2026: the main xray 68 MB + a server test's own 39 MB on a 393-MB router, and the
@@ -223,7 +243,7 @@ _adm_tok=''
 xt_room() {
 	XT_ROOM_WHY=''
 	if command -v go_admit >/dev/null 2>&1; then
-		go_admit xray test "$TPORT"
+		go_admit xray test "$_xt_id"
 		case "$?" in
 			0) return 0 ;;
 			1) XT_ROOM_WHY=$GO_WHY; return 1 ;;
@@ -236,17 +256,12 @@ xt_room() {
 xt_admit() {
 	_xai=0
 	while :; do
+		xt_cancelled && return 1
 		if xt_lock "$XT_ADMIT" "$XT_ADMIT_HOLDERS"; then
 			_adm=1; _adm_tok=$_xt_tok
 			xt_room && return 0
 			xt_admit_drop; XT_ADMIT_MEM=1
-			xt_others || {
-				case "$XT_ROOM_WHY" in
-					'мало свободной памяти'*) XT_ADMIT_WHY="$XT_ROOM_WHY: ещё один xray уронил бы туннель — проверка не начата" ;;
-					*) XT_ADMIT_WHY="$XT_ROOM_WHY — проверка не начата" ;;
-				esac
-				return 1
-			}
+			xt_others || { XT_ADMIT_WHY="$XT_ROOM_WHY — проверка не начата"; return 1; }
 		fi
 		# «Short of memory» (`mem`) only when memory WAS the reason: a run that never got the admission within the minute waited for
 		# other runs — the panel said «роутеру мало памяти» on a roomy router (review s.166 r2).
@@ -270,25 +285,52 @@ xt_admit_drop() {
 	_adm_tok=''
 	return 0
 }
+# A pidfile can outlive its process. Match the launch receipt, generation
+# and this port's exact config argument before either signal.
+xt_engine() {
+	[ -s "$TLOCK/engine" ] && read -r _xp _xs < "$TLOCK/engine" &&
+		[ "$_xp" = "$(cat "$TPID" 2>/dev/null)" ] && proc_ref_alive "$_xp" "$_xs" &&
+		tr '\000' '\n' 2>/dev/null < "/proc/$_xp/cmdline" | grep -qxF "$TCONF"
+}
 cleanup() {
 	[ "$_lk" = 1 ] || return 0
 	# The run's xray is GONE before the lock goes (xt_done removes it next): `kill` returns before the process dies, and a run
 	# that took the freed lock at once found the port still held by the old xray (s.143: the stand's check 7 under a full run).
 	# TERM not heard in 3 s — KILL, and only OUR xray (a pid from the file may have been reused), as slot-tun-lib.sh does with hev.
-	_xp=$(cat "$TPID" 2>/dev/null | tr -cd '0-9')
-	if [ -n "$_xp" ]; then
+	if xt_engine; then
 		kill "$_xp" 2>/dev/null
 		if ! daemon_wait_gone "$_xp" 3; then
-			pid_runs "$_xp" xray && { kill -9 "$_xp" 2>/dev/null; daemon_wait_gone "$_xp" 2; }
+			xt_engine && { kill -9 "$_xp" 2>/dev/null; daemon_wait_gone "$_xp" 2; }
 		fi
 	fi
-	rm -f "$TPID" "$TPID.pool-ready" "$TCONF" "$TSOURCE" "$TOUT" "$TOUT".* "$TACC" 2>/dev/null
-	[ "$_xt_fp_level" != info ] || rm -f "$TLOG"
+	rm -f "$TPID" "$TPID.pool-ready" "$TPID.oom-refused" "$TCONF" "$TSOURCE" "$TOUT" "$TOUT".* "$TACC" 2>/dev/null
+	[ "$_xt_fp_level" != info ] && [ "$MODE" != batch ] || rm -f "$TLOG"
 	return 0
 }
 # Замок снимаем ПОСЛЕДНИМ и только свой: чужой (держатель жив) не наш, и снять его — ровно та гонка, от которой он.
 # Сигнал — выход после уборки: ловушка busybox на сигнале без `exit` вернула бы управление в середину скрипта.
 xt_done() { cleanup; xt_road_drop; xt_admit_drop; [ "$_lk" = 1 ] && rm -rf "$TLOCK" 2>/dev/null; _lk=0; return 0; }
+# This shell has separate lifetime and no CGI descriptors. Its own PID
+# keeps xt_lock from handing this generation's files to a new port user
+# while it reaps an orphan. Normal completion removes the token first.
+xt_guard() {
+	trap - EXIT INT TERM HUP PIPE
+	while [ -f "$TLOCK/tok" ] && [ "$(cat "$TLOCK/tok" 2>/dev/null)" = "$_xt_port_tok" ]; do
+		if ! proc_ref_alive "$$" "$_xt_birth"; then
+			[ "$(cat "$TLOCK/tok" 2>/dev/null)" = "$_xt_port_tok" ] || return
+			cleanup
+			rm -f "$TLOG"
+			rm -rf "$TLOCK"
+			return
+		fi
+		# A killed ticket cannot stop its launcher through normal traps.
+		if [ -n "$XRAY_BATCH_OWNER" ] && ! proc_ref_alive "$XRAY_BATCH_OWNER" "$XRAY_BATCH_START" &&
+		   proc_ref_alive "$$" "$_xt_birth"; then
+			kill -TERM "$$" 2>/dev/null
+		fi
+		sleep 1
+	done
+}
 trap xt_done EXIT
 trap 'exit 1' INT TERM HUP PIPE
 
@@ -297,6 +339,9 @@ src="$ENODIA_STATE/xray-configs/$name.json"
 # A CONFIG NOT LAID OUT YET (premium.sh wait_live: a new Amnezia key is asked by the result BEFORE it replaces the file in use) — by
 # its path in the caller's environment; the name stays the run's label. The CGI cannot set it: uhttpd passes no environment.
 case "${XRAY_TEST_SRC:-}" in /*) src=$XRAY_TEST_SRC ;; esac
+if [ -n "${XRAY_BATCH_DIR:-}" ] && [ "$src" = "$XRAY_BATCH_DIR/config.json" ] && [ "$TPORT" = 10818 ]; then
+	MODE=batch
+fi
 # A tight-flash update is putting the new xray in place of the old (packages.sh::inpl_swap): no verdict about any server now. The swap
 # is live while its ENGINE runs — the marker carries packages.sh's pid: one left by an engine killed mid-swap (OOM on a tight model,
 # no exit trap) answered «идёт замена» to every test until a reboot (review s.166 r2).
@@ -309,14 +354,44 @@ XT_NOBIN='{"ok":false,"nobin":true,"msg":"xray не установлен на р
 [ -s "$src" ]  || { emit '{"ok":false,"msg":"конфиг не найден"}'; exit 0; }
 
 lock_take || { emit "{\"ok\":false,\"busy\":true,\"msg\":\"на временном порту $TPORT идёт другая проверка — повторите, когда она кончится\"}"; exit 0; }
-cleanup   # снять возможный прошлый тест (замок наш — значит, прежний держатель мёртв)
+cleanup
+_xt_port_tok=$_xt_tok
+[ -n "$_xt_birth" ] || exit 1
+xt_guard </dev/null >/dev/null 2>&1 &
+_xt_guard=$!
+_xt_gstart=$(proc_start_id "$_xt_guard")
+[ -n "$_xt_gstart" ] && printf '%s %s\n' "$_xt_guard" "$_xt_gstart" > "$TLOCK/guard" || exit 1
 _xt_profile=$src
+# Keep the speed identity visible to go_role_of after the lease hands off to the PID.
+_xt_id=$TPORT
+if [ "$MODE" = speed ]; then
+	_xt_id=speed-$TPORT
+	: > "$TLOCK/speed" || { emit '{"ok":false,"busy":true}'; exit 0; }
+fi
 if [ -n "${XRAY_TEST_EXPECTED:-}" ]; then
 	# The expected digest names the bytes used to build the runtime config.
 	( umask 077; set -C; cat "$src" > "$TSOURCE" ) 2>/dev/null &&
 	    lbl_cfg_matches "$TSOURCE" "$XRAY_TEST_EXPECTED" ||
 	    { emit '{"ok":false,"stale":true,"msg":"Конфиг изменился. Обновите список серверов."}'; exit 0; }
 	_xt_profile=$TSOURCE
+fi
+
+# Identical direct profiles may share the cold start, never a negative
+# result. Validate every name against the actual launch snapshot. Roads
+# depend on the name even when the JSON is identical.
+xt_twins() {
+	[ "$MODE" = egress ] && [ "$#" -le 4 ] || return 1
+	[ "$(wc -c < "$_xt_profile")" -le 16384 ] &&
+		! xp_file_unsupported_transport "$_xt_profile" &&
+		xp_batch_outbound 1 /dev/null < "$_xt_profile" > /dev/null || return 1
+	for _xt_name do
+		case "$_xt_name" in ''|*[!A-Za-z0-9._-]*) return 1 ;; esac
+		if [ -s "$ENODIA_STATE/.cfg-via" ] && grep -qF "xray/$_xt_name$(printf '\t')" "$ENODIA_STATE/.cfg-via"; then return 1; fi
+		cmp -s "$_xt_profile" "$ENODIA_STATE/xray-configs/$_xt_name.json" || return 1
+	done
+}
+if [ -n "${XRAY_TEST_ALIASES:-}" ]; then
+	xt_twins "$name" $XRAY_TEST_ALIASES || { emit '{"ok":false,"busy":true,"queue":true}'; exit 0; }
 fi
 
 # Retry summaries (including the TLS 1.3 refusal) are Info. Enable that level
@@ -334,8 +409,18 @@ _xt_fp= _xt_fp_level= _xt_fp_rev= _xt_fp_class=
 # The copy holds the server's credential (an Amnezia Premium standby key among them, probed every ~15 s for minutes): born closed
 # and new — the caller's umask made it 0644, and a name planted in shared /tmp would be followed by `>` (review s.136 r2, L5).
 ( umask 077; rm -f "$TCONF"; set -C
-  lbl_commit_out "$TCONF" xp_runtime "$_xt_profile" "$TPORT" "$TLOG" '' "$_xt_fp_level" ) 2>/dev/null
-[ "$?" = 0 ] && [ -s "$TCONF" ] || { emit '{"ok":false,"busy":true,"msg":"не удалось подготовить тест-конфиг"}'; exit 0; }
+  if [ "$MODE" = batch ]; then
+	# The worker owns every top-level field, including the authenticated listener.
+	cat "$_xt_profile" > "$TCONF"
+  else
+	_xt_doc=$(xp_runtime "$_xt_profile" "$TPORT" "$TLOG" '' "$_xt_fp_level") || exit "$?"
+	lbl_commit_out "$TCONF" printf '%s\n' "$_xt_doc"
+  fi ) 2>/dev/null
+_xt_rc=$?
+if [ "$_xt_rc" = 42 ]; then
+	emit "{\"ok\":false,\"busy\":true,\"geo\":true,\"msg\":\"$(xp_geo_reason)\"}"; exit 0
+fi
+[ "$_xt_rc" = 0 ] && [ -s "$TCONF" ] || { emit '{"ok":false,"busy":true,"msg":"не удалось подготовить тест-конфиг"}'; exit 0; }
 [ -z "$_xt_fp_rev" ] || { [ "$_xt_fp_rev" = "$(xp_reality_rev "$_xt_profile")" ] &&
     [ "$_xt_fp" = "$(xp_reality_fp "$TCONF")" ]; } || _xt_fp_rev=
 
@@ -347,34 +432,83 @@ rm -f "$TSOURCE"
 # eight tests run side by side, and each took memory with no ceiling (26.10.2026).
 # `mem` — the refusal is about the router's MEMORY, not a busy port: the panel counts it apart, premium.sh stops waiting on it.
 # `queue` — not memory: other runs held the admission the whole minute; the panel checks such a server again, one at a time (s.166 r3).
-xt_admit || { _xm=',"queue":true'; [ "$XT_ADMIT_MEM" = 1 ] && _xm=',"mem":true'; emit "{\"ok\":false,\"busy\":true$_xm,\"msg\":\"$XT_ADMIT_WHY\"}"; exit 0; }
-# The cap of THIS test from the lease xt_admit reserved (the shared Go pool): asked after the admission, not before it.
-_tgc=$(sh "$ENODIA_DIR/net-tune.sh" memlimit-env xray test "$TPORT" 2>/dev/null | grep -E '^GOMEMLIMIT=[0-9]+MiB$')
-# A swap that started while this run waited for the admission has ended (it held the admission) — on the new build, or with none.
-[ -x "$XRAY" ] || { emit "$XT_NOBIN"; exit 0; }
-xt_road_prepare
-case "$?" in
-	1) emit '{"ok":false,"busy":true,"msg":"дорога к серверу не поднята"}'; exit 0 ;;
-	2) emit '{"ok":false,"busy":true,"msg":"адрес сервера уже используется работающим выходом"}'; exit 0 ;;
-	3) xt_road_busy "идёт другая проверка через дорогу — повторите, когда она кончится"; exit 0 ;;
-	4) emit '{"ok":false,"busy":true,"msg":"для проверки через дорогу не найден IPv4-адрес сервера"}'; exit 0 ;;
-	5) emit '{"ok":false,"busy":true,"msg":"не удалось направить проверку через дорогу"}'; exit 0 ;;
-esac
-go_launch start-stop-daemon -S -b -m -p "$TPID" -x /bin/sh -- -c "$(go_handoff_code)${_xt_fp_level:+ulimit -f 128 || exit 1; }XRAY_LOCATION_ASSET='$(xp_asset_dir "$XRAY")' exec ${_tgc:+env $_tgc }'$XRAY' run -c '$TCONF' >>'$TLOG' 2>&1" enodia-go "$ENODIA_DIR/daemon-lib.sh" "${GO_RANK:-}"
+_xt_oom_flag="$TPID.oom-refused"
+rm -f "$_xt_oom_flag"
+_xt_norelax=0
+while :; do
+	GO_NO_RELAX=$_xt_norelax
+	if ! xt_admit; then
+		xt_cancelled && exit 0
+		GO_NO_RELAX=0
+		_xm=',"queue":true'; [ "$XT_ADMIT_MEM" = 1 ] && _xm=',"mem":true'
+		emit "{\"ok\":false,\"busy\":true$_xm,\"msg\":\"$XT_ADMIT_WHY\"}"
+		exit 0
+	fi
+	GO_NO_RELAX=0
+	# The cap of THIS test from the lease xt_admit reserved (the shared Go pool): asked after the admission, not before it.
+	_tgc=$(sh "$ENODIA_DIR/net-tune.sh" memlimit-env xray test "$_xt_id" 2>/dev/null | grep -E '^GOMEMLIMIT=[0-9]+MiB$')
+	# A swap that started while this run waited for the admission has ended (it held the admission) — on the new build, or with none.
+	[ -x "$XRAY" ] || { emit "$XT_NOBIN"; exit 0; }
+	xt_road_prepare
+	case "$?" in
+		1) emit '{"ok":false,"busy":true,"msg":"дорога к серверу не поднята"}'; exit 0 ;;
+		2) emit '{"ok":false,"busy":true,"msg":"адрес сервера уже используется работающим выходом"}'; exit 0 ;;
+		3) xt_road_busy "идёт другая проверка через дорогу — повторите, когда она кончится"; exit 0 ;;
+		4) emit '{"ok":false,"busy":true,"msg":"для проверки через дорогу не найден IPv4-адрес сервера"}'; exit 0 ;;
+		6) emit '{"ok":false,"stale":true}'; exit 0 ;;
+		5) emit '{"ok":false,"busy":true,"msg":"не удалось направить проверку через дорогу"}'; exit 0 ;;
+	esac
+	rm -f "$_xt_oom_flag"
+	# Safety net: right before exec, daemon-lib.sh::go_test_oom_arm checks panic_on_oom=0, oom_kill_allocating_task=0, and
+	# verified victim-bias readback (1000). Any failure on a relaxed grant aborts without exec and falls back to strict admission.
+	# Publish the detached child's own generation before exec. A delayed
+	# child must not start once its owner has gone or the port changed.
+	_xt_bind='
+		if ! command -v proc_start_id >/dev/null 2>&1 && [ -f "$1" ]; then . "$1"; fi
+		if command -v proc_start_id >/dev/null 2>&1; then
+			_born=$(proc_start_id "$$") && [ -n "$_born" ] || exit 1
+			[ "$(cat "$5/tok" 2>/dev/null)" = "$6" ] || exit 1
+			echo "$$ $_born" > "$5/engine" && proc_ref_alive "$7" "$8" || exit 1
+		else
+			_born=$(cut -d " " -f22 "/proc/$$/stat") || exit 1
+			echo "$$ $_born" > "$5/engine" || exit 1
+		fi
+	'
+	xt_cancelled && exit 0
+	go_launch start-stop-daemon -S -b -m -p "$TPID" -x /bin/sh -- -c "$(go_handoff_code)$_xt_bind$(go_test_oom_code)${_xt_fp_level:+ulimit -f 128 || exit 1; }XRAY_LOCATION_ASSET='$(xp_asset_dir "$XRAY")' exec ${_tgc:+env $_tgc }'$XRAY' run -c '$TCONF' >>'$TLOG' 2>&1" enodia-go "$ENODIA_DIR/daemon-lib.sh" "${GO_RANK:-}" "${GO_RELAXED:-0}" "$_xt_oom_flag" "$TLOCK" "$_xt_port_tok" "$$" "$_xt_birth"
 
-# Ждём тестовый socks, ПОКА ЖИВ ПРОЦЕСС (daemon-lib.sh). Прежний фиксированный срок делал
-# ровно ту ошибку, ради которой библиотека и заведена: на накопителе бинарь читается дольше,
-# чем мы ждали, и панель говорила «сервер не поднялся» про исправный сервер — с ПУСТЫМ логом,
-# потому что демону нечего было сказать. Пустой лог теперь замещаем причиной отказа.
-if ! daemon_wait_port "$TPID" xray 8 127.0.0.1 "$TPORT"; then
+	# Ждём тестовый socks, ПОКА ЖИВ ПРОЦЕСС (daemon-lib.sh). Прежний фиксированный срок делал
+	# ровно ту ошибку, ради которой библиотека и заведена: на накопителе бинарь читается дольше,
+	# чем мы ждали, и панель говорила «сервер не поднялся» про исправный сервер — с ПУСТЫМ логом,
+	# потому что демону нечего было сказать. Пустой лог теперь замещаем причиной отказа.
+	if daemon_wait_port "$TPID" xray 8 127.0.0.1 "$TPORT" && [ ! -f "$_xt_oom_flag" ]; then
+		break
+	fi
+	if [ "$_xt_norelax" = 0 ] && [ -f "$_xt_oom_flag" ]; then
+		rm -f "$_xt_oom_flag" "$TPID"
+		GO_LAUNCHING=0
+		xt_road_drop
+		xt_admit_drop
+		_xt_norelax=1
+		continue
+	fi
 	xt_road_valid || exit 0
+	[ "$MODE" != batch ] || { emit split; exit 0; }
 	err=$(tail -n 4 "$TLOG" 2>/dev/null | tr -d '\r\033' | sed 's/\[[0-9;]*m//g' | tr '\n' ' ' | sed 's/\\/\\\\/g; s/"/\\"/g' | cut -c1-300)
 	emit "{\"ok\":false,\"msg\":\"xray не поднялся с этим конфигом: ${err:-$DAEMON_WAIT_WHY}\"}"
 	exit 0
-fi
+done
 # The loader no longer needs admission once listening. Holding it during egress
 # could block the DNS daemon a cold pool needs in order to finish its probes.
 xt_admit_drop
+if [ "$MODE" = batch ]; then
+	xt_cancelled && exit 0
+	# A foreign listener or an engine killed during the probes is no verdict.
+	daemon_owns_tcp "$TPID" 127.0.0.1 "$TPORT" &&
+		sh "$ENODIA_DIR/xray-batch.sh" probe "$XRAY_BATCH_DIR" &&
+		daemon_owns_tcp "$TPID" 127.0.0.1 "$TPORT" && emit ready
+	exit 0
+fi
 if command -v daemon_xray_ready >/dev/null 2>&1; then
     if ! daemon_xray_ready "$TPID" "$TCONF" "$TPORT"; then
         xt_road_valid || exit 0
@@ -394,6 +528,7 @@ if [ "$MODE" = speed ]; then
 	# воркер копит байты в свой файл; агрегат = сумма/факт.время (awk double: сумма сотен МБ вне 32-бит).
 	CHUNK=$((75*1024*1024))
 	rm -f "$TOUT".* 2>/dev/null
+	_xt_stream_pids=
 	t0=$(date +%s); deadline=$((t0+DUR)); k=0
 	while [ "$k" -lt "$STREAMS" ]; do
 		( tot=0
@@ -407,9 +542,10 @@ if [ "$MODE" = speed ]; then
 			tot=$((tot+got))
 		  done
 		  echo "$tot" > "$TOUT.$k" ) &
+		_xt_stream_pids="$_xt_stream_pids $!"
 		k=$((k+1))
 	done
-	wait
+	for _xt_stream in $_xt_stream_pids; do wait "$_xt_stream"; done
 	# clock-raw: длительность ВНУТРИ одного прогона (обе точки сняты этими же часами за секунды) —
 	# кламп по аптайму тут нечего исправлять, а age_since требует отметку-эпоху, не интервал.
 	t1=$(date +%s); el=$((t1-t0)); [ "$el" -lt 1 ] && el=1
@@ -428,14 +564,51 @@ fi
 # реальная egress-проба ЧЕРЕЗ socks конфига (--socks5-hostname: имя резолвит xray на выходе).
 # -w добавляет '|<time_total>' в хвост тела trace; IP выдёргиваем из строки `ip=...`. -k: старый
 # OpenSSL к 1.1.1.1 по IP не всегда валиден, из ответа берём лишь IP (не секрет).
-out=$(curl -s -k --max-time 12 --socks5-hostname "127.0.0.1:$TPORT" -w '|%{time_total}' "$IP_PROBE_TRACE" 2>/dev/null)
-xt_road_valid || exit 0
-tt=${out##*|}; body=${out%|*}
-ip=$(printf '%s\n' "$body" | sed -n 's/^ip=\([0-9.]*\).*/\1/p' | head -1)
-if echo "$ip" | grep -Eq '^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$'; then
-	ms=$(awk -v t="$tt" 'BEGIN{ if(t+0>0) printf "%.0f", t*1000 }')
-	emit "{\"ok\":true,\"ip\":\"$ip\",\"ms\":${ms:-0}}"
+xt_trace() {
+	# Bound chunked bodies too, before ash sees any bytes. Count the
+	# extra byte before command substitution can strip NULs or newlines.
+	_xt_body="$TLOCK/body.$1"
+	if ! curl -s -k --max-time 12 --socks5-hostname "127.0.0.1:$TPORT" -w '|%{time_total}' "$IP_PROBE_TRACE" 2>/dev/null |
+		head -c 4097 > "$_xt_body" || ! [ "$(wc -c < "$_xt_body")" -le 4096 ]; then
+		emit '{"ok":false,"busy":true}'
+		return
+	fi
+	out=$(cat "$_xt_body") || { emit '{"ok":false,"busy":true}'; return; }
+	xt_road_valid || exit 0
+	tt=${out##*|}; body=${out%|*}
+	ip=$(printf '%s\n' "$body" | sed -n 's/^ip=\([0-9.]*\).*/\1/p' | head -1)
+	if echo "$ip" | grep -Eq '^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$'; then
+		ms=$(awk -v t="$tt" 'BEGIN{ if(t+0>0) printf "%.0f", t*1000 }')
+		emit "{\"ok\":true,\"ip\":\"$ip\",\"ms\":${ms:-0}}"
+	else
+		emit "{\"ok\":false,\"msg\":\"нет реального выхода через этот сервер (пинг не значит рабочий)\"$(xp_reality_failure "$_xt_fp" "$_xt_fp_class" "$_xt_fp_rev" "$TLOG")}"
+	fi
+}
+if [ -n "${XRAY_TEST_ALIASES:-}" ]; then
+	set -- "$name" $XRAY_TEST_ALIASES
+	# Stay within the same post-load curl budget as the batch. A refusal
+	# goes back to ordinary, individually admitted checks.
+	[ -z "$_xt_via" ] && go_test_lanes 0 ||
+		{ emit '{"ok":false,"busy":true,"queue":true}'; exit 0; }
+	_xt_pids=; _xt_n=0
+	for _xt_name do
+		_xt_n=$((_xt_n+1))
+		xt_trace "$_xt_n" > "$TLOCK/trace.$_xt_n" &
+		_xt_pids="$_xt_pids $!"
+		if [ $((_xt_n % GO_TEST_LANES)) = 0 ]; then
+			for _xt_pid in $_xt_pids; do wait "$_xt_pid" || exit 1; done
+			_xt_pids=
+			xt_cancelled && exit 0
+		fi
+	done
+	for _xt_pid in $_xt_pids; do wait "$_xt_pid" || exit 1; done
+	xt_engine || exit 1
+	_xt_n=0
+	for _xt_name do
+		_xt_n=$((_xt_n+1))
+		cat "$TLOCK/trace.$_xt_n" || exit 1
+	done
 else
-	emit "{\"ok\":false,\"msg\":\"нет реального выхода через этот сервер (пинг не значит рабочий)\"$(xp_reality_failure "$_xt_fp" "$_xt_fp_class" "$_xt_fp_rev" "$TLOG")}"
+	xt_trace
 fi
 exit 0

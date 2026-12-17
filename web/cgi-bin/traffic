@@ -17,6 +17,7 @@
 # С `?dev=<окно>` / `?dmac=<mac>` — РАЗРЕЗ ПО УСТРОЙСТВАМ, свой ответ у своего владельца (traffic-dev.sh: счётчики прошивки
 # trafficd по MAC; по IP роутер считать не может — NSS-offload уводит потоки мимо netfilter). Числа — %.0f (awk-double до 2^53),
 # НЕ %d (busybox awk %d 32-битный → переполнение на счётчиках >2 ГБ).
+# `?devlive=1` routes directly to the same parser for current per-address rates and fallback counters.
 # 2FA-гейт (totp.sh) — см. разбор в cgi-bin/status.
 # uhttpd НЕ ПЕРЕДАЁТ CGI своё окружение (замер на железе 01.09.2026 пробным CGI: все ENODIA_*
 # пусты), а в режиме «всё на накопителе» литералы указывают в пустоту — панель отвечала бы
@@ -53,6 +54,17 @@ DAILY="$DS/.traffic-daily"
 # (traffic-dev.sh), before every pass below — the tab asks for the devices only, and none of the interface sums is needed.
 # The values are checked by the script (window from a list, MAC by mac_ok); `%3A` — a MAC the browser encoded.
 case "$QUERY_STRING" in
+	cap=*)
+		_cap=$(printf '%s' "${QUERY_STRING#cap=}" | sed 's/%3[Aa]/:/g')
+		sh "$D/speed-cap.sh" status "$_cap" 2>/dev/null || echo '{"state":"failed"}'
+		exit 0 ;;
+	devlive=1)
+		if [ -f "$D/traffic-dev.sh" ]; then
+			sh "$D/traffic-dev.sh" json-live 2>/dev/null || echo '{"ok":false}'
+		else
+			echo '{"ok":false}'
+		fi
+		exit 0 ;;
 	*dmac=*|dev=*|*'&dev='*)
 		if [ ! -f "$D/traffic-dev.sh" ]; then printf '{"ok":false,"msg":"traffic-dev.sh не установлен (обновите панель)"}\n'; exit 0; fi
 		case "$QUERY_STRING" in

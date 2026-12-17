@@ -101,6 +101,7 @@ level_of() {
 		# Возврат домой — ШТАТНОЕ событие, а в имени ключа есть «fail»: без этой строки глоб ниже красил бы успешный
 		# возврат «сбоем» (ревью шага 3c-2, круг 1).
 		failback|failback-server) echo info ;;
+		speed-cap)                echo warn ;;
 		wan-down)                 echo warn ;;   # интернета нет ВООБЩЕ: авария у провайдера, VPN ни при чём
 		# «fail» ГДЕ УГОДНО в ключе, а не только в конце: ключ доп-выхода — `slot-fail-2`, он
 		# кончается НОМЕРОМ, и прежние глобы (*-fail|*fail) его не брали ⇒ письмо «доп-выход
@@ -130,7 +131,7 @@ level_of() {
 		stockbak-reoff)           echo warn ;;
 		# update-recovery-lost — an interrupted update's RAM rollback workspace died with a reboot (store-lib.sh): journal only.
 		update-recovery-lost)     echo warn ;;
-		transport-missing|geo-snap-skip|geo-want-snap-skip|doh-auto-off|doh-dot-fallback|doh-quic-fallback|odoh-fallback|subs-active-gone|cross-switch|rule-heal|hev-restart-*|sched-clock|sched-filter) echo warn ;;
+		transport-missing|geo-snap-skip|geo-want-snap-skip|doh-auto-off|doh-dot-fallback|doh-quic-fallback|odoh-fallback|subs-active-gone|cross-switch|rule-heal|hev-restart-*|sched-clock|sched-filter|ranking-skip-busy) echo warn ;;
 		*)                        echo info ;;
 	esac
 }
@@ -149,14 +150,15 @@ class_of() {
 		vpn-failopen|switch-failopen|failover-fail|awg0-down|awg-noraise|transport-missing|boot-fail|vpn-restored|slot-fail-*|slot-ok-*) echo down ;;
 		cross-switch|cross-rollback|failover-ok|xray-failover-ok|hy2-failover-ok|failback|failback-server|switch-rollback) echo switch ;;
 		wan-down|wan-up)          echo wan ;;
+		speed-cap)                echo system ;;
 		boot-ok)                  echo boot ;;
 		panel-wan-ip)             echo addr ;;   # шлёт только открытый «вход снаружи»: в письме — новая ссылка на панель
 		subs-*)                   echo subs ;;
 		iplist-*|ipblock-*|geo-*) echo lists ;;
 		task-*)                   echo tasks ;;   # the user's own tasks (tasks.sh): failure / done — the mail choice is also per task
 		# sched-<id> / sched-clock — access schedules (access-sched.sh): the journal only, it sends no mail
-		# vpn-off-fail — «Отключить VPN» gave up after its bounded retries (vpn-toggle.sh cmd_off_settle): the journal only, no mail.
-		rule-heal|clock-step|store-mode-fail|doh-auto-off|doh-enable-failed|doh-dot-fallback|doh-dot-back|doh-quic-*|odoh-*|hev-restart-*|sched-*|stockbak-reoff|vpn-off-fail|update-recovery-lost) echo system ;;
+		# vpn-off-fail — teardown gave up after its bounded retries (vpn-toggle.sh cmd_off_settle): journal only.
+		rule-heal|clock-step|store-mode-fail|doh-auto-off|doh-enable-failed|doh-dot-fallback|doh-dot-back|doh-quic-*|odoh-*|hev-restart-*|sched-*|stockbak-reoff|vpn-off-fail|update-recovery-lost|ranking-skip-busy) echo system ;;
 		*)                        echo system ;;
 	esac
 }
@@ -212,6 +214,21 @@ b64() { printf '%s' "$1" | base64 2>/dev/null | tr -d '\r\n'; }
 cmd_add() {
 	key="$1"; dedup="$2"; title="$3"; text="$4"
 	[ -n "$key" ] || return 0
+	case "$key:$title" in
+	vpn-off-fail:|vpn-off-fail:*[!0-9]*) ;;  # A settler started before the update supplies its own diagnostic.
+	vpn-off-fail:*)
+		case "$text" in
+			user) _ev_cause='Вы выключили VPN.' ;;
+			backup) _ev_cause='Выключение восстановлено из резервной копии.' ;;
+			settle) _ev_cause='Выключение завершалось автоматически.' ;;
+			deactivate) _ev_cause='VPN выключен при деактивации.' ;;
+			tool) _ev_cause='VPN выключен внешней командой.' ;;
+			*) _ev_cause='' ;;
+		esac
+		text="${_ev_cause:+$_ev_cause }Часть правил всё ещё действует. Попыток снятия: $title. Например, может продолжать работать десинк Zapret. Перезагрузите роутер: оставшиеся правила будут сняты, а VPN останется выключенным. Подробности в журнале сторожа."
+		title='VPN выключен не до конца'
+		;;
+	esac
 	command -v router_relabel >/dev/null 2>&1 && title=$(router_relabel "$title")
 	# Ключ санитизируем: он уезжает в TSV и в JSON без экранирования.
 	key=$(printf '%s' "$key" | tr -c 'a-zA-Z0-9_-' '_')

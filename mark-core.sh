@@ -18,7 +18,8 @@
 #
 # БЕЗОПАСНОСТЬ. Само по себе ядро НЕ направляет трафик в туннель — оно лишь МЕТИТ
 # и заводит ip rule на table 1000. Пока активный транспорт не положит туда default,
-# table 1000 пуста -> fwmark-трафик уходит в main -> НАПРЯМУЮ (fail-open).
+# With no route the kernel falls through to main unless killswitch blocks forwarding.
+# killswitch on|off|apply|status|allow-direct|clear-direct shares the slot plan and its lock.
 
 FWMARK=0x1
 TABLE=1000
@@ -46,6 +47,7 @@ ENODIA_DIR=${ENODIA_DIR:-/data/usr/app/enodia}
 # кроном ⇒ без ожидания правило МОЛЧА не встаёт, а ядро кладёт их десятками за один прогон. Путь
 # ИЗ ПЕРЕМЕННОЙ (см. объявление выше): по литералу флеша в раскладке `full` файла нет, и
 # ожидание лока пропадало молча — правило не встаёт, а stderr у половины вызовов заглушен.
+if [ -f "$ENODIA_DIR/ip-lib.sh" ]; then . "$ENODIA_DIR/ip-lib.sh"; fi
 if [ -f "$ENODIA_DIR/ipt-lib.sh" ]; then . "$ENODIA_DIR/ipt-lib.sh"; fi
 # The packet mark saved into the ct mark (ct-lib.sh `ct_mark_save`, its own section says why): wired below with the marks it
 # serves. No library (a partial update) — no rule, and every scoped flush falls back to the global one.
@@ -75,43 +77,221 @@ MAIN_ADMITTED=1
 [ ! -f "$ENODIA_STATE/.vpn-off" ] || MAIN_ADMITTED=0
 SLOT_RULE_LOCK=/tmp/enodia-slot-rules.lock
 
+KS_FLAG="$ENODIA_STATE/.killswitch"
+if [ -f "$ENODIA_DIR/ks-lib.sh" ]; then . "$ENODIA_DIR/ks-lib.sh"; fi
+
+ks_rule_op() {
+    case "$2" in */*) ;; *) set -- "$1" "$2/0xffffffff" "$3" ;; esac
+    case "$3" in 116) ip rule "$1" fwmark "$2" iif lo lookup main pref 116 ;; 117) ip rule "$1" fwmark "$2" unreachable pref 117 ;; *) return 1 ;; esac; }
+ks_want_rows() { awk -v suffix="$PBR_SUFFIX" -v marks="$1" -v block="$2" 'BEGIN{n=split(marks,a," "); for(i=1;i<=n;i++){m=a[i]; sub(/\/.*/,"",m); if(m==""||s[m]++) continue; m=m suffix; print 116,m; if(block) print 117,m}}'; }
+ks_snap_diff() {
+    # Install every replacement before retiring old selectors. The inverse diff
+    # restores exact rows too if either the kernel write or the flag commit fails.
+    { printf '%s\n' "$1"; echo "---"; printf '%s\n' "$2"; } | awk -v suffix="$PBR_SUFFIX" '
+        $0=="---"{p=1;next} NF==2{count[$1,$2]+=p ? -1 : 1}
+        function emit(op,pr,sign,  i,m,n) {
+            for(i=1;i<=7;i++) for(m=0;m<=(suffix!="");m++) {
+                mark="0x" i; if(m) mark=mark suffix
+                for(n=count[pr,mark]*sign;n>0;n--) print op,mark,pr
+            }
+        }
+        END{emit("add",116,1); emit("add",117,1); emit("del",117,-1); emit("del",116,-1)}'
+}
+ks_flush_117() (
+    [ -n "$1" ] || exit 0; unset CT_SLOT_EDIT
+    case " $1 " in *" $FWMARK "*)
+        if command -v ct_flush_route >/dev/null 2>&1; then ct_flush_route "$FWMARK" "$TABLE"; elif command -v ct_flush >/dev/null 2>&1; then ct_flush; fi
+        if command -v _ct_have_tool >/dev/null 2>&1 && _ct_have_tool && ct_mark_save check; then
+            for _kf_m in $1; do [ "$_kf_m" = "$FWMARK" ] || printf '%s\n' "$_sr_before" | slot_rule_rows "${_kf_m#0x}" | grep -q " $TABLE$" || ct_flush_slot "${_kf_m#0x}" origin; done
+        fi; exit 0 ;;
+    esac
+    for _kf_m in $1; do case "$_kf_m" in 0x[2-7]) ! command -v ct_flush_slot >/dev/null 2>&1 || ct_flush_slot "${_kf_m#0x}" origin
+        if command -v _ct_have_tool >/dev/null 2>&1 && ! _ct_have_tool; then break; fi ;; esac; done
+)
+ks_unlink() { [ ! -e "$1" ] || { rm -f "$1" 2>/dev/null && [ ! -e "$1" ]; }; }
+ks_rb_ops() {
+    while read -r _ks_rop _ks_rm _ks_rpref; do [ -n "$_ks_rop" ] || continue
+        if ks_rule_op "$_ks_rop" "$_ks_rm" "$_ks_rpref" 2>/dev/null; then [ "$_ks_rop:$_ks_rpref" != add:117 ] || _ks_rb_add117="${_ks_rb_add117:+$_ks_rb_add117 }${_ks_rm%/*}"
+        else _ks_rb_err=1; fi
+    done <<EOF
+$1
+EOF
+}
+ks_rb_diff() { _ks_rba=$(slot_rules_show) && _ks_rbr=$(printf '%s\n' "$_ks_rba" | ks_own_rows raw) && _ks_rbd=$(ks_snap_diff "$_ks_rows" "$_ks_rbr"); }
+ks_handoff_locked() {
+    [ -f "$KS_HANDOFF" ] && read -r _ks_ref < "$KS_HANDOFF" &&
+        [ "${_ks_ref%%.*}" != "$$" ] || return 1
+    # An older installer may have already replaced daemon-lib.sh in the live tree: missing helpers keep admission closed.
+    command -v proc_ref_alive >/dev/null 2>&1 && command -v pkg_install_alive >/dev/null 2>&1 || return 0
+    # The handoff subshell may die while its installer still swaps files (REVIEW-8 B): both must be gone.
+    proc_ref_alive "${_ks_ref%%.*}" "${_ks_ref#*.}" || pkg_install_alive
+}
+# Kernel first, file second: checked row snapshots, verified rollback + flush, prior file state preserved.
+ks_apply() {
+    # An already-sourced writer may reach this point after an incompatible commit dropped the token. ks-lib.sh alone proves
+    # nothing (a retried rollback leaves it orphaned, REVIEW-8 A) ⇒ the LIVE mark-core must know the verb too; a failed read refuses.
+    ! ks_handoff_locked && [ -f "$ENODIA_DIR/ks-lib.sh" ] && grep -q 'pbr_main_ensure' "$ENODIA_DIR/mark-core.sh" 2>/dev/null || return 1
+    _ks_rows=$(printf '%s\n' "$_sr_before" | ks_own_rows raw) || return 1
+    _ks_pok=${2:-1}; _ks_active=0; _ks_block=1; _ks_marks=''; _ks_fop=''; _ks_live_ok=0
+    [ ! -f "$ENODIA_STATE/.vpn-off" ] && [ ! -f "$ENODIA_STATE/.vpn-deactivated" ] && [ "$UNWIRE" = 0 ] && _ks_live_ok=1
+    case "$1" in
+        off) _ks_block=0; _ks_fop=off ;;
+        allow-direct)
+            _ks_ab=0; ks_any_blocked "$_sr_before" || _ks_ab=$?
+            case "$_ks_ab" in
+                0) ;;
+                1) [ -f "$KS_FLAG" ] && [ "$_ks_live_ok" = 1 ] || return 1
+                   ! printf '%s\n' "$_sr_before" | grep -qE "$PBR_MAIN_RE" || ks_table_no_default "$TABLE" || return 1 ;;
+                *) return 1 ;;
+            esac
+            _ks_marks=$(printf '%s\n' "$_ks_rows" | awk '$1==116 {print $2}') || return 1
+            _ks_block=0; [ -f "$KS_FLAG" ] && [ "$_ks_live_ok" = 1 ] && _ks_fop=direct ;;
+        clear-direct) [ -f "$KS_FLAG" ] && [ "$_ks_live_ok" = 1 ] || return 3; [ "$_ks_pok" = 1 ] || return 5; _ks_active=1; _ks_fop=clear-direct ;;
+        on) [ "$_ks_pok" = 1 ] || return 1; _ks_active=$_ks_live_ok; _ks_block=$_ks_live_ok; _ks_fop=on ;;
+        *)  if [ -f "$KS_FLAG" ] && [ "$_ks_live_ok" = 1 ]; then _ks_active=1; [ ! -f "$KS_DIRECT" ] || _ks_block=0
+            else _ks_block=0; { [ -f "$KS_FLAG" ] && [ -f "$ENODIA_STATE/.vpn-off" ] && [ ! -f "$ENODIA_STATE/.vpn-deactivated" ] && [ "$UNWIRE" = 0 ]; } || _ks_fop=clear-direct; fi ;;
+    esac
+    if [ "$_ks_active" = 1 ]; then
+        if [ "$_ks_pok" = 1 ]; then
+            _ks_ex=''; [ -z "$_sr_plan" ] || { _ks_ex=$(printf '%s\n' "$_sr_plan" | awk -v t="$TABLE" '$3==t {print "0x" $1}') || return 1; }
+        else _ks_ex=$(printf '%s\n' "$_ks_rows" | awk '{print $2}') && _ks_lu=$(printf '%s\n' "$_sr_before" | awk -v t="$TABLE" -v suffix="$PBR_SUFFIX" '$2=="from"&&$3=="all"&&$4=="fwmark"&&NF==7&&($6=="lookup"||$6=="table")&&$7==t{m=$5;sub("/0xffffffff$|" suffix "$","",m);if(m~/^0x[2-7]$/)print m}') || return 1; _ks_ex="$_ks_ex $_ks_lu"; fi
+        _ks_marks="$FWMARK $_ks_ex"
+    fi
+    _ks_want=$(ks_want_rows "$_ks_marks" "$_ks_block") && _ks_delta=$(ks_snap_diff "$_ks_want" "$_ks_rows") || return 1
+    _ks_done=''; _ks_add117=''; _ks_ok=1
+    while read -r _ks_op _ks_m _ks_pref; do [ -n "$_ks_op" ] || continue
+        if ks_rule_op "$_ks_op" "$_ks_m" "$_ks_pref"; then
+            if [ "$_ks_op" = add ]; then _ks_inv="del $_ks_m $_ks_pref"; [ "$_ks_pref" != 117 ] || _ks_add117="${_ks_add117:+$_ks_add117 }${_ks_m%/*}"
+            else _ks_inv="add $_ks_m $_ks_pref"; fi
+            _ks_done="$_ks_inv
+$_ks_done"
+        else _ks_ok=0; break; fi
+    done <<EOF
+$_ks_delta
+EOF
+    if [ "$_ks_ok" = 1 ] && [ -n "$_ks_delta" ]; then
+        _ks_after=$(slot_rules_show) && _ks_arows=$(printf '%s\n' "$_ks_after" | ks_own_rows raw) &&
+            _ks_rem=$(ks_snap_diff "$_ks_want" "$_ks_arows") && [ -z "$_ks_rem" ] || _ks_ok=0
+    fi
+    _ks_hf=0; [ ! -f "$KS_FLAG" ] || _ks_hf=1
+    _ks_hd=0; _ks_od=''; if [ -f "$KS_DIRECT" ]; then _ks_hd=1; _ks_od=$(cat "$KS_DIRECT" 2>/dev/null); fi
+    if [ "$_ks_ok" = 1 ]; then
+        case "$_ks_fop" in
+            on) touch "$KS_FLAG" 2>/dev/null && ks_unlink "$KS_DIRECT" || _ks_ok=0 ;;
+            off) ks_unlink "$KS_FLAG" && ks_unlink "$KS_DIRECT" || _ks_ok=0 ;;
+            direct) lbl_commit "$KS_DIRECT" direct || _ks_ok=0 ;;
+            clear-direct) ks_unlink "$KS_DIRECT" || _ks_ok=0 ;;
+        esac
+    fi
+    if [ "$_ks_ok" != 1 ]; then
+        if [ "$_ks_hf" = 1 ]; then [ -f "$KS_FLAG" ] || touch "$KS_FLAG" 2>/dev/null || :; else [ ! -f "$KS_FLAG" ] || rm -f "$KS_FLAG" 2>/dev/null || :; fi
+        if [ "$_ks_hd" = 1 ]; then [ -f "$KS_DIRECT" ] || lbl_commit "$KS_DIRECT" "${_ks_od:-direct}" 2>/dev/null || :; else [ ! -f "$KS_DIRECT" ] || rm -f "$KS_DIRECT" 2>/dev/null || :; fi
+        _ks_rb_add117=''; _ks_rb_err=0
+        if [ -n "$_ks_delta" ]; then
+            [ -z "$_ks_done" ] || ks_rb_ops "$_ks_done"
+            if ks_rb_diff && { [ -z "$_ks_rbd" ] || { ks_rb_ops "$_ks_rbd"; ks_rb_diff && [ -z "$_ks_rbd" ]; }; }; then _ks_rb_err=0; else _ks_rb_err=1; fi
+            ks_flush_117 "$_ks_rb_add117"
+            [ "$_ks_rb_err" = 0 ] || { echo "[mark-core] ВНИМАНИЕ: неполный откат правил защиты от выхода напрямую" >&2; return 4; }
+        fi
+        return 1
+    fi
+    ks_flush_117 "$_ks_add117"
+}
+
 # One writer. The lookup list comes from intent, and the kernel skips a table without a route.
 slot_routes() (
-    command -v slot_rule_rows >/dev/null && command -v lbl_lock_take >/dev/null || exit 0
-    _sr_before=$(slot_rules_show) || exit 1
-    if [ ! -s "$ENODIA_STATE/.slots" ] && ! printf '%s\n' "$_sr_before" | grep -qE '^(9[2-7]|11[0-5]):'; then exit 0; fi
+    if ! command -v slot_rule_rows >/dev/null || ! command -v lbl_lock_take >/dev/null; then
+        [ -z "$3" ] && [ ! -f "$KS_FLAG" ] || exit 1
+        [ "$4" != existing ] || exit 1
+        if [ "$4" = main ]; then
+            pbr_main_ensure || exit 1
+            command -v ct_mark_save >/dev/null && ct_mark_save on
+        fi
+        exit 0
+    fi
+    if [ -z "$3" ]; then
+        _sr_before=$(slot_rules_show) || exit 1
+        if [ ! -s "$ENODIA_STATE/.slots" ] && ! printf '%s\n' "$_sr_before" | grep -qE '^(9[2-7]|11[0-5]):' &&
+           [ ! -f "$KS_DIRECT" ] && ! { command -v ks_present >/dev/null 2>&1 && ks_present "$ENODIA_STATE" "$_sr_before"; }; then
+            [ -n "$4" ] || exit 0
+            if [ "$4" = main ] && [ "$(pbr_main_rows "$_sr_before")" = '1 0' ] && ct_mark_save ready; then exit 0; fi
+        fi
+    fi
     lbl_lock_take "$SLOT_RULE_LOCK" 'mark-core\.sh' || exit 1
     trap 'lbl_lock_drop "$SLOT_RULE_LOCK"' EXIT
     trap 'exit 1' HUP INT TERM PIPE
-    _sr_before=$(slot_rules_show) || exit 1
-    _sr_plan=''
-    if [ -z "$1" ] && [ -s "$ENODIA_STATE/.slots" ]; then
-        _sr_plan=$(sh "$SLOTS_SH" slot-plan "$2") || exit 1
+    if [ "$3" = handoff ]; then
+        ks_downgrade_check "$5" || exit $?
+        ! ks_handoff_locked || exit 1
+        _sr_start=$(proc_start_id "$4") && [ -n "$_sr_start" ] || exit 1
+        # Off can leave this save without any lookups. Keep the token's first
+        # line readable by old writers and arm abort recovery BEFORE deletion.
+        if ct_mark_save check; then
+            lbl_commit "$KS_HANDOFF" "$4.$_sr_start
+ctmark" && ct_mark_save retire
+        else
+            [ "$?" = 1 ] && lbl_commit "$KS_HANDOFF" "$4.$_sr_start"
+        fi
+        exit $?
     fi
+    # A writer may have started before the installer took the lock. After
+    # commit the token is gone, so also check the live writer's capability.
+    if [ "$2" != legacy ] && [ -z "$3" ]; then
+        ! ks_handoff_locked && grep -q 'pbr_main_ensure' "$ENODIA_DIR/mark-core.sh" 2>/dev/null || exit 1
+    fi
+    _sr_before=$(slot_rules_show) || exit 1
+    # A failed slot migration must leave even the guard and exit plans untouched.
+    if [ -z "$3" ] && [ "$4" = existing ]; then
+        pbr_main_ensure "$_sr_before" existing || exit 1
+    fi
+    case "$3" in
+        off|allow-direct) ks_apply "$3" 1; exit $? ;;
+    esac
+    _sr_plan=''; _sr_plan_ok=1
+    if [ -z "$1" ] && [ -s "$ENODIA_STATE/.slots" ]; then
+        if ! _sr_plan=$(sh "$SLOTS_SH" slot-plan "$2"); then _sr_plan=''; _sr_plan_ok=0; fi
+    fi
+    # A single exit retirement has no full plan. Its registry edit replays the plan.
+    case "$1:$2" in
+        [2-7]:*|*:legacy) ;;
+        *) if [ -n "$3" ] || [ -f "$KS_DIRECT" ] || { command -v ks_present >/dev/null 2>&1 && ks_present "$ENODIA_STATE" "$_sr_before"; }; then
+               ks_apply "$3" "$_sr_plan_ok" || exit $?
+           fi ;;
+    esac
+    [ -z "$3" ] || exit 0
+    [ "$_sr_plan_ok" = 1 ] || exit 1
+    [ "$4" != main ] || pbr_main_ensure "$_sr_before" || exit 1
+    # A downgrade to the old slot writer must leave selectors it can delete.
+    _sr_suffix=$PBR_SUFFIX
+    [ "$2" != legacy ] || _sr_suffix=/0xffffffff
     _sr_rc=0
     for _sr_id in ${1:-2 3 4 5 6 7}; do
-        _sr_old=$(printf '%s\n' "$_sr_before" | slot_rule_rows "$_sr_id")
+        _sr_old=$(printf '%s\n' "$_sr_before" | slot_rule_rows "$_sr_id" "$_sr_suffix")
         _sr_new=$(printf '%s\n' "$_sr_plan" | awk -v id="$_sr_id" '$1==id {print $2,$3}')
         [ "$_sr_old" != "$_sr_new" ] || continue
         _sr_ok=1
         while read -r _sr_pref _sr_table; do
             [ -n "$_sr_table" ] || continue
             printf '%s\n' "$_sr_old" | grep -qxF "$_sr_pref $_sr_table" && continue
-            ip rule add fwmark "0x$_sr_id" table "$_sr_table" pref "$_sr_pref" || _sr_ok=0
+            ip rule add fwmark "0x$_sr_id$_sr_suffix" table "$_sr_table" pref "$_sr_pref" || _sr_ok=0
         done <<EOF
 $_sr_new
 EOF
         _sr_kept=''
         if [ "$_sr_ok" = 1 ]; then
-            while read -r _sr_pref _sr_table; do
+            while read -r _sr_pref _sr_table _sr_kind; do
                 [ -n "$_sr_table" ] || continue
+                if [ -n "$_sr_kind" ]; then
+                    ip rule del fwmark "0x$_sr_id$_sr_kind" table "$_sr_table" pref "$_sr_pref" || _sr_ok=0
+                    continue
+                fi
                 _sr_row="$_sr_pref $_sr_table"
                 if printf '%s\n' "$_sr_new" | grep -qxF "$_sr_row" && ! printf '%s\n' "$_sr_kept" | grep -qxF "$_sr_row"; then
                     _sr_kept="$_sr_kept
 $_sr_row"
                     continue
                 fi
-                ip rule del fwmark "0x$_sr_id" table "$_sr_table" pref "$_sr_pref" || _sr_ok=0
+                ip rule del fwmark "0x$_sr_id$_sr_suffix" table "$_sr_table" pref "$_sr_pref" || _sr_ok=0
             done <<EOF
 $_sr_old
 EOF
@@ -120,9 +300,14 @@ EOF
             _sr_rc=1
             _sr_new=$(slot_rules_show | slot_rule_rows "$_sr_id")
         fi
-        [ "$(printf '%s\n' "$_sr_old" | slot_rule_path)" = "$(printf '%s\n' "$_sr_new" | slot_rule_path)" ] ||
+        [ "$(printf '%s\n' "$_sr_old" | cut -d' ' -f1,2 | slot_rule_path)" = "$(printf '%s\n' "$_sr_new" | slot_rule_path)" ] ||
             ct_flush_slot "$_sr_id" origin
     done
+    # Publish under the handoff lock too. A delayed writer must not put
+    # the masked save back after the installer has verified its absence.
+    if [ "$_sr_rc" = 0 ] && [ -n "$4" ]; then
+        ct_mark_save on || [ "$5" != repair ] || exit 1
+    fi
     exit "$_sr_rc"
 )
 
@@ -206,7 +391,7 @@ slot_wiring() {
             if [ "$1" = check ]; then
                 [ "$_sw_admitted" = 1 ] && [ "$stransport" != zapret ] || continue
                 for chain in PREROUTING "$SLOT_OUTPUT"; do
-                    iptables -t mangle -C "$chain" -m set --match-set "$sset" dst -j MARK --set-mark "0x$sid" 2>/dev/null &&
+                    iptables -t mangle -C "$chain" -m set --match-set "$sset" dst -j MARK --set-mark "0x$sid$PBR_SUFFIX" 2>/dev/null &&
                     iptables -t mangle -C "$chain" -m set --match-set "$sset" dst -j ACCEPT 2>/dev/null || exit 1
                 done
                 continue
@@ -215,18 +400,19 @@ slot_wiring() {
             for chain in PREROUTING OUTPUT; do
                 while iptables -t mangle -D "$chain" -m set --match-set "$sset" dst -j ACCEPT 2>/dev/null; do :; done
                 while iptables -t mangle -D "$chain" -m set --match-set "$sset" dst -j MARK --set-mark "0x$sid" 2>/dev/null; do :; done
+                while iptables -t mangle -D "$chain" -m set --match-set "$sset" dst -j MARK --set-mark "0x$sid$PBR_SUFFIX" 2>/dev/null; do :; done
             done
             [ "$UNWIRE:$_sw_admitted" = 0:1 ] || continue
             [ "$stransport" != zapret ] || continue
             mpos=$(iptables -t mangle -nL PREROUTING --line-numbers 2>/dev/null | awk '/miwifi|ipt_compiler|NFQUEUE/{print $1; exit}')
             if [ -n "$mpos" ]; then
                 iptables -t mangle -I PREROUTING "$mpos" -m set --match-set "$sset" dst -j ACCEPT &&
-                iptables -t mangle -I PREROUTING "$mpos" -m set --match-set "$sset" dst -j MARK --set-mark "0x$sid" || exit 1
+                iptables -t mangle -I PREROUTING "$mpos" -m set --match-set "$sset" dst -j MARK --set-mark "0x$sid$PBR_SUFFIX" || exit 1
             else
-                iptables -t mangle -A PREROUTING -m set --match-set "$sset" dst -j MARK --set-mark "0x$sid" &&
+                iptables -t mangle -A PREROUTING -m set --match-set "$sset" dst -j MARK --set-mark "0x$sid$PBR_SUFFIX" &&
                 iptables -t mangle -A PREROUTING -m set --match-set "$sset" dst -j ACCEPT || exit 1
             fi
-            iptables -t mangle -A "$SLOT_OUTPUT" -m set --match-set "$sset" dst -j MARK --set-mark "0x$sid" &&
+            iptables -t mangle -A "$SLOT_OUTPUT" -m set --match-set "$sset" dst -j MARK --set-mark "0x$sid$PBR_SUFFIX" &&
             iptables -t mangle -A "$SLOT_OUTPUT" -m set --match-set "$sset" dst -j ACCEPT || exit 1
         done
     done
@@ -240,6 +426,17 @@ slot_classifiers_wired() {
 }
 
 case "${1:-}" in
+    killswitch)
+        command -v ks_own_rows >/dev/null || exit 1
+        case "$2" in
+            status)
+                if [ -f "$KS_FLAG" ]; then echo enabled=1; else echo enabled=0; fi
+                if [ -f "$KS_DIRECT" ]; then echo direct_override=1; else echo direct_override=0; fi
+                slot_rules_show | ks_own_rows || : ;;
+            on|off|apply|allow-direct|clear-direct|handoff) slot_routes '' '' "$2" "$3" "$4" ;;
+            *) exit 2 ;;
+        esac
+        exit $? ;;
     slot-rules) slot_routes ''; exit $? ;;
     slot-off-clean) slot_off_clean; exit $? ;;
     slot-wired)
@@ -273,12 +470,16 @@ if [ "$UNWIRE" = 0 ]; then
        iptables -t mangle -C OUTPUT -j VPN_EXCLUDE 2>/dev/null &&
        iptables -t mangle -C VPN_EXCLUDE -j VPN_ENDPOINT 2>/dev/null &&
        slot_classifiers_wired ''; then
-        slot_routes '' && slot_firewall_repair && ct_mark_save on
+        slot_routes '' '' '' existing repair && slot_firewall_repair
         exit $?
     fi
 fi
 
-[ "$UNWIRE" = 1 ] || slot_routes '' || exit 1
+# Slot-only replay must preserve FAILOPEN. Plain apply admits pref 99 under
+# the same lock as the exit lookups, before changing any packet writer.
+_main=existing
+case "$1:$MAIN_ADMITTED" in slot-*:*) ;; *:1) _main=main ;; esac
+[ "$UNWIRE" = 1 ] || slot_routes '' '' '' "$_main" || exit 1
 
 # Protect reverse NAT replies before installing any destination marks.
 if command -v ipt_reply_guard >/dev/null 2>&1; then
@@ -387,9 +588,11 @@ for set in enodia_list iplist_set grp_vpn enodia_ip_vpn geo_vpn; do
         # чистим прежние копии (и старый аппенд-MARK, и MARK+ACCEPT) — идемпотентность
         while iptables -t mangle -D PREROUTING -m set --match-set "$set" dst -j ACCEPT 2>/dev/null; do :; done
         while iptables -t mangle -D PREROUTING -m set --match-set "$set" dst -j MARK --set-mark $FWMARK 2>/dev/null; do :; done
+        while iptables -t mangle -D PREROUTING -m set --match-set "$set" dst -j MARK --set-mark $FWMARK$PBR_SUFFIX 2>/dev/null; do :; done
         # Циклом, как в PREROUTING выше: одиночный `-D` снял бы РОВНО ОДИН дубль, а накопиться их
         # может сколько угодно (каждый прогон ядра до появления этой чистки добавлял свой).
         while iptables -t mangle -D OUTPUT -m set --match-set "$set" dst -j MARK --set-mark $FWMARK 2>/dev/null; do :; done
+        while iptables -t mangle -D OUTPUT -m set --match-set "$set" dst -j MARK --set-mark $FWMARK$PBR_SUFFIX 2>/dev/null; do :; done
         [ "$UNWIRE:$MAIN_ADMITTED" = 0:1 ] || continue
         # позиция первой miwifi/ipt_compiler-инспекции (её NFQUEUE стирает fwmark)
         mpos=$(iptables -t mangle -nL PREROUTING --line-numbers 2>/dev/null | awk '/miwifi|ipt_compiler|NFQUEUE/{print $1; exit}')
@@ -397,32 +600,30 @@ for set in enodia_list iplist_set grp_vpn enodia_ip_vpn geo_vpn; do
             # ВЫШЕ miwifi: сперва ACCEPT на позицию mpos, затем MARK перед ним
             # (итог: MARK(mpos), ACCEPT(mpos+1) — оба выше инспекции Xiaomi)
             iptables -t mangle -I PREROUTING "$mpos" -m set --match-set "$set" dst -j ACCEPT || exit 1
-            iptables -t mangle -I PREROUTING "$mpos" -m set --match-set "$set" dst -j MARK --set-mark $FWMARK || exit 1
+            iptables -t mangle -I PREROUTING "$mpos" -m set --match-set "$set" dst -j MARK --set-mark $FWMARK$PBR_SUFFIX || exit 1
         else
-            iptables -t mangle -A PREROUTING -m set --match-set "$set" dst -j MARK --set-mark $FWMARK || exit 1
+            iptables -t mangle -A PREROUTING -m set --match-set "$set" dst -j MARK --set-mark $FWMARK$PBR_SUFFIX || exit 1
         fi
-        iptables -t mangle -A OUTPUT -m set --match-set "$set" dst -j MARK --set-mark $FWMARK
+        iptables -t mangle -A OUTPUT -m set --match-set "$set" dst -j MARK --set-mark $FWMARK$PBR_SUFFIX
     fi
 done
-# Save the original-direction mark for scoped connection retirement.
-if command -v ct_mark_save >/dev/null 2>&1; then
-    if [ "$UNWIRE" = 1 ]; then ct_mark_save off; else ct_mark_save on; fi
+if [ "$UNWIRE" = 1 ]; then
+    if command -v ct_mark_save >/dev/null 2>&1; then ct_mark_save off; fi
+    slot_routes '2 3 4 5 6 7'
 fi
-if [ "$UNWIRE" = 1 ]; then slot_routes '2 3 4 5 6 7'; fi
 
 # Slot replay keeps the main transport's current lookup, including during FAILOPEN.
-case "$1" in slot-repair|slot-replay) ;; *) ip rule del fwmark $FWMARK table $TABLE 2>/dev/null ;; esac
+case "$1:$UNWIRE:$MAIN_ADMITTED" in slot-*:*) ;; *:1:*|*:0:0) ip rule del fwmark $FWMARK/0xffffffff table $TABLE 2>/dev/null; ip rule del fwmark $FWMARK$PBR_SUFFIX table $TABLE 2>/dev/null ;; esac
 if [ "$UNWIRE" = 1 ]; then
     # Саму table $TABLE не чистим: default в ней — собственность несущей, её снимает
     # transport.sh down (uninstall.sh зовёт его ПЕРЕД нами). Здесь только правила ядра.
     echo "[mark-core] маркировка СНЯТА (правила ядра и ip rule убраны; сеты и default в table $TABLE — не наша забота)"
     exit 0
 fi
-case "$1:$MAIN_ADMITTED" in slot-*:*) ;; *:1) ip rule add fwmark $FWMARK table $TABLE pref 99 || exit 1 ;; esac
 
 # Plain main apply can race Off. Exit replay holds the settle lock throughout.
 if [ "${1#slot-}" = "${1:-}" ] && [ "$MAIN_ADMITTED" = 1 ] && [ -f "$ENODIA_STATE/.vpn-off" ]; then
-    ip rule del fwmark $FWMARK table $TABLE 2>/dev/null
+    ip rule del fwmark $FWMARK/0xffffffff table $TABLE 2>/dev/null; ip rule del fwmark $FWMARK$PBR_SUFFIX table $TABLE 2>/dev/null
     [ -z "$(sh "$SLOTS_SH" list-admitted 2>/dev/null)" ] || exec sh "$ENODIA_DIR/mark-core.sh" slot-replay
     exec sh "$ENODIA_DIR/mark-core.sh" unwire
 fi

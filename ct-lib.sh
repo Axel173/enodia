@@ -57,9 +57,9 @@ ct_flush() {
 # flap are the exit's own (its mark) and the carriers riding it as a road (`ip rule to <server> lookup 100N`).
 #
 # HOW A FLOW IS TOLD APART AFTER THE FACT. The packet mark (MARK 0xN in mangle) lives on packets, not on the connection; the ct
-# mark is the connection's. ONE rule copies the low byte of the packet mark into the ct mark on every ORIGINAL-direction packet
+# mark is the connection's. ONE rule copies the route bits of the packet mark into the ct mark on every ORIGINAL-direction packet
 # (mangle POSTROUTING, the last hook every forwarded and local packet passes — after any MARK+ACCEPT pair, so no family of rules
-# changes). Original direction only: a reply carries mark 0 and would wipe the flow's mark. The low byte only: our marks are
+# changes). Original direction only: a reply carries mark 0 and would wipe the flow's mark. The route bits only: our marks are
 # 0x1 (main) and 0x2..0xN (exits); nfqws's own 0x40000000 and anything the stock puts above stay out. Measured 20.10.2026: BE7000
 # (5.4, iptables 1.6.2, conntrack 1.4.4) and AX3600 (4.4) take the rule; the ct mark was free on both (every entry mark=0).
 #
@@ -70,38 +70,54 @@ ct_flush() {
 #
 # WHO STILL FLUSHES GLOBALLY, AND WHY: a transport switch, FAILOPEN, «Отключить VPN» and repair change more than one path at once
 # (the DoH anchors' mark form, the tunnel resolver's route, every rule) — unmarked flows move there too; zapret marks nothing.
-CT_MARK_MASK=0xff
+if [ -z "${PBR_MASK:-}" ] && [ -f "$ENODIA_DIR/ip-lib.sh" ]; then
+    _pbr_only=1; . "$ENODIA_DIR/ip-lib.sh"; unset _pbr_only
+fi
+CT_MARK_MASK=${PBR_MASK:-0xff}  # partial upgrade without ip-lib
 # The rule goes in through ipt-lib.sh's wait for the xtables lock (ENODIA_DIR is the includer's, as for doh-lib/slot-tun-lib): a
 # lock held by a stock cron would otherwise refuse it silently — and every scoped flush would fall back to the global one.
 if ! command -v _ipt_wait_probe >/dev/null 2>&1 && [ -f "$ENODIA_DIR/ipt-lib.sh" ]; then
     . "$ENODIA_DIR/ipt-lib.sh"
 fi
 CT_SAVE_CHAIN=POSTROUTING
-CT_SAVE_SPEC="-m conntrack --ctdir ORIGINAL -m comment --comment enodia-ctmark -j CONNMARK --save-mark --nfmask $CT_MARK_MASK --ctmask $CT_MARK_MASK"
+CT_SAVE_BASE="-m conntrack --ctdir ORIGINAL -m comment --comment enodia-ctmark -j CONNMARK --save-mark"
+CT_SAVE_SPEC="$CT_SAVE_BASE --nfmask $CT_MARK_MASK --ctmask $CT_MARK_MASK"
+CT_SAVE_OLD="$CT_SAVE_BASE --nfmask 0xff --ctmask 0xff"
 
-# ct_mark_save on|off|check — the ONLY owner of that rule. `on` (mark-core, every wiring) keeps it FIRST in the chain: zapret's
+# ct_mark_save — the ONLY owner of that rule. `on` (mark-core, every wiring) keeps it FIRST in the chain: zapret's
 # wiring inserts its NFQUEUE at 1 too (after mark-core at boot), and NFQUEUE's verdict ends the chain for the packets it takes — a
 # rule found lower is moved back to the top (review s.153 r1). `off` (mark-core unwire) removes every copy. `check` answers 0 only
 # when the rule is there; any other answer of `-C` (lock, no module) is «not there» — the safe direction.
 ct_mark_save() {
+	# The previous low-byte save used the same comment. A second copy lower
+	# in the chain can still overwrite AX class bit 5, so check the whole dump.
 	case "$1" in
-		on)    case "$(iptables -t mangle -S "$CT_SAVE_CHAIN" 2>/dev/null | sed -n 2p)" in *"--comment enodia-ctmark "*) return 0 ;; esac
-		       while iptables -t mangle -D "$CT_SAVE_CHAIN" $CT_SAVE_SPEC 2>/dev/null; do :; done
-		       iptables -t mangle -I "$CT_SAVE_CHAIN" 1 $CT_SAVE_SPEC 2>/dev/null ;;
-		off)   while iptables -t mangle -D "$CT_SAVE_CHAIN" $CT_SAVE_SPEC 2>/dev/null; do :; done; return 0 ;;
-		check) iptables -t mangle -C "$CT_SAVE_CHAIN" $CT_SAVE_SPEC 2>/dev/null ;;
+		on|ready)
+		       _ct_dump=$(iptables -t mangle -S "$CT_SAVE_CHAIN" 2>/dev/null)
+		       _ct_first=$(printf '%s\n' "$_ct_dump" | sed -n 2p)
+		       case "$_ct_first" in *"--comment enodia-ctmark "*)
+		           if [ "$(printf '%s\n' "$_ct_dump" | grep -c enodia-ctmark)" = 1 ] && ct_mark_save check; then return 0; fi ;;
+		       esac
+		       [ "$1" != ready ] || return 1 ;;
+		# Handoff removes only the masked spec. Require a conclusive -C miss after deletion.
+		retire) ipt_delete_all mangle "$CT_SAVE_CHAIN" $CT_SAVE_SPEC; return $? ;;
+		off)   ;;
+		check) iptables -t mangle -C "$CT_SAVE_CHAIN" $CT_SAVE_SPEC 2>/dev/null; return $? ;;
 		*)     return 1 ;;
 	esac
+	while iptables -t mangle -D "$CT_SAVE_CHAIN" $CT_SAVE_OLD 2>/dev/null; do :; done
+	while iptables -t mangle -D "$CT_SAVE_CHAIN" $CT_SAVE_SPEC 2>/dev/null; do :; done
+	[ "$1" = off ] || iptables -t mangle -I "$CT_SAVE_CHAIN" 1 $CT_SAVE_SPEC 2>/dev/null
 }
 
 # TCP REDIRECT terminates on INPUT, so it never reaches the forwarded mark save.
-# Store the same low byte before permitting the original half of a redirected flow.
+# Store the same route bits before permitting the original half of a redirected flow.
 ct_redirect_save() {
 	_ctr_op=$1; _ctr_chain=$2; shift 2
 	iptables "$_ctr_op" "$_ctr_chain" "$@" -j CONNMARK --save-mark --nfmask "$CT_MARK_MASK" --ctmask "$CT_MARK_MASK"
 }
 
-# ct_flush_mark <mark> — the flows whose ct mark (its low byte) is <mark>.
+# ct_flush_mark <mark> — the flows whose ct mark (its route bits) is <mark>.
 ct_flush_mark() {
 	[ -n "$1" ] || return 0
 	if _ct_have_tool; then conntrack -D --mark "$1/$CT_MARK_MASK" >/dev/null 2>&1 || true; return 0; fi
@@ -121,9 +137,14 @@ slot_rules_show() {
 
 # IP rule selectors shared by mark-core, reporting and scoped retirement. Prefs 110–115 are hop positions.
 slot_rule_rows() {
-	awk -v id="$1" '$2=="from" && $3=="all" && $4=="fwmark" && $5=="0x" id &&
+	awk -v id="$1" -v suffix="$PBR_SUFFIX" -v mode="${2:-}" '$2=="from" && $3=="all" && $4=="fwmark" && NF==7 &&
+		($5=="0x" id suffix || $5=="0x" id || $5=="0x" id "/0xffffffff") &&
 		($6=="lookup" || $6=="table") && $7 ~ /^100[02-7]$/ &&
-		($1=="9" id ":" || $1 ~ /^11[0-5]:$/) {print $1+0, $7}'
+		($1=="9" id ":" || $1 ~ /^11[0-5]:$/) {
+			actual=($5=="0x" id suffix ? suffix : "/0xffffffff")
+			if (mode!="" && actual!=mode) print $1+0, $7, actual
+			else print $1+0, $7
+		}'
 }
 
 slot_route_default() { ip route show table "$1" 2>/dev/null | grep -q '^default[[:space:]]'; }   # not-wan: owned table
@@ -151,7 +172,7 @@ ct_flush_route() (
 	ct_flush_mark "$1"
 	[ -n "$2" ] || return 0
 	_ct_rules=$(slot_rules_show) || return 0
-	printf '%s\n' "$_ct_rules" | awk -v t="$2" '{
+	printf '%s\n' "$_ct_rules" | awk -v t="$2" -v suffix="$PBR_SUFFIX" '{
 		l = ""; m = ""; d = ""
 		for (i = 1; i < NF; i++) {
 			if ($i == "lookup" || $i == "table") l = $(i + 1)
@@ -160,6 +181,7 @@ ct_flush_route() (
 		}
 		if (l != t) next
 		if (NF != 7 || $2 != "from" || $3 != "all" || ($6 != "lookup" && $6 != "table")) next
+		sub("/0xffffffff$|" suffix "$","",m)
 		if ($4 == "fwmark" && m ~ /^0x[2-7]$/ && ($1 == "9" substr(m,3) ":" || $1 ~ /^11[0-5]:$/)) print "m " m
 		if ($4 == "to" && $1 ~ /^8[2-7]:$/ && t == 1000 + ($1-80) && d ~ /^[0-9.]+(\/32)?$/) print "d " d
 	}' | sort -u | while read -r _ctk _ctv; do

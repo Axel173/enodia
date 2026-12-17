@@ -878,7 +878,7 @@ ensure_cache() {
 # Как в groups.sh: mark-core ставит MARK для СУЩЕСТВУЮЩЕГО сета (с логикой «выше miwifi/NFQUEUE» —
 # дублировать её нельзя, это ядро). Сет создаётся тут, до этого правила нет → зовём mark-core.
 wire_rules() {
-	iptables -t mangle -C PREROUTING -m set --match-set "$SET_VPN" dst -j MARK --set-mark 0x1 2>/dev/null \
+	iptables -t mangle -C PREROUTING -m set --match-set "$SET_VPN" dst -j MARK --set-mark 0x1$PBR_SUFFIX 2>/dev/null \
 		|| iptables -t mangle -C PREROUTING -m set --match-set "$SET_VPN" dst -j ACCEPT 2>/dev/null \
 		|| sh "$ENODIA_DIR/mark-core.sh" >/dev/null 2>&1 || true
 	sh "$ENODIA_DIR/apply-bypass.sh" set-dst-ensure "$SET_OUT" >/dev/null 2>&1 || true

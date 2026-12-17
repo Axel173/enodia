@@ -206,10 +206,11 @@ pj_vpn_admit() (
 	fi
 	if _pj_select=$(pj_selection_kind "$PJ_KIND"); then
 		_pj_prc=0
-		pj_vpn_invoke vpn_action_prepare "$_pj_select" >/dev/null 2>&1 || _pj_prc=$?
+		_pj_detail=$(pj_vpn_invoke vpn_action_prepare "$_pj_select" 2>/dev/null) || _pj_prc=$?
 		if [ "$_pj_prc" != 0 ] || ! pj_vpn_ticket starting "$_pj_self" "$_pj_ref"; then
 			# rc 4 = transport.sh::selection_locked: another switch holds the carrier — the list is fine, only the moment is not.
 			if [ "$_pj_prc" = 4 ]; then _pj_message='Роутер занят другой операцией — попробуйте через минуту'
+			elif [ "$_pj_prc" = 1 ] && [ -n "$_pj_detail" ]; then _pj_message=$_pj_detail
 			else _pj_message='Не удалось подготовить выбор сервера. Обновите список и повторите.'; fi
 			pj_selection_cancel "$_pj_message"
 			pj_vpn_error "$_pj_message"; return

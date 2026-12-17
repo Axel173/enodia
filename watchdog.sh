@@ -137,6 +137,7 @@ command -v doh_rearm_due >/dev/null 2>&1 || doh_rearm_due() { return 0; }   # li
 if [ -f "$ENODIA_DIR/nf-i18n.sh" ]; then . "$ENODIA_DIR/nf-i18n.sh"; fi
 command -v nf_lang >/dev/null 2>&1 || nf_lang() { echo ru; }
 NF_LANG=$(nf_lang)
+ks_emit() { KS_RU= KS_EN= KS_MODE_RU= KS_MODE_EN=; [ ! -f "$ENODIA_STATE/.killswitch" ] || ks_notice; }
 
 # Пороги можно переопределить через окружение (для тюнинга и тестов):
 #   HS_DEAD=10 sh watchdog.sh   — заставит счесть VPS мёртвым
@@ -306,6 +307,73 @@ uses_marking() {
 command -v carrier_iface >/dev/null 2>&1 || carrier_iface() { ip route show table "100${1:-0}" 2>/dev/null | awk '/^default/{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}'; }
 carrier_route_dev() {   # тело — отдельной строкой: стенд failopen-direct вырезает функцию по `^}`
     carrier_iface
+}
+
+# Keep the consecutive misses and their baseline together in RAM per carrier.
+# Main already waits on its first miss (SUSPECT). Exits sample on healthy probes.
+# Even large REDIRECT deltas can be local replies to retries against a dead upstream.
+wd_load_defer() {   # transport, exit id (0 main), first or probe status
+    case "$1" in
+        xray|hy2|byedpi) _wld_dev=xtun; [ "$2" = 0 ] || _wld_dev=xtun$2 ;;
+        trusttunnel) _wld_dev=tt$2 ;;
+        *) return 1 ;;
+    esac
+    _wld_file=$XSTATE.flow.$2
+    case "$3" in
+        first) _wld_count=1 ;;
+        0) _wld_count=0 ;;
+        1)
+            [ -s "$_wld_file" ] && read -r _wld_count _wld_old < "$_wld_file" || return 1
+            # Consume the sample before recovery can re-raise this very interface.
+            # Only a deferred miss below publishes a successor. Miss three must proceed.
+            printf '' > "$_wld_file" || return 1
+            case "$_wld_count" in 0|1) ;; *) return 1 ;; esac ;;
+        *) return 1 ;;
+    esac
+    _wld_dir=/sys/class/net/$_wld_dev
+    if ! { read -r _wld_idx < "$_wld_dir/ifindex" && read -r _wld_rx < "$_wld_dir/statistics/rx_bytes" &&
+           read -r _wld_tx < "$_wld_dir/statistics/tx_bytes"; } 2>/dev/null; then
+        [ ! -f "$_wld_file" ] || : > "$_wld_file"
+        return 1
+    fi
+    # Forwarded TCP may bypass xtun. Read the accounting owner's generation and raw
+    # counters once per tick, without consuming the panel's five-minute baseline.
+    _wld_gen=-; _wld_xr=0; _wld_xt=0
+    if [ "$1" = xray ] && command -v xrd_requested >/dev/null 2>&1 && xrd_requested &&
+        command -v xrd_usage >/dev/null 2>&1; then
+        if [ -z "$WD_XRD_SAMPLED" ]; then WD_XRD=$(xrd_usage /dev/null); WD_XRD_SAMPLED=1; fi
+        _wld_key=x$2; [ "$2" != 0 ] || _wld_key=x1
+        while read -r _wld_row _wld_gen _wld_xr _wld_xt _wld_rest; do
+            [ "$_wld_row" != "$_wld_key" ] || break
+        done <<EOF
+$WD_XRD
+EOF
+        if [ "$_wld_row" != "$_wld_key" ]; then _wld_gen=-; _wld_xr=0; _wld_xt=0; fi
+    fi
+    _wld_sample="$1 $_wld_idx ${up:-$(up_secs)} $_wld_rx $_wld_tx $_wld_gen $_wld_xr $_wld_xt"
+    if [ "$3" != 1 ]; then
+        printf '%s %s\n' "$_wld_count" "$_wld_sample" > "$_wld_file"
+        return 1
+    fi
+    # Strict admission also refuses unknown MemAvailable. Only a measured shortage
+    # below its 16 MiB floor is evidence of starvation.
+    command -v daemon_ram_room >/dev/null 2>&1 || return 1
+    daemon_ram_room 0 strict 16384 && return 1
+    [ -n "$_drm" ] || return 1
+    [ "$(carrier_iface "$2")" = "$_wld_dev" ] || return 1
+    # Byte counters can exceed shell integers. Require 64 KiB in EACH direction
+    # on the same path, without mixing TUN retries and REDIRECT replies.
+    printf '%s\n' "$_wld_old" "$_wld_sample" | awk '
+        NF!=8 || $2 !~ /^[0-9]+$/ || $3 !~ /^[0-9]+$/ || $4 !~ /^[0-9]+$/ || $5 !~ /^[0-9]+$/ ||
+            $7 !~ /^[0-9]+$/ || $8 !~ /^[0-9]+$/ { exit 1 }
+        NR==1 { k=$1; i=$2; t=$3; r=$4; s=$5; g=$6; a=$7; b=$8; next }
+        NR==2 && $1==k && $2==i && $3>=t && $3-t<=300 {
+            busy=($4-r>=65536 && $5-s>=65536) || ($6!="-" && ("x" $6)==("x" g) && $7-a>=65536 && $8-b>=65536)
+        }
+        END { exit !busy }' || return 1
+    printf '%s %s\n' "$((_wld_count + 1))" "$_wld_sample" > "$_wld_file" || return 1
+    log "$1 health ($_wld_dev): перегрузка, не сбой — трафик идёт, проверю на следующем тике"
+    return 0
 }
 # `iptables -C`. ГРАБЛЯ (июль 2026): на стоке iptables 1.6.2 берёт /run/xtables.lock, а стоковые
 # демоны Xiaomi (sp_check.sh */5, mobile_accel.sh */3, startscene_crontab.lua ежеминутно, mipctld,
@@ -682,14 +750,14 @@ alt_road_failed() {
     off_bail "снятия $TRANSPORT при отказе дороги"
     echo FAILOPEN > "$STATE"; echo FAILED > "$XSTATE"
     printf '%s\n' "$_road_episode" > "$ROAD_FO"
-    wd_switch_drop
-    log "$TLABEL: не отвечает дорога через выход №$_wroad → прямой режим, без смены сервера"
+    wd_switch_drop; ks_emit
+    log "$TLABEL: не отвечает дорога через выход №$_wroad → ${KS_MODE_RU:-прямой режим}, без смены сервера"
     if [ "$NF_LANG" = en ]; then
-        failopen_mail "BE7000: the road to the VPN server is down, direct mode" \
-            "$TLABEL uses exit #$_wroad to reach its server. The router switched to direct mode and will retry the same server when the exit works again."
+        failopen_mail "BE7000: the road to the VPN server is down, ${KS_MODE_EN:-direct mode}" \
+            "$TLABEL uses exit #$_wroad to reach its server. ${KS_EN:-The router switched to direct mode and will retry the same server when the exit works again.}"
     else
-        failopen_mail "BE7000: дорога к серверу VPN не отвечает, прямой режим" \
-            "$TLABEL едет через выход №$_wroad. Роутер перешёл в прямой режим и вернёт тот же сервер, когда выход заработает."
+        failopen_mail "BE7000: дорога к серверу VPN не отвечает, ${KS_MODE_RU:-прямой режим}" \
+            "$TLABEL едет через выход №$_wroad. ${KS_RU:-Роутер перешёл в прямой режим и вернёт тот же сервер, когда выход заработает.}"
     fi
 }
 # A SILENT WARP ROAD: THE ROUTER RE-PICKS ITS PORT ITSELF. «Handshake passes, data is cut» is how an ISP cuts WARP on a port — and
@@ -1247,6 +1315,7 @@ EOF
             slot_retry_wait "$sid" "$st" && ! ip link show "xtun$sid" >/dev/null 2>&1 && continue
             _rc=2
             [ -f "$TRANSPORT_SH" ] && { sh "$TRANSPORT_SH" slot-health "$sid" >>"$LOG" 2>&1; _rc=$?; }
+            wd_load_defer "$st" "$sid" "$_rc" && continue
             if [ "$_rc" = 0 ]; then
                 rm -f "$SLOT_RETRY.$sid"
                 slot_back_event "$sid" "$scfg"       # жив по пробе: объявленное падение закрыто (переподъём ниже — ещё не вердикт)
@@ -1305,6 +1374,7 @@ EOF
             slot_retry_wait "$sid" "$st" && ! ip link show "$_slot_health_if" >/dev/null 2>&1 && continue    # снят (мёртвый путь через туннель или сервер) — ждём паузу до подъёма
             go_defer_wait "slot$sid" && ! ip link show "$_slot_health_if" >/dev/null 2>&1 && continue
             _sh_out=$(sh "$TRANSPORT_SH" slot-health "$sid" 2>&1); _rc=$?
+            wd_load_defer "$st" "$sid" "$_rc" && continue
             [ "$_rc" != 0 ] && [ "$_rc" != 4 ] && [ "$_rc" != 5 ] || { [ -z "$_sh_out" ] || printf '%s\n' "$_sh_out" >>"$LOG"; }
             [ "$_rc" = 0 ] && rm -f "$GO_DEFER.slot$sid"
             [ "$_rc" = 0 ] && { rm -f "$SLOT_RETRY.$sid"; slot_back_event "$sid" "$scfg"; continue; }   # выход жив
@@ -1871,13 +1941,14 @@ told_fall_back() {   # $1 what carries now (ru), $2 (en)
 # же — бэкап настроек переносит выбор сервера и правила, но не программы. Ключ тоже общий: два
 # письма об одном и том же за сутки не нужны.
 transport_missing_event() {   # $1 — человекочитаемое имя транспорта
+    ks_emit
     if [ "$NF_LANG" = en ]; then
         notify_ev "transport-missing" 86400 \
             "BE7000: a VPN is selected, but its component is not installed" \
 "The router settings select transport $1, but the program itself is not on the router — this is
 what a move looks like: a settings backup carries the server choice and the rules, but not the
 programs (they are two orders of magnitude heavier).
-Right now the router works DIRECTLY: the internet is there, listed sites bypass the VPN.
+${KS_EN:-Right now the router works DIRECTLY: the internet is there, listed sites bypass the VPN.}
 What to do: open the panel at :8088 → «Components» and install $1 — everything comes up by
 itself after that, the settings are already in place."
         return
@@ -1887,7 +1958,7 @@ itself after that, the settings are already in place."
 "В настройках роутера выбран транспорт $1, но самой программы на роутере нет — так бывает после
 переезда: бэкап настроек переносит выбор сервера и правила, а программы (они на два порядка
 тяжелее) не переносит.
-Роутер сейчас работает НАПРЯМУЮ: интернет есть, сайты из списка идут мимо VPN.
+${KS_RU:-Роутер сейчас работает НАПРЯМУЮ: интернет есть, сайты из списка идут мимо VPN.}
 Что сделать: откройте панель :8088 → «Компоненты» и поставьте $1 — дальше всё поднимется само,
 настройки уже на месте."
 }
@@ -3028,6 +3099,11 @@ fo_standing() {
 # разбирает и на `standing` прогнала бы ПОЛНЫЙ ТИК. Меняешь строку — меняй их гард (сверяет стенд).
 [ "$1" = standing ] && { fo_standing; exit 0; }
 
+# Recheck the radio, lease and queue even with all transports off.
+if command -v speed_cap_dispatch >/dev/null 2>&1; then
+    speed_cap_dispatch
+fi
+
 # Не лезем во время ручного переключения страны (switch-vpn.sh держит лок). ВОПРОС «лок жив или
 # протух» задаёт общий предикат `switch_lock_held` (объявлен выше, вместе с SWITCH_STALE): его же
 # спрашивает вердикт, потому что этот гейт у тика ПЕРВЫЙ — молчать о нём значило бы обещать
@@ -3060,7 +3136,14 @@ fi
 date +%s > "$LOCK"
 echo $$ > "$WD_PID"        # «держатель жив?» — вопрос вердикта, см. tick_running
 # Сигнал — ВЫХОД (C121): ловушка без `exit` снимала лок, а тик шёл дальше — следующий тик входил в середину этого.
-trap 'rm -f "$LOCK" "$WD_PID"; wd_switch_drop' EXIT   # лок смены транспорта — только СВОЙ (wd_switch_take)
+wd_exit() {
+    rm -f "$LOCK" "$WD_PID"
+    wd_switch_drop   # лок смены транспорта — только СВОЙ (wd_switch_take)
+    if [ "${up:-0}" -ge "$BOOT_GRACE" ] && [ -f "$ENODIA_STATE/.proto-install.reimage" ] && ! heal_running; then
+        sh "$ENODIA_DIR/packages.sh" reimage-recover </dev/null >>"$LOG" 2>&1 &
+    fi
+}
+trap wd_exit EXIT
 trap 'exit 1' INT TERM HUP PIPE
 
 # Orphan recovery belongs to the switch owner.
@@ -3313,6 +3396,7 @@ if [ -n "$TRANSPORT" ] && [ "$TRANSPORT" != "awg" ] && [ -f "$TRANSPORT_SH" ]; t
     # — the revival blinked once after the told fall, or brought the carrier back with no «VPN восстановлен» (review s.171 r1).
     _xrv=1; if [ "$xcur" = FAILED ]; then _xrv=; fi
     if HEALTH_REVIVE=$_xrv HEV_CHECK=1 sh "$TRANSPORT_SH" health "$TRANSPORT" >>"$LOG" 2>&1; then
+        [ ! -s "$XSTATE.flow.0" ] || printf '' > "$XSTATE.flow.0"
         _xstate_before=$(cat "$STATE" 2>/dev/null)
         if [ "$_xstate_before" != NORMAL ] && uses_marking "$TRANSPORT"; then
             restore_marking && carrier_rule_present || finish 1
@@ -3441,7 +3525,9 @@ if [ -n "$TRANSPORT" ] && [ "$TRANSPORT" != "awg" ] && [ -f "$TRANSPORT_SH" ]; t
     # КРОМЕ несущей, которой НЕТ ВОВСЕ (carrier_absent_unraised): подтверждать нечего, идём сразу
     # в ветку «не поднимали ни разу» ниже — её собственные гейты (интернет, программа, счётчик)
     # остаются. Сценарий 21 в dev/watchdog-tick-test.sh (+ мутант S).
+    if [ "$xcur" = SUSPECT ] && wd_load_defer "$TRANSPORT" 0 1; then finish; fi
     if [ "$xcur" = "HEALTHY" ] && ! carrier_absent_unraised "$TRANSPORT"; then
+        wd_load_defer "$TRANSPORT" 0 first
         echo SUSPECT > "$XSTATE"; episode_reset
         log "$TRANSPORT health: осечка (жду подтверждения на следующем тике)"
         # Резолвер уводим УЖЕ на первой осечке, не дожидаясь подтверждения: ждать нечего — если
@@ -3654,21 +3740,21 @@ To turn $TLABEL back on: panel :8088 -> the VPN card."
                 # return was silent and STATE never left NORMAL (BE6500 tester, 26.10.2026).
                 if [ "$_fb_why" = absent ]; then date +%s > "$FAILOVER_STAMP"; echo FAILOPEN > "$STATE"; fi
                 wd_switch_drop
-                ip=$(ext_ip)
+                ip=$(ext_ip); ks_emit
                 if [ "$NF_LANG" = en ]; then
-                    failopen_mail "BE7000: $TLABEL went down -> direct mode" \
+                    failopen_mail "BE7000: $TLABEL went down -> ${KS_MODE_EN:-direct mode}" \
 "$TLABEL failed the health check (daemon/tunnel/egress probe).
-Auto-failover is off (mode off) and $_fb_en — the router is in DIRECT
+Auto-failover is off (mode off) and $_fb_en — ${KS_EN:-the router is in DIRECT
 mode: traffic and DNS bypass the VPN (if the ISP link is up, the internet works),
-listed sites are unavailable.
+listed sites are unavailable.}
 External IP now: ${ip:-unknown}.
 $_fb_ten"
                 else
-                failopen_mail "BE7000: $TLABEL упал -> прямой режим" \
+                failopen_mail "BE7000: $TLABEL упал -> ${KS_MODE_RU:-прямой режим}" \
 "$TLABEL не прошёл проверку здоровья (демон/туннель/проба egress).
-Авто-failover выключен (режим off), $_fb_ru — роутер в ПРЯМОМ
+Авто-failover выключен (режим off), $_fb_ru — ${KS_RU:-роутер в ПРЯМОМ
 режиме: трафик и DNS идут мимо VPN (если связь с провайдером есть, интернет
-работает), сайты из списка недоступны.
+работает), сайты из списка недоступны.}
 Внешний IP сейчас: ${ip:-неизвестен}.
 $_fb_tru"
                 fi
@@ -3795,21 +3881,21 @@ $_fb_tru"
             wd_switch_drop
             if [ "$xcur" != FAILED ] && [ "$_xsvf" = 0 ]; then
             _xol=$(transport_label "$other")
-            ip=$(ext_ip)
+            ip=$(ext_ip); ks_emit
             if [ "$NF_LANG" = en ]; then
                 if [ "$_xsw" = 1 ]; then _xwhy="$_xol is unreachable as well"; else _xwhy="$_xol failed to come up"; fi
-                failopen_mail "BE7000: $TLABEL and its backups are unreachable -> direct mode" \
+                failopen_mail "BE7000: $TLABEL and its backups are unreachable -> ${KS_MODE_EN:-direct mode}" \
 "$TLABEL went down and none of its backups came up; switching over to $_xol failed too: $_xwhy.
-The router is in DIRECT mode (safety_off): traffic and DNS bypass the VPN — if the ISP link is up,
-the internet works; listed sites are unavailable.
+${KS_EN:-The router is in DIRECT mode (safety_off): traffic and DNS bypass the VPN — if the ISP link is up,
+the internet works; listed sites are unavailable.}
 External IP now: ${ip:-unknown}.
 The watchdog keeps retrying by itself; to bring the VPN back now: panel :8088 -> the VPN card."
             else
                 if [ "$_xsw" = 1 ]; then _xwhy="$_xol тоже недоступен"; else _xwhy="$_xol не поднялся"; fi
-                failopen_mail "BE7000: $TLABEL и резервы недоступны -> прямой режим" \
+                failopen_mail "BE7000: $TLABEL и резервы недоступны -> ${KS_MODE_RU:-прямой режим}" \
 "$TLABEL упал, и ни один его резерв не поднялся; переход на другой протокол тоже не удался: $_xwhy.
-Роутер в ПРЯМОМ режиме (safety_off): трафик и DNS идут мимо VPN — если связь с провайдером есть,
-интернет работает; сайты из списка недоступны.
+${KS_RU:-Роутер в ПРЯМОМ режиме (safety_off): трафик и DNS идут мимо VPN — если связь с провайдером есть,
+интернет работает; сайты из списка недоступны.}
 Внешний IP сейчас: ${ip:-неизвестен}.
 Сторож повторит попытку сам; вернуть VPN сразу: панель :8088 -> карточка VPN."
             fi
@@ -3828,19 +3914,19 @@ The watchdog keeps retrying by itself; to bring the VPN back now: panel :8088 ->
         wd_safety_off
         echo "FAILOPEN" > "$STATE"; echo FAILED > "$XSTATE"
         wd_switch_drop
-        ip=$(ext_ip)
+        ip=$(ext_ip); ks_emit
         if [ "$NF_LANG" = en ]; then
-            failopen_mail "BE7000: $TLABEL and its backups are unreachable -> direct mode" \
-"$TLABEL went down and none of its backups came up. The router is in DIRECT mode
+            failopen_mail "BE7000: $TLABEL and its backups are unreachable -> ${KS_MODE_EN:-direct mode}" \
+"$TLABEL went down and none of its backups came up. ${KS_EN:-The router is in DIRECT mode
 (safety_off): traffic and DNS bypass the VPN — if the ISP link is up, the internet
-works; listed sites are unavailable.
+works; listed sites are unavailable.}
 External IP now: ${ip:-unknown}.
 To bring the VPN back by hand: panel :8088 -> the VPN card."
         else
-        failopen_mail "BE7000: $TLABEL и резервы недоступны -> прямой режим" \
-"$TLABEL упал, и ни один его резерв не поднялся. Роутер в ПРЯМОМ режиме
+        failopen_mail "BE7000: $TLABEL и резервы недоступны -> ${KS_MODE_RU:-прямой режим}" \
+"$TLABEL упал, и ни один его резерв не поднялся. ${KS_RU:-Роутер в ПРЯМОМ режиме
 (safety_off): трафик и DNS идут мимо VPN — если связь с провайдером есть,
-интернет работает; сайты из списка недоступны.
+интернет работает; сайты из списка недоступны.}
 Внешний IP сейчас: ${ip:-неизвестен}.
 Вернуть VPN вручную: панель :8088 -> карточка VPN."
         fi
@@ -3966,22 +4052,22 @@ else
             # …а про лок говорит САМ heal_lock_release: при исчерпанном потолке он его не трогает,
             # и обещание «heal пересоздаст awg0» в этой строке было бы ложью (ревью 4).
             heal_lock_release carrier-lost
-            ip=$(ext_ip)
+            ip=$(ext_ip); ks_emit
             # ЧЕРЕЗ обёртку событий, а не прямым notify: повод повторяемый (демон может падать по
             # OOM раз за разом), а прямое письмо не троттлится и не попадает в «центр уведомлений»
             # панели — человек видел письма, а в истории роутера пусто.
             if [ "$NF_LANG" = en ]; then
-                notify_ev "awg0-down" 3600 "BE7000: awg0 went down — direct mode" \
-"The awg0 interface is gone (the amneziawg-go daemon died or was killed). The router is
+                notify_ev "awg0-down" 3600 "BE7000: awg0 went down — ${KS_MODE_EN:-direct mode}" \
+"The awg0 interface is gone (the amneziawg-go daemon died or was killed). ${KS_EN:-The router is
 temporarily in DIRECT mode: traffic and DNS bypass the VPN (with a live ISP link the
-internet works), listed sites are unavailable.
+internet works), listed sites are unavailable.}
 Auto-recovery of awg0 is running (heal.sh).
 External IP now: ${ip:-unknown}."
             else
-            notify_ev "awg0-down" 3600 "BE7000: awg0 упал — прямой режим" \
-"Интерфейс awg0 исчез (демон amneziawg-go умер/убит). Роутер временно в ПРЯМОМ
+            notify_ev "awg0-down" 3600 "BE7000: awg0 упал — ${KS_MODE_RU:-прямой режим}" \
+"Интерфейс awg0 исчез (демон amneziawg-go умер/убит). ${KS_RU:-Роутер временно в ПРЯМОМ
 режиме: трафик и DNS идут мимо VPN (при живой связи с провайдером интернет
-работает), сайты из списка недоступны.
+работает), сайты из списка недоступны.}
 Идёт авто-восстановление awg0 (heal.sh).
 Внешний IP сейчас: ${ip:-неизвестен}."
             fi
@@ -4106,20 +4192,21 @@ External IP now: ${ip:-unknown}."
             _nr_nexte="From now on I retry rarely — once every $((HEAL_KICK_SLOW / 60)) min."
             [ "$_nr_bk" = 1 ] && _nr_nexte="$_nr_nexte Backup servers are tried in parallel."
             [ "$_nr_cr" = 1 ] && _nr_nexte="$_nr_nexte If that does not help, I switch to another protocol."
+            ks_emit
             if [ "$NF_LANG" = en ]; then
                 notify_ev "awg-noraise" "$NORAISE_THROTTLE" "BE7000: AmneziaWG does not come up — the watchdog stopped recreating it" \
 "awg0 is not being created (attempts in a row: $(heal_kick)), $_nr_heale
 $_nr_whye
-The router is in DIRECT mode right now: listed sites bypass the VPN, and with a live ISP link
-the internet works.
+${KS_EN:-The router is in DIRECT mode right now: listed sites bypass the VPN, and with a live ISP link
+the internet works.}
 $_nr_nexte A config change is noticed at once; new binaries or freed space — at the next retry.
 Panel: :8088 -> the VPN card."
             else
                 notify_ev "awg-noraise" "$NORAISE_THROTTLE" "BE7000: AmneziaWG не поднимается — сторож перестал пересоздавать" \
 "Интерфейс awg0 не создаётся (попыток подряд: $(heal_kick)), $_nr_heal
 $_nr_why
-Роутер сейчас в ПРЯМОМ режиме: сайты из списка идут мимо VPN, и при живой связи с провайдером
-интернет работает.
+${KS_RU:-Роутер сейчас в ПРЯМОМ режиме: сайты из списка идут мимо VPN, и при живой связи с провайдером
+интернет работает.}
 $_nr_next Правку конфига сторож заметит СРАЗУ, а новые бинари или освободившееся место — на
 ближайшей редкой попытке. Панель: :8088 -> карточка VPN."
             fi
@@ -4164,26 +4251,27 @@ if [ "$age" -ge "$HS_DEAD" ]; then
     if rider_road_gate main probe; then
         _wroad=$_rof; main_road_episode
         if [ "$cur" != "FAILOPEN" ]; then
-            log "handshake ${age}с, но сервер едет по дороге (выход №$_wroad), а она лежит → прямой режим; сервер не переключаю — сперва дорога"
+            ks_emit
+            log "handshake ${age}с, но сервер едет по дороге (выход №$_wroad), а она лежит → ${KS_MODE_RU:-прямой режим}; сервер не переключаю — сперва дорога"
             wd_safety_off
             echo "FAILOPEN" > "$STATE"
             active=$(cat "$ACTIVE_NAME" 2>/dev/null)
             if [ "$NF_LANG" = en ]; then
-                failopen_mail "BE7000: the road to the VPN server is down, direct mode" \
+                failopen_mail "BE7000: the road to the VPN server is down, ${KS_MODE_EN:-direct mode}" \
 "Server ${active:-?} rides the road through extra exit #$_wroad, and that exit does not answer.
 The server itself is most likely fine — it is the road that is down, so the router does not
 switch servers.
 
-The router switched to DIRECT mode: traffic and DNS bypass the VPN — if the ISP link is up,
-the internet works; listed sites are temporarily unavailable. The router brings the road
+${KS_EN:-The router switched to DIRECT mode: traffic and DNS bypass the VPN — if the ISP link is up,
+the internet works; listed sites are temporarily unavailable.} The router brings the road
 back up; once it answers, the VPN returns by itself and a second email arrives."
             else
-                failopen_mail "BE7000: дорога к серверу VPN не отвечает, прямой режим" \
+                failopen_mail "BE7000: дорога к серверу VPN не отвечает, ${KS_MODE_RU:-прямой режим}" \
 "Сервер ${active:-?} едет по дороге — через дополнительный выход №$_wroad, — а этот выход не отвечает.
 Сам сервер, скорее всего, исправен: лежит дорога, поэтому роутер сервер не переключает.
 
-Роутер перешёл в ПРЯМОЙ режим: трафик и DNS идут мимо VPN — если связь с провайдером есть,
-интернет работает; сайты из списка временно недоступны. Роутер поднимает дорогу заново;
+${KS_RU:-Роутер перешёл в ПРЯМОЙ режим: трафик и DNS идут мимо VPN — если связь с провайдером есть,
+интернет работает; сайты из списка временно недоступны.} Роутер поднимает дорогу заново;
 когда она ответит, VPN вернётся сам и придёт второе письмо."
             fi
         else
@@ -4280,7 +4368,8 @@ back up; once it answers, the VPN returns by itself and a second email arrives."
             cross_awg_to_other || fo_backoff_bump
         else
             # режим off, либо нет ни awg-резервов, ни другого транспорта — классический fail-open
-            log "VPS МЁРТВ (handshake ${age}с) → прямой режим (режим=$mode, резервов=$nbk)"
+            ks_emit
+            log "VPS МЁРТВ (handshake ${age}с) → ${KS_MODE_RU:-прямой режим} (режим=$mode, резервов=$nbk)"
             wd_safety_off
             echo "FAILOPEN" > "$STATE"
             active=$(cat "$ACTIVE_NAME" 2>/dev/null)
@@ -4288,24 +4377,24 @@ back up; once it answers, the VPN returns by itself and a second email arrives."
             # «vpn-toggle меню → 9» — пункт из времён, когда сервером управляли по SSH. Сейчас
             # сервер меняют в панели, и совет вёл в никуда именно тогда, когда он нужен.
             if [ "$NF_LANG" = en ]; then
-                failopen_mail "BE7000: the VPN went down, direct mode" \
+                failopen_mail "BE7000: the VPN went down, ${KS_MODE_EN:-direct mode}" \
 "The VPS does not answer (last handshake ${age} s ago).
 Config: ${active:-?}.
 
-The router switched to DIRECT mode: traffic and DNS bypass the VPN — if the ISP
-link is up, the internet works; listed sites are temporarily unavailable.
+${KS_EN:-The router switched to DIRECT mode: traffic and DNS bypass the VPN — if the ISP
+link is up, the internet works; listed sites are temporarily unavailable.}
 External IP now: ${ip:-unknown}.
 
 When the VPS comes back, the VPN returns automatically and a second email
 arrives. If the VPS stays down for long — check it, or switch the server:
 panel :8088 -> the VPN card."
             else
-            failopen_mail "BE7000: VPN упал, прямой режим" \
+            failopen_mail "BE7000: VPN упал, ${KS_MODE_RU:-прямой режим}" \
 "VPS не отвечает (последний handshake ${age} сек назад).
 Конфиг: ${active:-?}.
 
-Роутер перешёл в ПРЯМОЙ режим: трафик и DNS идут мимо VPN — если связь
-с провайдером есть, интернет работает; сайты из списка временно недоступны.
+${KS_RU:-Роутер перешёл в ПРЯМОЙ режим: трафик и DNS идут мимо VPN — если связь
+с провайдером есть, интернет работает; сайты из списка временно недоступны.}
 Внешний IP сейчас: ${ip:-неизвестен}.
 
 Когда VPS снова заработает, VPN вернётся автоматически и придёт

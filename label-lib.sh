@@ -29,10 +29,22 @@ lbl_cfg_key() {
 }
 lbl_endpoint_key() { sed -n 's/^key=//p' "$@" 2>/dev/null; }
 lbl_endpoint_hosts() { sed -n 's/^host=//p' "$@" 2>/dev/null; }
+lbl_profile_display() {
+    case "$1" in
+        pool-*|sub-*-pool-*)
+            if printf '%s\n' "$1" | grep -qE '^(sub-[a-z0-9-]+-)?pool-[a-f0-9]{12}(-|$)'; then
+                printf '%s' 'Профиль Xray'
+                return
+            fi ;;
+    esac
+    printf '%s' "$1"
+}
 lbl_endpoint_ips() { sed '/^key=/d; /^host=/d' "$@" 2>/dev/null; }
 LBL_NL='
 '
 
+# Road edits and publication of a path-bound verdict share this lock.
+ROAD_HOLDERS='road\.sh|cgi-bin/(backup|ping|action)|xray-batch\.sh'
 XT_ROAD_LOCK=/tmp/enodia-xray-test.road
 TRY_LOCK=/tmp/enodia-awg-try.lock
 TRY_LOCK_HOLDERS='transport-awg\.sh|road\.sh'
@@ -312,6 +324,16 @@ lbl_conf_mtu() {
     _lcm=$(grep -E '^[[:space:]]*MTU[[:space:]]*=' "$1" 2>/dev/null | head -n 1 | tr -d '\r' | sed 's/^[^=]*=[[:space:]]*//; s/#.*//; s/[[:space:]]*$//')
     case "$_lcm" in ''|0*|*[!0-9]*) return 0 ;; esac
     printf '%s\n' "$_lcm" | cut -c1-5
+}
+
+# Transport padding belongs to the rider's config on both direct and nested paths.
+lbl_conf_s4() {
+    awk -F= '/^[[:space:]]*S4[[:space:]]*=/ {
+        sub(/#.*/, "", $2)
+        if ($2 ~ /^[[:space:]]*[0-9]+[[:space:]]*$/ && $2+0 <= 65535) print $2+0
+        else exit 1
+        exit
+    }' "$1" 2>/dev/null
 }
 
 # Active AmneziaWG config name (`.active`, first line without CR/LF). Shared by road.sh and CGI.

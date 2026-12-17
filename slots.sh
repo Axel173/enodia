@@ -141,8 +141,9 @@ cmd_slot_plan() {
     _sp_legacy="$1"; fallback_downgrading && _sp_legacy=legacy
     _sp_off=0; [ ! -f "$ENODIA_STATE/.vpn-off" ] || _sp_off=1
     [ "$_sp_off:$_sp_legacy" != 1:legacy ] || return 0
-    _sp_rows=$(cmd_list_admitted)
-    _sp_admitted=$(printf '%s\n' "$_sp_rows" | cut -f1 | tr '\n' ' ')
+    _sp_rows=$(cmd_list_admitted) || return 1
+    _sp_admitted=''
+    [ -z "$_sp_rows" ] || { _sp_admitted=$(printf '%s\n' "$_sp_rows" | cut -f1) && _sp_admitted=$(printf '%s\n' "$_sp_admitted" | tr '\n' ' '); } || return 1
     _sp_targets=$(printf '%s\n' "$_sp_rows" | while IFS="$TAB" read -r _spi _spt _spc _spf; do
         slot_tunnel "$_spt" || continue
         if slot_owned_default "$_spi" "$_spt" ||
@@ -261,20 +262,36 @@ cmd_validate_registry() {
     }
 }
 
-# A profile-only archive has no registry to publish. Repair legacy names only in staged rows.
+# A profile-only archive needs a registry write only when it disables an exit.
+restored_slot_refusals() {
+    local _rr_id _rr_nb _rr_t _rr_cfg _rr_fb _rr_en _rr_file _rr_reason
+    while slot_read_row _rr_id _rr_nb _rr_t _rr_cfg _rr_fb _rr_en; do
+        [ "$_rr_t:$_rr_en" = xray:on ] && valid_config "$_rr_cfg" || continue
+        _rr_file="$2/xray-configs/$_rr_cfg.json"
+        [ -n "$2" ] && [ -f "$_rr_file" ] || _rr_file=
+        if ! _rr_reason=$(slot_choice_guard "$_rr_t" "$_rr_cfg" "$_rr_id" "$_rr_file"); then
+            printf 'slot-off\t%s\t%s\n' "$_rr_id" "$_rr_reason"
+        fi
+    done < "$1"
+}
+
+# Repair legacy names only in staged rows.
 publish_restored_registry() {
-    local _reg=$1 _ids _id _name
-    [ "$_reg" = "$SLOTS_FILE" ] && return 0
-    _ids=$(awk -F "$TAB" '$2 == "" {print $1}' "$_reg") || return 1
-    if [ -z "$_ids" ]; then
-        lbl_commit_out "$SLOTS_FILE" cat "$_reg"
-        return $?
+    local _reg=$1 _disabled=$2 _ids='' _id _name
+    if [ "$_reg" = "$SLOTS_FILE" ]; then
+        [ -n "$_disabled" ] || return 0
+    else
+        _ids=$(awk -F "$TAB" '$2 == "" {print $1}' "$_reg") || return 1
     fi
     set --
     for _id in $_ids; do
         _name=$(slot_default_name_b64 "$_id") && [ -n "$_name" ] || return 1
         set -- "$@" -e "s|^${_id}$TAB$TAB|${_id}$TAB${_name}$TAB|"
     done
+    for _id in $_disabled; do
+        set -- "$@" -e "s/^\\(${_id}$TAB\\([^$TAB]*$TAB\\)\\{4\\}\\)on/\\1off/"
+    done
+    [ "$#" -gt 0 ] || { lbl_commit_out "$SLOTS_FILE" cat "$_reg"; return $?; }
     lbl_commit_out "$SLOTS_FILE" sed "$@" "$_reg"
 }
 
@@ -302,7 +319,7 @@ retire_import_carriers() {
     fi
     while IFS="$TAB" read -r _rik_id _rik_kind _rik_cfg _rik_fb; do
         [ -n "$_rik_id" ] || continue
-        case "$_rik_kept" in
+        case " $_rik_kept $2 " in
             *" $_rik_id "*) ;;
             *) awk -F "$TAB" -v id="$_rik_id" -v kind="$_rik_kind" -v cfg="$_rik_cfg" '
                 $1==id && $3==kind && ($4 "")==(cfg "") && $6=="on" {same=1}
@@ -337,11 +354,14 @@ cmd_restore_registry() {   # staged registry, previous contents, [staged off int
         if [ -n "$_srr_holder" ] && [ -f "$ENODIA_DIR/subs-import.sh" ]; then
             sh "$ENODIA_DIR/subs-import.sh" restore-lock "$_srr_holder" || return 1
         fi
-        if retire_import_carriers "$_srr_registry" &&
+        _srr_refusals=$(restored_slot_refusals "$_srr_registry" "$_srr_archive") || return 1
+        _srr_disabled=$(printf '%s' "$_srr_refusals" | cut -f2 | tr '\n' ' ')
+        if retire_import_carriers "$_srr_registry" "$_srr_disabled" &&
            import_exit_files "$_srr_archive" &&
            { [ ! -f "${3:-}" ] || [ -f "$ENODIA_STATE/.vpn-off" ] || : > "$ENODIA_STATE/.vpn-off"; } &&
-           publish_restored_registry "$_srr_registry"; then
+           publish_restored_registry "$_srr_registry" "$_srr_disabled"; then
             _srr_rc=0
+            [ -z "$_srr_refusals" ] || printf '%s\n' "$_srr_refusals"
         elif [ "$_srr_off" = 0 ]; then
             for _srr_id in $_srr_retired; do slot_restore_carrier "$_srr_id"; done
         fi
@@ -583,7 +603,11 @@ slot_report() {   # id, transport, enabled
             if [ "$_health" = up ] && ! sh "$ENODIA_DIR/mark-core.sh" slot-wired "$1" "$2" >/dev/null 2>&1; then
                 printf 'down\tunavailable\n'
             else printf '%s\t%s\n' "$_health" "$_path"; fi ;;
-        *) printf 'direct\tdirect\n' ;;
+        *) if [ -f "$ENODIA_STATE/.killswitch" ]; then
+                command -v ks_has_reject >/dev/null 2>&1 || [ ! -f "$ENODIA_DIR/ks-lib.sh" ] || . "$ENODIA_DIR/ks-lib.sh"
+                if command -v ks_has_reject >/dev/null 2>&1 && ks_has_reject "0x$1"; then printf 'dead\tmain\n'; return; fi
+            fi
+            printf 'direct\tdirect\n' ;;
     esac
 }
 # Machine status: id⇥state⇥installed path for every exit in the registry. The first two columns retain their meaning.
@@ -923,8 +947,11 @@ cmd_key_map() {
         END { for (i = 1; i <= k; i++) print o[i] "\t" h[o[i]] }'
 }
 # Гард назначения конфига ВЫХОДУ (add/set config/enable): занят — отказ причиной. $1 = транспорт,
-# $2 = конфиг, $3 = id выхода (у add — «new»: себя в реестре ещё нет).
-slot_key_guard() {
+# $2 = конфиг, $3 = id выхода (у add — «new»: себя в реестре ещё нет), $4 = staged Xray profile on restore.
+slot_choice_guard() {
+    if [ "$1" = xray ] && [ -f "$ENODIA_DIR/xray-profile-lib.sh" ] &&
+        ( . "$ENODIA_DIR/xray-profile-lib.sh"; command -v xp_file_unsupported_transport >/dev/null 2>&1 &&
+          xp_file_unsupported_transport "${4:-$ENODIA_STATE/xray-configs/$2.json}" && xp_h2_reason ); then return 1; fi
     [ "$1" = awg ] || return 0
     _kg=$(cmd_key_holder "$2" "$3") || return 0
     echo "[slots] $_kg"
@@ -1012,7 +1039,7 @@ cmd_add() {
     valid_slot_name "$name" || return 1
     valid_transport "$t" || { echo "[slots] неизвестный транспорт '$t' (awg|xray|hy2|trusttunnel|byedpi|zapret)"; return 1; }
     valid_config "$cfg" || { echo "[slots] недопустимое имя конфига (буквы, цифры, . _ - или '-')"; return 1; }
-    slot_config_present "$t" "$cfg" && slot_key_guard "$t" "$cfg" new || return 1
+    slot_config_present "$t" "$cfg" && slot_choice_guard "$t" "$cfg" new || return 1
     slot_ram_guard "$t" || return 1
     id=$(slot_free_id) || { echo "$SLOTS_FULL"; return 1; }
     fallback_guard "$id" "$fb" "$t" || return 1
@@ -1125,7 +1152,7 @@ cmd_set() {
     # Сверка ключа — и при смене КОНФИГА, и при смене ТРАНСПОРТА на awg (конфиг тот, что уже записан).
     case "$field" in transport|config)
         [ "$old_en" != on ] || slot_config_present "$old_t" "$old_cfg" || return 1
-        slot_key_guard "$old_t" "$old_cfg" "$id" || return 1 ;;
+        slot_choice_guard "$old_t" "$old_cfg" "$id" || return 1 ;;
     esac
     # Road exit: only AmneziaWG carries a road, and its config must go direct itself (road.sh, one step).
     [ "$field" = transport ] && [ "$old_t" != awg ] && { slot_road_guard "$id" "меняйте транспорт" || return 1; }
@@ -1331,7 +1358,7 @@ cmd_toggle() {
         fi
         # Выход, заведённый ДО гарда (или приехавший импортом бэкапа), мог получить занятый ключ: включение
         # — та же точка назначения, что add/set, и отказывает той же причиной, не трогая реестр.
-        slot_config_present "$_tl_kind" "$_tl_name" && slot_key_guard "$_tl_kind" "$_tl_name" "$id" || return 1
+        slot_config_present "$_tl_kind" "$_tl_name" && slot_choice_guard "$_tl_kind" "$_tl_name" "$id" || return 1
         if [ "$_tl_kind" = awg ]; then slot_road_clash "$id" "$_tl_name" || return 1; fi
         # Already on (a second tab): its daemon runs and is counted in the memory already — no second admission.
         if [ "$(printf '%s' "$_tl" | cut -f6)" != on ]; then slot_ram_guard "$_tl_kind" "$id" || return 1; fi
@@ -1357,6 +1384,7 @@ cmd_unwire() {
         for chain in PREROUTING OUTPUT ENODIA_SLOT_OUT; do
             while iptables -t mangle -D "$chain" -m set --match-set "$sset" dst -j ACCEPT 2>/dev/null; do :; done
             while iptables -t mangle -D "$chain" -m set --match-set "$sset" dst -j MARK --set-mark "0x$id" 2>/dev/null; do :; done
+            while iptables -t mangle -D "$chain" -m set --match-set "$sset" dst -j MARK --set-mark "0x$id$PBR_SUFFIX" 2>/dev/null; do :; done
         done
     done
     [ ! -f "$ENODIA_DIR/mark-core.sh" ] || sh "$ENODIA_DIR/mark-core.sh" slot-unrule "$id" >/dev/null 2>&1 || return 1

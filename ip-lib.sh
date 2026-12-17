@@ -12,6 +12,48 @@
 # `-k`: на старом OpenSSL (1.0.2q, ядро 4.4) сертификат к 1.1.1.1 по IP не всегда валиден; из
 # ответа берём ТОЛЬКО строку IP (не секрет), поэтому проверку сертификата тут можно опустить.
 
+# Packet and connection layout. 0 = direct, 1 = main, 2..7 = exit.
+# miqos owns 0xffff8000 (RC06) or 0xffff0020 (R3600). Even the low byte is shared.
+# Keep the raw ID for comparisons and conntrack. Append PBR_SUFFIX at the kernel boundary.
+PBR_MASK=0x7
+PBR_SUFFIX=/$PBR_MASK
+PBR_READ="(/($PBR_MASK|0xffffffff))?"  # accept pre-upgrade exact selectors too
+PBR_MAIN_RE="^[0-9]+:[[:space:]]+from all fwmark 0x1$PBR_READ (lookup|table) 1000[[:space:]]*$"
+
+# ct-lib and the standalone installer only need the layout. Avoid loading
+# unrelated functions (including ks-lib from a possibly damaged live tree).
+[ "${_pbr_only:-}" != 1 ] || return 0
+
+# Install the lookup before any OUTPUT rule starts preserving stock bits.
+# A successful write is insufficient if the kernel dump lacks the replacement.
+pbr_main_rows() {
+    printf '%s\n' "$1" | awk -v suffix="$PBR_SUFFIX" '
+        $1=="99:" && $2=="from" && $3=="all" && $4=="fwmark" &&
+        ($6=="lookup" || $6=="table") && $7=="1000" && NF==7 {
+            if ($5=="0x1" suffix) have=1
+            else if ($5=="0x1" || $5=="0x1/0xffffffff") old++
+        }
+        END {print have+0,old+0}'
+}
+pbr_main_ensure() {
+    [ -n "$PBR_SUFFIX" ] || return 1
+    if [ "$#" = 0 ]; then _pm_rules=$(ip rule show 2>/dev/null) || return 1; else _pm_rules=$1; fi
+    _pm_rows=$(pbr_main_rows "$_pm_rules") || return 1
+    # Slot replay may upgrade a live lookup, never create one in FAILOPEN.
+    [ "${2:-}" != existing ] || [ "$_pm_rows" != '0 0' ] || return 0
+    if [ "${_pm_rows% *}" != 1 ]; then
+        ip rule add fwmark "0x1$PBR_SUFFIX" table 1000 pref 99 || return 1
+        _pm_rules=$(ip rule show 2>/dev/null) || return 1
+        _pm_rows=$(pbr_main_rows "$_pm_rules") || return 1
+        [ "${_pm_rows% *}" = 1 ] || return 1
+    fi
+    _pm_old=${_pm_rows#* }
+    while [ "$_pm_old" -gt 0 ]; do
+        ip rule del fwmark 0x1/0xffffffff table 1000 pref 99 || return 1
+        _pm_old=$((_pm_old - 1))
+    done
+}
+
 IP_PROBE_TRACE="https://1.1.1.1/cdn-cgi/trace"      # DNS-free дефолт; Cloudflare ∈ iplist_set
 # ВТОРОЙ узел того же trace — ДОПОЛНИТЕЛЬНАЯ попытка, её просят четвёртым аргументом (tries=2).
 # Нужна потому, что промах ОДНОЙ попытки бывает и на живом канале: замерено на AX3600 17.08.2026 —
@@ -203,14 +245,84 @@ _probe_client_rule() {
         -m comment --comment "enodia-client-probe:$_pc_pid" -j "$@"
 }
 _probe_client_drop() {
-    _probe_client_rule -D MARK --set-mark "$_pc_mark" 2>/dev/null
+    _probe_client_rule -D MARK --set-mark "$_pc_mark$PBR_SUFFIX" 2>/dev/null
     _probe_client_rule -D RETURN 2>/dev/null
 }
+
+# IPv4 device for a router-originated lookup with no source or ports supplied.
+ip_route_dev() (
+    export LC_ALL=C
+    _ird_mark=${2:-0}
+    case "$_ird_mark" in
+        0[xX]*) ;;
+        *[!0-9]*) exit 1 ;;
+        *) _ird_mark=${_ird_mark#"${_ird_mark%%[!0]*}"} ;; # Decimal, even with leading zeroes.
+    esac
+    _ird_mark=$(printf '0x%x' "${_ird_mark:-0}" 2>/dev/null) && [ "${#_ird_mark}" -le 10 ] || exit 1
+    if [ "$_ird_mark" = 0x0 ]; then
+        _ird_route=$(ip route get "$1" 2>/dev/null) || exit 1
+    elif ! _ird_route=$(ip route get "$1" mark "$_ird_mark" 2>&1); then
+        # A syntax error must also occur with an unknown keyword.
+        case "$_ird_route" in *mark*|*Usage:*|*need*destination*) ;; *) exit 1 ;; esac
+        _ird_unknown=$(ip route get "$1" enodia-unknown-rtarg "$_ird_mark" 2>&1) && exit 1
+        [ "$(printf '%s\n' "$_ird_unknown" | sed 's/enodia-unknown-rtarg/mark/g')" = "$_ird_route" ] || exit 1
+        _ip_route_dev_rules "$1" "$_ird_mark"
+        exit $?
+    fi
+    printf '%s\n' "$_ird_route" | awk -v dst="$1" '
+        NR==1 && $1==dst { for (i=2; i<NF; i++) if ($i=="dev") { print $(i+1); exit 0 } }
+        NR==1 { exit 1 }'
+)
+
+# BusyBox omits selectors such as not, oif and dport, so even a bare lookup may hide policy.
+_ip_route_dev_rules() (
+    _ird_plain=$(ip route get "$1" 2>/dev/null) || exit 1
+    case "$_ird_plain" in "$1 "*) ;; *) exit 1 ;; esac # Local and broadcast replies have a type prefix.
+    _ird_rules=$(ip rule show 2>/dev/null) || exit 1
+    printf '%s\n' "$_ird_rules" | awk -v dst="$1" -v mark="$2" -v suffix="$PBR_SUFFIX" '
+        BEGIN { split(dst, octet, "."); if (dst=="0.0.0.0" || octet[1]+0>=224) exit 1 }
+        NR==1 { if (NF!=5 || $1!="0:" || $2!="from" || $3!="all" || $4!="lookup" || $5!="local") exit 1; next }
+        NF {
+            if ($1!~/^[0-9]+:$/ || $1+0<prev || $2!="from" || $(NF-1)!="lookup") exit 1
+            prev=$1+0
+            if ($3~/^[0-9.]+(\/[0-9]+)?$/) next # A source-specific rule needs a bound source.
+            if ($3!="all") exit 1
+            match_rule=1; selected=0
+            for (i=4; i<NF-1; i+=2) {
+                v=$(i+1)
+                if ($i=="iif" && v~/^[a-zA-Z0-9_.-]+$/) { if (v!="lo") match_rule=0 }
+                else if ($i=="to") {
+                    sub(/\/32$/,"",v); if (v!~/^[0-9.]+$/) exit 1
+                    selected=1; if (v!=dst) match_rule=0
+                } else if ($i=="fwmark" && v~/^0x[0-9a-f]+(\/0x[0-9a-f]+)?$/) {
+                    sub(/\/0xffffffff$/,"",v)
+                    if (index(v,"/")) {
+                        if (v !~ ("^0x[1-7]" suffix "$")) exit 1
+                        sub(/\/.*/,"",v)
+                    }
+                    selected=1; if (v!=mark) match_rule=0
+                } else exit 1
+            }
+            if (!match_rule) next
+            if (!selected || $NF!~/^[a-zA-Z0-9_.-]+$/ || $NF~/^(all|unspec|local|main|default|0|253|254|255)$/) exit 1
+            cmd="ip -4 route show table " $NF " 2>/dev/null"
+            rc=(cmd | getline route)
+            if (rc>0 && (cmd | getline extra)!=0) exit 1
+            if (close(cmd)!=0 || rc<0) exit 1
+            if (rc==0) next # Empty and not yet created tables both dump empty on BusyBox.
+            n=split(route, f, " ")
+            if (f[1]!="default" || f[2]!="dev" || f[3]!~/^[a-zA-Z0-9_.-]+$/ ||
+                !(n==3 || (n==5 && f[4]=="scope" && f[5]=="link"))) exit 1
+            print f[3]; found=1; exit
+        }
+        END { if (!found) exit 1 }'
+)
+
 probe_client_path() ( # interface, table, mark, optional SOCKS host:port
     if ! command -v ipt_delete_all >/dev/null 2>&1 && [ -f "$ENODIA_DIR/ipt-lib.sh" ]; then . "$ENODIA_DIR/ipt-lib.sh"; fi
     IP_PROBE_END=$(probe_attempt_end) PROBE_EGRESS_LAST=
     ip route show table "$2" | awk -v d="$1" '$1=="default" && $2=="dev" && $3==d {found=1} END {exit !found}' || return 1
-    ip route get 1.1.1.1 mark "$3" | awk -v d="$1" '{for(i=1;i<NF;i++) if($i=="dev" && $(i+1)==d) found=1} END {exit !found}' || return 1
+    [ "$(ip_route_dev 1.1.1.1 "$3")" = "$1" ] || return 1
     if [ -n "${4:-}" ]; then
         # Leave half of the attempt for the marked confirmation. A fast
         # SOCKS winner hands back its unused time and the winning URL.
@@ -229,7 +341,7 @@ probe_client_path() ( # interface, table, mark, optional SOCKS host:port
     _pc_bind="-4 --interface $_pc_src --local-port $_pc_low-$_pc_high"
     trap '_probe_client_drop' EXIT
     trap 'exit 1' INT TERM HUP PIPE
-    _probe_client_rule -I RETURN && _probe_client_rule -I MARK --set-mark "$_pc_mark" || return 1
+    _probe_client_rule -I RETURN && _probe_client_rule -I MARK --set-mark "$_pc_mark$PBR_SUFFIX" || return 1
     no_proxy='*' NO_PROXY='*' IP_PROBE_WIDE=1 probe_egress_ok "$_pc_bind" "$_pc_wait" "${HEALTH_ALT:-1}" "${PROBE_EGRESS_LAST:-${PROBE_EGRESS_HINT:-}}" &&
         iptables -t mangle -nvxL OUTPUT | awk -v tag="enodia-client-probe:$_pc_pid" '$1>0 && $3=="MARK" && index($0,"/* " tag " */") {ok=1} END {exit !ok}'
 )
@@ -394,13 +506,14 @@ carrier_route_matches() {   # expected device; 2 if the kernel read failed
     [ -n "$_crm_routes" ] && printf '%s\n' "$_crm_routes" | awk -v dev="$1" '
         $1!="default" || $2!="dev" || $3!=dev || /(^|[[:space:]])(nexthop|linkdown)([[:space:]]|$)/ {exit 1}'
 }
+if [ -n "${ENODIA_DIR:-}" ] && [ -f "$ENODIA_DIR/ks-lib.sh" ]; then . "$ENODIA_DIR/ks-lib.sh"; fi
 carrier_rule_present() {
     if command -v slot_rules_show >/dev/null 2>&1; then
         _crp_rules=$(slot_rules_show) || return 1
     else
         _crp_rules=$(ip rule show 2>/dev/null) || return 1
     fi
-    printf '%s\n' "$_crp_rules" | grep -qE '^[0-9]+:[[:space:]]+from all fwmark 0x1(/0xffffffff)? (lookup|table) 1000[[:space:]]*$'
+    printf '%s\n' "$_crp_rules" | grep -qE "$PBR_MAIN_RE"
 }
 carrier_iface() {   # optional exit id; the main carrier uses table 1000
     ip route show table "100${1:-0}" 2>/dev/null | awk '/^default/{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}'

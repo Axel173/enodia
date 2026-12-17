@@ -290,10 +290,19 @@ ip_in_net() {
 # ГОСТЕВАЯ «МИМО» — не метка, а правило маршрутизации `from <подсеть> lookup main` с pref НИЖЕ меток
 # (apply-bypass.sh guest-on, pref 90): оно срабатывает раньше любого fwmark, и никакая метка гостевой в
 # туннель не ведёт. GUEST_MAIN=1 — клиент под таким правилом.
-load_marks() {   # $1 = IP клиента
-	MARK_GO=" "; GUEST_MAIN=0; _lmip=$1
-	_lmr=$(slot_rules_show | awk '{ p=$1; sub(/:$/, "", p); f=""; m=""; t=""
+load_marks() {   # $1 = IP клиента, если он уже известен
+	MARK_GO=" "; _lmip=$1
+	_lmraw=$(slot_rules_show); _lmks=""
+	command -v ks_has_own >/dev/null 2>&1 || [ ! -f "$ENODIA_DIR/ks-lib.sh" ] || . "$ENODIA_DIR/ks-lib.sh"
+	if command -v ks_has_own >/dev/null 2>&1 && ks_has_own "$_lmraw"; then
+		_lmks=" $(printf '%s\n' "$_lmraw" | ks_own_rows | awk '$1==117 {print $2}' | tr '\n' ' ')"
+	fi
+	_lmr=$(printf '%s\n' "$_lmraw" | awk -v ks="$_lmks" -v selector="^0x[1-7]$PBR_READ$" '{ p=$1; sub(/:$/, "", p); f=""; m=""; t=""
 		for(i=2;i<=NF;i++){ if($i=="from"){ i++; f=$i } else if($i=="fwmark"){ i++; m=$i } else if($i=="lookup" || $i=="table"){ i++; t=$i } }
+		if(ks!="" && $2=="from" && $3=="all" && $4=="fwmark" && $5 ~ selector){
+			if($1=="116:" && NF==9 && $6=="iif" && $7=="lo") next
+			if($1=="117:" && NF==6 && ($6=="unreachable" || $6=="7")) t="reject"
+		}
 		if(m!=""){ sub(/\/.*/, "", m); print "M " p " " m " " t } else if(f!="" && f!="all" && (t=="main" || t=="254")) print "F " p " " f }')
 	_lmin=""; _lmI=$IFS; IFS='
 '
@@ -304,13 +313,20 @@ load_marks() {   # $1 = IP клиента
 		[ -n "$_lmin" ] || _lmin=$2
 		case "$MARK_GO" in *" $3:"*) continue ;; esac      # у метки действует ПЕРВОЕ правило (вывод — по pref)
 		_lmgo=direct
-		if ip -4 route show table "$4" 2>/dev/null | grep -q '^default'; then   # not-wan: таблица МЕТКИ (1000/100N), а не WAN
+		if [ "$4" = reject ]; then _lmgo=block
+		elif ip -4 route show table "$4" 2>/dev/null | grep -q '^default'; then   # not-wan: таблица МЕТКИ (1000/100N), а не WAN
 			case "$4" in 100[2-7]) _lmgo="slot${4#100}" ;; *) _lmgo=vpn ;; esac
+		else
+			case "$_lmks" in *" $3 "*) continue ;; esac    # guarded mark: walk past empty table
 		fi
 		MARK_GO="$MARK_GO$3:$_lmgo "
 	done
 	IFS=$_lmI
-	[ -n "$_lmin" ] || return 0            # меток нет вовсе — гостевой перебивать нечего
+	load_mark_guest "$_lmip"
+}
+load_mark_guest() {
+	GUEST_MAIN=0; _lmip=$1
+	[ -n "$_lmin" ] && [ -n "$_lmip" ] || return 0
 	IFS='
 '
 	for _lm in $_lmr; do
@@ -324,6 +340,22 @@ load_marks() {   # $1 = IP клиента
 }
 mark_go() {   # $1 = метка (0x1..0x7) → GO = vpn | slotN | direct
 	case "$MARK_GO" in *" $1:"*) GO=${MARK_GO#*" $1:"}; GO=${GO%% *} ;; *) GO=direct ;; esac
+}
+
+# Conntrack already records the winning mark. Read source, mark and LAN port
+# from stdin and return the first port whose flow still has a tunnel route.
+tunnel_flow() {
+	load_marks
+	while read -r _tfip _tfmark _tfport; do
+		mark_go "$_tfmark"
+		case "$GO" in
+			vpn|slot[2-7])
+				load_mark_guest "$_tfip"
+				[ "$GUEST_MAIN" = 0 ] || continue
+				printf '%s\n' "$_tfport"
+				return 0 ;;
+		esac
+	done
 }
 
 # --- ОБХОД ЦЕПОЧЕК ЯДРА ---------------------------------------------------------
@@ -1255,5 +1287,6 @@ case "$1" in
 	              *) case "${4:-}" in *[!A-Za-z0-9._-]*) printf '{"error":"bad ifc"}\n' ;;
 	                 *) cmd_route "$2" "$3" "${4:-}" "${5:-}" "${6:-}" ;; esac ;; esac ;; esac ;;
 	_autostop) _autostop "$2" ;;
+	tunnel-flow) tunnel_flow ;;
 	*)         echo "usage: $0 {start [secs]|stop|status|view <ip> [ifc]|route <цель> <ip> [ifc] [порт] [tcp|udp]}" >&2; exit 1 ;;
 esac

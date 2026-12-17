@@ -71,12 +71,13 @@ command -v jesc >/dev/null 2>&1 || {
 # ниже (с 02.09.2026 выключение переживает ребут), и молча включать VPN при восстановлении мы не
 # вправе: человек увидит выключенный тумблер в панели и включит его сам, если хотел.
 SETTINGS=".vpn-off"                                                                  # глобальный тумблер VPN
+# EXCLUDE: .vpn-off-by is local attribution; importing the flag records backup on the destination.
 SETTINGS="$SETTINGS .failover-mode .failover-escalate .transport-home .failover-home" # режим и failover
 SETTINGS="$SETTINGS .full-tunnel .bypass-ips .bypass-ifaces .bypass-guest"           # «мимо VPN»
 SETTINGS="$SETTINGS .fullvpn-ips .fullvpn-ifaces .fullvpn-guest"                     # «целиком в VPN»
 SETTINGS="$SETTINGS .bypass-dst .vpn-dst .port-rules .keep-vpn-ips .enodia-custom.conf" # правила: IP (оба направления!), порты, исключения из выреза, домены
 SETTINGS="$SETTINGS groups geo/actions.tsv .import-batches"                          # группы правил, гео-категории и журнал пачек импорта (без URL/секретов)
-SETTINGS="$SETTINGS .dhcp-static .dev-names"                                         # закреплённые за устройствами адреса (DHCP-резервации); свои имена устройств
+SETTINGS="$SETTINGS .dhcp-static .dev-names .speed-caps"                                         # закреплённые за устройствами адреса (DHCP-резервации); свои имена устройств
 SETTINGS="$SETTINGS .stock-svc"                                                     # stock service intent and previous firmware flag
 SETTINGS="$SETTINGS .slots .byedpi-args .byedpi-args-s2 .byedpi-args-s3 .byedpi-args-s4 .byedpi-args-s5 .byedpi-args-s6 .byedpi-args-s7"  # доп-выходы и их стратегии десинка
 # `.bin-keep` — ИМЕНА бинарей, закреплённых за роутером. В отличие от соседнего `.bin-store` (тот
@@ -95,9 +96,9 @@ SETTINGS="$SETTINGS .split-runet .notify-off .notify-mute"                      
 SETTINGS="$SETTINGS .doh-on .doh-proto .doh-resolver .doh-auto .doh-nextdns-id"      # шифрованный DNS
 SETTINGS="$SETTINGS .doh-custom-url .doh-custom-sni .doh-custom-ips .doh-custom-dot-port"   # ...и СВОЙ резолвер (адрес + якоря + порт DoT)
 SETTINGS="$SETTINGS .doh-odoh-target .doh-odoh-relay .doh-odoh-custom-target .doh-odoh-custom-relay .doh-odoh-ips"   # ...и ODoH (цель, ретранслятор, их якоря)
-SETTINGS="$SETTINGS .dns-hosts .ipv6-block .tun-mtu .go-memlimit .wired-tso-off"    # DNS-hosts, IPv6-блок, MTU, потолок ОЗУ, TSO проводных портов
+SETTINGS="$SETTINGS .dns-hosts .ipv6-block .tun-mtu .go-memlimit .hev-session-cap .wired-tso-off .killswitch"    # Network settings and protection flags
 SETTINGS="$SETTINGS iplist.conf iplist.custom lists"                                 # списки и их источники
-SETTINGS="$SETTINGS .gh-ref .gh-bin-tag .update-interval .subs-interval"  # обновления
+SETTINGS="$SETTINGS .gh-ref .gh-bin-tag .update-interval .subs-interval .ranking-sched"  # обновления
 SETTINGS="$SETTINGS tasks"                                                           # «Задачи»: registry, scripts (cron lines are derived); variables — full backup only (export below)
 SETTINGS="$SETTINGS sched"                                                           # access schedules: the registry only (actions «now» — .ovr/.all — stay out, export below)
 SETTINGS="$SETTINGS .prefs .panel-layout"                                            # язык, тема, порядок карточек
@@ -122,6 +123,7 @@ SETTINGS="$SETTINGS .stocklogs-mode"                                            
 # EXCLUDE: .selection - private transaction evidence and UI receipt for this router.
 # EXCLUDE: .xray-active.pair .xray-active.restore .hy2-active.pair .hy2-active.restore - legacy recovery evidence.
 # EXCLUDE: .srv-checks .srv-checks.d — кэш проверок серверов
+# EXCLUDE: .srv-ranking .ranking-night — local measurements and nightly switch guard
 # EXCLUDE: .sub-fallbacks — obsolete derived diagnostics from earlier importers
 # EXCLUDE: .slots-unapplied — outstanding rule publication on this router; restore replays the imported exit settings
 # EXCLUDE: .vpn-deactivated — full deactivation belongs to this router, like its suspended schedules
@@ -130,12 +132,14 @@ SETTINGS="$SETTINGS .stocklogs-mode"                                            
 # EXCLUDE: .stock-backup-off — the stock settings backup turned off on THIS router (stock-backup.sh): a fact about this router's
 #          flash and its stock flag; carried to another router it would make heal turn off a copy nobody there chose to lose
 # EXCLUDE: .stocklogs-original — this firmware's exact rotation rule, retained locally for restore
-# EXCLUDE: .chebur .chebur-auto — «второе мнение» шлёт адрес сервера стороннему российскому сервису: включает человек на ЭТОМ роутере, архив — нет
+# EXCLUDE: .chebur .chebur-auto — obsolete local opt-in flags, ignored when restoring old backups
 # EXCLUDE: xray-s*.json hysteria-s*.yaml hev-s*.yaml — рабочие конфиги доп-выходов: плагин собирает их из конфига реестра `.slots` на подъёме выхода и снимает на спуске
+# EXCLUDE: hev-main.yaml — effective main hev config, generated at start.
 # EXCLUDE: awg_setup.log — вывод вендоренного установщика AWG: журнал, а не настройка
 # EXCLUDE: .gh-update-install.log — вывод установщика последнего обновления ЭТОГО роутера: журнал, а не настройка
 # EXCLUDE: .pkg-sums — суммы УСТАНОВЛЕННОГО набора кода (лежит в каталоге кода); на другом роутере — чужой набор
 # EXCLUDE: .bin-sha — кэш хешей СТОЯЩИХ бинарей ЭТОГО роутера (ключ — путь, размер, mtime); на чужом не совпадёт ни строка, а свой пересчитается сам
+# EXCLUDE: .img-probe-deny — кэш отказа пробы образа squashfs-xz ЭТОГО роутера (ядро, sha256); на чужом ядре вердикт свой
 # EXCLUDE: .traffic-last — НЕ история, а СЫРОЙ замер счётчиков /proc/net/dev ЭТОЙ загрузки ЭТОГО
 #   роутера (история — соседний .traffic-daily, он в архиве). Восстановленный, он делает первую же
 #   дельту ложной: traffic-acct.sh сравнивает текущий счётчик с ним и трактует «меньше» как
@@ -200,7 +204,7 @@ SETTINGS="$SETTINGS .stocklogs-mode"                                            
 # taking a second one (its key is in `.subs`, a secret too).
 # .sub-client = how each subscription presents itself to its provider (subs-lib.sh): the app and its HWID — a device identity the
 # provider counts (a restore keeps the router's place instead of taking another slot), so a secret, next to `.subs`.
-SECRETS="awg.conf amnezia_for_awg.conf awg0.conf notify.conf xray.json hysteria.yaml .trusttunnel-active trusttunnel-configs .active .xray-active .hy2-active .transport .subs .sub-names .sub-client .cfg-names .server-favs .cfg-via .warp-reg .sub-picks configs xray-configs hy2-configs server panel-cert.pem panel-key.pem premium"
+SECRETS="awg.conf amnezia_for_awg.conf awg0.conf notify.conf xray.json hysteria.yaml .trusttunnel-active trusttunnel-configs .active .xray-active .hy2-active .transport .subs .sub-names .sub-unusable .sub-client .cfg-names .server-favs .cfg-via .warp-reg .sub-picks configs xray-configs hy2-configs server panel-cert.pem panel-key.pem premium"
 
 # Both directions share a bounded workspace in /tmp on 128 MiB routers. Count the expanded
 # stream without staging a second tar file.
@@ -285,8 +289,8 @@ if [ "$REQUEST_METHOD" = "POST" ]; then
 		rm -f "$_restore_switch"
 		_restore_carriers=0
 	}
-	_restore_stock=
-	trap 'restore_unlock_carriers; rm -rf "$tmp"; case "$_restore_stock" in /tmp/enodia-restore-stock.??????) rm -f "$_restore_stock" ;; esac' EXIT
+	_restore_stock=; _restore_caps=
+	trap 'restore_unlock_carriers; rm -rf "$tmp"; case "$_restore_caps" in ""|failed) ;; *) rm -f "$_restore_caps" ;; esac; case "$_restore_stock" in /tmp/enodia-restore-stock.??????) rm -f "$_restore_stock" ;; esac' EXIT
 	trap 'exit 1' HUP INT TERM PIPE
 	if [ "$raw" = 1 ]; then
 		head -c "$len" > "$tmp/b.tgz" && [ "$(wc -c < "$tmp/b.tgz")" -eq "$len" ] || fail 'Архив получен не полностью. Загрузите файл ещё раз.'
@@ -394,9 +398,21 @@ if [ "$REQUEST_METHOD" = "POST" ]; then
 		[ "$_road_lang" != en ] || fail "Invalid exit registry in the backup."
 		fail "Некорректный реестр выходов в резервной копии."
 	fi
+	# Validate and stage before switch admission. Never invoke the mutating
+	# owner under the switch lock, even if the archive turns VPN off.
+	if [ -e "$tmp/.speed-caps" ]; then
+		if timeout -s KILL -t 2 true 2>/dev/null; then _cap_limit="-t 2"; else _cap_limit=2; fi
+		if timeout -s KILL $_cap_limit sh "$ENODIA_DIR/speed-cap.sh" validate "$tmp/.speed-caps" >/dev/null 2>&1 &&
+			_restore_caps=$(mktemp /tmp/enodia-restore-caps.XXXXXX) &&
+			cat "$tmp/.speed-caps" > "$_restore_caps" && cmp -s "$tmp/.speed-caps" "$_restore_caps"; then :
+		else
+			[ -z "$_restore_caps" ] || rm -f "$_restore_caps"
+			_restore_caps=failed
+		fi
+	fi
 	# Restore uses the config deletion lock order. The road and registry
 	# owners pass the subscription lease back to this CGI for the file copy.
-	for _rf in .slots .cfg-via configs xray-configs hy2-configs trusttunnel-configs .trusttunnel-active .subs .sub-names .sub-client .active .xray-active .hy2-active .transport .vpn-off .failover-home .byedpi-args .byedpi-args-s[2-7] .zapret-args awg.conf awg0.conf amnezia_for_awg.conf xray.json hysteria.yaml; do
+	for _rf in .slots .cfg-via configs xray-configs hy2-configs trusttunnel-configs .trusttunnel-active .subs .sub-names .sub-unusable .sub-client .active .xray-active .hy2-active .transport .vpn-off .failover-home .byedpi-args .byedpi-args-s[2-7] .zapret-args awg.conf awg0.conf amnezia_for_awg.conf xray.json hysteria.yaml; do
 		[ -e "$tmp/$_rf" ] || continue
 		if command -v switch_hold >/dev/null 2>&1; then
 			switch_hold "$_restore_switch" 3 || fail 'Идёт смена транспорта или сервера — повторите восстановление.'
@@ -443,7 +459,7 @@ if [ "$REQUEST_METHOD" = "POST" ]; then
 		if ! _road_drops=$(sh "$ENODIA_DIR/road.sh" import "$tmp" "$$" 2>/dev/null); then
 			restore_unlock_carriers
 			if [ "$_off_before" = 0 ] && [ -f "$ENODIA_STATE/.vpn-off" ]; then
-				sh "$ENODIA_DIR/vpn-toggle.sh" off >/dev/null 2>&1
+				sh "$ENODIA_DIR/vpn-toggle.sh" off backup >/dev/null 2>&1
 			fi
 			rm -rf "$tmp"
 			[ "$_road_lang" != en ] || fail "Roads and exits were only partially restored. Retry the import."
@@ -458,8 +474,15 @@ if [ "$REQUEST_METHOD" = "POST" ]; then
 	# The router's registry (tag⇥link) BEFORE the archive lays its own: `.sub-client` after the loop keeps the lines of the
 	# subscriptions an older archive brings back unchanged.
 	if [ -f "$ENODIA_STATE/.subs" ]; then cut -f1,2 "$ENODIA_STATE/.subs" > "$tmp/.subs-was" 2>/dev/null; else : > "$tmp/.subs-was"; fi
+	# Publish the subscription sidecar whole before the archive can reuse its tags.
+	if [ -e "$tmp/.sub-unusable" ]; then
+		[ -f "$tmp/.sub-unusable" ] &&
+			( umask 077; lbl_commit_out "$ENODIA_STATE/.sub-unusable" cat "$tmp/.sub-unusable" ) ||
+			fail 'Не удалось восстановить список несовместимых серверов подписок.'
+		restored=$((restored+1))
+	fi
 	# a FULL backup (any secret in it) carries a task's variables when the task has any: there, a task without them has none
-	_tfull=0; for _sf in $SECRETS; do [ -e "$tmp/$_sf" ] && { _tfull=1; break; }; done
+	_tfull=0; _restore_ks=''; for _sf in $SECRETS; do [ -e "$tmp/$_sf" ] && { _tfull=1; break; }; done
 	for f in $SETTINGS $SECRETS; do
 		[ -e "$tmp/$f" ] || continue
 		# «Задачи»: the OWNER merges a task whole (settings, script, variables of one id), keeps the router's variables for a settings
@@ -471,6 +494,7 @@ if [ "$REQUEST_METHOD" = "POST" ]; then
 				&& restored=$((restored+1))
 			continue
 		fi
+		[ "$f" != .speed-caps ] || continue
 		if [ "$f" = .stock-svc ]; then
 			# Only the restore worker starts or stops stock processes. A detected archive
 			# member is pending until its owner reports the individual choices.
@@ -481,7 +505,14 @@ if [ "$REQUEST_METHOD" = "POST" ]; then
 			continue
 		fi
 		case "$f" in
-			sched|awg0.conf) continue ;;
+			sched|awg0.conf|.sub-unusable) continue ;;
+			.subs)
+				[ -f "$tmp/.subs" ] && ( umask 077; lbl_commit_out "$ENODIA_STATE/.subs" cat "$tmp/.subs" ) ||
+					fail 'Не удалось восстановить подписки.'
+				if [ ! -e "$tmp/.sub-unusable" ]; then
+					rm -f "$ENODIA_STATE/.sub-unusable" || fail 'Не удалось удалить прежний список несовместимых серверов подписок.'
+				fi
+				restored=$((restored+1)); continue ;;
 			awg.conf|amnezia_for_awg.conf|.active|xray.json|.xray-active|hysteria.yaml|.hy2-active|.trusttunnel-active|.failover-home)
 				restored=$((restored+1)); continue ;;
 			configs|xray-configs|hy2-configs|trusttunnel-configs)
@@ -531,6 +562,25 @@ if [ "$REQUEST_METHOD" = "POST" ]; then
 			continue   # restored together by the road and slot owners below
 		elif [ "$f" = .warp-reg ] && [ -f "$ENODIA_DIR/warp.sh" ]; then
 			continue   # the records of WARP registrations — AFTER the loop too (warp.sh import merges by key and prunes)
+		elif [ "$f" = .vpn-off ]; then
+			# Preserve the archive metadata and publish a fresh inode even for identical flags.
+			_off_stage="$ENODIA_STATE/$f.$$.new"
+			if cp -p "$tmp/$f" "$_off_stage" 2>/dev/null && mv -f "$_off_stage" "$ENODIA_STATE/$f" 2>/dev/null; then
+				_off_token=$(stat -c '%Y:%s:%i' "$ENODIA_STATE/$f" 2>/dev/null) &&
+					ENODIA_DIR="$ENODIA_DIR" ENODIA_STATE="$ENODIA_STATE" \
+						sh "$ENODIA_DIR/vpn-toggle.sh" off-note backup "$_off_token" >/dev/null 2>&1 || :
+				restored=$((restored+1))
+			else
+				rm -f "$_off_stage" 2>/dev/null
+			fi
+		elif [ "$f" = .killswitch ]; then
+			_restore_ks=on; restored=$((restored+1))
+		elif [ "$f" = .hev-session-cap ]; then
+			[ -f "$tmp/$f" ] && [ "$(wc -c < "$tmp/$f")" -le 5 ] && _restore_cap=$(cat "$tmp/$f") &&
+				_cap_ack=$(ENODIA_DIR="$ENODIA_DIR" ENODIA_STATE="$ENODIA_STATE" \
+					sh "$ENODIA_DIR/net-tune.sh" hev-cap-set "$_restore_cap" 2>/dev/null) && [ "$_cap_ack" = saved=1 ] ||
+				fail 'Не удалось восстановить лимит подключений hev.'
+			restored=$((restored+1))
 		else
 			# Имя может быть ВЛОЖЕННЫМ (geo/actions.tsv — берём реестр гео, но не снимки рядом
 			# с ним): на свежей установке каталога ещё нет, и cp молча ушёл бы в никуда.
@@ -577,7 +627,8 @@ if [ "$REQUEST_METHOD" = "POST" ]; then
 		rm -f "$ENODIA_STATE/.import-batches" 2>/dev/null
 	fi
 	rm -rf "$tmp"
-	if [ "$restored" -eq 0 ] && [ -z "$_restore_stock" ]; then
+	[ -n "$_restore_ks" ] || [ ! -f "$ENODIA_STATE/.killswitch" ] || _restore_ks=off
+	if [ "$restored" -eq 0 ] && [ -z "$_restore_stock" ] && [ -z "$_restore_caps" ]; then
 		# Отвергнутая пара — тоже причина: «не наш бэкап» про архив, где кроме неё ничего нет, звучал бы как «файл не тот».
 		[ "$_pem" = bad ] && fail "сертификат HTTPS панели в архиве не сходится со своим ключом, а больше восстанавливать нечего"
 		fail "${_fav_restore_error:-в архиве нет распознанных настроек (не наш бэкап?)}"
@@ -621,8 +672,17 @@ cd "$ENODIA_DIR" || exit 1
 exec >>/tmp/enodia-restore.log 2>&1
 echo "=== $(date '+%Y-%m-%d %H:%M:%S') применение импортированных настроек ==="
 restore_write_state() {
-    printf '%s %s%s\n' "$1" "$(date +%s)" "${_rs_stock:+ $_rs_stock}" > /tmp/enodia-restore.state.new &&
-        mv -f /tmp/enodia-restore.state.new /tmp/enodia-restore.state
+    # Only DONE publishes the private stage, after all VPN and exit work.
+    _rs_fields=$_rs_stock
+    if [ "$1" = DONE ] && [ -n "$RESTORE_CAPS" ]; then
+        _rs_fields="${_rs_stock:-- - -} $RESTORE_CAPS"
+    fi
+    printf '%s %s%s\n' "$1" "$(date +%s)" "${_rs_fields:+ $_rs_fields}" > /tmp/enodia-restore.state.new &&
+        mv -f /tmp/enodia-restore.state.new /tmp/enodia-restore.state || return 1
+    if [ "$1" = DONE ] && [ -n "$RESTORE_CAPS" ] && [ "$RESTORE_CAPS" != failed ]; then
+        . "$ENODIA_DIR/daemon-lib.sh"
+        speed_cap_dispatch
+    fi
 }
 _rs_stock=
 if [ -n "$RESTORE_STOCK" ]; then
@@ -640,8 +700,23 @@ if [ -n "$RESTORE_STOCK" ]; then
     restore_write_state RUNNING || exit 1
 fi
 if [ "${RESTORE_SETTINGS:-1}" = 0 ]; then restore_write_state DONE; exit $?; fi
+_ks_failed=0
+restore_ks() {
+    case "${RESTORE_KS:-}" in
+        on)
+            _ks_verb=on
+            [ ! -f "$ENODIA_STATE/.killswitch" ] || _ks_verb=apply ;;
+        off) _ks_verb=off ;;
+        *) return 0 ;;
+    esac
+    if ! sh ./mark-core.sh killswitch "$_ks_verb"; then
+        echo "Не удалось восстановить защиту от выхода напрямую"
+        _ks_failed=1
+    fi
+}
 if [ -f "$ENODIA_STATE/.vpn-deactivated" ]; then
-    [ "$RESTORE_GEO" != failed ] || { echo "Не удалось восстановить реестр гео-правил"; exit 1; }
+    restore_ks
+    [ "$RESTORE_GEO" != failed ] && [ "$_ks_failed" = 0 ] || { echo "Не удалось восстановить реестр гео-правил или защиту"; exit 1; }
     echo "VPN деактивирован. Настройки сохранены и будут применены при включении VPN."
     restore_write_state DONE
     exit $?
@@ -667,7 +742,7 @@ fi
 # Сам флаг мы НЕ снимаем: человек увидит выключенный тумблер в панели и включит его, если хотел.
 VOFF=0
 [ -f "$ENODIA_STATE/.vpn-off" ] && VOFF=1
-[ "$VOFF" = 0 ] || echo "VPN выключен (флаг .vpn-off приехал с настройками) — вырезы и десинк не ставлю"
+[ "$VOFF" = 0 ] || echo "VPN выключен (флаг .vpn-off) — вырезы и десинк не ставлю"
 # …И ПРИВОДИМ ЯДРО В СООТВЕТСТВИЕ С ФЛАГОМ. Импорт на роутер, где VPN сейчас РАБОТАЕТ, привозит
 # выключенный тумблер — и без этого шага панель показывала бы «выключен вами», а трафик до самого
 # ребута продолжал идти в туннель (правила-то в ядре остались). Половина честности хуже её
@@ -675,7 +750,7 @@ VOFF=0
 # своей копии снятия не заводим; он идемпотентен — флаг перезапишет, правил может и не быть.
 if [ "$VOFF" = 1 ] && [ -f ./vpn-toggle.sh ]; then
     echo "--- привожу ядро к выключенному тумблеру (vpn-toggle off) ---"
-    sh ./vpn-toggle.sh off 2>&1 | sed 's/^/    /'
+    VPN_OFF_RESTORE=1 sh ./vpn-toggle.sh off 2>&1 | sed 's/^/    /'
 fi
 [ "$TCFG" = 1 ] || echo "транспорт не выбран — ядро маркировки и вырезы не ставлю (роутер работает как сток)"
 # 1. Доменные правила: персист -> живой файл -> наборы. restore ПЕРВЫМ и обязательно раньше, чем
@@ -708,10 +783,12 @@ fi
 #    Обоих зовём ЧЕРЕЗ `sh` и гардим по НАЛИЧИЮ файла — общая форма вызова во всём проекте
 #    (разбор у plugin_for в transport.sh): гард на бите исполнения дал бы здесь молчаливый
 #    пропуск ядра маркировки, то есть импорт «прошёл успешно» и правил в ядре нет.
+[ "${RESTORE_KS:-}" != off ] || restore_ks
 if [ "$TCFG" = 1 ] && [ "$VOFF" = 0 ]; then
     [ -f ./mark-core.sh ] && sh ./mark-core.sh
     [ -f ./apply-bypass.sh ] && sh ./apply-bypass.sh apply >/dev/null 2>&1
 fi
+[ "${RESTORE_KS:-}" != on ] || restore_ks
 # 4. Десинк. Верб именно `apply`, а НЕ `rewire`: rewire только дособирает правила (ensure_set +
 #    rules_add + conntrack) и демона не поднимает — подъём nfqws живёт ТОЛЬКО в cmd_apply
 #    (`proc_alive || spawn_nfqws`). На роутере, где десинк был настроен, но после импорта демон
@@ -800,7 +877,7 @@ fi
 #     ТОЛЬКО на старте, и без перезапуска служил бы прежним до ребута, пока на диске лежит новый. Последним: перезапуск рвёт
 #     соединения панели по HTTPS на секунду, а опрос хода применения переживает одиночный отказ (спросит ещё).
 [ "$RESTORE_TLS" = 1 ] && [ -f ./web-ui.sh ] && sh ./web-ui.sh tls-reload
-[ "$_syslog_failed" = 0 ] && [ "$geo_failed" = 0 ] || exit 1
+[ "$_syslog_failed" = 0 ] && [ "$geo_failed" = 0 ] && [ "$_ks_failed" = 0 ] || exit 1
 echo "=== применение завершено ==="
 # ИТОГ — АТОМАРНО (рядом + `mv`): экран «Бэкап» опрашивает этот файл, и обрезанный `>` в окне записи читался бы как
 # «импорта не было» (C105). Оборвалась цепочка раньше этой строки — файл остаётся RUNNING при мёртвом держателе, и
@@ -817,10 +894,10 @@ RESTORE
 	# цепочка не стартовала, и экран писал «оборвалось» (ревью шага 6d, круг 2; тот же класс закрыт в spawn_bg и hotplug-tick).
 	rm -f /tmp/enodia-restore-apply.pid
 	_rtls=0; [ "$_pem" = live ] && _rtls=1
-	RESTORE_GEO=$_geo_restored RESTORE_TLS=$_rtls RESTORE_STOCK=$_restore_stock RESTORE_SETTINGS=$restored \
+	RESTORE_CAPS=$_restore_caps RESTORE_GEO=$_geo_restored RESTORE_TLS=$_rtls RESTORE_STOCK=$_restore_stock RESTORE_SETTINGS=$restored RESTORE_KS=$_restore_ks \
 		start-stop-daemon -S -b -m -p /tmp/enodia-restore-apply.pid -x /bin/sh -- /tmp/enodia-restore-apply.sh 8>&- >/dev/null 2>&1 ||
 		fail "Не удалось запустить применение восстановленных настроек."
-	_restore_stock=
+	_restore_stock=; _restore_caps=
 	# ЧТО ИЗ ВОССТАНОВЛЕННОГО ЗДЕСЬ НЕ ЗАРАБОТАЕТ. Бэкап переносит НАМЕРЕНИЕ (какой транспорт, какие
 	# доп-выходы, включён ли шифрованный DNS), а бинарей он не несёт и нести не может — они на два
 	# порядка тяжелее. Импорт на СВЕЖУЮ установку («только панель») и на ДРУГУЮ модель — штатный
@@ -841,8 +918,12 @@ RESTORE
 	# `warns`: экран «Бэкап» рисует их пунктами, а резать фразу обратно по точкам значило бы гадать (в причинах есть «»).
 	_w() { _warn="$_warn $1"; _wj="$_wj${_wj:+,}\"$(printf '%s' "$1" | jesc 600)\""; }
 	[ -z "$_fav_restore_error" ] || _w "$_fav_restore_error"
-	while IFS="$(printf '\t')" read -r _road_key _road_id; do
+	while IFS="$(printf '\t')" read -r _road_key _road_id _road_reason; do
 		case "$_road_id" in [2-7]) ;; *) continue ;; esac
+		if [ "$_road_key" = slot-off ]; then
+			_w "Выход №$_road_id восстановлен выключенным. $_road_reason"
+			continue
+		fi
 		_road_file=${_road_key#*/}
 		_road_name=$(sh "$ENODIA_DIR/cfg-names.sh" display "${_road_key%%/*}" "$_road_file" 2>/dev/null) || _road_name=''
 		_road_name=${_road_name:-$_road_file}
@@ -934,7 +1015,7 @@ case "$QUERY_STRING" in *state=1*)
 	echo ""
 	if [ -f "$ENODIA_DIR/daemon-lib.sh" ]; then . "$ENODIA_DIR/daemon-lib.sh"; fi
 	command -v pid_runs >/dev/null 2>&1 || pid_runs() { [ -n "$1" ] && kill -0 "$1" 2>/dev/null; }
-	read -r _st _at _rs_changed _rs_skipped _rs_failed 2>/dev/null < /tmp/enodia-restore.state || :
+	read -r _st _at _rs_changed _rs_skipped _rs_failed _rs_caps 2>/dev/null < /tmp/enodia-restore.state || :
 	case "$_st" in RUNNING|DONE) : ;; *) _st=IDLE; _at=0 ;; esac
 	case "$_at" in ''|*[!0-9]*) _at=0 ;; esac
 	_run=false
@@ -948,6 +1029,17 @@ case "$QUERY_STRING" in *state=1*)
 		:*|*::*|*:|*[!0-9:]*) ;;
 		*) _stock_json=$(printf ',"stock":{"changed":%s,"skipped":%s,"failed":%s}' "$_rs_changed" "$_rs_skipped" "$_rs_failed") ;;
 	esac
+	if [ "$_st" = DONE ] && [ -n "$_rs_caps" ]; then
+		_cap_stage=; _cap_rc=1
+		[ -z "$DL_SC_BASE" ] || read -r _cap_stage _cap_rc 2>/dev/null < "$DL_SC_BASE.receipt" || :
+		if [ -f "$ENODIA_DIR/clock-lib.sh" ]; then . "$ENODIA_DIR/clock-lib.sh"; fi
+		if [ "$_rs_caps" = "$_cap_stage" ] && [ "$_cap_rc" = 0 ]; then :
+		elif [ "$_rs_caps" != failed ] && [ "$_rs_caps" != "$_cap_stage" ] && [ "$(age_since "$_at" 2>/dev/null)" -lt 30 ] 2>/dev/null; then
+			_st=RUNNING; _run=true
+		else
+			_stock_json="$_stock_json,\"caps_failed\":true"
+		fi
+	fi
 	printf '{"state":"%s","running":%s,"at":%s,"now":%s%s}\n' "$_st" "$_run" "$_at" "$(date +%s)" "$_stock_json"
 	exit 0 ;;
 esac
@@ -966,8 +1058,14 @@ fi
 list="$SETTINGS"
 [ "$withsec" = 1 ] && list="$SETTINGS $SECRETS"
 present=""
+export_hev_auto=0
+export_caps_empty=0
 for f in $list; do
-	[ -e "$ENODIA_STATE/$f" ] || continue
+	if [ ! -e "$ENODIA_STATE/$f" ]; then
+		[ "$f" != .hev-session-cap ] || export_hev_auto=1
+		[ "$f" != .speed-caps ] || export_caps_empty=1
+		continue
+	fi
 	# Task variables are where passwords and tokens go (the form says so): only in a full backup, the rest of `tasks` in both.
 	# By file, not by a tar exclude: busybox tar has --exclude only in some builds.
 	if [ "$f" = tasks ] && [ "$withsec" != 1 ]; then
@@ -990,25 +1088,36 @@ done
 ts=$(date +%Y%m%d-%H%M%S 2>/dev/null)
 case "$ts" in ''|*[!0-9-]*) ts=backup ;; esac
 
-if [ -z "$present" ]; then
-	echo "Content-Type: text/plain; charset=utf-8"
-	echo "Cache-Control: no-store"
-	echo ""
-	echo "Нет настроек для экспорта (свежая установка?)."
-	exit 0
-fi
-
 tmp=$(backup_tmp export) || export_refuse '503 Service Unavailable' 'Не удалось подготовить архив.'
 trap 'rm -rf "$tmp"' EXIT
+export_tar() {
+	# Carry an explicit empty generation. Older archives omit the member.
+	if [ "$export_caps_empty" = 1 ]; then
+		printf 'v1\n' > "$tmp/.speed-caps" &&
+			tar -cf "$tmp/speed.tar" -C "$tmp" .speed-caps || return 1
+		if [ -z "$present" ] && [ "$export_hev_auto" = 0 ]; then cat "$tmp/speed.tar"; return $?; fi
+		head -c 1024 "$tmp/speed.tar" || return 1
+	fi
+	if [ "$export_hev_auto" = 1 ]; then
+		printf 'auto\n' > "$tmp/.hev-session-cap" &&
+			tar -cf "$tmp/cap.tar" -C "$tmp" .hev-session-cap || return 1
+		if [ -z "$present" ]; then cat "$tmp/cap.tar"; return $?; fi
+		# Prefix the one regular file (512-byte tar header + 512-byte data block).
+		# The tar running in state supplies the end marker and streams all other members.
+		head -c 1024 "$tmp/cap.tar" || return 1
+	fi
+	( cd "$ENODIA_STATE" && tar -c $present )
+}
 # Stop after one extra byte and send headers only after verifying the downloadable file.
-( ( cd "$ENODIA_STATE" && tar -cz $present ) 2>/dev/null; echo "$?" > "$tmp/status" ) |
+( ( { export_tar; echo "$?" > "$tmp/tar-status"; } | gzip -c ) 2>/dev/null; echo "$?" > "$tmp/status" ) |
 	head -c "$((BACKUP_ARCHIVE_MAX+1))" > "$tmp/b.tgz" || export_refuse '503 Service Unavailable' 'Не удалось подготовить архив.'
 if [ -f "$ENODIA_DIR/selection-journal.sh" ]; then
 	_export_after=$(sh "$ENODIA_DIR/transport.sh" select-snapshot) && [ "$_export_generation" = "$_export_after" ] ||
 		export_refuse '503 Service Unavailable' 'Выбор сервера изменился во время экспорта. Повторите попытку.'
 fi
 archive_fits "$tmp/b.tgz" || export_refuse '413 Content Too Large' "$BACKUP_LIMIT_MSG"
-[ "$(cat "$tmp/status" 2>/dev/null)" = 0 ] && [ -s "$tmp/b.tgz" ] || export_refuse '503 Service Unavailable' 'Не удалось подготовить архив.'
+[ "$(cat "$tmp/tar-status" 2>/dev/null)" = 0 ] && [ "$(cat "$tmp/status" 2>/dev/null)" = 0 ] && [ -s "$tmp/b.tgz" ] ||
+	export_refuse '503 Service Unavailable' 'Не удалось подготовить архив.'
 
 tag=$([ "$withsec" = 1 ] && echo full || echo settings)
 echo "Content-Type: application/gzip"

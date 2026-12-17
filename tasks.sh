@@ -706,6 +706,8 @@ cmd_list_json() {
 			"$_li" "$(jstr "$T_NAME" 400)" "$([ "$T_ENABLED" = 1 ] && echo true || echo false)" "$T_KIND" "$T_LANG" \
 			"$(jstr "$T_SCHED" 120)" "$([ "$T_BOOT" = 1 ] && echo true || echo false)" \
 			"$([ "$T_ENABLED" = 1 ] && tk_next_json "$T_SCHED" 1 || printf '[]')"
+		# Only tasks created by the user belong in the Overview quick-run card.
+		printf ',"own":%s' "$(tk_own "$_li" && echo true || echo false)"
 		if tk_hist_last "$_li"; then
 			printf ',"last":{"ts":"%s","dur":%s,"code":%s,"trig":"%s","flag":"%s"}' "$TH_TS" "$(tk_num_or "$TH_DUR" 0)" \
 				"$(tk_num_or "$TH_CODE" 0)" "$TH_TRIG" "$TH_FLAG"
@@ -1216,9 +1218,11 @@ $_ntail}"
 	fi
 	return 0
 }
+tk_own() { [ "$1" != stock-svc ] && [ -z "$T_ORIGIN" ]; }
 cmd_run() {
 	_id=$1; _trig=${2:-manual}
 	tk_ref_ok "$_id" && tk_load "$_id" || exit 1
+	[ "$3" = own ] && ! tk_own "$_id" && exit 1
 	case "$_trig" in sched|boot|manual) ;; *) _trig=manual ;; esac
 	if [ "$_id" = stock-svc ] && [ "$_trig" != manual ]; then tk_stock_in_cron || exit 0; fi
 	[ "$_trig" != manual ] && [ "$T_ENABLED" != 1 ] && exit 0
@@ -1248,6 +1252,7 @@ cmd_run() {
 		# settings and ran a deleted task's command once more (review s.106, round 2)
 		if [ "$_ww" -gt 0 ]; then
 			tk_load "$_id" || { rm -rf "$_lk"; exit 0; }
+			if [ "$3" = own ] && ! tk_own "$_id"; then rm -f "$_lk"; exit 1; fi
 			if [ "$_trig" != manual ] && [ "$T_ENABLED" != 1 ]; then rm -rf "$_lk"; exit 0; fi
 		fi
 	fi
@@ -1320,14 +1325,17 @@ cmd_run() {
 # matches every sh); `quiet` = called from save, which prints its own JSON
 cmd_run_bg() {
 	tk_ref_ok "$1" && tk_load "$1" || { [ "$2" = quiet ] && return 0; jfail "такой задачи нет"; }
+	[ "$2" = own ] && ! tk_own "$1" && jfail "из обзора можно запускать только свои задачи"
 	tk_rundir || { [ "$2" = quiet ] && return 0; jfail "не удалось создать каталог задач в памяти"; }
 	_bp="$TK_RUN/$1.bg.pid"
 	if tk_cur "$1"; then
 		[ "$2" = quiet ] && return 0; jfail "задача уже выполняется"
 	fi
 	rm -f "$_bp"
-	daemon_exec_nofile start-stop-daemon -S -b -m -p "$_bp" -x /bin/sh -- "$ENODIA_DIR/tasks.sh" run "$1" "${3:-manual}" >/dev/null 2>&1 \
-		|| daemon_fork_sh "" "$ENODIA_DIR/tasks.sh" run "$1" "${3:-manual}"
+	_bg_reply=$2
+	if [ "$2" = own ]; then set -- "$1" "${3:-manual}" own; else set -- "$1" "${3:-manual}"; fi
+	daemon_exec_nofile start-stop-daemon -S -b -m -p "$_bp" -x /bin/sh -- "$ENODIA_DIR/tasks.sh" run "$@" >/dev/null 2>&1 \
+		|| daemon_fork_sh "" "$ENODIA_DIR/tasks.sh" run "$@"
 	# Answer once the run has REGISTERED (or its runner is already gone — refused, skipped): the panel asks for the task right
 	# after this answer, and a run not yet registered read as «not running», so the screen never followed it (review s.106).
 	# The wait is the runner's life, not a stopwatch; the ceiling only bounds a runner that hangs before registering.
@@ -1338,7 +1346,7 @@ cmd_run_bg() {
 		_bpid=$(cat "$_bp" 2>/dev/null); if [ -n "$_bpid" ] && [ ! -d "/proc/$_bpid" ]; then break; fi
 		daemon_step; _bw=$((_bw + 1))
 	done
-	[ "$2" = quiet ] && return 0
+	[ "$_bg_reply" = quiet ] && return 0
 	jok '"msg":"задача запущена"'
 }
 cmd_stop() {   # every run started so far: the flag holds the last run number (see the runner)
@@ -1378,7 +1386,7 @@ case "$1" in
 	del)         cmd_del "$2" ;;
 	toggle)      cmd_toggle "$2" "$3" ;;
 	dup)         cmd_dup "$2" ;;
-	run-bg)      cmd_run_bg "$2" ;;
+	run-bg)      if [ "$3" = own ]; then cmd_run_bg "$2" own; else cmd_run_bg "$2"; fi ;;
 	stop)        cmd_stop "$2" ;;
 	line-set)    cmd_line_set "$2" "$3" ;;
 	line-toggle) cmd_line_toggle "$2" ;;
@@ -1389,7 +1397,7 @@ case "$1" in
 	apply)       cmd_apply "$2" ;;
 	import)      cmd_import "$2" "$3" ;;
 	boot)        cmd_boot ;;
-	run)         cmd_run "$2" "$3" ;;
+	run)         cmd_run "$2" "$3" "$4" ;;
 	run-delayed) case "$3" in ''|*[!0-9]*) ;; *) sleep "$3" ;; esac; cmd_run "$2" boot ;;
 	*) echo "usage: tasks.sh list-json|get-json <id>|explain \"<m h dom mon dow>\"|raw-get|save <spec>|del|toggle|dup|run-bg|stop <id>|line-set|line-toggle|adopt|raw-save|file-get|file-put|apply [<crontab>]|import <dir> <full>|boot|run <id> <trigger>" >&2
 	   exit 2 ;;

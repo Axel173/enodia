@@ -238,7 +238,7 @@ sub_userinfo_read() {
 }
 
 # --- ЧТО ПОДПИСКА СООБЩИЛА О СЕБЕ: `$ENODIA_STATE/.sub-info` -----------------------------------
-# Строки «tag⇥ok_ts⇥err_ts⇥have⇥upload⇥download⇥total⇥expire» (⇥=TAB).
+# Строки «tag⇥ok_ts⇥err_ts⇥have⇥upload⇥download⇥total⇥expire[⇥reason[⇥detail]]» (⇥=TAB).
 #   ok_ts  — когда тело подписки скачалось В ПОСЛЕДНИЙ РАЗ; это возраст ЧИСЕЛ, а не строки;
 #   err_ts — когда сорвалось последнее обновление (0 = последнее прошло);
 #   have   — приходил ли заголовок вообще (см. sub_userinfo_read).
@@ -256,10 +256,13 @@ sub_info_put() {
 	# Прежнюю строку читаем ЦИКЛОМ ИЗ ФАЙЛА, а не `grep | read`: труба — подоболочка, и все семь
 	# полей умерли бы вместе с ней (та же грабля, из-за которой mount-lib отдаёт итог переменными).
 	if [ -f "$_pf" ]; then
-		while IFS="$SUBS_TAB" read -r _pk _a1 _a2 _a3 _a4 _a5 _a6 _a7 _reason || [ -n "$_pk" ]; do
+		while IFS="$SUBS_TAB" read -r _pk _a1 _a2 _a3 _a4 _a5 _a6 _a7 _reason _detail || [ -n "$_pk" ]; do
 			[ "$_pk" = "$_pt" ] || continue
 			_pok=$_a1; _perr=$_a2; _phv=$_a3; _pup=$_a4; _pdn=$_a5; _ptt=$_a6; _pex=$_a7
-			[ "$_reason" != hwid ] || _reason_field="${SUBS_TAB}hwid"
+			case "$_reason" in
+				hwid) _reason_field="${SUBS_TAB}hwid" ;;
+				stub) _reason_field="${SUBS_TAB}stub${SUBS_TAB}$_detail" ;;
+			esac
 		done < "$_pf"
 	fi
 	# Каждое поле — только цифры: файл переживает обновление, и одна битая строка (обрезанная
@@ -284,7 +287,10 @@ sub_info_put() {
 	else
 		_perr=$_pnow
 		[ "$_ps" != import-fail ] || _reason_field=""
-		[ "$_ps" != hwid ] || _reason_field="${SUBS_TAB}hwid"
+		if [ "$_ps" = hwid ]; then
+			if [ -n "${3:-}" ]; then _reason_field="${SUBS_TAB}stub${SUBS_TAB}$3"
+			else _reason_field="${SUBS_TAB}hwid"; fi
+		fi
 	fi
 	# ЦЕЛИКОМ ЛИБО НИКАК — label-lib.sh::lbl_commit_out (grep при неудачной записи выходит с кодом 0). ИМЯ ВРЕМЕННОГО У НЕГО —
 	# С ПИДОМ И С ХВОСТОМ `.new`, и оба нужны. Пид: писателей ДВА и без общего

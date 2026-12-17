@@ -220,6 +220,10 @@ sel_prepare() (
     esac
     _sel_src=${5:-$ENODIA_STATE/$SEL_POOL/$4.$SEL_EXT}
     sel_file "$_sel_src" && [ -s "$_sel_src" ] || return 1
+    if [ "$2" = xray ] && _sel_reason=$(
+        [ -f "$ENODIA_DIR/xray-profile-lib.sh" ] && . "$ENODIA_DIR/xray-profile-lib.sh" &&
+            command -v xp_file_unsupported_transport >/dev/null 2>&1 && xp_file_unsupported_transport "$_sel_src" && xp_h2_reason
+    ); then printf '%s\n' "$_sel_reason"; return 1; fi
     SEL_OFF=${SEL_OFF_AT_ADMIT:-$(sel_off_token)}; [ -n "$SEL_OFF" ] || return 1
     SEL_INPUTS=${SEL_BINDINGS:-}
     _sel_input=

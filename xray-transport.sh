@@ -194,6 +194,7 @@ set_direct_dns() {
     # метиться в table 1000 (у byedpi это xtun→ciadpi — DNS/пробы под десинком без нужды).
     for d in "$DNS1" "$DNS2"; do
         iptables -t mangle -D OUTPUT -d "$d" -j MARK --set-mark $FWMARK 2>/dev/null
+        iptables -t mangle -D OUTPUT -d "$d" -j MARK --set-mark $FWMARK$PBR_SUFFIX 2>/dev/null
     done
     if doh_apply_dns direct; then return 0; else [ "$?" = 1 ] || return 1; fi
     dns_upstream_put "$DNS1" "$DNS2"
@@ -390,7 +391,7 @@ xray_hev_create() {   # locked; returns the newly published ifindex
 xray_hev_foreground() {
     _xhf_index=$(xrd_locked xray_hev_create "$1") || return 1
     xray_hev_paths "$1"
-    ( daemon_raise_nofile; exec "$HEV" "$_xh_yaml" ) &
+    ( daemon_raise_nofile; exec "$HEV" "${2:-$_xh_yaml}" ) &
     _xhf_child=$!
     _xhf_start=$(proc_start_id "$_xhf_child")
     trap 'xray_hev_finish "$1" "$_xhf_index"' EXIT
@@ -445,7 +446,7 @@ xray_hev_start() {   # id, actual pidfile, yaml, interface; owns readiness for b
         xray_hev_paths "$1"
         _xhs_super=$_xh_super
         if [ ! -f "$_xh_ref" ] && ! ip link show dev "$4" >/dev/null 2>&1; then
-            daemon_exec_nofile start-stop-daemon -S -b -m -p "$_xhs_super" -x /bin/sh -- "$ENODIA_DIR/xray-transport.sh" redir-hev "$1"
+            daemon_exec_nofile start-stop-daemon -S -b -m -p "$_xhs_super" -x /bin/sh -- "$ENODIA_DIR/xray-transport.sh" redir-hev "$1" "$3"
             if _daemon_wait "$_xhs_super" hev 6 "$4 attached" xray_hev_ready "$1"; then return 0; fi
             _xhs_pid=$(cat "$_xhs_super" 2>/dev/null)
             if pid_runs "$_xhs_pid" "xray-transport\\.sh redir-hev $1([[:space:]]|$)"; then
@@ -590,7 +591,7 @@ xray_redir_update() {   # under the same lock as teardown and native ACL publica
     xray_hev_ready "$1" || { xrd_disarm "$1"; return 1; }
     if [ "$1" = 1 ]; then
         ! carrier_barred && [ "$(carrier_iface)" = "$TUN" ] &&
-            slot_rules_show | grep -qE '^99:.*fwmark 0x1 lookup 1000( |$)' || { xrd_disarm "$1"; return 1; }
+            slot_rules_show | grep -qE "^99:.*fwmark 0x1$PBR_READ lookup 1000( |$)" || { xrd_disarm "$1"; return 1; }
         set -- "$1" "$XRAY_PID"
         _xru_tun=$TUN
     else
@@ -684,10 +685,11 @@ start_daemons_impl() {
     access_retire_after_start
     if ! proc_alive "$HEV_PID"; then
         log "запускаю hev (tun2socks)…"
+        _xray_hev_yaml=$(hev_main_yaml "$HEV_YAML") || { log "не удалось записать конфиг hev"; return 1; }
         if command -v xray_hev_start >/dev/null 2>&1; then
-            xray_hev_start 1 "$HEV_PID" "$HEV_YAML" "$TUN" || return 1
+            xray_hev_start 1 "$HEV_PID" "$_xray_hev_yaml" "$TUN" || return 1
         else
-            daemon_exec_nofile start-stop-daemon -S -b -m -p "$HEV_PID" -x "$HEV" -- "$HEV_YAML"
+            daemon_exec_nofile start-stop-daemon -S -b -m -p "$HEV_PID" -x "$HEV" -- "$_xray_hev_yaml"
         fi
     fi
     daemon_wait_dev "$HEV_PID" hev 6 "$TUN" || {
@@ -892,6 +894,7 @@ cmd_failover() {
         carrier_barred && { log "xray-failover: VPN выключили вручную — прерываю перебор"; break; }
         name=$(basename "$f" .json)
         [ "$name" = "$cur" ] && continue       # текущий (дохлый) пропускаем
+        if command -v xp_file_unsupported_transport >/dev/null 2>&1 && xp_file_unsupported_transport "$f"; then continue; fi
         # DNS признан мёртвым на прошлом кандидате ⇒ сервер ПО ИМЕНИ не поднимется НИКАКОЙ:
         # upstream dnsmasq заперт в снятой несущей, WAN-DoH тоже промолчал. Пробовать такого
         # кандидата = 6 ретраев резолва впустую (ровно из этого складывались «минуты мигания»).
@@ -1105,6 +1108,7 @@ cmd_health() {
 # СЛОТОВОГО слоя. Нет файла ⇒ деградируем ровно по контракту плагинов: слот-вербы отвечают «не умею»
 # (код 2), и слот живёт по своей fallback-политике, а основной транспорт работает как ни в чём не бывало.
 if [ -f "$ENODIA_DIR/slot-tun-lib.sh" ]; then . "$ENODIA_DIR/slot-tun-lib.sh"; else SLOT_LIB_MISSING=1; fi
+command -v hev_main_yaml >/dev/null 2>&1 || hev_main_yaml() { printf '%s\n' "$1"; }
 slot_lib_ok() { [ -z "$SLOT_LIB_MISSING" ] && return 0
     echo "[xray] слот-слой недоступен: нет $ENODIA_DIR/slot-tun-lib.sh — обновите скрипты" >&2; return 1; }
 # Сверка «порт держит НАШ pid» нужна и ОСНОВНОМУ пути (socks_ours в шапке), а единственная
@@ -1266,6 +1270,6 @@ case "$1" in
             XRD_NO_KILL=1 xrd_locked xray_redir_update "$_xrr_i" >/dev/null 2>&1 || _xrr_rc=1
         done
         exit "$_xrr_rc" ;;
-    redir-hev) case "$2" in [1-7]) xray_hev_foreground "$2" ;; *) exit 2 ;; esac ;;
+    redir-hev) case "$2" in [1-7]) xray_hev_foreground "$2" "$3" ;; *) exit 2 ;; esac ;;
     *) echo "usage: $0 up|down|cold|status|health|failover|dns|access-purge|slot-up <id> <cfg>|slot-down <id>|slot-health <id>|slot-iface <id>"; exit 2 ;;
 esac

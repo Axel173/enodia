@@ -26,7 +26,9 @@ without OpenWrt. Blocked sites go through your VPN server (AmneziaWG, Xray, Hyst
   Wi-Fi networks.
 - Several VPN protocols and up to six additional exits through other servers. A fallen exit can fall back to another
   exit, and a marked exit keeps running while the VPN is off.
+- “Block direct fallback if VPN drops” in Network settings (off by default). When the main tunnel has no route, the router rejects device IPv4 traffic marked for that tunnel, including exits that fall back to it. Overview lets you manually allow direct access until you press “Restore protection”, turn killswitch off, or reboot the router. Traffic can go direct after boot until marking rules are restored. The router’s own traffic, IPv6 and exits with direct fallback are exempt.
 - In Servers, you can search by country, filter by the latest check results and mark favourites. Failover tries favourites first.
+- Full check tests internet access through Xray servers in batches. Quick ping (TCP) checks endpoint reachability only and never suggests deleting servers.
 - New installations route Chinese IPv4 networks directly. To change this, open Geo lists → Countries → `cn`. Updates preserve the existing geo rules.
 - Subscriptions: Xray, Hysteria2, AmneziaWG and WireGuard servers from one link (3x-ui included), updated on a
   schedule. Xray profiles preserve the provider's outbounds, their order, routing and balancers. The panel shows why an individual
@@ -44,6 +46,7 @@ without OpenWrt. Blocked sites go through your VPN server (AmneziaWG, Xray, Hyst
   the ISP starts cutting WARP's port, the watchdog picks another one by itself.
 - Home access: the router works as an AmneziaWG server (selectable protocol versions 1.0 / 1.5 / 2.0 / 3.1, up to 20 devices), a phone connects with a QR code.
 - Encrypted DNS (DoH, DoT, DoQ and DoH3 over QUIC, and ODoH — through a relay: the resolver never learns whose questions they are), ad blocking, panel login with two-factor authentication.
+- With `stun-probe` installed, the router checks UDP for calls and games through Cloudflare and Google's public STUN servers after connecting to a VPN. If both time out while TCP works through the same VPN, UDP may be filtered. The result stays in RAM.
 - Catalogue DNS checks over DoH, DoT, DoQ and DoH3: directly and through the current tunnel, with latency and failure reasons.
   Checks leave DNS unchanged; with encryption enabled, “Use” applies your choice with a fresh check and rolls back
   on failure. Active auto-DNS also applies your choice immediately with the same check and rollback.

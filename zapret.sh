@@ -1619,6 +1619,8 @@ case "$1" in
     # служат только устройствам (см. zt_transport_active).
     up)        carrier_run cmd_t_down cmd_t_up ;;
     down)      cmd_t_down ;;
+    main-release-pids) # Same remaining consumers as main teardown. Still-used nfqws contributes no RSS.
+        proc_alive "$NFQ_PID" && ! zt_any_slot_enabled && ! zt_any_src_wired keep && printf '%s\n' "$p" ;;
     cold)      : ;;                       # тёплого резерва нет: несущей у десинка нет вовсе (nfqws правит пакеты на форварде)
     health)    cmd_t_health ;;
     failover)  carrier_run cmd_t_down cmd_t_failover ;;

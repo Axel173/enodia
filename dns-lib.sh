@@ -578,21 +578,25 @@ dns_local_ok() {
 # Both resolver paths must be marked before publishing either resolver.
 dns_marked_upstream() (
     if [ -f "$ENODIA_DIR/ipt-lib.sh" ]; then . "$ENODIA_DIR/ipt-lib.sh"; fi
+    if [ -z "${PBR_MASK:-}" ] && [ -f "$ENODIA_DIR/ip-lib.sh" ]; then . "$ENODIA_DIR/ip-lib.sh"; fi
     _dmu_mark=$1; shift
     _dmu_added=; _dmu_ok=1
     for _dmu_ip in "$@"; do
-        if iptables -t mangle -C OUTPUT -d "$_dmu_ip" -j MARK --set-mark "$_dmu_mark" 2>/dev/null; then
+        if [ -n "$PBR_SUFFIX" ] && command -v ipt_delete_all >/dev/null 2>&1; then
+            ipt_delete_all mangle OUTPUT -d "$_dmu_ip" -j MARK --set-mark "$_dmu_mark" || { _dmu_ok=0; break; }
+        fi
+        if iptables -t mangle -C OUTPUT -d "$_dmu_ip" -j MARK --set-mark "$_dmu_mark$PBR_SUFFIX" 2>/dev/null; then
             continue
         else
             [ "$?" = 1 ] || { _dmu_ok=0; break; }
         fi
-        iptables -t mangle -A OUTPUT -d "$_dmu_ip" -j MARK --set-mark "$_dmu_mark" || { _dmu_ok=0; break; }
+        iptables -t mangle -A OUTPUT -d "$_dmu_ip" -j MARK --set-mark "$_dmu_mark$PBR_SUFFIX" || { _dmu_ok=0; break; }
         _dmu_added="$_dmu_added $_dmu_ip"
     done
     # doh-skip: the transport chooses encrypted or plain DNS before calling the marked publisher.
     if [ "$_dmu_ok" = 1 ] && dns_upstream_put "$@"; then return 0; fi
     for _dmu_ip in $_dmu_added; do
-        iptables -t mangle -D OUTPUT -d "$_dmu_ip" -j MARK --set-mark "$_dmu_mark"
+        iptables -t mangle -D OUTPUT -d "$_dmu_ip" -j MARK --set-mark "$_dmu_mark$PBR_SUFFIX"
     done
     return 1
 )

@@ -252,6 +252,11 @@ cmd_reserve_awg() {
     fi
 }
 
+watchdog_direct() {
+    [ "$(cat /tmp/enodia-watchdog.state 2>/dev/null)" = FAILOPEN ] ||
+        [ "$(cat /tmp/enodia-watchdog.xstate 2>/dev/null)" = FAILED ]
+}
+
 cmd_rewarm() {
     [ "$1" = awg ] || return 1
     _rw_t=$(implied)
@@ -259,8 +264,7 @@ cmd_rewarm() {
     # after leaving home mode, so its presence alone cannot authorize a restart.
     [ "$_rw_t" != awg ] && cmd_awg_needed "$_rw_t" || return 3
     _rw_replay=repair
-    if [ "$(cat /tmp/enodia-watchdog.state 2>/dev/null)" = FAILOPEN ] ||
-       [ "$(cat /tmp/enodia-watchdog.xstate 2>/dev/null)" = FAILED ]; then
+    if watchdog_direct; then
         _rw_replay=rules
     fi
     _rw_p=$(plugin_for awg)
@@ -283,6 +287,11 @@ cmd_require_config() {
             [ -s "$ENODIA_STATE/trusttunnel-configs/$_ttn.toml" ]; return $? ;;
         *) return 0 ;;
     esac
+    if [ "$_rct:${2:-}" = xray:choose ] && (
+        [ -f "$ENODIA_DIR/xray-profile-lib.sh" ] && . "$ENODIA_DIR/xray-profile-lib.sh" &&
+            command -v xp_file_unsupported_transport >/dev/null 2>&1 &&
+            xp_file_unsupported_transport "$ENODIA_STATE/xray.json" && xp_h2_reason
+    ); then return 1; fi
     _r_name=$(head -n 1 "$ENODIA_STATE/$_rca" 2>/dev/null | tr -d ' \r\n')
     if [ -n "$_r_name" ]; then
         [ -s "$ENODIA_STATE/$_rcd/$_r_name.$_rce" ] && [ -s "$ENODIA_STATE/$_rcl" ] && return 0
@@ -325,7 +334,8 @@ cmd_configured() {
 cmd_ready() {
     _rt="${1:-$(active)}"
     [ -n "$_rt" ] || return 1          # транспорт не выбран вовсе — подниматься нечему
-    transport_ready "$_rt"
+    transport_ready "$_rt" || return 1
+    [ "$_rt" != xray ] || cmd_require_config "$_rt" choose >/dev/null
 }
 
 # Список для СЕЛЕКТОРА (панель/меню) — реестр + zapret. Авто-cross берёт только REGISTRY.
@@ -334,6 +344,8 @@ cmd_ready() {
 # (AX3600/BE3600) `list` печатал ВЕРНЫЙ список с кодом 1. Потребитель судит по коду: в диаг-архиве
 # под правильным списком стояло «(list не отработал)» (dump.sh), а фолбэк слотов (slots.sh)
 # строится на кодах этой пары. Пустой список ≠ ошибка; старую копию скрипта читатель отличает по 2.
+# The SELECTOR list = what is installed (intent); an HTTP/2 xray.json is refused when the switch CHOOSES it (cmd_switch → cmd_require_config
+# choose) and skipped by automatic choice (cmd_ready/cmd_next) — dropping xray here made a backup restore say «компонента нет» (review V2-2).
 cmd_list() { for t in $SELECTABLE; do transport_ready "$t" && echo "$t"; done; return 0; }
 # ИМЯ ПРОТОКОЛА ДЛЯ ЧЕЛОВЕКА — у оркестратора, единственной истины о транспортах: тост «при включении поднимется awg» показывал
 # идентификатор там, где вопрос перед ним звал протокол «AmneziaWG» (ревью, круг 1). Неизвестное — как есть.
@@ -343,6 +355,75 @@ cmd_label() {
         *) echo "$1" ;;
     esac
 }
+
+# Only fixed main pidfiles are inspected. An exit or a stale PID from another instance must not lower the warning.
+mem_main_pid() (
+    read -r _mp_pid < "$GO_PIDDIR/enodia-$1.pid" || exit 1
+    case "$_mp_pid" in ''|0*|*[!0-9]*) exit 1 ;; esac
+    _mp_exe=$(readlink "$GO_PROC/$_mp_pid/exe") || exit 1
+    _mp_exe=${_mp_exe% (deleted)}
+    [ "${_mp_exe##*/}" = "$1" ] || exit 1
+    tr '\000' '\n' < "$GO_PROC/$_mp_pid/cmdline" | grep -Eq "$2" || exit 1
+    printf '%s\n' "$_mp_pid"
+) 2>/dev/null
+
+mem_carrier_pid() {
+    case "$1" in
+        xray) mem_main_pid xray '/(xray\.json|enodia-xray-redir-1\.json|enodia-xray-redir\.d/1\.json)$' ;;
+        hy2) mem_main_pid hysteria '/hysteria\.yaml$' ;;
+        byedpi) mem_main_pid byedpi '^10808$' ;;
+    esac
+}
+
+mem_release_kib() (
+    set -f
+    # AWG stays resident through the new carrier's start. Pruning it happens after a successful switch.
+    case "$1" in
+        xray|hy2|byedpi) set -- "$(mem_carrier_pid "$1")" "$(mem_main_pid hev '/hev(-main)?\.yaml$')" ;;
+        trusttunnel|zapret) set -- $(sh "$(plugin_for "$1")" main-release-pids 2>/dev/null) ;;
+        *) return 0 ;;
+    esac
+    for _mr_pid do
+        case "$_mr_pid" in ''|0*|*[!0-9]*) continue ;; esac
+        _mr_exe=$(readlink "$GO_PROC/$_mr_pid/exe" 2>/dev/null) || continue
+        daemon_ram_credit "$GO_PROC/$_mr_pid" "$_mr_exe"
+    done
+)
+
+mem_warning() (
+    _mw_cur=$(implied)
+    case "$1" in
+        on) carrier_barred || return 1; _mw_target=$_mw_cur ;;
+        switch) _mw_target=$2; [ "$_mw_cur" != "$_mw_target" ] || carrier_barred || return 1 ;;
+        zapret-off) [ "$_mw_cur" = zapret ] && ! carrier_barred || return 1
+                    _mw_target=$(cmd_next "") || return 1 ;;
+        *) return 1 ;;
+    esac
+    _mw_peak_row=$(daemon_main_peak "$_mw_target") || return 1
+    [ "$1" = zapret-off ] || transport_ready "$_mw_target" || return 1
+    [ "$_mw_target" != awg ] || ! ip link show awg0 >/dev/null 2>&1 || return 1
+    read -r _mw_peak _mw_estimate <<EOF
+$_mw_peak_row
+EOF
+    _mw_free=$(awk '/^MemAvailable:/ && $2 ~ /^[0-9]+$/ {print $2+0; exit}' "${MEMINFO:-/proc/meminfo}" 2>/dev/null)
+    [ -n "$_mw_free" ] || return 1
+    if [ "$_mw_cur" = "$_mw_target" ]; then
+        [ -z "$(mem_carrier_pid "$_mw_target")" ] || return 1
+    else
+        _mw_free=$((_mw_free + $(mem_release_kib "$_mw_cur" | awk '{sum+=$1} END {print sum+0}')))
+    fi
+    [ "$((_mw_free - _mw_peak))" -lt 16384 ] || return 1
+
+    [ -f "$ENODIA_DIR/json-lib.sh" ] || return 1
+    . "$ENODIA_DIR/json-lib.sh"
+    _mw_panic=$(awk '$1 ~ /^-?[0-9]+$/ {print $1+0; exit}' "$GO_PROC/sys/vm/panic_on_oom" 2>/dev/null)
+    _mw_svc=false
+    if [ -f "$ENODIA_DIR/stock-svc.sh" ] && [ -f "$ENODIA_DIR/stock-svc-lib.sh" ]; then _mw_svc=true; fi
+    printf '{"verdict":"warn","carrier":"%s","peak_mb":%s,"available_mb":%s,"estimated":%s,"panic_on_oom":%s,"stock_services":%s}\n' \
+        "$(cmd_label "$_mw_target" | jesc 32)" "$(((_mw_peak+512)/1024))" "$(((_mw_free+512)/1024))" \
+        "$_mw_estimate" "${_mw_panic:-null}" "$_mw_svc"
+)
+
 # Установленные (бинари на месте) — НЕ то же, что готовые: разницу показывает панель, называя
 # причину «почему стоит, а включить нельзя». См. transport_installed.
 # С ИМЕНЕМ — тот же вопрос про ОДИН транспорт, но КОДОМ ВОЗВРАТА: это разные вопросы, и цена
@@ -402,7 +483,7 @@ cmd_next() {
     [ "$1" = zapret ] && return 1
     for t in $REGISTRY; do
         [ "$t" = "$1" ] && continue
-        transport_ready "$t" && { echo "$t"; return 0; }
+        cmd_ready "$t" && { echo "$t"; return 0; }
     done
     return 1
 }
@@ -475,7 +556,7 @@ drop_switch_lock() {
 # свою несущую. Код 0 = выключение победило (вызыватель выходит отказом), 1 = флага нет.
 vpn_off_won() {
     [ -f "$ENODIA_STATE/.vpn-off" ] || return 1
-    echo "[transport] VPN выключили вручную, пока поднимался '$1' — довожу выключение"
+    echo "[transport] VPN выключен, пока поднимался '$1' — довожу выключение"
     if [ -f "$ENODIA_DIR/vpn-toggle.sh" ]; then
         # OFF_SETTLE=1 — доводка ТОГО ЖЕ нажатия: момент выключения не переписываем и второго доводчика не заводим (занятость, которую
         # он увидел бы, — наш же switching-лок; ждать доводчику нечего, и в лог он писал бы «ничего не вернулось»; ревью ветки, круг 3).
@@ -487,12 +568,13 @@ vpn_off_won() {
 }
 
 cmd_switch() {
-    new="$1"
+    new="$1"; _csh_choice=choose
     if [ "$SWITCH_RESTART" = 1 ]; then
         new=$(implied)
+        _csh_choice=
         case "$new" in ""|none) echo "[transport] активного транспорта нет — перезапускать нечего"; return 1 ;; esac
     fi
-    cmd_require_config "$new" || return 1
+    cmd_require_config "$new" "$_csh_choice" || return 1
     # ВТОРОЙ АРГУМЕНТ `--home` = «этот транспорт выбрал ЧЕЛОВЕК». Признак нужен потому, что через
     # switch ходят ДВОЕ: панель (ручной выбор) и сторож (cross-эскалация при аварии). Записывать
     # «домашний транспорт» на КАЖДОМ switch нельзя — авария сделала бы домашним тот, куда нас
@@ -549,6 +631,7 @@ cmd_switch() {
     # daemon whose key matches) — a component update would keep running the replaced build until reboot. No `.transport` (the
     # implied AmneziaWG, see implied) is still that same transport: without this `cur` would be empty and nothing went down.
     [ "$SWITCH_RESTART" = 1 ] && [ -z "$cur" ] && cur=$new
+    if command -v udp_generation >/dev/null 2>&1; then udp_generation >/dev/null || :; fi
     if [ -n "$cur" ] && { [ "$cur" != "$new" ] || [ "$SWITCH_RESTART" = 1 ]; }; then
         cp=$(plugin_for "$cur")
         if [ -f "$cp" ] && ! sh "$cp" down; then
@@ -571,7 +654,7 @@ cmd_switch() {
         fi
         case "$_fc" in
             0) : ;;
-            2) rm -f "$ENODIA_STATE/.vpn-off" 2>/dev/null ;;   # flag-fallback: old owner without this verb.
+            2) rm -f "$ENODIA_STATE/.vpn-off" "$ENODIA_STATE/.vpn-off-by" 2>/dev/null ;;   # flag-fallback: old owner without this verb.
             *) echo "[transport] выключение ещё завершается — '$new' не поднимаю"; return 1 ;;
         esac
     elif [ -f "$ENODIA_STATE/.vpn-off" ]; then
@@ -714,7 +797,7 @@ cmd_live() {
         done
     fi
     if [ -z "$(sh "$SLOTS_SH" list-admitted off 2>/dev/null)" ]; then
-        slot_rules_show | grep -qE 'fwmark 0x[1-7] lookup (1000|100[2-7])' && return 0
+        slot_rules_show | grep -qE "fwmark 0x[1-7]$PBR_READ lookup (1000|100[2-7])" && return 0
         ip rule show 2>/dev/null | grep -qE '^8[2-7]:' && return 0
     fi
     for _lt in 1000 1002 1003 1004 1005 1006 1007; do
@@ -955,6 +1038,42 @@ selection_tt_edit() (
     sel_worker -; _ste_rc=$?
     if [ "$_ste_rc" != 0 ] && sel_pending; then return 2; fi
     return "$_ste_rc"
+)
+selection_ranked() (
+    # Confirm the measured pair again under the same lock as publication.
+    # Never stage a selection for a future VPN-on, or follow a new protocol.
+    . "$ENODIA_DIR/server-checks-lib.sh"
+    . "$ENODIA_DIR/ks-lib.sh"
+    sel_paths "$1" && sel_name "$2" && sel_name "$5" && [ "$2" != "$5" ] || return 4
+    _sr_active=${SEL_FILES##* }
+    _sr_old="$ENODIA_STATE/$SEL_POOL/$2.$SEL_EXT"
+    _sr_new="$ENODIA_STATE/$SEL_POOL/$5.$SEL_EXT"
+    _sr_op=
+    case "$9" in *' active 1') [ "$1" != awg ] || _sr_op=switch ;; *' active 0') ;; *) return 4 ;; esac
+    [ "$1" != xray ] || . "$ENODIA_DIR/xray-profile-lib.sh"
+    if [ "$1" = awg ]; then
+        [ -f "$ENODIA_DIR/slots.sh" ] || return 4
+        sh "$ENODIA_DIR/slots.sh" key-holder "$5" main >/dev/null 2>&1 && return 4
+    fi
+    SEL_BINDINGS=.transport
+    [ "$1" != awg ] || SEL_BINDINGS='.transport .slots'
+    [ "$(active)" = "$1" ] && ! sel_barred && ! watchdog_direct && [ ! -e "$KS_DIRECT" ] &&
+        [ "$(cat "$ENODIA_STATE/$_sr_active")" = "$2" ] &&
+        lbl_cfg_matches "$_sr_old" "$3" && lbl_cfg_matches "$_sr_new" "$6" &&
+        [ "$8" = "$(sc_day)" ] && [ -n "$8" ] &&
+        [ "$(cat "$ENODIA_STATE/.ranking-night" 2>/dev/null)" != "$8" ] || return 4
+    sel_prepare - "$1" live "$5" "" "$_sr_op" || return 1
+    # The journal has frozen the exact candidate. Reserve this night BEFORE
+    # touching the network, so even a power cut cannot cause a second switch.
+    if ! { lbl_cfg_matches "$SEL_J/source" "$6" && lbl_cfg_matches "$_sr_old" "$3" &&
+        [ "$(cat "$ENODIA_STATE/$_sr_active")" = "$2" ] && [ "$(active)" = "$1" ] &&
+        { [ "$1" != xray ] || { [ "$(sc_road "$2")" = "$4" ] && [ "$(sc_road "$5")" = "$7" ]; }; } &&
+        [ "$(sh "$ENODIA_DIR/update-sched.sh" get ranking)" = "$9" ] &&
+        ! sel_barred && ! watchdog_direct && [ ! -e "$KS_DIRECT" ] && lbl_commit_out "$ENODIA_STATE/.ranking-night" echo "$8"; }; then
+        sel_recover; return 4
+    fi
+    # Once claimed, even a successful rollback (worker rc 4) is a failed trial.
+    sel_worker - || return 1
 )
 selection_try() (
     SEL_BINDINGS=.transport
@@ -1267,6 +1386,8 @@ case "$1" in
     names)    cmd_names ;;
     list)     cmd_list ;;
     label)    cmd_label "$2" ;;
+    zapret-back) cmd_next "" ;;
+    mem-check) mem_warning "$2" "$3" || printf '{"verdict":"ok"}\n' ;;
     installed) cmd_installed "$2" ;;
     next)     cmd_next "$2" ;;
     up)       cmd_up "$2" ;;
@@ -1292,6 +1413,7 @@ case "$1" in
     select-rename-case) shift; SEL_RENAME=1 selection_locked sel_edit "$@" ;;
     select-config) shift; selection_locked selection_config "$@" ;;
     select-try) shift; selection_locked selection_try "$@" ;;
+    select-ranked) shift; selection_locked selection_ranked "$@" ;;
     select-tt-edit) shift; selection_locked selection_tt_edit "$@" ;;
     select-import) selection_locked sel_import "$2" ;;
     select-worker) selection_locked selection_worker "$2" ;;
@@ -1337,5 +1459,5 @@ case "$1" in
     slot-iface) cmd_slot_iface "$2" ;;   # имя несущей выхода №N (учёт трафика); пусто = считать нечем
     slot-age)  cmd_slot_age "$2" ;;       # how old the exit's carrier is, s (the watchdog); nothing = unknown
     slot-list) cmd_slot_list ;;      # транспорты, готовые нести ДОП-ВЫХОД (пикер в панели; ≠ list)
-    *) echo "usage: $0 active|configured|ready [t]|marking <t>|names|list|installed [t]|next <t>|up [t]|down [t]|cold [t]|rewarm <t>|switch <t> [--home]|restart|health [t]|live|failover [t]|dns [t]|slots-up|slots-down|slot-up <id>|slot-down <id>|slot-health <id>|slot-probe <id>|slot-iface <id>|slot-age <id>|slot-list"; exit 2 ;;
+    *) echo "usage: $0 active|configured|ready [t]|marking <t>|names|list|installed [t]|next <t>|zapret-back|up [t]|down [t]|cold [t]|rewarm <t>|switch <t> [--home]|mem-check <on|switch|zapret-off> [t]|restart|health [t]|live|failover [t]|dns [t]|slots-up|slots-down|slot-up <id>|slot-down <id>|slot-health <id>|slot-probe <id>|slot-iface <id>|slot-age <id>|slot-list"; exit 2 ;;
 esac

@@ -277,7 +277,8 @@ start_client() {
     fi
     [ ! -L "$pidfile" ] || return 1
     [ ! -e "/sys/class/net/$tt_tun" ] || { log "$tt_tun occupied"; return 1; }
-    daemon_ram_room "$DAEMON_TT_NEED_KB" || { log "$DAEMON_RAM_WHY"; return 1; }
+    # Primary starts are advisory in the panel. Additional exits retain their admission check.
+    if [ -n "$tt_slot" ]; then daemon_ram_room "$DAEMON_TT_NEED_KB" || { log "$DAEMON_RAM_WHY"; return 1; }; fi
     (umask 077; : > "$ram/claim") || return 1
     (umask 077; prepare "$ram" "$profiles/$tt_name.toml" "$tt_tun" && printf '%s\n' "$tt_name" > "$ram/name") || return 1
     tt_hash=$(lbl_sha256 < "$ram/endpoint") && lbl_commit "$ram/profile-sha256" "$tt_hash" || return 1
@@ -334,7 +335,8 @@ tt_trial_track() {
         carrier_trial_track trusttunnel "${tt_slot:-0}" "$tt_tun" "$(cat "$pidfile" 2>/dev/null)" trusttunnel-client
 }
 apply_route() {
-    tt_trial_track && tt_firewall && ip route replace default dev "$tt_tun" table "$tt_table"
+    tt_trial_track && tt_firewall || return 1
+    ip route replace default dev "$tt_tun" table "$tt_table"
 }
 tt_remove_rules() (
     if [ -e "/sys/class/net/$tt_tun" ] && ! tt_owns_tun; then
@@ -369,6 +371,7 @@ tt_dns() {
     fi
     for d in 1.1.1.1 8.8.8.8; do
         ipt_delete_all mangle OUTPUT -d "$d" -j MARK --set-mark "$FWMARK" || return 1
+        ipt_delete_all mangle OUTPUT -d "$d" -j MARK --set-mark "$FWMARK$PBR_SUFFIX" || return 1
     done
     if doh_apply_dns direct; then return 0; else [ "$?" = 1 ] || return 1; fi
     dns_upstream_put 1.1.1.1 8.8.8.8
@@ -376,17 +379,23 @@ tt_dns() {
 # Retire a running pre-native instance on an in-place update. Its old shared
 # interface may already belong to Xray or another exit. Require the saved PID
 # generation or an ifindex journal from the old stop path before touching it.
-tt_stop_legacy() (
+tt_legacy_hev_claim() {
     [ -s "$ram/hev-id" ] || [ -s "$ram/stopping-tun" ] ||
-        grep -Fxq '[listener.socks]' "$ram/client.toml" 2>/dev/null || return 0
+        grep -Fxq '[listener.socks]' "$ram/client.toml" 2>/dev/null
+}
+tt_legacy_hev_current() {
+    generation=$(awk -v pid="$_tt_pid" '{sub(/^.*\) /,""); if ($20 ~ /^[0-9]+$/) print pid ":" $20}' "/proc/$_tt_pid/stat")
+    [ -n "$generation" ] && [ "$generation" = "$(cat "$ram/hev-id" 2>/dev/null)" ]
+}
+tt_stop_legacy() (
+    tt_legacy_hev_claim || return 0
     . "$ENODIA_DIR/slot-tun-lib.sh" || return 1
     old_tun=xtun$tt_slot
     old_pid=/tmp/enodia-hev.pid
     old_cfg="$ENODIA_DIR/hev.yaml"
     if [ -n "$tt_slot" ]; then old_pid=$(slot_hev_pid "$tt_slot"); old_cfg=$(slot_hev_yaml "$tt_slot"); fi
     if owns "$old_pid" "$old_cfg" hev; then
-        generation=$(awk -v pid="$_tt_pid" '{sub(/^.*\) /,""); if ($20 ~ /^[0-9]+$/) print pid ":" $20}' "/proc/$_tt_pid/stat")
-        [ -n "$generation" ] && [ "$generation" = "$(cat "$ram/hev-id" 2>/dev/null)" ] || return 1
+        tt_legacy_hev_current || return 1
         if old_index=$(tt_ifindex "$old_tun"); then
             lbl_commit "$ram/stopping-tun" "$old_index" || return 1
         fi
@@ -403,6 +412,14 @@ tt_stop_legacy() (
             ipt_delete_all filter FORWARD -i "$old_tun" -j ACCEPT || return 1
     fi
     rm -f "$ram/hev-id" "$ram/stopping-tun"
+)
+tt_main_release_pids() (
+    instance '' && [ ! -L "$ram" ] && [ -f "$ram/claim" ] || return 0
+    if tt_legacy_hev_claim && owns /tmp/enodia-hev.pid "$ENODIA_DIR/hev.yaml" hev; then
+        tt_legacy_hev_current || return 1
+        printf '%s\n' "$_tt_pid"
+    fi
+    if owns "$pidfile" "$ram/client.toml" trusttunnel-client; then printf '%s\n' "$_tt_pid"; fi
 )
 stop_instance() {
     [ -e "$ram" ] || return 2
@@ -540,7 +557,8 @@ cmd_health() (
         fi
     fi
     if [ "$3" = standalone ]; then
-        tt_lock_probed_instance "$1"
+        tt_lock_probed_instance "$1" || return 1
+        if [ -z "$1" ] && [ -n "${tt_prior_proto:-}" ] && command -v udp_post_up >/dev/null 2>&1; then udp_post_up; fi
     fi
 )
 tt_health_down() (
@@ -625,6 +643,7 @@ esac
 case "$1" in
     up) carrier_run cmd_down cmd_up "$2" ;;
     down) cmd_down ;;
+    main-release-pids) tt_main_release_pids ;;
     selection-release)
         if [ "$2" = 0 ]; then
             carrier_trial_down "$(cat "$pidfile" 2>/dev/null)" trusttunnel-client "$tt_table" cmd_down "$3"

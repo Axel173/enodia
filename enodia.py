@@ -34,6 +34,7 @@ import base64
 import hashlib
 import io
 import json
+import shlex
 import subprocess
 import tarfile
 import getpass as _getpass
@@ -44,7 +45,7 @@ from contextlib import contextmanager
 
 # Версия PC-стороны проекта. Держится В СИНХРОНЕ с `version` в pyproject.toml и requirements.txt
 # (копии сознательные — uv-путь и pip-путь; разъезд ловит C35). См. CHANGELOG.md.
-PROJECT_VERSION = "1.6.1"
+PROJECT_VERSION = "1.7.0"
 
 # --- Зависимость paramiko (in-process SSH) — с авто-доустановкой ---
 # paramiko ОБЯЗАТЕЛЕН (in-process SSH). Если его нет — НЕ падаем молча с кодом 1: на
@@ -328,8 +329,10 @@ BIN_NAMES = (
     "amneziawg-go.user",
     "awg.user",
     "xray.user",
+    "xray.sqfs.user",
     "hev.user",
     "hysteria.user",
+    "hysteria.sqfs.user",
     "byedpi.user",
     "nfqws.user",
     # https-dns-proxy — локальный DoH-прокси (опция «Шифрованный DNS», off по умолчанию).
@@ -343,6 +346,7 @@ BIN_NAMES = (
     # ноль version-skew по построению. Тоже чистая опция.
     "dot-proxy.user",
     "dnsq.user",
+    "stun-probe.user",
     # quic-dns-proxy — DNS over QUIC and DNS over HTTP/3 (our code, dev/quic; static wolfSSL + ngtcp2 + nghttp3, both arches,
     # ~350 KB): the QUIC protocols of «Шифрованный DNS», its own component. An option too, OFF by default.
     "quic-dns-proxy.user",
@@ -356,7 +360,10 @@ BIN_NAMES = (
     "dns-filter.user",
 )
 # Additional artifacts ship only for the listed userspace and CPU capabilities.
-BIN_ARCH_ONLY = {"trusttunnel-client.user": ("arm64", "armv7")}
+BIN_ARCH_ONLY = {
+    "trusttunnel-client.user": ("arm64", "armv7"),
+    "trusttunnel-client.sqfs.user": ("arm64", "armv7"),
+}
 
 # Three bin sets. ELF resolves the userspace ISA; only detect_router_arch refines
 # ARM32 by CPU features. Duplicate EM_ARM entries are artifact identities, never
@@ -4172,10 +4179,72 @@ def wizard_connect(app, state, ip, password):
 
 
 # «Есть ли у роутера интернет» — вопрос ДВУХ фактов, и сливать их нельзя: панель потом сама
-# качает протоколы с GitHub (нужен и маршрут, и резолв). ICMP до 1.1.1.1 отвечает на первый,
-# nslookup — на второй; при мёртвом DNS роутер «в сети», но компоненты не поставятся.
-WIZARD_NET_PROBE = r"""ping -c 1 -W 3 1.1.1.1 >/dev/null 2>&1 && echo "NET yes" || echo "NET no"
-nslookup github.com >/dev/null 2>&1 && echo "DNS yes" || echo "DNS no"
+# качает протоколы с GitHub (нужен и маршрут, и резолв). Проверка по IP не зависит от DNS или CA.
+# The plain HTTP endpoint redirects. Use its HTTPS trace without relying on the router clock.
+WIZARD_NET_PROBE = r"""url=https://1.1.1.1/cdn-cgi/trace
+read -r ticks rest < /proc/uptime || exit 1  # raw-uptime: the wizard runs before the clock library is installed
+dns_deadline=$((${ticks%%.*} + 14))
+# Keep four seconds for DNS even if every WAN probe uses up its time.
+deadline=$((dns_deadline - 4))
+if timeout -t 1 true 2>/dev/null; then timeout_opt=-t; else timeout_opt=; fi
+bounded() {
+    read -r ticks rest < /proc/uptime || return 125  # raw-uptime: same monotonic probe budget on a fresh router
+    left=$((deadline - ${ticks%%.*}))
+    [ "$left" -gt 0 ] || return 125
+    timeout -s KILL $timeout_opt "$left" "$@"
+}
+trace_ok() {
+    printf '%s\n' "$1" | awk '
+        /^h=1\.1\.1\.1$/ { host=1 }
+        /^ip=[0-9a-fA-F.:]+$/ { addr=1 }
+        /^visit_scheme=https$/ { https=1 }
+        END { exit !(host && addr && https) }'
+}
+# On a new router ask stock netifd. On an existing installation use the routing owner.
+if [ -n "${WIZARD_CODE_DIR:-}" ] && [ -f "$WIZARD_CODE_DIR/ip-lib.sh" ]; then
+    wan=$(bounded sh -c '. "$1/ip-lib.sh"; wan_iface' sh "$WIZARD_CODE_DIR" 2>/dev/null)
+else
+    wan=$(bounded ubus call network.interface.wan status 2>/dev/null | bounded jsonfilter -e '@.l3_device' 2>/dev/null)
+fi
+case "$wan" in *[!A-Za-z0-9_.:-]*) wan= ;; esac
+probe_curl() {
+    reply=$({ bounded curl -q -ks --interface "$wan" --noproxy '*' --connect-timeout 4 --max-time 7 \
+        -w '\n%{http_code}\n' "$url" 2>/dev/null && printf 'probe-ok\n'; } | head -c 4097)
+    case "$reply" in *'
+200
+probe-ok') trace_ok "$reply" ;; *) return 1 ;; esac
+}
+probe_wget() {
+    # Source binding cannot override OUTPUT policy. Use wget only when its
+    # source route is already on WAN and no OUTPUT mangle rules can change it.
+    rules=$(bounded iptables -t mangle -S OUTPUT 2>/dev/null) || return 1
+    case "$rules" in *'-A OUTPUT '*) return 1 ;; esac
+    src=$(bounded ip route get 1.1.1.1 oif "$wan" | awk '{for(i=1;i<NF;i++) if($i=="src"){print $(i+1); exit}}')  # not-wan: source address of the probe socket on the selected interface
+    [ -n "$src" ] || return 1
+    route=$(bounded ip route get 1.1.1.1 from "$src") || return 1  # not-wan: check the fallback socket route against the selected interface
+    case " $route " in *" dev $wan "*) ;; *) return 1 ;; esac
+    reply=$({ bounded wget --no-proxy --no-check-certificate "--bind-address=$src" --max-redirect=0 \
+        -q -T 5 -O - "$url" 2>/dev/null && printf 'probe-ok\n'; } | head -c 4097)
+    case "$reply" in *'
+probe-ok') trace_ok "$reply" ;; *) return 1 ;; esac
+}
+if [ -n "$wan" ] && { probe_curl || probe_wget; }; then
+    echo "NET yes"
+else
+    echo "NET no"
+    [ -n "$wan" ] && bounded ping -I "$wan" -c 1 -W 3 1.1.1.1 >/dev/null 2>&1 && echo "ICMP yes"
+fi
+deadline=$dns_deadline
+if command -v nslookup >/dev/null 2>&1; then
+    bounded nslookup github.com >/dev/null 2>&1
+    case "$?" in
+        0) echo "DNS yes" ;;
+        125|126|127) echo "DNS unknown" ;;
+        *) echo "DNS no" ;;
+    esac
+else
+    echo "DNS unknown"
+fi
 """
 
 
@@ -4211,7 +4280,10 @@ def wizard_facts(app, state):
               f"{_dD} / {_dS} / {_dB}: not writable — is the SSH session root?"))
         if raw.strip():
             print(raw.strip())
-    net = app.router.run_script(WIZARD_NET_PROBE, silent=True).out
+    net = app.router.run_script(f"WIZARD_CODE_DIR={shlex.quote(_dD)}\n" + WIZARD_NET_PROBE, silent=True).out
+    if "ICMP yes" in net:
+        print(L("Роутер отвечает на ping, но не получил ответ по HTTP.",
+                "The router can ping the probe address, but received no HTTP response."))
     # ПРЕЖНЯЯ УСТАНОВКА РЯДОМ (до ребрендинга каталог звался /data/usr/app/awg). install.sh
     # откажется ставиться поверх неё — две копии дерутся за одни iptables и cron. Спросить об
     # этом НАДО ЗДЕСЬ, а не там: иначе мы сперва везём ~5 МБ на 20-МБ флеш, где уже лежит старая
@@ -4247,7 +4319,8 @@ def wizard_facts(app, state):
         # числа верные, подпись чужая — и человек ищет место не там, где оно кончилось.
         "mount": app.space_mp(),
         "writable": writable, "dir": _dD,
-        "net": "NET yes" in net, "dns": "DNS yes" in net,
+        "net": "NET yes" in net,
+        "dns": True if "DNS yes" in net else False if "DNS no" in net else None,
         "installed": st["installed"], "version": st["version"], "transport": st["transport"],
         "legacy": legacy, "legacy_dir": LEGACY_DIR,
         # Раскладка: `store` = ставить нельзя, `store_mode` объясняет почему («full» — система
@@ -4653,10 +4726,13 @@ PATCHER_VENDORED = os.path.join(WIZARD_DIR, "patcher")
 def _patcher_python(base):
     """Чем запускать скрипты утилиты В КАТАЛОГЕ base. Windows: её ВСТРОЕННЫЙ python\\python.exe —
     в нём уже собраны зависимости, которых нет в окружении enodia.py. Иначе — run.sh поднимает
-    venv сам, идём через него. Нет ни того, ни другого — каталога считай что нет."""
-    win = os.path.join(base, "python", "python.exe")
-    if os.path.isfile(win):
-        return [win]
+    venv сам, идём через него. Нет ни того, ни другого — каталога считай что нет.
+    Платформа решает СТРОГО: архив утилиты несёт ОБА файла рядом, и на macOS/Linux проверка
+    «python.exe лежит» запускала виндовый бинарь — [Errno 13] на шаге «Доступ» (macOS, чат 16.12.2026).
+    На Windows без своего python.exe — тоже None: bash там не наш путь."""
+    if os.name == "nt":
+        win = os.path.join(base, "python", "python.exe")
+        return [win] if os.path.isfile(win) else None
     sh = os.path.join(base, "run.sh")
     if os.path.isfile(sh):
         return ["bash", sh]
@@ -5001,24 +5077,31 @@ def _access_channel(ip, wait=ACCESS_CHANNEL_WAIT):
         time.sleep(1)
 
 
+def _patcher_web_refused(out, web_pw):
+    """Did connect.py stop at the stock web login? Its verdict line — or, with no password given, the question itself
+    (the PROMPT alone proves nothing otherwise: it stays in the output of a run that failed later)."""
+    return "WEB password is not correct" in (out or "") or (not web_pw and "Enter device WEB password" in (out or ""))
+
+
 def _patcher_warns(out, n=3):
     """Почему не сработал каждый способ — строки WARN утилиты, последние `n`, без префикса."""
     w = [ln.strip()[5:].strip() for ln in (out or "").splitlines() if ln.strip().startswith("WARN:")]
     return w[-n:]
 
 
-def wizard_open_access(ip, do_backup=True, do_lang=False, root_pw=""):
+def wizard_open_access(ip, do_backup=True, do_lang=False, root_pw="", web_pw=""):
     """Шаг «открыть доступ»: зовём утилиту как чёрный ящик и показываем её вывод. Её саму сюда
     достаёт `_patcher_ensure()` — в репозитории её НЕТ, качается из нашего форка по нужде.
 
     ПОРЯДОК как в её меню и КРИТИЧЕН (проверено на железе 29.08): СНАЧАЛА `connect.py` (пункт 2
-    «Connect / install exploit») — он ставит эксплойт, поднимает СТАБИЛЬНЫЙ telnet и
-    УСТАНАВЛИВАЕТ пароль root в введённый. Без него standalone-скрипты лезут в полуготовый
+    «Connect / install exploit») — он ставит эксплойт и поднимает СТАБИЛЬНЫЙ telnet. Без него standalone-скрипты лезут в полуготовый
     telnet и намертво виснут на «Download file» (симптом «интермиттентного» зависания). Только
     ПОСЛЕ connect идут `create_backup.py` (опц.) и `install_ssh.py` — по уже открытому каналу.
 
-    Пароль (станет паролем root) подаём connect'у на stdin — не в argv (там его видно в
-    процессах). Вердикт — ПО ФАКТУ: в конце переспрашиваем порт 22."""
+    TWO PASSWORDS, TWO JOBS (10.12.2026). `web_pw` — the stock web interface's: connect.py signs in there
+    first and asks for it on stdin. `root_pw` — the NEW root password, set by us afterwards. They used to be one field
+    labelled «new root password», so anyone who typed a really new one was refused by the web login. Both go by stdin,
+    never argv (visible in the process list). Вердикт — ПО ФАКТУ: в конце переспрашиваем порт 22."""
     import json
     if not test_ip_string(ip):
         return {"ok": False, "error": L("адрес роутера не похож на IPv4",
@@ -5029,6 +5112,13 @@ def wizard_open_access(ip, do_backup=True, do_lang=False, root_pw=""):
     # то есть уже сделанного не вернуть, а пароль всё равно остался бы `root`.
     if root_pw and not re.match(PANEL_PW_RE, root_pw):
         return {"ok": False, "stage": "rootpw", "error": panel_pw_hint(root=True)}
+    # What connect.py will ask depends on the router: SSH already answering ⇒ the root password FIRST (when its own
+    # `root` does not fit), the web one only after that; SSH closed ⇒ the web password alone.
+    ssh_was = _access_channel(ip, wait=0) == "ssh"
+    if not web_pw and not ssh_was:
+        return {"ok": False, "stage": "webpw", "error": L(
+            "нужен пароль от заводской веб-морды роутера: без входа в неё доступ не открыть",
+            "the password of the router's stock web interface is needed: access cannot be opened without signing in there")}
     # Утилиту ДОСТАЁМ только здесь — на пути «SSH закрыт / ставлю заново». Скачивание, если оно
     # нужно, идёт ПЕРВЫМ шагом и до записи config.txt: писать настройки в каталог, которого ещё
     # может не оказаться, значило бы падать на ровном месте.
@@ -5061,6 +5151,7 @@ def wizard_open_access(ip, do_backup=True, do_lang=False, root_pw=""):
                                         f"could not write the tool config.txt: {e}")}
 
     pw = root_pw or ""
+    connect_in = (pw + "\n" + web_pw) if ssh_was else web_pw
     steps = _access_steps(do_backup, do_lang)
     print("::STEPS::" + ",".join(s[0] for s in steps))   # план шагов для полоски в браузере
     # НЕ `warn`: так зовётся функция вывода этого же модуля, и локальная переменная закрыла бы
@@ -5070,7 +5161,7 @@ def wizard_open_access(ip, do_backup=True, do_lang=False, root_pw=""):
         print(f"::STEP::{sid}::run")
         section(title)
         try:
-            rc, out = _run_patcher(script, args=args, stdin_text=pw, base=pdir)
+            rc, out = _run_patcher(script, args=args, stdin_text=connect_in if sid == "connect" else pw, base=pdir)
         except Exception:
             # Метку fail шлём и на ИСКЛЮЧЕНИИ (не только на rc!=0) — иначе полоска шагов в
             # браузере остаётся крутиться на упавшем шаге. Дальше исключение ловит _wizard_job_run.
@@ -5104,6 +5195,10 @@ def wizard_open_access(ip, do_backup=True, do_lang=False, root_pw=""):
                 print(f"::STEP::{sid}::ok")
                 continue
             print(f"::STEP::{sid}::fail")
+            if sid == "connect" and _patcher_web_refused(out, web_pw):
+                return {"ok": False, "stage": "webpw", "error": L(
+                    f"заводская веб-морда не приняла пароль. Нужен тот, с которым вы входите на http://{ip}",
+                    f"the stock web interface refused the password. Use the one you sign in with at http://{ip}")}
             if required:
                 return {"ok": False, "stage": sid, "error": failmsg}
             # Необязательный шаг: запоминаем и ИДЁМ ДАЛЬШЕ. Вердикт по-прежнему выносит факт
@@ -5407,7 +5502,8 @@ def _wizard_handler(app_state):
                     str(body.get("ip") or app_state["host"]).strip(),
                     bool(body.get("backup", True)),
                     bool(body.get("lang", False)),
-                    str(body.get("rootpw") or "")),
+                    str(body.get("rootpw") or ""),
+                    str(body.get("webpw") or "")),
             }
             if path in jobs:
                 started, running = wizard_job_start(path.rsplit("/", 1)[1], jobs[path])

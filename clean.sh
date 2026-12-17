@@ -247,7 +247,7 @@ snap_targets() {
 
 # Логи В ОЗУ. Список ЯВНЫЙ, а не `/tmp/*.log`: рядом лежат СТОКОВЫЕ логи Xiaomi
 # (wifi_analysis.log, ssh_patch.log, *.bootcheck.log) — обрезать чужое мы не вправе.
-RAM_LOGS="enodia-dnsq enodia-restore enodia-startup enodia-bin-purge enodia-store-mode enodia-watchdog enodia-pkg-restart enodia-dns-filter
+RAM_LOGS="enodia-dnsq enodia-restore enodia-startup enodia-bin-purge enodia-store-mode enodia-watchdog enodia-pkg-restart enodia-dns-filter enodia-img
 enodia-byedpi enodia-byedpi-test-run enodia-doh enodia-hev enodia-hysteria
 enodia-iplist-update enodia-notify enodia-notify-event enodia-panel-tls enodia-subs-update
 enodia-support enodia-switch-vpn-setup enodia-transport-awg-setup enodia-xiaomi-bypass
@@ -301,6 +301,7 @@ bin_targets() {
         case "$_f" in
             *.sh|*.conf|*.json|*.yaml|*.yml|*.txt|*.md|*.example|*.bak|*.new|*.dl|*.tar.gz|*.tgz|*.zip|*.log|*/VERSION) continue ;;
         esac
+        case "$_f" in *.sqfs) echo "$_f"; continue ;; esac
         [ -x "$_f" ] && echo "$_f"
     done
     # Стейдж bin/*.user приезжает ВМЕСТЕ С КОДОМ и живёт в его каталоге, пока установщик
@@ -722,6 +723,15 @@ fi
 # =====================================================================================
 echo "=== df $(df_mp) ДО ==="
 df -h "$ENODIA_DIR" 2>/dev/null | tail -1
+_cl_img_m=$(grep " ${IMG_ROOT:-/tmp/enodia-img}/" /proc/mounts 2>/dev/null)
+_cl_sqfs=""
+for _cl_f in "$ENODIA_BIN"/*.sqfs; do [ -f "$_cl_f" ] && _cl_sqfs="$_cl_sqfs ${_cl_f##*/}"; done
+if [ -n "$_cl_img_m" ] || [ -n "$_cl_sqfs" ]; then
+    echo ""
+    echo "=== образы squashfs (/tmp/enodia-img) ==="
+    [ -n "$_cl_sqfs" ] && echo "  файлы образов:$_cl_sqfs"
+    if [ -n "$_cl_img_m" ]; then printf '%s\n' "$_cl_img_m"; else echo "  (нет смонтированных образов)"; fi
+fi
 
 echo ""
 echo "=== ТОП потребителей в наших каталогах (KB, du) ==="

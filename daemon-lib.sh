@@ -132,9 +132,14 @@ awg_daemon_pids() {   # $1 = iface
 # Preserve the caller's candidate order after the favourites recorded by the router.
 server_candidates() {
     _dsc_kind=$1; shift
-    if [ ! -s "$ENODIA_STATE/.server-favs" ] || [ ! -f "$ENODIA_DIR/server-favs.sh" ]; then printf '%s\n' "$@"; return; fi
+    _dsc_rank=
+    if [ -s "$ENODIA_STATE/.srv-ranking" ] && [ -f "$ENODIA_DIR/server-ranking.sh" ]; then
+        _dsc_rank=$(sh "$ENODIA_DIR/server-ranking.sh" reserve "$_dsc_kind" 2>/dev/null)
+    fi
+    if [ -z "$_dsc_rank" ] && { [ ! -s "$ENODIA_STATE/.server-favs" ] || [ ! -f "$ENODIA_DIR/server-favs.sh" ]; }; then printf '%s\n' "$@"; return; fi
     {
-        sh "$ENODIA_DIR/server-favs.sh" list
+        [ -z "$_dsc_rank" ] || printf '%s\n' "$_dsc_rank"
+        [ ! -f "$ENODIA_DIR/server-favs.sh" ] || sh "$ENODIA_DIR/server-favs.sh" list
         printf '%s\n' --
         printf '%s\n' "$@"
     } | awk -v kind="$_dsc_kind/" '
@@ -145,7 +150,7 @@ server_candidates() {
             pos[kind key]=n
         }
         END {
-            for (i=1; i<=f; i++) if (fav[i] in pos) { j=pos[fav[i]]; print path[j]; used[j]=1 }
+            for (i=1; i<=f; i++) if (fav[i] in pos) { j=pos[fav[i]]; if(!used[j]++) print path[j] }
             for (i=1; i<=n; i++) if (!(i in used)) print path[i]
         }'
 }
@@ -248,14 +253,14 @@ heal_boot_alive() {
     case "$_hla" in ''|*[!0-9]*) return 1 ;; esac
     pid_runs "$_hla" 'heal\.sh'
 }
-heal_alive() {
-    heal_boot_alive && return 0
+heal_alive() {   # optional boot parent waiting for its recovery child
+    heal_boot_alive && [ "$_hla" != "${1:-}" ] && return 0
     _hlr=$(cat "$DL_REPLAY_PID" 2>/dev/null | tr -cd '0-9')
     pid_runs "$_hlr" 'heal\.sh'
 }
 # The carrier is being driven by a watchdog tick or a heal run — both drive it WITHOUT the switching lock (the reserve sweep runs inside
 # the plugin for minutes), so «nobody holds the lock» does not mean «nobody touches the carrier».
-carrier_busy() { wd_tick_alive || heal_alive; }
+carrier_busy() { wd_tick_alive || heal_alive "${_sh_boot_parent:-}"; }
 # TAKE THE SWITCHING LOCK WITH OUR OWN PID once nobody drives the carrier (packages.sh::cmd_restart). Same order as the binary move
 # (usb-offload.sh::move_hold, reasons there): wait until there is no tick, no heal run and no foreign switch (the lock is there), then
 # take the lock exclusively (noclobber), and ask about the tick once more after a pause — the gap between its gate and its pid write.
@@ -263,7 +268,8 @@ carrier_busy() { wd_tick_alive || heal_alive; }
 # run alongside, and whichever `up` finished last would overwrite the other's choice), and the watchdog drops a killed holder's lock at
 # once (watchdog.sh::switch_lock_held). A dead holder's lock is reaped by its owner (switch_lock_reap). The mark goes to our children:
 # the work is done by them (switch_work_alive). Code 0 — the lock is ours (DL_HOLD_MINE=1), 1 — not within $2 s.
-switch_hold() {   # $1 — путь лока, $2 — потолок ожидания, с, [$3 — пауза перед переспросом тика, с; деф. 1]
+switch_hold() {   # lock path, wait seconds, [poll gap], [verified boot parent]
+    local _sh_boot_parent="${4:-}"
     _shw=0; DL_HOLD_MINE=0
     while :; do
         _shp=$(cat "$1" 2>/dev/null | tr -d ' \r\n')
@@ -333,6 +339,25 @@ carrier_run_barred() {
     if [ -n "$2" ]; then ! slot_admitted "$1" "$2"; else carrier_barred; fi
 }
 _crlog() { if command -v log >/dev/null 2>&1; then log "$1"; else echo "$1"; fi; }
+# Issue the generation synchronously. A delayed worker must never adopt the
+# next carrier just because both raises waited for the same switch lock.
+udp_generation() {
+    [ -f "$ENODIA_DIR/udp-check.sh" ] && sh "$ENODIA_DIR/udp-check.sh" renew
+}
+udp_post_up() {
+    [ -f "$ENODIA_DIR/udp-check.sh" ] && ! carrier_barred || return 0
+    _udp_gen=$(udp_generation) && [ -n "$_udp_gen" ] &&
+        daemon_fork_sh '' "$ENODIA_DIR/udp-check.sh" post-up "$_udp_gen" || :
+}
+# Only watchdog, heal replay and staged restore schedule the cap owner.
+DL_SC_BASE=${TMPDIR:-/tmp}/enodia-speed-cap
+speed_cap_dispatch() {
+    [ -f "$ENODIA_DIR/speed-cap.sh" ] || return 0
+    # In particular don't retain heal's stdout copy or the reserve cursor.
+    daemon_exec_nofile start-stop-daemon -S -b -m -p "$DL_SC_BASE.pid" \
+        -x /bin/sh -- "$ENODIA_DIR/speed-cap.sh" worker \
+        </dev/null >/dev/null 2>&1 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- || :
+}
 # carrier_run [-l switch-lock|-s transport] <undo> <raise> [args]. With -s, the first action argument is the slot ID.
 carrier_run() {
     if [ "$1" = -l ]; then shift; carrier_failover "$@"; return $?; fi
@@ -341,6 +366,11 @@ carrier_run() {
     _cru=$1; _crf=$2; shift 2
     if carrier_run_barred "$_crslot" "$_crkind"; then _crlog "VPN выключен вручную — несущую не поднимаю"; return 1; fi
     "$_crf" "$@"; _crr=$?
+    # Main raises include same-kind server changes and watchdog reserves.
+    # Health/slot calls must never schedule a main-server diagnostic.
+    case "$_crslot:$_crr:$_crf" in
+        :0:cmd_up|:0:cmd_failover) udp_post_up ;;
+    esac
     carrier_run_barred "$_crslot" "$_crkind" || return "$_crr"
     _crlog "VPN выключили вручную, пока поднималась несущая, — отпускаю её"
     "$_cru" "$@" >/dev/null 2>&1
@@ -585,6 +615,51 @@ daemon_log_fresh() {   # $1 = log path
 DAEMON_GO_NEED_KB=${DAEMON_GO_NEED_KB:-40960}         # a Go tunnel daemon at its start: 39 MB measured (a test xray, BE6500 armv7)
 DAEMON_RAM_RESERVE_KB=${DAEMON_RAM_RESERVE_KB:-49152}  # what the system keeps after it
 DAEMON_TT_NEED_KB=16384    # native TrustTunnel client and TUN buffers
+# One program table. The UPX comparison in Components is a typical reading
+# (MiB), not the high-water mark used for the warning (KiB). Unknown form
+# keeps the old UPX budget. bin_form checks storage without mounting anything.
+daemon_bin_memory() {   # executable name [form already resolved by packages.sh]
+    _dbm_need=$DAEMON_GO_NEED_KB; _dbm_test=$_dbm_need; _dbm_peak=; _dbm_upx=
+    case "$1" in
+        xray)
+            _dbm_upx=49  # BE7000, 13 Dec: 49056 KiB anon before migration, 7760 after.
+            _dbm_peak=89292  # UPX VmHWM on AX3600, 10 Dec; BE7000 measured 73064.
+            _dbm_form=${2:-}
+            if [ -z "$_dbm_form" ] && command -v bin_form >/dev/null 2>&1; then _dbm_form=$(bin_form xray); fi
+            if [ "$_dbm_form" = image ]; then
+                # Squashfs code pages are reclaimable. BE3600, 16 Dec: 6 MiB
+                # anonymous in a SOCKS probe (7.1 on BE7000), 30–36 in live
+                # traffic. Round probes up to 8, charge exits for traffic.
+                _dbm_test=8192; _dbm_peak=36864; _dbm_need=$_dbm_peak
+            fi ;;
+        hysteria) _dbm_upx=30 ;;  # BE3600, 12 Dec, four streams, peak anonymous RSS.
+        trusttunnel-client) _dbm_upx=11 ;;  # BE3600, 11 Dec, HTTP/3 RSS 10.6 MiB.
+    esac
+}
+# Loaded main-carrier peaks for the panel warning, in KiB.
+daemon_main_peak() {
+    case "$1" in
+        xray) daemon_bin_memory xray; printf '%s false\n' "$_dbm_peak" ;;
+        awg)  printf '28672 false\n' ;;  # Loaded AX3600 AmneziaWG, about 28 MiB.
+        hy2)  printf '78000 true\n'  ;;  # Estimate: 23.4 MB unpacked program plus Xray's growth over its program size.
+        trusttunnel|byedpi|zapret) return 1 ;;  # No loaded measurement.
+        *) return 1 ;;
+    esac
+}
+# File pages of a mounted image can already count towards MemAvailable.
+# Do not credit them again on replacement or subtract them from heap growth.
+daemon_ram_credit() {   # /proc/pid, exe target
+    _drc_key=RssAnon:
+    _drc_exe=${2% (deleted)}
+    if command -v bin_proc_form >/dev/null 2>&1 && bin_proc_form "$1" "$2"; then
+        [ "$BIN_PROC_FORM" != upx ] || _drc_key=VmRSS:
+    elif command -v img_capable >/dev/null 2>&1; then
+        img_capable "${_drc_exe##*/}" || _drc_key=VmRSS:
+    else
+        case "${_drc_exe##*/}" in amneziawg-go|hev|ciadpi|nfqws) _drc_key=VmRSS: ;; esac
+    fi
+    awk -v k="$_drc_key" '$1==k && $2~/^[0-9]+$/ {print $2+0; exit}' "$1/status" 2>/dev/null
+}
 DAEMON_RAM_WHY=''
 daemon_ram_room() {   # growth KiB [strict [reserve KiB]]
     DAEMON_RAM_WHY=''
@@ -601,6 +676,7 @@ daemon_ram_room() {   # growth KiB [strict [reserve KiB]]
         [ "$_dr_reserve" -ge 16384 ] || _dr_reserve=16384
         if [ -z "$_drm" ]; then DAEMON_RAM_WHY="неизвестно, сколько ОЗУ доступно"; return 1; fi
     else
+        case "${3:-}" in ''|*[!0-9]*) ;; *) _dr_reserve=$3 ;; esac
         case "$_drm" in ''|*[!0-9]*) return 0 ;; esac
     fi
     [ "$_drm" -ge $(( $1 + _dr_reserve )) ] && return 0
@@ -639,7 +715,31 @@ GO_AWG_NEED_KB=${GO_AWG_NEED_KB:-24576}   # awg0's roles (main, warm, return pro
 # A config probe (`test`, awgt0) keeps awg0's class: the failback return probe is judged `return` but its lease records `test`, so
 # a pending probe charged 12 would under-ask a concurrent start by 12 MiB; probes are short-lived and rank last.
 GO_AWG_EXIT_NEED_KB=${GO_AWG_EXIT_NEED_KB:-12288}
-GO_LEASE=''; GO_CAP=''; GO_WHY=''; GO_RANK=''; GO_LAUNCHING=0
+# A LIVE GO DAEMON YOUNGER THAN GO_YOUNG_SEC (same 30 s bound as watchdog.sh::SLOT_YOUNG) has just crossed exec and may still be
+# faulting in pages toward its full startup RSS: keep charging its full go_need_kb (as if still pending) until it ages past this.
+GO_YOUNG_SEC=${GO_YOUNG_SEC:-${SLOT_YOUNG:-30}}
+# A NARROW, SAFETY-NETTED RELAXATION FOR ONE `xray:test` AT A TIME (`xray-test.sh`, import `run -test`):
+#   · ONLY family `xray` role `test` (AWG/WARP probes `awg:test` keep the full 48 MiB + live-growth arithmetic);
+#   · ONLY when `/proc/sys/vm/panic_on_oom` = 0 AND `/proc/sys/vm/oom_kill_allocating_task` = 0 (fail-closed);
+#   · ONLY when NO other `xray:test` is live or pending (a second concurrent test falls back to strict arithmetic / queues);
+#   · right before exec, the test child runs go_test_oom_arm (ONE helper for both launchers) which verifies both sysctls,
+#     writes `1000` to `oom_score_adj` and reads back `1000`; any failure aborts relaxed exec and falls back to strict admission.
+# Measured on AX3600 (11.12.2026): test xray VmHWM is 39.0–39.6 MiB (40 MiB DAEMON_GO_NEED_KB stays exact); idle awg0/awg4 grew 0,
+# 4-stream loaded awg0 grew +2.9 MiB. Pending leases AND young (<GO_YOUNG_SEC) live daemons still pay full go_need_kb; settled
+# live daemons pay 0 growth loan; reserve is GO_TEST_RESERVE_KB = 36 MiB (16 MiB min_free_kbytes + 16 MiB carrier burst + 4 MiB
+# CGI/curl) -> 76 MiB for one UPX xray:test. Neither reserve changes for images.
+GO_TEST_RESERVE_KB=${GO_TEST_RESERVE_KB:-36864}
+# Post-load only. The reserve above already covers CGI and one curl.
+# The first few curls share the executable and TLS libraries (AX VmData
+# 216–304 KiB). Allow 2 MiB each for shell, data and buffers, then
+# 4 MiB each beyond four, when concurrent handshakes can grow the heap.
+go_test_lanes() {  # extra engine growth in KiB
+    daemon_ram_room "$1" strict "$GO_TEST_RESERVE_KB" || return 1
+    _gtl_free=$((_drm - GO_TEST_RESERVE_KB - $1))
+    if [ "$_gtl_free" -le 6144 ]; then GO_TEST_LANES=$((1 + _gtl_free / 2048))
+    else GO_TEST_LANES=$((4 + (_gtl_free - 6144) / 4096)); fi
+}
+GO_LEASE=''; GO_CAP=''; GO_WHY=''; GO_RANK=''; GO_LAUNCHING=0; GO_RELAXED=0
 _GO_SEQ=0
 go_implied_transport() {
     _git=$(head -n1 "$ENODIA_STATE/.transport" 2>/dev/null | tr -d ' \t\r\n')
@@ -690,7 +790,8 @@ go_role_of() {   # pid, family, active transport -> "role id"
         for _gro_f in "$GO_PIDDIR"/enodia-xray-test.*.pid; do
             [ -f "$_gro_f" ] && [ "$(tr -cd '0-9' < "$_gro_f" 2>/dev/null)" = "$1" ] || continue
             _gro_f=${_gro_f%.pid}
-            echo "test ${_gro_f##*.}"
+            if [ -f "$_gro_f.lock/speed" ]; then echo "test speed-${_gro_f##*.}"
+            else echo "test ${_gro_f##*.}"; fi
             return 0
         done
     fi
@@ -725,10 +826,56 @@ _go_leases() {   # [prune] — walk GO_LEASE_DIR; without arg fills _glr_pend an
         fi
     done
 }
+_go_uptime_s() {   # integer seconds since boot: planted GO_PROC/uptime for stands, else clock-lib.sh::uptime_s
+    if [ "$GO_PROC" != /proc ]; then
+        awk '$1 ~ /^[0-9]+(\.[0-9]+)?$/ { print int($1); exit }' "$GO_PROC/uptime" 2>/dev/null
+        return 0
+    fi
+    command -v uptime_s >/dev/null 2>&1 || {
+        if [ -f "$ENODIA_DIR/clock-lib.sh" ]; then . "$ENODIA_DIR/clock-lib.sh"; fi
+    }
+    command -v uptime_s >/dev/null 2>&1 || uptime_s() { _cl_u=$(awk '{print int($1)}' /proc/uptime 2>/dev/null); case "$_cl_u" in ''|*[!0-9]*) _cl_u=999999999 ;; esac; echo "$_cl_u"; }
+    uptime_s
+}
+_go_sysctl_zero() {
+    [ "$(awk '$1 ~ /^-?[0-9]+$/ { print $1 + 0; exit }' "$GO_PROC/sys/vm/$1" 2>/dev/null)" = 0 ]
+}
+# Fail-closed: relaxed xray:test admission applies ONLY when panic_on_oom=0 AND oom_kill_allocating_task=0
+# (BE3600 has panic_on_oom=2 -> OOM panics; oom_kill_allocating_task=1 lets an allocating carrier be killed before scoring).
+go_oom_policy_ok() {
+    _go_sysctl_zero panic_on_oom && _go_sysctl_zero oom_kill_allocating_task
+}
+# ONE helper for both test launchers (xray-test.sh, xray-profile-lib.sh) — run ONLY in the short-lived test child right
+# before exec (never in a carrier or supervisor). Writes 1000 to oom_score_adj and reads it back; under a relaxed grant
+# ($1=1), ALL THREE must hold (panic_on_oom=0, oom_kill_allocating_task=0, oom_score_adj reads back 1000), otherwise
+# returns 1 so the launcher does NOT exec on the relaxed grant.
+go_test_oom_arm() {   # [relaxed: 1|0]
+    _gto_f="$GO_PROC/self/oom_score_adj"
+    _gto_adj=0
+    if [ -e "$_gto_f" ] && { printf '1000\n' > "$_gto_f"; } 2>/dev/null &&
+        [ "$(tr -d ' \t\r\n' < "$_gto_f" 2>/dev/null)" = 1000 ]; then
+        _gto_adj=1
+    fi
+    [ "${1:-0}" != 1 ] && return 0
+    [ "$_gto_adj" = 1 ] && go_oom_policy_ok
+}
+# Shell snippet for a detached test child (xray-test.sh): ensures daemon-lib.sh is loaded, runs go_test_oom_arm "$3" right
+# before exec, and on failure touches marker "$4" and exits 126 without exec.
+go_test_oom_code() {
+    printf '%s' 'if ! command -v go_test_oom_arm >/dev/null 2>&1 && [ -f "$1" ]; then . "$1"; fi; if command -v go_test_oom_arm >/dev/null 2>&1; then go_test_oom_arm "$3" || { [ -z "$4" ] || : > "$4"; exit 126; }; elif [ "$3" = 1 ]; then [ -z "$4" ] || : > "$4"; exit 126; fi; '
+}
 # Every counted Go identity, each once: "family role id cap live|pending rssKiB" (cap «-» = started without a ceiling).
-go_live_rows() {
+# With $1=age, live rows carry a 7th field «young» (< GO_YOUNG_SEC s, still faulting in) or «old» (USER_HZ=100; string-strip last
+# two digits of starttime so 32-bit busybox arithmetic never overflows after 248 days of uptime).
+go_live_rows() {   # [age]
     _glr_t=$(go_implied_transport)
     _glr_pend=''
+    _glr_want_age=${1:-}
+    _glr_up=''; _glr_y=$GO_YOUNG_SEC
+    if [ "$_glr_want_age" = age ]; then
+        _glr_up=$(_go_uptime_s)
+        case "$_glr_y" in ''|*[!0-9]*) _glr_y=30 ;; esac
+    fi
     _go_leases
     ls -l "$GO_PROC"/[0-9]*/exe 2>/dev/null | sed -n "s#^.* $GO_PROC/\\([0-9][0-9]*\\)/exe -> \\(.*\\)\$#\\1 \\2#p" |
     while read -r _glr_p _glr_x; do
@@ -741,8 +888,19 @@ go_live_rows() {
             ($5 == p && $6 == s) || ($5 == "-" && ($1 " " $2 " " $3) == k && $4 + 0 <= s + 0) { f = 1 }
             END { exit !f }' && continue
         _glr_c=$(tr '\000' '\n' 2>/dev/null < "$GO_PROC/$_glr_p/environ" | sed -n 's/^GOMEMLIMIT=\([0-9][0-9]*\)MiB$/\1/p' | head -n 1)
-        _glr_r=$(awk '/^VmRSS:/ { print $2 + 0; exit }' "$GO_PROC/$_glr_p/status" 2>/dev/null)
-        printf '%s %s %s live %s\n' "$_glr_fa" "$_glr_ri" "${_glr_c:--}" "${_glr_r:-0}"
+        _glr_r=$(daemon_ram_credit "$GO_PROC/$_glr_p" "$_glr_x")
+        if [ "$_glr_want_age" = age ]; then
+            _glr_age=young
+            case "$_glr_up:$_glr_st" in
+                :*|999999999:*|*:*[!0-9]*|*[!0-9]*:*|*:) ;;
+                *)
+                    case "$_glr_st" in ?|??) _glr_sts=0 ;; *) _glr_sts=${_glr_st%??} ;; esac
+                    [ "$((_glr_up - _glr_sts))" -lt "$_glr_y" ] || _glr_age=old ;;
+            esac
+            printf '%s %s %s live %s %s\n' "$_glr_fa" "$_glr_ri" "${_glr_c:--}" "${_glr_r:-0}" "$_glr_age"
+        else
+            printf '%s %s %s live %s\n' "$_glr_fa" "$_glr_ri" "${_glr_c:--}" "${_glr_r:-0}"
+        fi
     done
 }
 # Every Go role the settings want running now: "family role id" (main matches transport.sh::implied, exits by slot_rows, home by `.on`, warm by home mode + cfg + both bins).
@@ -765,18 +923,48 @@ go_intent_rows() {
     slot_rows admitted | awk -F '\t' '$2 == "awg" || $2 == "xray" || $2 == "hy2" { print $2, "exit", $1 }'
     [ ! -f "$ENODIA_STATE/server/.on" ] || echo 'awg home -'
 }
-# What a Go daemon of this family and role needs at its start (KiB) — the ONE table; go_judge's pending-lease loan mirrors it in awk.
-go_need_kb() {   # family role
+# What a Go daemon of this family and role needs at its start (KiB) — the ONE owner read for both this launch and pending/young rows.
+go_need_kb() {   # family role [id]
+    # Batch peak 44352 KiB with probes on AX. Charge 44 MiB through
+    # startup (also pending/young), then budget TLS growth and each curl
+    # against post-load MemAvailable in xray-batch before starting probes.
     case "$1:$2" in
+        xray:test)
+            daemon_bin_memory xray
+            # Speed uses the same port and test rank, but drives sustained traffic.
+            case "${3:-}" in
+                speed-10818) if [ "$_dbm_form" = image ]; then echo "$_dbm_need"; else echo "$((_dbm_test+4096))"; fi ;;
+                speed-*) echo "$_dbm_need" ;;
+                10818) echo "$((_dbm_test+4096))" ;;
+                *) echo "$_dbm_test" ;;
+            esac ;;
+        xray:*) daemon_bin_memory xray; echo "$_dbm_need" ;;
         awg:exit|awg:home) echo "$GO_AWG_EXIT_NEED_KB" ;;
         awg:*) echo "$GO_AWG_NEED_KB" ;;
         *) echo "$DAEMON_GO_NEED_KB" ;;
     esac
 }
+# Reserve kept in MemAvailable after the launch (KiB) — the ONE table beside go_need_kb. Only a relaxed xray:test ($3=1) uses
+# GO_TEST_RESERVE_KB; AWG/WARP probes, permanent roles, panic_on_oom!=0, and concurrent tests keep DAEMON_RAM_RESERVE_KB.
+go_reserve_kb() {   # family role [relaxed: 1|0]
+    case "$1:$2:${3:-0}" in
+        xray:test:1) echo "$GO_TEST_RESERVE_KB" ;;
+        *) echo "$DAEMON_RAM_RESERVE_KB" ;;
+    esac
+}
 # The verdict without a reservation: GO_CAP / GO_RANK, GO_WHY. 0 — start, 1 — deferred, 2 — no accounting here (old net-tune.sh).
 go_judge() {   # family role [id [exclude_key]]
-    GO_CAP=''; GO_WHY=''; GO_RANK=''
-    _gj_rows=$(go_live_rows)
+    # Standalone home and warm AWG launchers also account for other live engines.
+    if ! command -v bin_proc_form >/dev/null 2>&1 && [ -f "$ENODIA_DIR/store-lib.sh" ]; then
+        . "$ENODIA_DIR/store-lib.sh"
+    fi
+    GO_CAP=''; GO_WHY=''; GO_RANK=''; GO_RELAXED=0
+    _gj_role=$2
+    case "${ENODIA_GO_RETURN_PROBE:-}:$1:$2:${3:-}" in 1:awg:test:awgt0) _gj_role=return ;; esac
+    # Young-live startup charge applies ONLY to xray:test admission; carrier starts keep main's arithmetic byte for byte.
+    _gj_young=0
+    [ "$1:$_gj_role" != xray:test ] || _gj_young=1
+    if [ "$_gj_young" = 1 ]; then _gj_rows=$(go_live_rows age); else _gj_rows=$(go_live_rows); fi
     _gj_intent=$(go_intent_rows)
     _gj_ex_rss=0
     if [ -n "${4:-}" ]; then
@@ -785,8 +973,6 @@ go_judge() {   # family role [id [exclude_key]]
         _gj_intent=$(printf '%s\n' "$_gj_intent" | awk -v ex="$4" '($1 " " $2 " " $3) != ex')
     fi
     _gj_road=$(go_main_road)
-    _gj_role=$2
-    case "${ENODIA_GO_RETURN_PROBE:-}:$1:$2:${3:-}" in 1:awg:test:awgt0) _gj_role=return ;; esac
     # A return replaces the main carrier. Count actual resident daemons plus the
     # prospective road; the probe uses the place of the incoming main.
     if [ "$_gj_role" = return ]; then
@@ -801,19 +987,50 @@ go_judge() {   # family role [id [exclude_key]]
         *) return 2 ;;
     esac
     [ "$GO_RANK" != 0 ] || return 0
-    # The RSS loan: what live daemons may still take (to their cap, at most a loaded carrier's growth; uncapped — that growth),
-    # pending starts their whole need, and this start's own need — asked of MemAvailable, which already lacks their resident RSS.
-    _gj_need=$(go_need_kb "$1" "$_gj_role")
+    # The RSS loan: every pending lease (and, for xray:test admission, every live-but-young < GO_YOUNG_SEC Go daemon) is charged
+    # its full go_need_kb (ONE table); settled live daemons pay their prospective growth (capped by GOMEMLIMIT and GO_GROWTH_KB)
+    # unless this is a single relaxed xray:test with no other xray:test live/pending (see GO_TEST_RESERVE_KB above).
+    _gj_need=$(go_need_kb "$1" "$_gj_role" "${3:-}")
     _gj_need=$((_gj_need - _gj_ex_rss)); [ "$_gj_need" -ge 0 ] || _gj_need=0
-    _gj_loan=$(printf '%s\n' "$_gj_rows" | awk -v g="$GO_GROWTH_KB" -v na="$GO_AWG_NEED_KB" -v ne="$GO_AWG_EXIT_NEED_KB" \
-        -v nx="$DAEMON_GO_NEED_KB" '
-        NF < 6 { next }
-        $5 == "pending" { s += ($1 != "awg") ? nx : ($2 == "exit" || $2 == "home") ? ne : na; next }
-        { h = g; if ($4 ~ /^[0-9]+$/) { h = $4 * 1024 - $6; if (h < 0) h = 0; if (h > g) h = g }; s += h }
-        END { print s + 0 }')
-    daemon_ram_room "$((_gj_need + _gj_loan))" && return 0
-    if [ "$_gj_loan" -gt 0 ]; then
-        DAEMON_RAM_WHY="$DAEMON_RAM_WHY, из них $(( (_gj_loan + 1023) / 1024 )) МБ — запас на рост работающих"
+    _gj_relaxed=0
+    if [ "${GO_NO_RELAX:-0}" != 1 ] && [ "$1:$_gj_role" = xray:test ] && go_oom_policy_ok; then
+        _gj_relaxed=1
+        while read -r _gj_f _gj_r _gj_rest; do
+            if [ "$_gj_f:$_gj_r" = xray:test ]; then _gj_relaxed=0; break; fi
+        done <<EOF
+$_gj_rows
+EOF
+    fi
+    _gj_grow=$GO_GROWTH_KB
+    [ "$_gj_relaxed" != 1 ] || _gj_grow=0
+    _gj_pend_loan=0; _gj_live_loan=0
+    while read -r _gj_f _gj_r _gj_i _gj_c _gj_s _gj_rss _gj_age; do
+        [ -n "$_gj_s" ] || continue
+        if [ "$_gj_s" = pending ] || { [ "$_gj_young" = 1 ] && [ "$_gj_age" = young ]; }; then
+            _gj_n=$(go_need_kb "$_gj_f" "$_gj_r" "$_gj_i")
+            _gj_pend_loan=$((_gj_pend_loan + _gj_n))
+        elif [ "$_gj_grow" -gt 0 ]; then
+            _gj_h=$_gj_grow
+            case "$_gj_rss" in ''|*[!0-9]*) _gj_rss=0 ;; esac
+            case "$_gj_c" in ''|*[!0-9]*) ;; *)
+                _gj_h=$((_gj_c * 1024 - _gj_rss))
+                [ "$_gj_h" -ge 0 ] || _gj_h=0
+                [ "$_gj_h" -le "$_gj_grow" ] || _gj_h=$_gj_grow ;;
+            esac
+            _gj_live_loan=$((_gj_live_loan + _gj_h))
+        fi
+    done <<EOF
+$_gj_rows
+EOF
+    _gj_loan=$((_gj_pend_loan + _gj_live_loan))
+    _gj_res=$(go_reserve_kb "$1" "$_gj_role" "$_gj_relaxed")
+    if daemon_ram_room "$((_gj_need + _gj_loan))" '' "$_gj_res"; then GO_RELAXED=$_gj_relaxed; return 0; fi
+    if [ "$_gj_live_loan" -gt 0 ] && [ "$_gj_pend_loan" -gt 0 ]; then
+        DAEMON_RAM_WHY="$DAEMON_RAM_WHY, из них $(( (_gj_live_loan + 1023) / 1024 )) МБ — запас на рост работающих и $(( (_gj_pend_loan + 1023) / 1024 )) МБ — запускающиеся демоны"
+    elif [ "$_gj_live_loan" -gt 0 ]; then
+        DAEMON_RAM_WHY="$DAEMON_RAM_WHY, из них $(( (_gj_live_loan + 1023) / 1024 )) МБ — запас на рост работающих"
+    elif [ "$_gj_pend_loan" -gt 0 ]; then
+        DAEMON_RAM_WHY="$DAEMON_RAM_WHY, из них $(( (_gj_pend_loan + 1023) / 1024 )) МБ — запускающиеся демоны"
     fi
     GO_WHY="мало свободной памяти ($DAEMON_RAM_WHY)"
     return 1
@@ -842,7 +1059,7 @@ go_lock_take() {
 # go_release once the PID is in /proc or the start failed.
 go_admit() {
     go_release   # one reservation per launcher at a time: a previous one not handed back is over
-    GO_CAP=''; GO_WHY=''; GO_RANK=''
+    GO_CAP=''; GO_WHY=''; GO_RANK=''; GO_RELAXED=0
     _ga_st=$(proc_start_id "$$")
     if [ -z "$_ga_st" ]; then
         GO_WHY="не удалось зарезервировать память для Go-демона (нет метки процесса)"
@@ -906,7 +1123,7 @@ go_release() {
             rm -f "$GO_LEASE"
         fi
     fi
-    GO_LEASE=''; GO_LAUNCHING=0; unset ENODIA_GO_LEASE
+    GO_LEASE=''; GO_LAUNCHING=0; GO_RELAXED=0; unset ENODIA_GO_LEASE
     return 0
 }
 # The child claims the lease before attempting exec. If pruning wins the lock after a killed launcher,
@@ -1031,6 +1248,21 @@ _daemon_admit_mlock_take() {   # $1 = mlock dir, $2 = wait secs (0 = try once) -
     done
     return 0
 }
+pkg_lock_publish() {
+    echo $$ > "$1/pid" || return 1
+    printf '%s\n' "$3" > "$1/tok" || return 1
+    # The worker may die before its lock helper. Never publish after its
+    # parent has reaped the lease, even if the helper was waiting for flock.
+    proc_ref_alive "$$" "${3#*.}" && mv "$1" "$2"
+}
+daemon_pkg_take() {
+    PKG_LOCK_TOKEN=${1:-}
+    if [ -z "$PKG_LOCK_TOKEN" ]; then
+        _dpt_start=$(proc_start_id "$$") && [ -n "$_dpt_start" ] || return 1
+        PKG_LOCK_TOKEN="$$.$_dpt_start"
+    fi
+    daemon_admit_try "$LOCK" 'packages\.sh|proto-install\.sh' "$PKG_LOCK_TOKEN" '' component
+}
 daemon_admit_try() {   # $1 = lock dir, $2 = holder regex, $3 = token, [$4 = nosleep], [$5 = proc-ref: token is pid.start]
     _dat_tok=$(printf '%s' "$3" | tr -cd 'A-Za-z0-9._-')
     [ -n "$_dat_tok" ] || _dat_tok="$$"
@@ -1101,6 +1333,17 @@ daemon_admit_try() {   # $1 = lock dir, $2 = holder regex, $3 = token, [$4 = nos
             fi
             [ "$_dat_live" != 0 ] || exit 1
             mv "$1" "$1.stale.$_dat_tok" 2>/dev/null && rm -rf "$1.stale.$_dat_tok" 2>/dev/null || exit 1
+        fi
+        if [ "${5:-}" = component ]; then
+            # USB treats the directory itself as busy. Publish a complete
+            # generation under the same serialization as daemon_admit_drop.
+            [ ! -e "$1" ] && [ ! -L "$1" ] || exit 1
+            _dat_dir=$(umask 077; mktemp -d "$1.new.XXXXXX") || exit 1
+            if ! pkg_lock_publish "$_dat_dir" "$1" "$3"; then
+                rm -rf "$_dat_dir" 2>/dev/null
+                exit 1
+            fi
+            exit 0
         fi
         _dat_created=0
         if mkdir "$1" 2>/dev/null; then

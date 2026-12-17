@@ -610,7 +610,13 @@ kept_name() {
 	done
 	return 0
 }
-wf_why() { _wy=$(printf '%s\n' "$1" | tail -n 1); printf '%s' "${_wy:-не удалось}" | jesc 300; }
+wf_why() { _wy=$(printf '%s\n' "$1" | tail -n 1); _wy=${_wy#"[apply-bypass] "}; printf '%s' "${_wy:-не удалось}" | jesc 300; }
+cleanup_device_mode() {
+	cap_run apply-bypass.sh "$1" "$2" && return 0
+	why=$(wf_why "$CAP_OUT")
+	[ "$why" = "не удалось снять десинк устройства $2 — повторите после завершения текущей операции" ] && fail "$why"
+	fail "Не удалось снять прежний режим устройства — повторите после завершения текущей операции"
+}
 action_check_form() {
 	action_read_form
 	tok=$(field token)
@@ -644,6 +650,25 @@ run() {
 	msg=$(printf '%s' "$raw" | jesc 2000)
 	printf '{"ok":%s,"code":%s,"msg":"%s"}\n' "$([ "$code" -eq 0 ] && echo true || echo false)" "$code" "$msg"
 	exit 0
+}
+
+# Routing actions own the success text. The engine's last line explains a refusal.
+run_msg() {
+	msg=$1; shift
+	routing_apply "$@"
+	routing_ok "$msg"
+}
+routing_apply() {
+	cap_run "$@" || fail "$(wf_why "$CAP_OUT")"
+}
+routing_ok() {
+	printf '{"ok":true,"code":0,"msg":"%s"}\n' "$(printf '%s' "$1" | jesc 300)"
+	exit 0
+}
+
+# The removal is confirmed by the persisted key; port-lib.sh stays the only parser of `.port-rules`.
+port_rule_removed() {
+	! port_rule_present "$ENODIA_STATE/.port-rules" "$1" "$2" "$3"
 }
 
 # Фоновый запуск БЕЗ nohup. На этом busybox НЕТ ни nohup, ни setsid — прежний
@@ -696,12 +721,23 @@ relay_pid_live() {
 # START OF A COMPONENTS OPERATION in the background — one sequence for «Применить» and «Перезапустить»: status, log and plan are
 # written HERE, before the spawn, or the screen's first poll would read the previous operation and call this one finished.
 pkg_spawn() {  # pkg_spawn <строка плана: ставим⇥снимаем⇥обновляем[⇥перезапускаем]> <верб движка> [аргументы…]
+	# Preflight can overlap across tabs. Own the publication of status/plan and
+	# the background PID as one CGI operation. The worker takes its own lock.
+	command -v daemon_command_claim >/dev/null 2>&1 ||
+		{ [ -f "$ENODIA_DIR/daemon-lib.sh" ] && . "$ENODIA_DIR/daemon-lib.sh"; }
+	_ps_pid=/tmp/enodia-proto-install.pid
+	daemon_command_claim "${_ps_pid%.pid}.spawn" 0 || fail "операция с компонентами уже идёт — дождитесь её конца"
+	sh "$ENODIA_DIR/packages.sh" busy >/dev/null 2>&1 && fail "операция с компонентами уже идёт — дождитесь её конца"
 	# Атомарно и с проверкой записи (label-lib.sh, C135): на ro/полном хранилище отказ ДО запуска фона, а не зелёный тост и обрыв.
 	lbl_commit_out "$ENODIA_STATE/.proto-install.log" true || fail "не удалось записать состояние операции — хранилище только для чтения или нет места"
 	lbl_commit_out "$ENODIA_STATE/.proto-install.plan" printf '%s\n' "$1" || fail "не удалось записать план операции — хранилище только для чтения или нет места"
 	lbl_commit_out "$ENODIA_STATE/.proto-install.state" printf '%s\n' RUNNING || fail "не удалось записать состояние операции — хранилище только для чтения или нет места"
 	shift
-	spawn_bg /tmp/enodia-proto-install.pid "$ENODIA_DIR/packages.sh" "$@"
+	if ! spawn_bg "$_ps_pid" "$ENODIA_DIR/packages.sh" "$@"; then
+		lbl_commit_out "$ENODIA_STATE/.proto-install.log" printf '%s\n' "не удалось запустить операцию с компонентами"
+		lbl_commit_out "$ENODIA_STATE/.proto-install.state" printf '%s\n' FAIL
+		fail "не удалось запустить операцию с компонентами"
+	fi
 }
 gh_spawn() {  # mode, progress enabled, snapshot acknowledgement, retry code, optional force
 	spawn_bg /tmp/enodia-gh-update.pid -c "
@@ -1202,27 +1238,72 @@ doh_edit() {
 	esac
 }
 
+check_xray_save() {
+	case "$_check_reply" in
+		*'"busy":true'*|*'"nobin":true'*|*'"stale":true'*) ;;
+		'{"ok":'*'}')
+			_check_saved=
+			if ! _check_ts=$(sc_egress "$_check_cfg" "$_check_rev" "$_check_reply" "$1" "$_check_road" 2>/dev/null); then
+				_check_saved=',"saved":false'
+			fi
+			_check_reply="${_check_reply%\}},\"rev\":\"$_check_rev\",\"road\":\"$_check_road\"${_check_ts:+,\"ts\":$_check_ts}$_check_saved${2:-}}"
+			;;
+	esac
+	printf '%s' "$_check_reply"
+}
 check_xray() {
 	_check_cfg="$ENODIA_STATE/xray-configs/$2.json"
 	if [ -f "$ENODIA_DIR/server-checks-lib.sh" ]; then . "$ENODIA_DIR/server-checks-lib.sh"; fi
+	if command -v sc_probe_take >/dev/null 2>&1; then sc_probe_take -s || { sc_probe_busy; return; }; fi
 	_check_rev=$(sc_rev "$_check_cfg" 2>/dev/null)
 	_check_req=$(field rev)
 	if [ -n "$_check_req" ] && [ "$_check_req" != "$_check_rev" ]; then
 		printf '{"ok":false,"stale":true,"msg":"Конфиг изменился. Обновите список серверов."}\n'
 		return
 	fi
-	_check_reply=$(XRAY_TEST_EXPECTED="$_check_rev" sh "$ENODIA_DIR/xray-test.sh" "$@")
-	case "$_check_reply" in
-		*'"busy":true'*|*'"nobin":true'*|*'"stale":true'*) ;;
-		'{"ok":'*'}')
-			_check_saved=
-			if ! _check_ts=$(sc_egress "$_check_cfg" "$_check_rev" "$_check_reply" "$1" 2>/dev/null); then
-				_check_saved=',"saved":false'
-			fi
-			_check_reply="${_check_reply%\}},\"rev\":\"$_check_rev\"${_check_ts:+,\"ts\":$_check_ts}$_check_saved}"
-			;;
-	esac
-	printf '%s\n' "$_check_reply"
+	_check_aliases=
+	if [ "$1" = egress ]; then
+		_check_aliases=$(field aliases | sed 's/%2[Cc]/,/g')
+		case "$_check_aliases" in
+			'') ;;
+			*[!A-Za-z0-9._,-]*|,*|*,|*,,*|*,*,*,*) fail "плохое имя конфига" ;;
+			*) _check_aliases=$(printf '%s' "$_check_aliases" | tr ',' ' ') ;;
+		esac
+	fi
+	_check_job=
+	if [ -n "$_check_aliases" ]; then
+		# The launcher only accepts direct twins. Each name is checked
+		# against this path independently when its trace is committed.
+		_check_road=direct
+		_check_id=$(field job)
+		if [ -n "$_check_id" ]; then
+			pj_path xcheck "$_check_id" || { printf '{"busy":true}\n'; return; }
+			_check_job=$PJ_JOB
+		fi
+	else
+		_check_road=$(sc_road "$2")
+	fi
+	_check_reply=$(XRAY_TEST_ROAD="$_check_road" XRAY_TEST_JOB="$_check_job" XRAY_TEST_EXPECTED="$_check_rev" XRAY_TEST_ALIASES="$_check_aliases" sh "$ENODIA_DIR/xray-test.sh" "$@")
+	if [ -z "$_check_aliases" ]; then check_xray_save "$1"; echo; return; fi
+	# Never fan one failure out to other names. An interrupted or old
+	# launcher returns fewer traces. Retry each original single instead.
+	set -- "$2" $_check_aliases
+	if [ "$(printf '%s\n' "$_check_reply" | grep -c '^{"ok":.*}$')" != "$#" ]; then
+		printf '{"busy":true,"queue":true}\n'
+		return
+	fi
+	printf '{"rows":['
+	_check_sep=
+	while IFS= read -r _check_reply; do
+		_check_cfg="$ENODIA_STATE/xray-configs/$1.json"
+		printf '%s' "$_check_sep"
+		check_xray_save egress ",\"name\":\"$1\""
+		_check_sep=,
+		shift
+	done <<EOF
+$_check_reply
+EOF
+	printf ']}\n'
 }
 
 vpn_action_prepare() {
@@ -1238,7 +1319,7 @@ case "$1" in
 	switch_awg|switch_xray|switch_hy2|switch_trusttunnel|switch_byedpi)
 		hold_switch; run transport.sh switch "${1#switch_}" --home ;;
 	vpn_on)      run vpn-toggle.sh on ;;
-	vpn_off)     run vpn-toggle.sh off ;;
+	vpn_off)     run vpn-toggle.sh off user ;;
 	repair)      hold_switch; run vpn-toggle.sh repair ;;
 	switch_zapret) [ -x "$(bin_path nfqws)" ] || fail "nfqws не установлен — поставьте его в «Компонентах»"; hold_switch; run transport.sh switch zapret --home ;;
 	zapret_off)
@@ -1252,7 +1333,7 @@ case "$1" in
 		[ "$(cat "$ENODIA_STATE/.transport" 2>/dev/null | tr -d ' \r\n')" = zapret ] || fail "Zapret уже не активен — транспорт сменили, пока ждали (другая вкладка или сам роутер)"
 		# Имя цели берётся из transport.sh list (НЕ пользовательский ввод — только whitelisted
 		# транспорты), но всё равно сверяем с белым списком: в shell-команду уходит лишь проверенное.
-		tgt=$(sh "$ENODIA_DIR/transport.sh" list 2>/dev/null | grep -vx zapret | head -1)
+		tgt=$(sh "$ENODIA_DIR/transport.sh" zapret-back 2>/dev/null)
 		case "$tgt" in awg|xray|hy2|trusttunnel|byedpi) ;; *) tgt="" ;; esac
 		# Нет другого готового транспорта (zapret — единственный обход) → полный teardown zapret-плагина
 		# (down: nfqws убит, правила/ipset сняты, DNS на прямой). `vpn-toggle off` СНИМЕТ несущую и сам
@@ -1310,7 +1391,7 @@ action_check_form
     if [ "$CGI_STORE_RO" = 1 ]; then
 	case "$act" in
 		ping|task_get|cron_raw_get|task_file_get|get_config_raw|inspect_xray_raw|get_config_info|\
-		import_sub_status|events_read|warp_status|warp_info|premium_status|premium_info|chebur_state|chebur_get) ;;
+		xray_batch_status|import_sub_status|events_read|warp_status|warp_info|premium_status|premium_info) ;;
 		stock_svc) [ "$(field verb)" = status ] || fail "Накопитель доступен только для чтения" ;;
 		*) fail "Накопитель доступен только для чтения" ;;
 	esac
@@ -1414,7 +1495,7 @@ action_check_form
 			task_del)    tk_relay del "$tid" ;;
 			task_toggle) case "$(field on)" in 1) tk_relay toggle "$tid" on ;; 0) tk_relay toggle "$tid" off ;; *) fail "нужно 0|1" ;; esac ;;
 			task_dup)    tk_relay dup "$tid" ;;
-			task_run)    tk_relay run-bg "$tid" ;;
+			task_run)    if [ "$(field own)" = 1 ]; then tk_relay run-bg "$tid" own; else tk_relay run-bg "$tid"; fi ;;
 			task_stop)   tk_relay stop "$tid" ;;
 			task_get)    tk_relay get-json "$tid" ;;
 			cron_raw_get) tk_relay raw-get ;;
@@ -1587,34 +1668,21 @@ action_check_form
 	# Аутентификация: стоячий .support-key (приватные сборки, поле не нужно) ИЛИ одноразовый кред из
 	# поля (per-session) → env SUPPORT_PW (в argv НЕ уходит — ps виден). ttl опционален (support.sh
 	# сам клэмпит до cap 2ч; деф. 30 мин).
-	support_on)
-		ttl=$(field ttl); case "$ttl" in ''|*[!0-9]*) ttl=1800 ;; esac
-		cred=$(urldecode "$(field cred)")
-		[ -n "$cred" ] && export SUPPORT_PW="$cred"
-		raw=$(sh "$ENODIA_DIR/support.sh" up "$ttl" 2>/dev/null); code=$?
-		unset SUPPORT_PW
-		# support.sh обязан печатать на stdout ТОЛЬКО JSON; подстраховка — берём последнюю {…}-строку.
-		# Грабля: busybox `start-stop-daemon -K` пишет "stopped process…"/"no process… none killed" в
-		# STDOUT (не stderr) → строка протекала в $out → битый JSON → фронт ловил catch «сбой запроса»,
-		# хотя туннель реально поднимался/гасился. Гард держит контракт «CGI всегда отдаёт валидный JSON».
-		out=$(printf '%s\n' "$raw" | grep '^{' | tail -n1)
-		printf '{"ok":%s,"code":%s,"status":%s}\n' "$([ "$code" -eq 0 ] && echo true || echo false)" "$code" "${out:-null}"
-		exit 0 ;;
 	support_off)
 		raw=$(sh "$ENODIA_DIR/support.sh" down 2>/dev/null) || fail "Закрытие доступа не подтверждено. Повторите попытку."
-		out=$(printf '%s\n' "$raw" | grep '^{' | tail -n1)   # тот же гард — только JSON-строка (см. support_on)
+		out=$(printf '%s\n' "$raw" | grep '^{' | tail -n1)   # только JSON-строка
 		printf '{"ok":true,"code":0,"msg":"Доступ закрыт","status":%s}\n' "${out:-null}"
 		exit 0 ;;
-	# --- РЕЖИМ ПОДДЕРЖКИ через «код поддержки» (широкая сборка БЕЗ данных релея в билде). Тестер
-	# вставляет base64-код от разработчика (`BE7SUP1 IP PORT USER PASSWORD`). Код уходит в support.sh
-	# open-code ЧЕРЕЗ STDIN (не argv/env — пароль не светится в ps). support.sh провижнит релей
-	# (.support-relay — координаты не секрет) и поднимает туннель паролем; ничего серверного в
-	# билде/репе не хранится. Тот же контракт + гард «только {…}-строка», что у support_on.
-	support_open)
+	# The code goes over stdin. Both entry points require a confirmed forward.
+	support_open|support_on)
 		ttl=$(field ttl); case "$ttl" in ''|*[!0-9]*) ttl=1800 ;; esac
-		scode=$(urldecode "$(field code)")
-		[ -n "$scode" ] || fail "пустой код поддержки"
-		raw=$(printf '%s' "$scode" | sh "$ENODIA_DIR/support.sh" open-code "$ttl" 2>/dev/null); rc=$?
+		if [ "$act" = support_open ]; then
+			scode=$(urldecode "$(field code)")
+			[ -n "$scode" ] || fail "пустой код поддержки"
+			raw=$(printf '%s' "$scode" | sh "$ENODIA_DIR/support.sh" open-code "$ttl" 2>/dev/null); rc=$?
+		else
+			raw=$(sh "$ENODIA_DIR/support.sh" up "$ttl" 2>/dev/null); rc=$?
+		fi
 		out=$(printf '%s\n' "$raw" | grep '^{' | tail -n1)
 		# ПРИЧИНА ОТКАЗА — СЛОВАМИ: support.sh отвечает кодом (`error`), а панель показывала на любой отказ «ошибка», и
 		# человек не мог отличить обрезанный при копировании код от мёртвого интернета. Коды — контракт support.sh.
@@ -1623,10 +1691,16 @@ action_check_form
 			*'"empty-code"'*)     smsg="код поддержки пустой — вставьте его целиком" ;;
 			*'"bad-code"'*)       smsg="код поддержки не распознан — скопируйте его целиком, без обрезки" ;;
 			*'"bad-relay"'*)      smsg="в коде неверный адрес релея — попросите у разработчика новый код" ;;
+			*'"no-ssh-client"'*)  smsg="На роутере нет подходящего SSH-клиента (dbclient). Режим поддержки недоступен." ;;
+			*'"relay-timeout"'*)
+				relay=${out#*'"relay":"'}; relay=${relay%%'"'*}
+				case "$relay" in ''|*[!0-9.]*) smsg="не удалось открыть доступ" ;;
+					*) smsg="не удалось связаться с сервером поддержки ($relay)" ;; esac ;;
 			*'"tunnel-failed"'*)  smsg="соединение с релеем не поднялось за три попытки — проверьте интернет и повторите" ;;
 			*'"wan-down"'*)       smsg="у роутера нет связи с провайдером — подключите интернет и повторите" ;;
 			*)                    smsg="не удалось открыть доступ" ;;
 		esac
+		case "$out" in *'"active":1'*) ;; *) [ "$rc" -ne 0 ] || rc=1 ;; esac
 		printf '{"ok":%s,"code":%s,"msg":"%s","status":%s}\n' "$([ "$rc" -eq 0 ] && echo true || echo false)" "$rc" "$smsg" "${out:-null}"
 		exit 0 ;;
 	# --- НАСТРОЙКИ панели (.prefs, key=value). Ключ — строгий whitelist (в файл уходит только
@@ -1657,6 +1731,32 @@ action_check_form
 	# --- РЕАЛЬНЫЙ тест xray-конфига (не пинг): xray-test.sh поднимает конфиг на временном socks
 	# и проверяет фактический выход в интернет. Печатает свой JSON {ok,ip,ms|msg}. Имя — строгий
 	# whitelist (в shell не уходит ничего, кроме прошедшего regex имени файла конфига).
+	xray_batch)
+		[ -f "$ENODIA_DIR/xray-batch.sh" ] && pj_root || fail "не удалось создать задачу"
+		. "$ENODIA_DIR/server-checks-lib.sh"
+		sc_probe_take -s || { sc_probe_busy; exit 0; }
+		_xb_list=$(field items | sed 's/%2[Cc]/,/g')
+		case "$_xb_list" in ''|*[!A-Za-z0-9.,_-]*|,*|*,|*,,*) fail "плохое имя конфига" ;; esac
+		_xb_items=$(printf '%s\n' "$_xb_list" | awk -F, '
+		    NF>96 {exit 1}
+		    {for(i=1;i<=NF;i++){
+		        n=substr($i,1,length($i)-33); rev=substr($i,length($i)-31)
+		        if(length(n)<1 || length(n)>250 || seen[n]++ || substr($i,length($i)-32,1)!="." || rev!~/^[a-f0-9]+$/) exit 1
+		        if(NF>30 && (++copies["r" rev]>4 || (copies["r" rev]==1 && ++profiles>30))) exit 1
+		        print n,rev
+		    }}') || fail "плохое имя конфига"
+		pj_sweep "$PJ_ROOT/xcheck" false
+		_xb_job=$(pj_new xcheck) && pj_write "$_xb_job/items" printf '%s\n' "$_xb_items" &&
+			spawn_bg "$_xb_job/pid" "$ENODIA_DIR/xray-batch.sh" job "${_xb_job##*.}" || fail "не удалось создать задачу"
+		printf '{"ok":true,"job":"%s"}\n' "${_xb_job##*.}" ;;
+	xray_batch_status)
+		_xb_id=$(field job)
+		pj_path xcheck "$_xb_id" || fail "задача не найдена"
+		if [ "$(field stop)" = 1 ]; then pj_write "$PJ_JOB/stop" echo stop; fi
+		if pj_result; then :
+		elif pid_runs "$(pj_read "$PJ_JOB/pid")" "xray-batch\\.sh job $_xb_id"; then
+			printf '{"ok":true,"running":true}\n'
+		else pj_result || fail "задача не найдена"; fi ;;
 	test_xray_server)
 		[ -f "$ENODIA_DIR/xray-test.sh" ] || fail "xray-test.sh не установлен (обновите панель)"
 		# No xray (or a tight-flash update swapping it in place) — xray-test.sh answers: `nobin`/`busy`, no verdict about the server. A
@@ -1733,6 +1833,12 @@ action_check_form
 			_tm_ack=$(ENODIA_STATE="$IN_DIR" sh "$ENODIA_DIR/net-tune.sh" mtu-flag 2>/dev/null | grep -Ex '[1-9][0-9]{3}' | head -n 1)
 			[ "$_tm_ack" = "$mtu" ] || fail "MTU вне диапазона 1280..1500"
 		fi
+		# Only an Overview recommendation is bound to the server and WAN it was calculated for.
+		_at_rev=$(field attention)
+		if [ -n "$_at_rev" ]; then
+			[ -f "$ENODIA_DIR/attention.sh" ] && sh "$ENODIA_DIR/attention.sh" mtu-ok "$_at_rev" "$mtu" >/dev/null 2>&1 ||
+				fail "Настройки изменились. Обновите страницу."
+		fi
 		lbl_commit_out "$ENODIA_STATE/.tun-mtu" printf '%s\n' "$mtu" || fail "не удалось сохранить MTU"
 		sh "$ENODIA_DIR/net-tune.sh" mtu >/dev/null 2>&1
 		printf '{"ok":true,"code":0,"msg":"MTU awg0 = %s"}\n' "$mtu"; exit 0 ;;
@@ -1750,6 +1856,12 @@ action_check_form
 			*)      fail "нет значения" ;;
 		esac
 		printf '{"ok":true,"code":0,"msg":"потолок памяти: %s — вступит в силу при следующем подъёме туннеля"}\n' "$gm"; exit 0 ;;
+	set_hev_cap)
+		[ -f "$ENODIA_DIR/net-tune.sh" ] || fail "net-tune.sh не установлен (обновите панель)"
+		hc_reply=$(sh "$ENODIA_DIR/net-tune.sh" hev-cap-set "$(field value)" 2>/dev/null); hc_rc=$?
+		[ "$hc_rc" != 2 ] || fail "Введите целое число от 64 до 4096."
+		[ "$hc_rc" = 0 ] && [ "$hc_reply" = saved=1 ] || fail "Не удалось сохранить ограничение соединений."
+		printf '{"ok":true,"code":0,"msg":"Ограничение соединений сохранено. Настройка применится при перезапуске VPN."}\n'; exit 0 ;;
 	ipv6_block_on)
 		[ -f "$ENODIA_DIR/net-tune.sh" ] || fail "net-tune.sh не установлен (обновите панель)"
 		( : > "$ENODIA_STATE/.ipv6-block" ) 2>/dev/null || fail "не удалось записать настройку IPv6"
@@ -1788,6 +1900,22 @@ action_check_form
 		[ -n "$_xreq" ] || fail "роутер ещё не поддерживает эту настройку (обновите скрипты)"
 		[ "$_xreq" = off ] || fail "не удалось выключить ускорение TCP для Xray — повторите через пару секунд"
 		printf '{"ok":true,"code":0,"msg":"ускорение TCP для Xray выключено — новые соединения переведены на tun2socks"}\n'; exit 0 ;;
+	killswitch_on|killswitch_off|killswitch_allow_direct|killswitch_clear_direct)
+		case "$act" in
+			killswitch_on) _kv=on; _ke="не удалось включить защиту от выхода напрямую"; _km="защита от выхода напрямую включена" ;;
+			killswitch_off) _kv=off; _ke="не удалось выключить защиту от выхода напрямую"; _km="защита от выхода напрямую выключена" ;;
+			killswitch_clear_direct) _kv=clear-direct; _ke="не удалось вернуть защиту от выхода напрямую"; _km="защита от выхода напрямую возвращена" ;;
+			*) _kv=allow-direct; _ke="не удалось временно перевести роутер в прямой режим"; _km="прямой выход разрешён — защита выключена до нажатия «Вернуть защиту», выключения защиты или перезагрузки роутера" ;;
+		esac
+		[ -f "$ENODIA_DIR/mark-core.sh" ] || fail "$_ke"
+		cap_run mark-core.sh killswitch "$_kv"; _krc=$?
+		case "$_krc" in
+			0) printf '{"ok":true,"code":0,"msg":"%s"}\n' "$_km"; exit 0 ;;
+			3) printf '{"ok":false,"code":3,"msg":"%s"}\n' "состояние защиты или VPN изменилось — обновляю панель"; exit 0 ;;
+			4) printf '{"ok":false,"code":4,"msg":"%s"}\n' "не удалось вернуть часть правил — нажмите ещё раз или «Починить правила»"; exit 0 ;;
+			5) printf '{"ok":false,"code":5,"msg":"%s"}\n' "не удалось вернуть защиту полностью — нажмите ещё раз или «Починить правила»"; exit 0 ;;
+			*) fail "$_ke" ;;
+		esac ;;
 	# Capture output in a file before invoking ethtool so a lost client cannot cut the change short.
 	wired_tso_off|wired_tso_on)
 		[ -f "$ENODIA_DIR/net-tune.sh" ] || fail "net-tune.sh не установлен (обновите панель)"
@@ -2162,6 +2290,28 @@ action_check_form
 
 	# --- Периодичность обновления списков источников (iplist + включённые adblock/ipblock). update-sched.sh
 	# владеет cron-строкой iplist-update.sh и маркером .update-interval (переживает ребут/переустановку).
+	ranking_save)
+		sh "$ENODIA_DIR/update-sched.sh" set ranking "$(field enabled)" "$(field days)" \
+			"$(urldecode "$(field time)")" "$(field top)" "$(field mode)" "$(field home)" >/dev/null 2>&1 ||
+			fail "расписание не записано"
+		printf '{"ok":true}\n'; exit 0 ;;
+	ranking_run)
+		[ -f "$ENODIA_DIR/server-ranking.sh" ] && pj_root || fail "не удалось создать задачу"
+		. "$ENODIA_DIR/server-checks-lib.sh"
+		pj_sweep "$PJ_ROOT/ranking" false
+		_rj=$(pj_new ranking) && spawn_bg "$_rj/pid" "$ENODIA_DIR/server-ranking.sh" now "${_rj##*.}" ||
+			fail "не удалось создать задачу"
+		# A pid alone doesn't mean the detached worker won admission.
+		_ri=0
+		while [ ! -s "$_rj/result" ] && [ "$_ri" -lt 3 ]; do
+			sleep 1; _ri=$((_ri+1))
+		done
+		case "$(pj_read "$_rj/result")" in
+			busy) sc_probe_busy; exit 0 ;;
+			started) ;;
+			*) fail "не удалось создать задачу" ;;
+		esac
+		printf '{"ok":true}\n'; exit 0 ;;
 	set_update_interval)
 		[ -f "$ENODIA_DIR/update-sched.sh" ] || fail "update-sched.sh не установлен (обновите панель)"
 		iv=$(field interval | tr -cd 'a-z0-9')
@@ -2407,6 +2557,8 @@ EOF
 		[ "$SWITCH_LOCK_MINE" = 1 ] && ! carrier_busy_now || fail "идёт смена транспорта или сервера — повторите удаление"
 		_delete_owner=road.sh
 		if [ ! -f "$ENODIA_DIR/road.sh" ] && [ ! -s "$ENODIA_STATE/.cfg-via" ]; then _delete_owner=slots.sh; fi
+		ENODIA_DELETE_ROAD=$(field road)
+		export ENODIA_DELETE_ROAD
 		cap_run "$_delete_owner" delete-config "$kind" "$name" "$(field rev)" || fail "$(printf '%s' "$CAP_OUT" | tail -n 1 | jesc 300)"
 		_delete_msg=$(printf '%s' "${CAP_OUT:-$kind-конфиг $name удалён}" | jesc 600)
 		printf '{"ok":true,"code":0,"msg":"%s"}\n' "$_delete_msg"
@@ -3141,17 +3293,21 @@ EOF
 	dev_split|dev_bypass|dev_force|dev_desync)
 		ip=$(urldecode "$(field ip)")
 		echo "$ip" | grep -qE '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' || fail "недопустимый IP"
-		# Отметку владельца ставим ДО применения: `run` заканчивается `exit`, после него кода нет.
+		# Отметку владельца ставим ДО применения: `run_msg` заканчивается `exit`, после него кода нет.
 		# Для dev_split не ставим — это снятие режима, а не заведение правила.
 		[ "$act" = dev_split ] || owner_note "$ip" >/dev/null 2>&1
 		case "$act" in
-			dev_split)  sh "$ENODIA_DIR/apply-bypass.sh" del-ip "$ip" >/dev/null 2>&1 || fail "Не удалось снять прежний режим устройства — повторите после завершения текущей операции"; run apply-bypass.sh force-del-ip "$ip" ;;
-			dev_bypass) sh "$ENODIA_DIR/apply-bypass.sh" force-del-ip "$ip" >/dev/null 2>&1; run apply-bypass.sh add-ip "$ip" ;;
-			dev_desync) run apply-bypass.sh desync-add-ip "$ip" ;;
+			dev_split)  cleanup_device_mode del-ip "$ip"
+			            cleanup_device_mode force-del-ip "$ip"
+			            routing_ok "Режим устройства: раздельно" ;;
+			dev_bypass) cleanup_device_mode force-del-ip "$ip"
+			            run_msg "Режим устройства: мимо VPN" apply-bypass.sh add-ip "$ip" ;;
+			dev_desync) run_msg "Режим устройства: целиком в десинк" apply-bypass.sh desync-add-ip "$ip" ;;
 			# slot — необязателен: пусто/0 = основной туннель, s2..s7 = доп-выход.
 			# Выключенный выход движок сам уводит на основной (гейт в rebuild_force).
 			dev_force)  slot=$(field slot); case "$slot" in s[2-7]) ;; *) slot="" ;; esac
-			            sh "$ENODIA_DIR/apply-bypass.sh" del-ip "$ip" >/dev/null 2>&1 || fail "Не удалось снять прежний режим устройства — повторите после завершения текущей операции"; run apply-bypass.sh force-add-ip "$ip" "$slot" ;;
+			            cleanup_device_mode del-ip "$ip"
+			            run_msg "Режим устройства: целиком в VPN" apply-bypass.sh force-add-ip "$ip" "$slot" ;;
 		esac ;;
 
 	# --- Устройство «мимо VPN»: пускать ли по нему МОИ ручные правила -----------
@@ -3163,8 +3319,8 @@ EOF
 		ip=$(urldecode "$(field ip)")
 		echo "$ip" | grep -qE '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' || fail "недопустимый IP"
 		case "$(field on)" in
-			1|on|true) owner_note "$ip" >/dev/null 2>&1; run apply-bypass.sh keep-add-ip "$ip" ;;
-			*)         run apply-bypass.sh keep-del-ip "$ip" ;;
+			1|on|true) owner_note "$ip" >/dev/null 2>&1; run_msg "Правило исключения сохранено" apply-bypass.sh keep-add-ip "$ip" ;;
+			*)         run_msg "Правило исключения снято" apply-bypass.sh keep-del-ip "$ip" ;;
 		esac ;;
 
 	# --- Устройство: свои адреса назначения (цепочка VPN_DEV) -----------------
@@ -3204,6 +3360,8 @@ EOF
 	# уезжают в подстановку iptables, мусор туда пускать нельзя).
 	port_add|port_del)
 		ip=$(urldecode "$(field ip)")
+		[ -f "$ENODIA_DIR/port-lib.sh" ] || fail "нет port-lib.sh — обновите скрипты роутера"
+		. "$ENODIA_DIR/port-lib.sh"
 		# СНЯТЬ можно любую строку, которую панель показала, — и ту, что ядро пропускает (`ok:false`: «UDP», «443,,80»,
 		# адрес не из четырёх чисел из бэкапа). Движок сверяет ключ строкой по файлу, в iptables ничего не подставляется,
 		# поэтому снятию хватает безопасного набора символов — того же, каким cgi-bin/data отдаёт строки. Строгая
@@ -3212,7 +3370,9 @@ EOF
 			proto=$(field proto); ports=$(urldecode "$(field ports)" | tr -d ' \t\r')
 			case "$ip$proto$ports" in *[!0-9a-zA-Z.,-]*) fail "недопустимое правило" ;; esac
 			[ -n "$ip" ] && [ -n "$proto" ] && [ -n "$ports" ] || fail "недопустимое правило"
-			run apply-bypass.sh port-del "$ip" "$proto" "$ports"
+			routing_apply apply-bypass.sh port-del "$ip" "$proto" "$ports"
+			port_rule_removed "$ip" "$proto" "$ports" || fail "Не удалось снять правило по портам"
+			routing_ok "Правило по портам снято"
 		fi
 		[ "$ip" = any ] || echo "$ip" | grep -qE '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' || fail "недопустимый IP"
 		proto=$(field proto)
@@ -3222,15 +3382,13 @@ EOF
 		ports=$(urldecode "$(field ports)" | tr -d ' \t\r')
 		[ "$ports" = all ] || echo "$ports" | grep -qE '^[0-9]{1,5}(-[0-9]{1,5})?(,[0-9]{1,5}(-[0-9]{1,5})?)*$' \
 			|| fail "порты: 443, 3478-3480 или «все»"
-		if [ "$act" = port_add ]; then
-			dir=$(field dir)
-			echo "$dir" | grep -qE '^(vpn|direct|block|s[2-7])$' || fail "куда: в VPN, напрямую, блокировать или в доп-выход"
-			# `any` — правило на всю сеть, а не на устройство: владельца у него нет.
-			[ "$ip" = any ] || owner_note "$ip" >/dev/null 2>&1
-			run apply-bypass.sh port-add "$ip" "$proto" "$ports" "$dir"
-		else
-			run apply-bypass.sh port-del "$ip" "$proto" "$ports"
-		fi ;;
+		port_list_ok "$(port_list_norm "$ports")" ||
+			fail "Порт бывает от 1 до 65535, а в диапазоне первый номер меньше второго."
+		dir=$(field dir)
+		echo "$dir" | grep -qE '^(vpn|direct|block|s[2-7])$' || fail "куда: в VPN, напрямую, блокировать или в доп-выход"
+		# `any` — правило на всю сеть, а не на устройство: владельца у него нет.
+		[ "$ip" = any ] || owner_note "$ip" >/dev/null 2>&1
+		run_msg "Правило по портам сохранено" apply-bypass.sh port-add "$ip" "$proto" "$ports" "$dir" ;;
 
 	# --- Устройства: закрепить адрес (DHCP-резервация) ------------------------
 	# ЗАЧЕМ КНОПКА. Правила проекта ключуются по IPv4, а адрес выдаётся на срок аренды: устройство
@@ -3288,10 +3446,10 @@ EOF
 		cidr=$(urldecode "$(field cidr)")
 		echo "$cidr" | grep -qE '^[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?$' || fail "недопустимый IP/подсеть"
 		case "$act" in
-			dst_bypass)   run apply-bypass.sh add-dst "$cidr" ;;
-			dst_unbypass) run apply-bypass.sh del-dst "$cidr" ;;
-			dst_vpn)      run apply-bypass.sh add-vpn-dst "$cidr" ;;
-			*)            run apply-bypass.sh del-vpn-dst "$cidr" ;;
+			dst_bypass)   run_msg "Правило для адреса: мимо VPN" apply-bypass.sh add-dst "$cidr" ;;
+			dst_unbypass) run_msg "Правило для адреса снято" apply-bypass.sh del-dst "$cidr" ;;
+			dst_vpn)      run_msg "Правило для адреса: через VPN" apply-bypass.sh add-vpn-dst "$cidr" ;;
+			*)            run_msg "Правило для адреса снято" apply-bypass.sh del-vpn-dst "$cidr" ;;
 		esac ;;
 
 	# --- Именованные группы правил (groups.sh) --------------------------------
@@ -3362,6 +3520,8 @@ EOF
 	# MAC и имя судит ВЛАДЕЛЕЦ, своей копии гарда здесь нет: MAC — `lease-lib.sh::mac_ok` по всей строке целиком (одна копия
 	# разбора на проект, любой регистр, перевод строки внутри — отказ), имя — санирует и меряет (таб и перевод строки — в
 	# пробел, кавычка и косая — вон, длина — отказом). Аргументы уходят владельцу в кавычках, мимо eval. Пустое имя = снять.
+	speed_cap)
+		run speed-cap.sh set "$(urldecode "$(field mac)")" "$(field down)" "$(field up)" "$(field down_scope)" "$(field up_scope)" ;;
 	dev_name)
 		# urldecode обязателен: панель кодирует параметры, и двоеточие MAC приезжает как `%3A` — без него владелец отвергал
 		# ЛЮБОЙ настоящий MAC (поймано на BE7000 27.09.2026 первым же переименованием; стенд панели видел только, что ушло).
@@ -3420,23 +3580,6 @@ EOF
 		rev=$(field rev)
 		[ -z "$rev" ] || [ "$SWITCH_LOCK_MINE" = 1 ] || fail "идёт смена транспорта или сервера — повторите действие"
 		run road.sh set "$kind" "$name" "$rid" ${rev:+"$rev"} ;;
-	# chebur_*: ВТОРОЕ МНЕНИЕ О БЛОКИРОВКЕ (cheburcheck.sh) — переключатели, запуск проверки, её ответ. Opt-in, по умолчанию выкл:
-	# адрес сервера уходит стороннему российскому сервису, а панель ставят не только в России (решение человека 10.10.2026).
-	# Проверка — фоном у владельца (до ~80 с потока), панель опрашивает chebur_get.
-	chebur_set)
-		case "$(field what)" in
-			on) run cheburcheck.sh on ;; off) run cheburcheck.sh off ;;
-			auto_on) run cheburcheck.sh auto on ;; auto_off) run cheburcheck.sh auto off ;;
-			*) fail "что включить: on|off|auto_on|auto_off" ;;
-		esac ;;
-	chebur_check)
-		ip=$(field ip); echo "$ip" | grep -qE '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || fail "нужен адрес IPv4"
-		run cheburcheck.sh check "$ip" force ;;
-	chebur_state)
-		owner_relay cheburcheck.sh state ;;
-	chebur_get)
-		ip=$(field ip); echo "$ip" | grep -qE '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || fail "нужен адрес IPv4"
-		owner_relay cheburcheck.sh get "$ip" ;;
 	# warp_*: «ПОЛУЧИТЬ WARP» (warp.sh) — регистрация у Cloudflare, конфиг, выход и (по выбору) дорога для сервера. Фоном у
 	# владельца, панель опрашивает warp_status.
 	# `job` — the id the TAB gave the work it starts (hex): exported for the owner, which writes it into every status line of that
@@ -3525,12 +3668,12 @@ EOF
 		fi
 		exit 0 ;;
 	premium_status)
-		owner_relay premium.sh status ;;
+		owner_relay premium.sh status "$(field ticket)" ;;
 	premium_info)
 		tag=$(field tag)
 		echo "$tag" | grep -qE '^[a-z0-9-]{1,16}$' || fail "плохая метка подписки"
 		owner_relay premium.sh info "$tag" ;;
-	premium_account|premium_pick|premium_unpick|premium_refresh|premium_revoke)
+	premium_account|premium_pick|premium_unpick|premium_refresh|premium_refresh_all|premium_revoke)
 		tag=$(field tag); cc=$(field cc); proto=$(field proto); name=$(field name); dev=$(field dev)
 		case "$act" in premium_refresh) ;; *) echo "$tag" | grep -qE '^[a-z0-9-]{1,16}$' || fail "плохая метка подписки" ;; esac
 		case "$act" in premium_pick|premium_unpick)
@@ -3543,6 +3686,7 @@ EOF
 			premium_account) run premium.sh account "$tag" ;;
 			premium_pick)    run premium.sh pick "$tag" "$cc" "$proto" ;;
 			premium_unpick)  run premium.sh unpick "$tag" "$cc" "$proto" ;;
+			premium_refresh_all) owner_relay premium.sh refresh-all "$tag" ;;
 			premium_refresh)
 				echo "$name" | grep -qE '^sub-[a-z0-9-]{1,80}$' || fail "плохое имя конфига"
 				run premium.sh refresh "$name" ;;
@@ -3717,8 +3861,14 @@ EOF
 		fi
 		printf '{"ok":true,"code":0,"msg":"Failover: режим %s, при исчерпании протокола — %s"}\n' "$mode" "$esc"; exit 0 ;;
 	# full-tunnel («весь трафик через VPN») — apply-bypass безопасен (safety_off снимает).
-	full_tunnel_on)  run apply-bypass.sh full-tunnel on ;;
-	full_tunnel_off) run apply-bypass.sh full-tunnel off ;;
+	full_tunnel_on|full_tunnel_off)
+		routing_apply apply-bypass.sh full-tunnel "${act#full_tunnel_}"
+		if [ "$act" = full_tunnel_on ]; then
+			[ -f "$ENODIA_STATE/.full-tunnel" ] || fail "Не удалось сохранить режим туннеля"
+			routing_ok "Включён режим полного туннеля"
+		fi
+		[ ! -f "$ENODIA_STATE/.full-tunnel" ] || fail "Не удалось сохранить режим туннеля"
+		routing_ok "Включён раздельный режим" ;;
 
 	# --- Списки IP: прежние вербы iplist_update / set_iplist_source / set_iplist_custom_mode /
 	# upload_custom_iplist СНЯТЫ (28.09.2026): панель их не зовёт с тех пор, как источники живут в менеджере
@@ -3752,6 +3902,17 @@ EOF
 		sh "$ENODIA_DIR/gh-update.sh" upd-busy >/dev/null 2>&1 && fail "идёт обновление системы — дождитесь его конца"
 		pkg_spawn "$(printf -- '-\t-\t-\t%s' "$prs")" restart "$prs" "$pru"
 		printf '{"ok":true,"code":0,"msg":"%s"}\n' "Перезапуск запущен — ход виден на экране «Компоненты»"
+		exit 0 ;;
+	pkg_reimage)
+		pri=$(field p)
+		case "$pri" in ''|*[!a-z0-9]*) fail "недопустимый список компонентов" ;; esac
+		[ -f "$ENODIA_DIR/packages.sh" ] || fail "packages.sh не установлен (обновите скрипты с GitHub)"
+		sh "$ENODIA_DIR/packages.sh" busy >/dev/null 2>&1 && fail "операция с компонентами уже идёт — дождитесь её конца"
+		sh "$ENODIA_DIR/gh-update.sh" upd-busy >/dev/null 2>&1 && fail "идёт обновление системы — дождитесь его конца"
+		pri_why=$(sh "$ENODIA_DIR/packages.sh" reimage-check "$pri" 2>/dev/null) ||
+			fail "${pri_why:-переустановка образом недоступна}"
+		pkg_spawn "$(printf -- '-\t-\t-\t-\t%s' "$pri")" reimage "$pri"
+		printf '{"ok":true,"code":0,"msg":"%s"}\n' "Переустановка образом запущена"
 		exit 0 ;;
 	pkg_apply)
 		pins=$(field ins); pdel=$(field del)

@@ -102,8 +102,8 @@ ensure_mark_rule() {  # tunnel-cidr: mangle MARK по iplist_set (как в ipli
 	# iplist-update.sh, а наполнение делегировано СЮДА. Замерено на живом AX3600 02.09.2026 —
 	# при выключенном VPN метка вернулась именно этим путём.
 	[ -f "$ENODIA_STATE/.vpn-off" ] && return 0
-	iptables -t mangle -C PREROUTING -m set --match-set iplist_set dst -j MARK --set-mark 0x1 2>/dev/null || \
-		iptables -t mangle -A PREROUTING -m set --match-set iplist_set dst -j MARK --set-mark 0x1 2>/dev/null
+	iptables -t mangle -C PREROUTING -m set --match-set iplist_set dst -j MARK --set-mark 0x1$PBR_SUFFIX 2>/dev/null || \
+		iptables -t mangle -A PREROUTING -m set --match-set iplist_set dst -j MARK --set-mark 0x1$PBR_SUFFIX 2>/dev/null
 }
 # ipblock: DROP трафика к/от вредоносных IP через ЕДИНУЮ цепочку ENODIA_BLK (джамп из INPUT+FORWARD).
 # Порядок ВНУТРИ цепочки = 3 слоя защиты связи (см. lists-lib.sh collect_critical/ensure_allow_set):
@@ -666,9 +666,9 @@ EOF
 			cat <<'EOF'
 FireHOL level1|https://cdn.jsdelivr.net/gh/firehol/blocklist-ipsets@master/firehol_level1.netset|cidr|rec|~4.6k|https://iplists.firehol.org|минимум ложных срабатываний, базовые угрозы
 Spamhaus DROP|https://cdn.jsdelivr.net/gh/firehol/blocklist-ipsets@master/spamhaus_drop.netset|cidr|rec|~1.6k|https://www.spamhaus.org/blocklists/do-not-route-or-peer/|заведомо враждебные сети (спам, малварь)
-Spamhaus EDROP|https://cdn.jsdelivr.net/gh/firehol/blocklist-ipsets@master/spamhaus_edrop.netset|cidr|rec|~0.3k|https://www.spamhaus.org/blocklists/do-not-route-or-peer/|дополнение к DROP
 FireHOL level2|https://cdn.jsdelivr.net/gh/firehol/blocklist-ipsets@master/firehol_level2.netset|cidr|aggr|~29k|https://iplists.firehol.org|+ атакующие сети и ботнеты за сутки
 FireHOL level3|https://cdn.jsdelivr.net/gh/firehol/blocklist-ipsets@master/firehol_level3.netset|cidr|aggr|~13k|https://iplists.firehol.org|более широкий охват угроз
+NetAPI Nightwatch|https://netapi.com/api2/netapi-compromised-ips.txt|cidr|aggr|~27k|https://netapi.com/compromised-ips/|адреса, атаковавшие ханипоты NetAPI за последние 48 часов
 EOF
 			;;
 		# zapret-cidr: пул десинка ПО IP. Категории зеркалят ДОМЕННЫЕ категории zapret.sh

@@ -279,6 +279,19 @@
   .segbar{display:flex;gap:3px;background:var(--soft);padding:4px;border-radius:12px}
   .seg{flex:none;display:inline-flex;align-items:center;justify-content:center;gap:7px;white-space:nowrap;font-size:13.5px;
        padding:7px 13px;border-radius:9px;color:var(--ink2);cursor:pointer}
+  .cap-fields>div{min-width:0;container-type:inline-size}
+  #dv-cap .segbar{flex-wrap:nowrap}
+  #dv-cap .seg{border:0;background-color:transparent;font-family:inherit}
+  #dv-cap .seg.on{background:var(--card)}
+  @container card (max-width:535px){ #dv-cap .cap-fields{grid-template-columns:minmax(0,1fr)} }
+  .cap-fields .seg.dis{opacity:.45;cursor:default}
+  #dv-stat .stats{grid-template-columns:repeat(4,minmax(0,1fr))}
+  #cap-dot{width:7px;height:7px;border-radius:50%;background:var(--st-ok);flex:none}
+  #cap-dot.dim{background:var(--ink3)}
+  @container (max-width:410px){
+    .cap-fields .segbar .seg{flex:1 1 auto;white-space:normal;gap:3px;padding:7px 4px;font-size:12px}
+    .cap-fields .seg svg{flex:none}
+  }
   .seg.on{background:var(--card);color:var(--ink);font-weight:500;box-shadow:var(--sh)}
   .fc{background:var(--bg-primary);border:.5px solid var(--border-t);border-radius:var(--r-lg);
       padding:14px 16px;display:flex;align-items:center;gap:12px;min-width:0}
@@ -453,10 +466,19 @@
   .srv-r .srv-fav.on{color:var(--warn,#c98a00)}
   .srv-country-bar{display:flex;align-items:center;flex-wrap:wrap;gap:6px}
   .srv-country-bar:empty{display:none}
+  .sub-layout-toggle{margin:0 0 8px}
   .srv-country-group{min-width:0;border-top:1px solid var(--border-s)}
   .srv-country-group>summary{cursor:pointer;padding:9px 4px;overflow-wrap:anywhere}
   .srv-page{min-width:0}
+  /* At most three tracks, with a single shrinkable track even on a 320px phone. */
+  .srv-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,max(330px,calc((100% - 52px) / 3))),1fr));column-gap:26px}
+  .srv-grid>.lrow{border-top:1px solid var(--line)}
+  .srv-grid>.srv-page-more{grid-column:1/-1;justify-self:center;margin:10px 0 0}
+  .srv-group .sub-layout-toggle{margin:2px 0 10px}
   .srv-page-more{margin:8px 0 2px;max-width:100%;white-space:normal}
+  .srv-check-picker{display:flex;align-items:center;gap:6px 12px;flex-wrap:wrap;min-width:0}
+  .srv-check-picker select.inp{width:auto;max-width:100%}
+  .srv-check-picker .tiny{flex:1 1 240px;min-width:0}
   .srv-bulk-progress:not([hidden]){display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px;min-width:0}
   .srv-bulk-progress span{min-width:0;overflow-wrap:anywhere}
   .srv-ping.chip:empty{display:none}
@@ -492,6 +514,7 @@
   /* Ряд инструментов вкладки Xray: поиск растягивается, кнопки — по своей ширине; на телефоне кнопки уходят строкой ниже. */
   .srv-tools{display:flex;gap:9px;flex-wrap:wrap;align-items:center;min-width:0}
   .srv-tools>.inrow{flex:1 1 240px}
+  .w-phone .inrow.srch{flex-basis:100%}
   /* Плавающее меню (⋮) — текстовые действия; вне модалки (position:fixed), поверх неё. */
   .popmenu{position:fixed;z-index:60;background:var(--bg-primary);border:.5px solid var(--border-s);border-radius:var(--r-md);
            box-shadow:0 6px 24px rgba(0,0,0,.35);padding:4px;min-width:184px;max-width:280px}
@@ -638,6 +661,8 @@
   #toast.ok .mk{color:var(--text-success)}
   #toast.err .mk{color:var(--text-warning)}
   #toast-msg{word-break:break-word}
+  #toast .btn{visibility:hidden}
+  #toast.show .btn{visibility:visible;pointer-events:auto}
   /* Сворачивание + перетаскивание главных блоков (#mcards). Состояние (порядок/свёрнутость)
      в localStorage — как режим стримера, бэкенд не трогаем. Шапка-бар инжектится из JS:
      [⠿ ручка] [заголовок — виден в свёрнутом] … [↑][↓ перестановка] [▾ шеврон]. */
@@ -646,6 +671,19 @@
   #upd-notes summary{cursor:pointer} #upd-notes h3{font-size:14px;margin:10px 0 5px}
   #upd-notes ul{margin:6px 0;padding-left:20px} #upd-notes li+li{margin-top:5px}
   #mcards{display:flex;flex-direction:column;gap:14px}
+  .att-act{display:flex;gap:8px;flex-wrap:wrap}
+  .att .wt{flex-wrap:wrap}
+  .att .wt .btn{font-weight:inherit;color:inherit}
+  .att .lrow .dot.warn{background:#e0a33c}
+  .att .att-sum,.att .att-e,.att.att-min .att-body,.att.att-min .att-c{display:none}
+  .att.att-min .att-sum{display:flex;color:var(--ink2);white-space:pre}
+  .att-sum>span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .att.att-min .att-e{display:inline}
+  .att-sub{margin:14px 0 2px;color:var(--ink3);text-transform:uppercase;letter-spacing:.04em}
+  @media(max-width:699px){
+    .att .lrow{flex-wrap:wrap}
+    .att .att-act{flex-basis:100%;padding:8px 0 2px 18px}
+  }
   .mc-head{display:flex;align-items:center;gap:6px;margin:-6px -6px 8px;padding:2px 4px}
   .mcard.collapsed .mc-head{margin-bottom:-6px}
   .mc-handle{cursor:grab;color:var(--text-tertiary);font-size:14px;line-height:1;user-select:none;padding:2px;flex-shrink:0}
@@ -675,7 +713,9 @@
      Раньше вторую половину писал инлайновый `style.display`, и он ЗАТИРАЛ бы первую: ответ,
      ушедший до выключения, возвращался бы после него и включал карточку обратно. `display:none`
      здесь ещё и выключает опрос — планировщик колоды судит по `offsetParent`. */
-  .mcard.mc-off,.mcard.mc-na{display:none}
+  .mcard.mc-off,.mcard.mc-na,.mcard[hidden]{display:none}
+  .w-phone .btn.tk-run{padding:5px 8px}
+  .w-phone .btn.tk-run .tk-l{display:none}
   /* «ДОБАВИТЬ КАРТОЧКУ» — последняя ячейка колоды и единственный путь обратно, когда выключено
      всё: на пустом «Обзоре» она обязана остаться видимой. Пунктир, а не кнопка: это место, куда
      карточка встанет, а не действие в ряду действий. */
@@ -779,6 +819,10 @@
   .rbpop .ds{font-size:13px;color:var(--ink3);line-height:1.45;margin-bottom:14px}
   .rbpop .acts,.phsheet .acts{display:flex;gap:8px;margin-top:0}
   .rbpop .acts{justify-content:flex-end}
+  .rbpop.mem-warning{position:fixed;inset:0;margin:auto;width:min(420px,calc(100% - 32px));max-height:calc(100% - 32px);color:var(--ink)}
+  .mem-warning::backdrop{background:rgba(0,0,0,.45)}
+  .mem-warning .acts{flex-wrap:wrap}
+  .mem-warning a{color:var(--acc-deep)}
   .rbpop .sq{width:26px;height:26px;border-radius:8px;display:grid;place-items:center;background:var(--st-bad);color:#fff}
   .rbpop .sq .ic{width:15px;height:15px}
   .gchip .t sup{font-size:.75em;vertical-align:0;margin-left:1px;color:var(--ink3)}
@@ -982,16 +1026,20 @@
      repeat(3) left a blank third beside every two-card screen). Extra width becomes margins: .main's content stops at 1680 px,
      centred — the title bar (#topbar, outside #view) together with the deck, or the title would drift left of the cards. */
   .main>*{max-width:1680px;width:100%;margin-inline:auto}
-  @container view (min-width:1150px){
+  /* Three 380px tracks plus two 10px gaps first fit at 1160px. The track count
+     and w2 span must change together, including when a scrollbar takes space. */
+  @container view (min-width:1160px){
     .vwrap{grid-template-columns:repeat(auto-fit,minmax(max(380px,calc((100% - 20px) / 3)),1fr))}
   }
-  /* TWO COLUMNS (tablet, 700–1149): a two-column card stands in ONE. At three columns a screen is «2+1» pairs; at two, the wide
+  /* When the preset catalogue is hidden, the schedule has the row to itself. */
+  .vwrap>#src-pre[hidden]~#list-sched{grid-column:1/-1}
+  /* TWO COLUMNS (700px up to 1160px): a two-column card stands in ONE. At three columns a screen is «2+1» pairs; at two, the wide
      card took the whole row and its partner stood alone beside an empty half (mockup: 24 rows; 9 after — all the last row of an
      odd card count). `.vwrap.c3` did this for the tasks screens; now for all. Every card lays out at phone width (~330), so half
      of 715 is never too narrow for it. */
   /* …and the band is TWO columns, not «as many 330s as fit»: from a 1010-px deck (viewports ~1317–1456: 1366, 1440) auto-fit gave
      three, a two-column card stood in one third and the third column of every pair stayed blank (review s.113, round 5) */
-  @container view (min-width:700px) and (max-width:1149px){
+  @container view (700px <= width < 1160px){
     .vwrap{grid-template-columns:repeat(auto-fit,minmax(max(330px,calc((100% - 10px) / 2)),1fr))}
     .vwrap>.w2,.vwrap>.tpane>.w2{grid-column:span 1}
     /* fill2 — the ODD one of a row of three short peers: at three columns it completes the row, at two it would stand beside the
@@ -1010,7 +1058,7 @@
     .vwrap.c2{grid-template-columns:repeat(2,minmax(0,1fr))}
     .vwrap.c2>.w2,.vwrap.c2>.tpane>.w2{grid-column:span 1}
   }
-  @container view (min-width:1150px){
+  @container view (min-width:1160px){
     .vwrap.c3{grid-template-columns:repeat(3,minmax(0,1fr))}
     .vwrap.c3>.w2{grid-column:span 2}
   }
@@ -1281,6 +1329,7 @@
   .whead .sub-cnt{font-size:12px;color:var(--ink3)}
   /* Ряд действий под содержимым карточки; `.grow` отодвигает опасное действие вправо — подальше от частых. */
   .acts{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:12px;min-width:0}
+  .acts>[data-pa="refresh-all"][hidden]{display:none}
   .acts>.grow{flex:1 1 0}
   .btn.bad{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 40%,transparent)}
   @media (hover:hover){ .btn.bad:hover{border-color:var(--bad)} }
@@ -1439,6 +1488,7 @@
   .w-phone .proc .tbl th,.w-phone .proc .tbl td{padding:7px 6px 7px 0}
   .w-phone .proc .tbl th:last-child,.w-phone .proc .tbl td:last-child{padding-right:0}
   .w-phone .proc .tbl tr.pr td:first-child{max-width:0;width:40%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .w-phone .proc .tbl .pr-form{display:block;white-space:normal}
   .w-phone .proc .tbl th:nth-child(n+5),.w-phone .proc .tbl td:nth-child(n+5){display:none}
   /* Категория в десинке: крестик — кнопка (снимает действие на роутере), с клавиатуры тоже. */
   .chip.zp-cat{display:inline-flex;align-items:center;gap:6px}
@@ -1670,8 +1720,10 @@
   .dw-acts{display:flex;flex-wrap:wrap;gap:6px;flex:none}
   @container card (max-width:520px){ .lrow.dw-r{flex-wrap:wrap} .lrow.dw-r>.grow{flex:1 1 calc(100% - 20px)} }
   .dw-st{margin-top:0;margin-bottom:10px}
-  .dw-f{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;margin-bottom:7px;min-width:0}
-  .dw-fl{font-size:12px;color:var(--ink3);min-width:78px}
+  .dw-f{display:flex;flex-wrap:wrap;align-items:center;gap:9px;min-width:0}
+  .dw-fl{font-size:12px;color:var(--ink3)}
+  .dw-r[data-dwi]{cursor:pointer}
+  .dw-r .ds{overflow-wrap:anywhere}
   .dw-fs{margin-bottom:8px}
   /* Лестница одного устройства: ступень, что забирает весь остальной трафик, — подсвечена; не дошедшие и не заданные —
      приглушены цветом (не прозрачностью: она роняет подпись ниже нормы контраста). */

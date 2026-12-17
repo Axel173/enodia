@@ -288,6 +288,13 @@ if [ "$REPLAY" = 0 ] && [ -f "$ENODIA_DIR/gh-update.sh" ]; then
     sh "$ENODIA_DIR/gh-update.sh" bin-purge || :
 fi
 [ -f "$ENODIA_DIR/usb-offload.sh" ] && sh "$ENODIA_DIR/usb-offload.sh" mount-ensure boot
+# Re-read store-lib after mount-ensure so BIN_DIR reflects a just-mounted drive, then mount
+# all squashfs-xz binary images early before transport readiness and carrier raise (D5).
+if [ -f "$ENODIA_DIR/store-lib.sh" ]; then . "$ENODIA_DIR/store-lib.sh"; fi
+if [ "$REPLAY" = 0 ] && [ -f "$ENODIA_STATE/.proto-install.reimage" ] && [ -f "$ENODIA_DIR/packages.sh" ]; then
+    sh "$ENODIA_DIR/packages.sh" reimage-recover "$$" 3>&- || echo "    [!] восстановление компонента продолжится после загрузки"
+fi
+if command -v img_mount_all >/dev/null 2>&1; then img_mount_all; fi
 
 # Inspect interrupted selection before even a warm AWG carrier can start.
 _selection_phase=
@@ -583,6 +590,11 @@ if [ -f "$ENODIA_STATE/.dhcp-static" ] && [ -f ./dhcp-static.sh ]; then
     sh ./dhcp-static.sh apply norestart 2>/dev/null || true
 fi
 
+# Download shaping is independent of the VPN toggle.
+if command -v speed_cap_dispatch >/dev/null 2>&1; then
+    speed_cap_dispatch
+fi
+
 # Маршрут к туннельному резолверу нужен только СТАРОМУ layout'у: там `VPN_DNS` присвоен ветвью выше
 # и awg0 уже поднят установщиком. На современном пути DNS целиком ведёт плагин (5.6) — переменная
 # пуста, awg0 ещё не существует, и вызов был бы дважды бессмысленным. Гейт по непустоте, а не по
@@ -628,18 +640,17 @@ if skip_vpn; then
     # Выключенный тумблер — тот же случай по СЛЕДАМ В ЯДРЕ: обещали «как сток» — значит как сток.
     echo "$(why_skip) — ядро маркировки не ставлю (роутер работает как сток)"
 elif [ -f ./mark-core.sh ]; then
-    sh ./mark-core.sh
+    sh ./mark-core.sh || _heal_mark_failed=1
 elif [ -f ./split-route.sh ]; then
     sh ./split-route.sh
 else
-    ip rule del fwmark 0x1 table $TABLE 2>/dev/null
-    ip rule add fwmark 0x1 table $TABLE pref 99
+    pbr_main_ensure || _heal_mark_failed=1
     for set in enodia_list iplist_set; do
         if ipset list -n 2>/dev/null | grep -qx "$set"; then
-            iptables -t mangle -C PREROUTING -m set --match-set "$set" dst -j MARK --set-mark 0x1 2>/dev/null || \
-                iptables -t mangle -A PREROUTING -m set --match-set "$set" dst -j MARK --set-mark 0x1
-            iptables -t mangle -C OUTPUT -m set --match-set "$set" dst -j MARK --set-mark 0x1 2>/dev/null || \
-                iptables -t mangle -A OUTPUT -m set --match-set "$set" dst -j MARK --set-mark 0x1
+            iptables -t mangle -C PREROUTING -m set --match-set "$set" dst -j MARK --set-mark 0x1$PBR_SUFFIX 2>/dev/null || \
+                iptables -t mangle -A PREROUTING -m set --match-set "$set" dst -j MARK --set-mark 0x1$PBR_SUFFIX
+            iptables -t mangle -C OUTPUT -m set --match-set "$set" dst -j MARK --set-mark 0x1$PBR_SUFFIX 2>/dev/null || \
+                iptables -t mangle -A OUTPUT -m set --match-set "$set" dst -j MARK --set-mark 0x1$PBR_SUFFIX
         fi
     done
 fi
@@ -1018,6 +1029,7 @@ fi
 # КОНЕЦ REPLAY. Дальше — только бутовое: диагностический срез в лог и письмо «загрузка OK».
 # Первое в переигрыше не нужно, второе было бы ложью (роутер не перезагружался).
 if [ "$REPLAY" = 1 ]; then
+    [ "${_heal_mark_failed:-0}" = 0 ] || { echo "Не удалось восстановить правила VPN" >&3; exit 1; }
     _n_sets=$(ipset list -n 2>/dev/null | grep -c -E '^(awg_|iplist_|grp_|geo_|zapret_)' || true)
     case "$_n_sets" in ''|*[!0-9]*) _n_sets=0 ;; esac
     echo "--- replay: готово (наборов в ядре: $_n_sets) ---"
@@ -1102,6 +1114,7 @@ else
     active="AmneziaWG ${_hl_act:-?}"
 fi
 NF_LANG=$(nf_lang)   # язык boot-письма (панельный pref); ru-ветки ниже — байт-в-байт прежние
+[ ! -f "$ENODIA_STATE/.killswitch" ] || ks_notice
 # ВНЕПЛАНОВЫЙ прогон: сторож снял наш лок, потому что awg0 физически исчез (см. HEAL_REASON в
 # watchdog.sh). Роутер НЕ перезагружался, а бутовое письмо читается ровно как «он сам
 # ребутнулся» — тот же ложный сигнал, из-за которого `vpn-toggle repair` лок не снимает вовсе
@@ -1187,16 +1200,16 @@ that's a signal: power spike, crash, or someone rebooted it.)" >/dev/null 2>&1
 Config: ${active:-?}. Traffic to listed sites is not flowing right now.
 Check via SSH: cat /tmp/enodia-startup.log; sh $ENODIA_BOOT/boot.sh status.sh test
 
-(If the VPS is simply dead — the watchdog will switch the router to
-direct mode within 2 min and send its own email.)" >/dev/null 2>&1
+${KS_EN:-(If the VPS is simply dead — the watchdog will switch the router to
+direct mode within 2 min and send its own email.)}" >/dev/null 2>&1
             else
                 sh "$NOTIFY_EVENT" boot-fail "$BOOT_MAIL_THROTTLE" "BE7000: после загрузки VPN НЕ поднялся" \
 "heal.sh отработал, но транспорт $tlabel не поднялся ($carrier_state).
 Конфиг: ${active:-?}. Трафик к сайтам из списка сейчас не идёт.
 Загляните по SSH: cat /tmp/enodia-startup.log; sh $ENODIA_BOOT/boot.sh status.sh test
 
-(Если VPS просто мёртв — watchdog в ближайшие 2 мин переведёт роутер
-в прямой режим и пришлёт своё письмо.)" >/dev/null 2>&1
+${KS_RU:-(Если VPS просто мёртв — watchdog в ближайшие 2 мин переведёт роутер
+в прямой режим и пришлёт своё письмо.)}" >/dev/null 2>&1
             fi
         else
             if ip link show awg0 >/dev/null 2>&1; then awg0_state="есть, но handshake не пришёл"; else awg0_state="не создан"; fi
@@ -1210,16 +1223,16 @@ direct mode within 2 min and send its own email.)" >/dev/null 2>&1
 Config: ${active:-?}. Traffic to listed sites is not flowing right now.
 Check via SSH: cat /tmp/enodia-startup.log; sh $ENODIA_BOOT/boot.sh status.sh test
 
-(If the VPS is simply dead — the watchdog will switch the router to
-direct mode within 2 min and send its own email.)" >/dev/null 2>&1
+${KS_EN:-(If the VPS is simply dead — the watchdog will switch the router to
+direct mode within 2 min and send its own email.)}" >/dev/null 2>&1
             else
                 sh "$NOTIFY_EVENT" boot-fail "$BOOT_MAIL_THROTTLE" "BE7000: после загрузки VPN НЕ поднялся" \
 "heal.sh отработал, но туннель не поднялся (awg0: $awg0_state).
 Конфиг: ${active:-?}. Трафик к сайтам из списка сейчас не идёт.
 Загляните по SSH: cat /tmp/enodia-startup.log; sh $ENODIA_BOOT/boot.sh status.sh test
 
-(Если VPS просто мёртв — watchdog в ближайшие 2 мин переведёт роутер
-в прямой режим и пришлёт своё письмо.)" >/dev/null 2>&1
+${KS_RU:-(Если VPS просто мёртв — watchdog в ближайшие 2 мин переведёт роутер
+в прямой режим и пришлёт своё письмо.)}" >/dev/null 2>&1
             fi
         fi
     fi

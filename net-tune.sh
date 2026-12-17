@@ -56,6 +56,8 @@
 #                Без флага — сток байт-в-байт; переигрывается на буте (heal.sh → apply) и сторожем по живому факту ethtool.
 #
 #   net-tune.sh xray-tcp on|off|status — opt in on the next Xray start. Off immediately withdraws the selectors.
+#   net-tune.sh hev-cap-set auto|off|<64..4096> — save only; main and extra exits read it at hev start.
+#   net-tune.sh hev-cap-info|hev-cap-value|hev-cap-live|hev-cap-status — saved and live session limits.
 #   net-tune.sh wired-tso off|on|status|apply|wired
 #   net-tune.sh apply|mtu|mtu-flag|ipv6|detect|memlimit-env|memlimit-info   (mtu-flag — READ-ONLY: ручной MTU или пусто)
 #   net-tune.sh mtu-of <config name> — read-only: mtu source road cap exit_mtu exit_source; "-" for absent road/cap.
@@ -68,6 +70,11 @@ case "$1" in
 	apply|ipv6|wired|xray-tcp) [ ! -f "$ENODIA_DIR/ipt-lib.sh" ] || . "$ENODIA_DIR/ipt-lib.sh" ;;
 esac
 if [ -f "$ENODIA_DIR/label-lib.sh" ]; then . "$ENODIA_DIR/label-lib.sh"; fi
+case "$1" in
+	hev-cap-set|hev-cap-info|hev-cap-value|hev-cap-live|hev-cap-status)
+		[ -r "$ENODIA_DIR/slot-tun-lib.sh" ] && . "$ENODIA_DIR/slot-tun-lib.sh" &&
+			command -v hev_cap_auto >/dev/null 2>&1 || exit 1 ;;
+esac
 command -v lbl_conf_mtu >/dev/null 2>&1 || lbl_conf_mtu() { [ -f "$1" ] || return 0; _lcm=$(grep -E '^[[:space:]]*MTU[[:space:]]*=' "$1" 2>/dev/null | head -n 1 | tr -d '\r' | sed 's/^[^=]*=[[:space:]]*//; s/#.*//; s/[[:space:]]*$//'); case "$_lcm" in ''|0*|*[!0-9]*) return 0 ;; esac; printf '%s\n' "$_lcm" | cut -c1-5; }
 
 xray_tcp_off() { xrd_suspend && rm -f "$ENODIA_STATE/.xray-tcp-redirect"; }
@@ -97,6 +104,9 @@ xray_tcp_status() {
 	_xt_req=off
 	if xrd_requested; then _xt_req=on; fi
 	echo "requested=$_xt_req"
+	if low_memory; then
+		echo 'lowmem=1'
+	fi
 	if ! _xt_raw=$(xrd_active_ids 2>/dev/null); then
 		echo 'state=unknown'
 		return 0
@@ -183,6 +193,53 @@ xray_tcp() {
 	esac
 }
 
+mem_total_kb() {
+	_mem_total=$(awk '$1=="MemTotal:" && $2~/^[0-9]+$/ {print $2+0; exit}' /proc/meminfo 2>/dev/null)
+	case "$_mem_total" in ''|*[!0-9]*) echo 0 ;; *) echo "$_mem_total" ;; esac
+}
+
+low_memory() {
+	_lm_total=$(mem_total_kb)
+	[ "$_lm_total" -gt 0 ] && [ "$_lm_total" -lt 262144 ]  # 256 MiB in KiB
+}
+
+HEV_CAP_FLAG="$ENODIA_STATE/.hev-session-cap"
+hev_cap_cfg() {
+	hc_saved=$(cat "$HEV_CAP_FLAG" 2>/dev/null) || [ ! -e "$HEV_CAP_FLAG" ] || return 1
+	hc_mode=auto; hc_value=0
+	if [ "$hc_saved" = off ]; then
+		hc_mode=off
+	elif hev_cap_valid "$hc_saved"; then
+		hc_mode=manual; hc_value=$hc_saved
+	else
+		hc_value=$(hev_cap_auto) || return 1
+		hc_value=${hc_value:-0}
+	fi
+}
+
+hev_cap_set() {
+	case "$1" in
+		auto) rm -f "$HEV_CAP_FLAG"; return ;;
+		off) ;;
+		*) hev_cap_valid "$1" || return 2 ;;
+	esac
+	lbl_commit_out "$HEV_CAP_FLAG" printf '%s\n' "$1"
+}
+
+hev_cap_status() {
+	hev_cap_cfg || return 1
+	printf 'hev max-session-count (next start): %s (%s)\n' "$hc_value" "$hc_mode"
+	if ! hc_rows=$(hev_cap_live); then
+		echo 'hev max-session-count (live): unknown'
+	elif [ -z "$hc_rows" ]; then
+		echo 'hev max-session-count (live): no running instances'
+	else
+		printf '%s\n' "$hc_rows" | awk '{
+			printf "hev max-session-count (%s, live): %s\n", $1 == 1 ? "main" : "exit " $1, $2
+		}'
+	fi
+}
+
 # memlimit_value — ЕДИНСТВЕННЫЙ владелец числа «сколько МиБ разрешить куче демона». Печатает
 # число или НИЧЕГО (= не ставить потолок вовсе). Копий этого правила не заводить: the readers are
 # awg_setup.sh (awg0), transport-awg.sh (exits awgN, the probe), vpn-server.sh (awgs0),
@@ -193,8 +250,7 @@ xray_tcp() {
 # Shared parse of `.go-memlimit` (manual 16..512 / off / auto) and `/proc/meminfo` (<512 MB → 64 MiB soft ceiling, ≥512 MB → 128 MiB).
 memlimit_cfg() {
 	v=$(cat "$ENODIA_STATE/.go-memlimit" 2>/dev/null | tr -cd 'a-z0-9')
-	t=$(awk '/^MemTotal:/{print $2+0}' /proc/meminfo 2>/dev/null)
-	case "$t" in ''|*[!0-9]*) t=0 ;; esac
+	t=$(mem_total_kb)
 	mode=auto; fix=-; top=''
 	case "$v" in
 		off) mode=off ;;
@@ -660,7 +716,12 @@ case "$1" in
 	memlimit-env)  shift; memlimit_env "$@" ;;
 	memlimit-info) shift; memlimit_info "$@" ;;
 	memlimit-grant) memlimit_grant "$2" "$3" "$4" ;;
+	hev-cap-set) hev_cap_set "$2" && printf 'saved=1\n' ;;
+	hev-cap-info) hev_cap_cfg && printf 'mode=%s\nvalue=%s\ndefault=%s\n' "$hc_mode" "$hc_value" "$HEV_CAP_AUTO" ;;
+	hev-cap-value) hev_cap_cfg && printf '%s\n' "$hc_value" ;;
+	hev-cap-live) hev_cap_live ;;
+	hev-cap-status) hev_cap_status ;;
 	xray-tcp) xray_tcp "$2" ;;
 	wired-tso) wired_tso "$2" "$3" ;;
-	*)      echo "usage: net-tune.sh apply|mtu|mtu-flag|mtu-of <config name>|ipv6|detect|memlimit-env|memlimit-info|xray-tcp on|off|status|wired-tso off|on|status|apply|wired" ;;
+	*)      echo "usage: net-tune.sh apply|mtu|mtu-flag|mtu-of <config name>|ipv6|detect|memlimit-env|memlimit-info|xray-tcp on|off|status|wired-tso off|on|status|apply|wired|hev-cap-set|hev-cap-info|hev-cap-value|hev-cap-live|hev-cap-status" ;;
 esac

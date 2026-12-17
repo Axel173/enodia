@@ -82,6 +82,57 @@ fs_of_mount() {
     return 1
 }
 
+# Find the deepest mount containing an absolute path. Equal-depth matches at
+# the same mount point are ambiguous in /proc/mounts.
+mount_path_entry() {
+    case "$1" in /*) ;; *) return 1 ;; esac
+    _mpe_best=0; _mpe_tied=0
+    while read -r _mpe_dev _mpe_mp _mpe_fs _mpe_opts _mpe_rest; do
+        unesc_mount "$_mpe_mp"
+        case "$1" in "$MNT_UNESC"|"$MNT_UNESC"/*) ;; *) [ "$MNT_UNESC" = / ] || continue ;; esac
+        _mpe_len=${#MNT_UNESC}
+        if [ "$_mpe_len" -gt "$_mpe_best" ]; then
+            _mpe_best=$_mpe_len; _mpe_tied=0
+            MOUNT_PATH_FS=$_mpe_fs; MOUNT_PATH_OPTS=$_mpe_opts
+        elif [ "$_mpe_len" -eq "$_mpe_best" ]; then
+            _mpe_tied=1
+        fi
+    done < "$MOUNTS" || return 1
+    [ "$_mpe_best" -gt 0 ] && [ "$_mpe_tied" = 0 ]
+}
+
+# A read-only OverlayFS view can still expose mutable backing files. Require
+# an upper-free view and visible read-only lower layers. Other union layouts
+# and nested overlay layers do not establish read-only backing here.
+mount_path_readonly() {
+    mount_path_entry "$1" || return 1
+    case ",$MOUNT_PATH_OPTS," in *,ro,*) ;; *) return 1 ;; esac
+    case "$MOUNT_PATH_FS" in
+        overlay|overlayfs) ;;
+        aufs|*union*|*overlay*) return 1 ;;
+        *) return 0 ;;
+    esac
+    _mpr_opts=,$MOUNT_PATH_OPTS,
+    case "$_mpr_opts" in
+        *,upperdir=*|*,workdir=*) return 1 ;;
+        *,lowerdir=*) _mpr_layers=${_mpr_opts#*,lowerdir=} ;;
+        *) return 1 ;;
+    esac
+    _mpr_layers=${_mpr_layers%%,*}
+    while :; do
+        _mpr_lower=${_mpr_layers%%:*}
+        # Escaped layer separators and inaccessible backing paths are ambiguous.
+        case "$_mpr_lower" in *'\'*) return 1 ;; /*) ;; *) return 1 ;; esac
+        [ -d "$_mpr_lower" ] || return 1
+        _mpr_lower=$(readlink -f "$_mpr_lower") || return 1
+        mount_path_entry "$_mpr_lower" || return 1
+        case ",$MOUNT_PATH_OPTS," in *,ro,*) ;; *) return 1 ;; esac
+        case "$MOUNT_PATH_FS" in aufs|*union*|*overlay*) return 1 ;; esac
+        [ "$_mpr_layers" != "${_mpr_layers#*:}" ] || return 0
+        _mpr_layers=${_mpr_layers#*:}
+    done
+}
+
 # Точка монтирования, на которой лежит хранилище: путь МИНУС ПОСЛЕДНИЙ КОМПОНЕНТ, а не минус
 # литерал $STORE_SUB. Усыновлённый каталог называется ПО-ПРЕЖНЕМУ (`be7000-store`), срез по
 # нынешнему имени с ним не совпадал и оставлял весь путь ⇒ «ФС: ?» в статусе и пустое поле

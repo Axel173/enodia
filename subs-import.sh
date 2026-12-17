@@ -44,6 +44,7 @@ ENODIA_DIR=${ENODIA_DIR:-/data/usr/app/enodia}
 ENODIA_STATE=${ENODIA_STATE:-/data/usr/app/enodia-state}
 CFGDIR="$ENODIA_STATE/xray-configs"
 NAMES="$ENODIA_STATE/.sub-names"
+UNUSABLE="$ENODIA_STATE/.sub-unusable"
 ACTIVE_F="$ENODIA_STATE/.xray-active"
 HY2DIR="$ENODIA_STATE/hy2-configs"
 HY2_ACTIVE_F="$ENODIA_STATE/.hy2-active"
@@ -918,9 +919,9 @@ emit_cfg() {
 				"$P_HOST" "$P_PORT" "$P_UUID" "${P_ENC:-none}" "$([ -n "$P_FLOW" ] && printf ', "flow": "%s"' "$P_FLOW")" ;;
 	esac
 	printf '      },\n'
-	# --- streamSettings: транспорт + защита. network нормализуем (splithttp→xhttp, http→h2)
+	# --- streamSettings: транспорт + защита. network нормализуем (splithttp→xhttp)
 	_net=${P_TYPE:-tcp}; _sec=${P_SEC:-none}
-	case "$_net" in splithttp) _net=xhttp ;; http) _net=h2 ;; esac
+	case "$_net" in splithttp) _net=xhttp ;; esac
 	case "$_sec" in xtls) _sec=tls ;; esac
 	printf '      "streamSettings": {\n        "network": "%s",\n        "security": "%s"' "$_net" "$_sec"
 	[ -z "$P_FM" ] || printf ',\n        "finalmask": %s' "$P_FM"
@@ -952,15 +953,6 @@ emit_cfg() {
 		httpupgrade)
 			printf ',\n        "httpupgradeSettings": {\n          "path": "%s"' "${P_PATH:-/}"
 			[ -n "$P_HHDR" ] && printf ',\n          "host": "%s"' "$P_HHDR"
-			printf '\n        }' ;;
-		h2)
-			printf ',\n        "httpSettings": {\n          "path": "%s"' "${P_PATH:-/}"
-			if [ -n "$P_HHDR" ]; then
-				printf ',\n          "host": ['
-				_first=1; _oifs=$IFS; IFS=','
-				for _a in $P_HHDR; do [ -n "$_a" ] || continue; [ $_first -eq 1 ] || printf ', '; printf '"%s"' "$_a"; _first=0; done
-				IFS=$_oifs; printf ']'
-			fi
 			printf '\n        }' ;;
 	esac
 	printf '\n      }\n    }\n  ]\n}\n'
@@ -1060,7 +1052,7 @@ cfg_identity() {
 			[ -n "$_ci_host" ] && [ -n "$_ci_port" ] || return 1
 			_ci_text=$(printf '%s\n%s\n%s\n%s' "${1##*.}" "$_ci_host" "$_ci_port" "$(cfg_cred "$1")")
 			if [ "${1##*.}" = conf ]; then _ci_text="$_ci_text$LBL_NL$(conf_val "$1" PublicKey)"; fi ;;
-		*) _ci_text=$(xp_subscription_ids "$1") || return 2; [ -n "$_ci_text" ] || return 1 ;;
+	*) _ci_text=$(xp_subscription_ids "$1" ${2:+"$2"}) || return 2; [ -n "$_ci_text" ] || return 1 ;;
 	esac
 	printf '%s' "$_ci_text" | lbl_sha256 || return 2
 }
@@ -1139,7 +1131,8 @@ put_unverified_unlock() {
 # for BOTH overwriting an existing file AND creating a file whose name is already pinned in active/slots (R4-H2 / R7-M3).
 # Shares _PS_SW_LEFT across parse_json so a long concurrent switch cannot accumulate N*10s waits (R9-M7).
 put_unverified_xray() {
-	_pux_src=$1; _pux_dst=$2; _pux_nm=$3; _pux_raw=$4
+	_pux_src=$1; _pux_dst=$2; _pux_nm=$3
+	_pux_raw=$(sub_safe_diagnostic "$4" urls) || _pux_raw='[REDACTED]'
 	_ps_had_lock=${SUBS_LOCK_MINE:-0}
 	[ "$_ps_had_lock" != 1 ] || drop_lock
 	_pux_wait=10
@@ -1226,7 +1219,7 @@ put_server() {
 		*)   if [ -n "$P_PROFILE" ]; then cat "$P_PROFILE"; else emit_cfg; fi > "$TMPD/cfg.new.$FAM_EXT" 2>/dev/null ;;
 	esac
 	[ -s "$TMPD/cfg.new.$FAM_EXT" ] || { N_BAD=$((N_BAD+1)); return 1; }
-	_new_id=$(cfg_identity "$TMPD/cfg.new.$FAM_EXT") || {
+	_new_id=$(cfg_identity "$TMPD/cfg.new.$FAM_EXT" "${P_PROFILE:+$XP_PREPARED_DOC}") || {
 		[ "$?" != 2 ] || N_SAVE_STOP=$DIGEST_ERROR
 		N_BAD=$((N_BAD+1)); return 1
 	}
@@ -1244,7 +1237,8 @@ put_server() {
 			cfg_put "$TMPD/cfg.new.$FAM_EXT" "$_dst" || return 1
 			N_NEW=$((N_NEW+1))
 		fi
-	elif [ "$(cfg_sig "$TMPD/cfg.new.$FAM_EXT")" != "$(cfg_sig "$_dst")" ]; then
+	elif ! { [ -n "$P_PROFILE" ] && cmp -s "$TMPD/cfg.new.$FAM_EXT" "$_dst"; } &&
+	     [ "$(cfg_sig "$TMPD/cfg.new.$FAM_EXT")" != "$(cfg_sig "$_dst")" ]; then
 		# An unverified structural-only Xray profile must never overwrite an active server or enabled exit:
 		# serialize owner check + publication with switch and exit registry in canonical lock order.
 		if [ "$FAM_TNAME" = xray ] && [ "${P_SKIP_TEST:-0}" = 1 ]; then
@@ -1311,6 +1305,9 @@ cfg_put() {
 }
 cfg_meta_stage() {
 	# Link configs were just emitted from these values. Profile JSON and escaped display fields use the canonical reader.
+	if [ -n "$P_PROFILE" ] && [ -n "$XP_PREPARED_DOC" ]; then
+		xp_meta_stage "$1" --prepared "$XP_PREPARED_DOC" "$XP_PREPARED_ENDPOINTS"; return
+	fi
 	if [ -n "$P_PROFILE" ] || [ "$P_HOST" = null ]; then xp_meta_stage "$1"; return; fi
 	_cms_flow=; _cms_sni=; _cms_fp=
 	case "$P_PROTO" in vless|trojan) _cms_flow=$P_FLOW ;; esac
@@ -1329,6 +1326,33 @@ relay_read_progress() {
 	esac
 	printf '%s\n' "$N_READ" > "$SUB_RELAY_PROGRESS.new" && mv -f "$SUB_RELAY_PROGRESS.new" "$SUB_RELAY_PROGRESS"
 }
+record_unusable() {   # tag, remark, host; no link or credential
+	printf '%s\t%s\t%s\n' "$1" "$(san_txt "${2:-${3:-Xray}}")" "$(san_txt "$3")" >> "$TMPD/unusable"
+}
+record_stub() {
+	N_HWID=$((N_HWID+1))
+	[ -z "$N_STUB_REASON" ] || return 0
+	_stub_text=$(printf '%s' "$1" | tr '\r\n\t' '   ' | tr -d '\000-\037\177' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+	[ -n "$_stub_text" ] || return 0
+	printf '%s\n' "$_stub_text" | grep -iqxE 'HWID([[:space:]]+required)?[.!]?|HWID is required[.!]?' && return 0
+	_stub_text=$(sub_safe_diagnostic "$_stub_text" urls) || return 0
+	# Cap bytes after redaction, then discard a split UTF-8 character at the edge.
+	N_STUB_REASON=$(printf '%s' "$_stub_text" | tr -d '\r\n\t' | cut -b1-160 | (
+		if [ -f "$ENODIA_DIR/json-lib.sh" ]; then . "$ENODIA_DIR/json-lib.sh"; jtrim
+		else sub_sum_cut 156; fi
+	))
+	return 0
+}
+write_unusable() (   # tag, staged rows; keep prior rows after a partial refresh
+	[ "$SUBS_LOCK_MINE" = 1 ] || exit 1
+	_src=$UNUSABLE; [ -f "$_src" ] || _src=/dev/null
+	[ "$_src" != /dev/null ] || [ -s "$2" ] || exit 0
+	umask 077
+	lbl_commit_out "$TMPD/unusable.next" awk -F "$TAB" -v tag="$1" -v keep="${3:-}" \
+		'FILENAME!=ARGV[1] || keep || ($1 "")!=(tag "") { if(!seen[$0]++) print }' "$_src" "$2" || exit 1
+	[ "$_src" = /dev/null ] || ! cmp -s "$_src" "$TMPD/unusable.next" || exit 0
+	lbl_commit_out "$UNUSABLE" cat "$TMPD/unusable.next"
+)
 # parse_links <файл> <tag> — тело как список ссылок (plaintext или base64 такого списка).
 parse_links() {
 	_f="$1"; _t="$2"; _i=0
@@ -1340,15 +1364,20 @@ parse_links() {
 		case "$_line" in *://*) : ;; *) continue ;; esac
 		_line=$(printf '%s' "$_line" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
 		case "$_line" in
-			vless://00000000-0000-0000-0000-000000000000@0.0.0.0:0[/?\#]*|vless://00000000-0000-0000-0000-000000000000@0.0.0.0:0)
-				N_HWID=$((N_HWID+1)); continue ;;
+			vless://00000000-0000-0000-0000-000000000000@0.0.0.0:[01][/?\#]*|vless://00000000-0000-0000-0000-000000000000@0.0.0.0:[01])
+				case "$_line" in *\#*) record_stub "$(ud "${_line#*#}")" ;; *) record_stub '' ;; esac
+				continue ;;
 		esac
 		if parse_any "$_line"; then
 			# Provider messages in link lists cannot be dialed as standalone servers.
 			if [ "$P_PROTO:$P_HOST:$P_PORT:$P_UUID" = 'vless:0.0.0.0:1:00000000-0000-0000-0000-000000000000' ]; then
-				N_HWID=$((N_HWID+1)); continue
+				record_stub "$P_REMARK"; continue
 			fi
 			if [ "$P_HOST" = 127.0.0.1 ]; then N_LOCAL=$((N_LOCAL+1)); continue; fi
+			if command -v xp_transport_unsupported >/dev/null 2>&1 && xp_transport_unsupported "$P_TYPE"; then
+				record_unusable "$_t" "$P_REMARK" "$P_HOST" || { N_SAVE_STOP=$(sub_space_reason); break; }
+				continue
+			fi
 			_i=$((_i+1)); N_READ=$_i; relay_read_progress; put_server "$_t" "$_i"
 			[ -z "$N_SAVE_STOP" ] || break
 		else
@@ -1373,7 +1402,7 @@ parse_json() {
 	[ -n "$JF" ] || { _PS_SW_LEFT=''; say '  подписка JSON требует jsonfilter'; return 1; }
 	_pj_xray=$(profile_xray_bin)
 	_pj_bin=$_pj_xray
-	xp_profile_rows "$_pj_file" > "$TMPD/profiles" || { _PS_SW_LEFT=''; return 1; }
+	lbl_commit_out "$TMPD/profiles" xp_profile_rows "$_pj_file" || { _PS_SW_LEFT=''; return 1; }
 	while IFS= read -r _pj_json; do
 		_pji=$((_pji+1)); N_READ=$_pji; relay_read_progress
 		printf '%s\n' "$_pj_json" > "$TMPD/el.json" || { XP_NO_SPAWN=0; XP_NO_SPAWN_REASON=''; XP_ADMIT_WAIT=$_pj_orig_wait; _PS_SW_LEFT=''; return 1; }
@@ -1384,7 +1413,7 @@ parse_json() {
 			if ! xp_pool "$TMPD/el.json"; then
 				_pj_ids=$(xp_subscription_ids "$TMPD/el.json") || { N_SAVE_STOP=$DIGEST_ERROR; break; }
 				case "$_pj_ids" in
-					"vless${TAB}0.0.0.0${TAB}"[01]"${TAB}$_zero_id") N_HWID=$((N_HWID+1)); continue ;;
+					"vless${TAB}0.0.0.0${TAB}"[01]"${TAB}$_zero_id") record_stub "$(jf "$TMPD/el.json" '@.remarks')"; continue ;;
 				esac
 			fi ;;
 		esac
@@ -1421,13 +1450,24 @@ parse_json() {
 			P_PROFILE="$TMPD/profile.json"
 			P_PROTO=xray
 			P_REMARK=$(jf "$TMPD/el.json" '@.remarks')
-			[ -n "$P_REMARK" ] || P_REMARK=$(xp_field "$P_PROFILE" tag)
+			[ -n "$P_REMARK" ] || P_REMARK=$(xp_field "$P_PROFILE" tag "$XP_PREPARED_DOC")
 			_n=$((_n+1))
 			put_server "$_pj_tag" "$_n"
 			[ -z "$N_SAVE_STOP" ] || break
 		else
-			if [ "${XP_TIMED_OUT:-0}" = 1 ]; then N_PARTIAL=1; N_LOCAL_REFUSE=1; fi
 			say "  профиль $_pji пропущен: $XP_REASON"
+			if [ "$XP_REASON" = "$(xp_geo_reason)" ]; then
+				N_PARTIAL=1; N_LOCAL_REFUSE=1; N_GEO_REFUSE=$XP_REASON
+				continue
+			fi
+			N_PROFILE_REFUSE=1
+			if [ "${XP_TIMED_OUT:-0}" = 1 ]; then N_PARTIAL=1; N_LOCAL_REFUSE=1; fi
+			if [ "${XP_UNSUPPORTED:-0}" = 1 ]; then
+				_pj_label=$(jf "$TMPD/el.json" '@.remarks')
+				[ -n "$_pj_label" ] || _pj_label=$(xp_field "$TMPD/el.json" tag)
+				record_unusable "$_pj_tag" "$_pj_label" "$(xp_endpoints "$TMPD/el.json" | head -n1 | cut -f1)" ||
+					{ N_SAVE_STOP=$(sub_space_reason); break; }
+			fi
 			N_BAD=$((N_BAD+1))
 		fi
 	done < "$TMPD/profiles"
@@ -1483,7 +1523,10 @@ prune_stale() {
 			# but after a restart or a reboot it would find no config and fall to its spare path with nothing said. An exit
 			# that serves as a ROAD is covered by the same answer (a road is an exit). Asked only here, for a file about to
 			# go: one fork of the registry per stale config, none on a quiet run.
-			_hx=$(held_by "$FAM_TNAME" "$_b")
+			if ! _hx=$(held_by "$FAM_TNAME" "$_b"); then
+				DEL_FAILED="$DEL_FAILED $_b"
+				continue
+			fi
 			if [ -n "$_hx" ]; then
 				HELD_GONE="${HELD_GONE:+$HELD_GONE }$_b:$_hx"
 				continue
@@ -1501,12 +1544,15 @@ prune_stale() {
 	done
 }
 # held_by <transport> <config> [on] — the exits that name this config («3,5»; empty — none; `on` — switched-on only): the
-# registry's own answer (slots.sh holders). Its output goes through a filter BY FORM: a copy older than the verb prints its
-# usage line, and the digits picked out of that would «hold» every config. No slots.sh — nobody is held, as before the guard.
+# registry's own answer (slots.sh holders). A read error or a malformed answer cannot authorize a deletion.
 held_by() {
 	[ -f "$ENODIA_DIR/slots.sh" ] || return 0
 	_hb_out=$(sh "$ENODIA_DIR/slots.sh" holders "$1" "$2" ${3:+"$3"} 2>/dev/null </dev/null) || return 1
-	printf '%s\n' "$_hb_out" | grep -E '^[2-7](,[2-7])*$' | head -1
+	case "$_hb_out" in
+		'') return 0 ;;
+		*[!2-7,]*) return 1 ;;
+	esac
+	printf '%s\n' "$_hb_out" | grep -xE '[2-7](,[2-7])*'
 }
 # Drop the state lock before entering the switch → road → registry → state
 # order. Job admission still protects the import while the state lock is free.
@@ -1538,7 +1584,11 @@ cfg_gone() {
 disp_of() {
 	_dp=$(awk -F"$TAB" -v n="$1" '($1 "") == (n "") { print $2; exit }' "$TMPD/names" 2>/dev/null)
 	[ -n "$_dp" ] || _dp=$(awk -F"$TAB" -v n="$1" '($1 "") == (n "") { print $2; exit }' "$NAMES" 2>/dev/null)
-	printf '%s' "${_dp:-$1}"
+	if [ -z "$_dp" ]; then
+		_dp=$1
+		if command -v lbl_profile_display >/dev/null 2>&1; then _dp=$(lbl_profile_display "$1"); fi
+	fi
+	sub_safe_diagnostic "$_dp" urls || printf '%s' '[REDACTED]'
 }
 
 # write_names <tag> — заменить блок этой подписки в .sub-names (имя-файла⇥настоящее имя).
@@ -1657,18 +1707,19 @@ refresh_active() {   # $1 = the subscription's tag
 		fi
 		# The owner applies the same live probe and recovery as a panel edit.
 		# The saved profile came from this subscription's earlier publication.
+		_ra_disp=$(disp_of "$_act")
 		_ra_tpt=$(cat "$ENODIA_STATE/.transport" 2>/dev/null | tr -d ' \r\n')
 		if sh "$ENODIA_DIR/transport.sh" select-config "$FAM_TNAME" "$_act" "$FAM_DIR/$_act.$FAM_EXT" refresh >/dev/null 2>&1; then
 			if [ "$_ra_tpt" != "$FAM_TNAME" ]; then
-				say "  активный конфиг «$_act» обновлён (применится при переключении на $FAM_TNAME)"
+				say "  активный конфиг «$_ra_disp» обновлён (применится при переключении на $FAM_TNAME)"
 			elif [ -f "$ENODIA_STATE/.vpn-off" ]; then
-				say "  активный сервер «$_act» $CHG — VPN выключен вручную, применится при включении"
+				say "  активный сервер «$_ra_disp» $CHG — VPN выключен вручную, применится при включении"
 			else
 				ev "subs-active-changed" 3600 "Подписка обновила активный сервер" \
-					"Сервер «$_act» $CHG$CHG_D. Конфиг обновлён, несущая перезапущена."
+					"Сервер «$_ra_disp» $CHG$CHG_D. Конфиг обновлён, несущая перезапущена."
 			fi
 		else
-			RA_FAIL=1; RA_MSG="не удалось применить новый конфиг «$_act»"
+			RA_FAIL=1; RA_MSG="не удалось применить новый конфиг «$_ra_disp»"
 			say "  $RA_MSG"
 			ev "subs-active-refused" 21600 "Новый конфиг активного сервера не применён" "$RA_MSG."
 		fi
@@ -1698,7 +1749,8 @@ refresh_awg() {
 	# that leaves it so sets it; the two that bring the copy in line, and «the active server is another one now», do not.
 	if [ -n "$_rwm" ] && [ "$(cat "$AWG_TRIED" 2>/dev/null)" = "$_rwa$TAB$_rwm" ]; then
 		if awg_direct; then
-			say "  активный сервер «$_rwd»: новый конфиг из подписки уже пробовали — не применился; роутер в прямом режиме, мимо VPN"
+			[ ! -f "$ENODIA_STATE/.killswitch" ] || ks_notice
+			say "  активный сервер «$_rwd»: новый конфиг из подписки уже пробовали — не применился; ${KS_RU:-роутер в прямом режиме, мимо VPN}"
 			AWG_LAGS=2
 		else
 			say "  активный сервер «$_rwd»: новый конфиг из подписки уже пробовали — не применился, работает прежний"
@@ -1716,7 +1768,8 @@ refresh_awg() {
 	if ! switch_hold "$SWITCH_LOCK" "$CARRIER_HOLD_MAX"; then
 		_rwn="применю при следующем обновлении"; [ "${SUBS_PUT_WHY:-}" = premium ] && _rwn="подниму, когда она закончится"
 		if awg_direct; then
-			say "  активный сервер «$_rwd» $CHG, но идёт смена транспорта или сервера, а роутер в прямом режиме — $_rwn"
+			[ ! -f "$ENODIA_STATE/.killswitch" ] || ks_notice
+			say "  активный сервер «$_rwd» $CHG, но идёт смена транспорта или сервера, а ${KS_MODE_RU:-роутер в прямом режиме} — $_rwn"
 			AWG_LAGS=2
 		else
 			say "  активный сервер «$_rwd» $CHG, но идёт смена транспорта или сервера — $_rwn"
@@ -1771,8 +1824,9 @@ refresh_awg() {
 	# (the previous copy is back) — or nothing was raised at all and the new text could not even be laid out (a key held by an
 	# exit, no room on the partition).
 	if [ "$_rwc" = 1 ] && awg_direct; then
-		say "  новый конфиг сервера «$_rwd» не поднялся, прежний тоже — роутер в прямом режиме, мимо VPN${_rww:+ ($_rww)}"
-		_rwx="с новым конфигом туннель не поднялся, прежний тоже не отвечает — роутер в прямом режиме, мимо VPN"
+		[ ! -f "$ENODIA_STATE/.killswitch" ] || ks_notice
+		say "  новый конфиг сервера «$_rwd» не поднялся, прежний тоже — ${KS_RU:-роутер в прямом режиме, мимо VPN}${_rww:+ ($_rww)}"
+		_rwx="с новым конфигом туннель не поднялся, прежний тоже не отвечает — ${KS_RU:-роутер в прямом режиме, мимо VPN}"
 		AWG_LAGS=2
 	elif [ "$_rwc" = 1 ]; then
 		say "  новый конфиг сервера «$_rwd» не поднялся — работает прежний${_rww:+ ($_rww)}"
@@ -1827,10 +1881,12 @@ ev_log() { [ -f "$ENODIA_DIR/events.sh" ] && sh "$ENODIA_DIR/events.sh" add "$1"
 # --- обновление одной подписки ----------------------------------------------
 partial_note() {
 	_partial_note="прочитано $N_READ, остальное не дошло — прежние серверы сохранены"
-	if [ "${N_HWID:-0}" -gt 0 ]; then _partial_note="провайдер требует HWID — прежние серверы сохранены"
+	if [ -n "${N_GEO_REFUSE:-}" ]; then _partial_note="${N_GEO_REFUSE%.} — прежние серверы сохранены"
+	elif [ "${N_HWID:-0}" -gt 0 ]; then _partial_note="${N_STUB_REASON:-провайдер требует HWID} — прежние серверы сохранены"
 	elif [ -n "${N_FM_BAD:-}" ]; then _partial_note="не удалось прочитать finalmask — прежние серверы сохранены"
 	elif [ -n "${N_PROXY_BAD:-}" ]; then _partial_note="не удалось прочитать ссылки прокси — прежние серверы сохранены"
-	elif [ "${SUB_FETCH_PARTIAL:-0}" = 0 ] && [ -n "${N_LOCAL_REFUSE:-}" ]; then _partial_note="часть профилей Xray не проверена локально — прежние серверы сохранены"; fi
+	elif [ "${SUB_FETCH_PARTIAL:-0}" = 0 ] && [ -n "${N_LOCAL_REFUSE:-}" ]; then _partial_note="часть профилей Xray не проверена локально — прежние серверы сохранены"
+	elif [ "${SUB_FETCH_PARTIAL:-0}" = 0 ] && [ -n "${N_PROFILE_REFUSE:-}" ]; then _partial_note="часть профилей Xray отклонена — прежние серверы сохранены"; fi
 	say "  $_partial_note"
 	ev_log subs-partial 300 "Подписка прочитана частично" "«$_lab»: $_partial_note"
 }
@@ -1838,11 +1894,14 @@ update_fetch_failed() {
 	say "  $1"
 	SUMMARY="$SUMMARY«$_lab»: $1. "
 	FAILED=$((FAILED+1))
-	sub_info_put "$_t" "${2:-fail}"
+	sub_info_put "$_t" "${2:-fail}" "${3:-}"
 }
 sub_safe_diagnostic() {
 	case "$1" in *"$SAN_CR"*|*"$SAN_LF"*|*"$TAB"*) return 1 ;; esac
-	case "$1" in
+	case "${2:-userinfo}:$1" in
+		urls:*://*)
+			# Provider subscription credentials may be in the path or query.
+			printf '%s\n' "$1" | LC_ALL=C sed -E 's|[[:alpha:]][[:alnum:]+.-]*://[^[:space:]]*|[REDACTED]|g' ;;
 		*://*) printf '%s\n' "$1" | sh "$ENODIA_DIR/dump.sh" redact userinfo 2>/dev/null ;;
 		*) printf '%s\n' "$1" ;;
 	esac
@@ -1901,14 +1960,16 @@ update_one() {
 		[ -n "$SUB_FETCH_VIA" ] && say "  (скачано напрямую через $SUB_FETCH_VIA — хост подписки маршрутизировался в туннель)"
 	fi
 	: > "$TMPD/keep"; : > "$TMPD/names"; : > "$TMPD/used"; : > "$TMPD/changed"; : > "$TMPD/xray-meta"; N_META_BAD=0
+	: > "$TMPD/unusable"
 	stage_identities "$_t" || {
 		if [ "$?" = 2 ]; then update_fetch_failed "$DIGEST_ERROR"
 		else update_fetch_failed 'не удалось прочитать сохранённые имена серверов'; fi
 		return 1
 	}
 	N_NEW=0; N_CHG=0; N_SAME=0; N_DEL=0; N_SKIP=0; N_BAD=0; N_SAVE_STOP=""; ACT_GONE=""; HELD_GONE=""; HOME_GONE=""; BUSY_GONE=""; _pj_geo=0
-	N_HWID=0; N_LOCAL=0; N_FM_BAD=; N_PROXY_BAD=; _SUB_IS_LINKS=0
-	N_READ=0; N_PARTIAL=""; N_LOCAL_REFUSE=""; [ "$SUB_FETCH_PARTIAL" = 0 ] || N_PARTIAL=1
+	N_HWID=0; N_STUB_REASON=; N_LOCAL=0; N_FM_BAD=; N_PROXY_BAD=; _SUB_IS_LINKS=0
+	N_READ=0; N_PARTIAL=""; N_LOCAL_REFUSE=""; N_GEO_REFUSE=""; N_PROFILE_REFUSE=""
+	[ "$SUB_FETCH_PARTIAL" = 0 ] || N_PARTIAL=1
 	N_NAME_BYTES=0; [ ! -f "$NAMES" ] || N_NAME_BYTES=$(wc -c < "$NAMES")
 	DEL_FAILED=""
 
@@ -1936,11 +1997,21 @@ update_one() {
 		parse_links "$TMPD/body" "$_t" || _ok=0
 	fi
 	# Keeping old configs and resolving an old provider refusal are different decisions.
-	_import_fail=import-fail; [ "$SUB_FETCH_PARTIAL" = 0 ] || _import_fail=fail
+	_import_fail=import-fail; [ "$SUB_FETCH_PARTIAL" = 0 ] && [ -z "$N_LOCAL_REFUSE" ] || _import_fail=fail
 	# Publish any verified prefix with its labels. Local failures cannot settle a provider's HWID verdict.
 	[ -z "$N_SAVE_STOP" ] || _ok=1
+	if [ -s "$TMPD/unusable" ]; then
+		_unsup_note="$(xp_h2_reason)"
+		if [ "$_ok" != 1 ]; then
+			write_unusable "$_t" "$TMPD/unusable" "$N_PARTIAL" || return 1
+			if [ "$N_HWID" = 0 ]; then
+				update_fetch_failed "$_unsup_note${N_GEO_REFUSE:+ ${N_GEO_REFUSE%.}}" "$_import_fail"
+				return 1
+			fi
+		fi
+	else _unsup_note=; fi
 	if [ "$N_HWID" -gt 0 ] && [ "$_ok" != 1 ]; then
-		update_fetch_failed 'провайдер требует HWID' hwid
+		update_fetch_failed "${N_STUB_REASON:-провайдер требует HWID}${_unsup_note:+ — $_unsup_note}${N_GEO_REFUSE:+ — ${N_GEO_REFUSE%.}}" hwid "$N_STUB_REASON"
 		return 1
 	fi
 	if [ "$N_HWID" -gt 0 ] || [ -n "$N_FM_BAD" ]; then N_PARTIAL=1; fi
@@ -1967,6 +2038,18 @@ update_one() {
 		sub_info_put "$_t" "$_import_fail"
 		return 1
 	fi
+	# A rejected JSON row may be an unrecognizable revision of a saved Xray
+	# profile. Preserve unaccounted-for files while still admitting a first import.
+	if [ -n "$N_PROFILE_REFUSE" ] && [ -z "$N_PARTIAL$N_SAVE_STOP" ]; then
+		for _ref_file in "$CFGDIR"/sub-"$_t"-*.json; do
+			[ -f "$_ref_file" ] || continue
+			_ref_name=${_ref_file##*/}; _ref_name=${_ref_name%.json}
+			grep -qxF "$_ref_name" "$TMPD/keep" 2>/dev/null && continue
+			[ "$(sub_owner_tag "$_ref_name")" = "$_t" ] || continue
+			N_PARTIAL=1
+			break
+		done
+	fi
 	# Before any pruning, reserve enough for the largest possible map (including retained labels).
 	if [ -z "$N_SAVE_STOP" ] && ! sub_space "$((4+(N_NAME_BYTES+1023)/1024))"; then N_SAVE_STOP=$(sub_space_reason); fi
 	[ -n "$N_SAVE_STOP$N_PARTIAL" ] || prune_stale "$_t"
@@ -1976,6 +2059,7 @@ update_one() {
 	fi
 	_names_failed=0
 	if [ -s "$TMPD/names" ] || [ -z "$N_SAVE_STOP$N_PARTIAL" ]; then write_names "$_t" || _names_failed=1; fi
+	write_unusable "$_t" "$TMPD/unusable" "$N_SAVE_STOP$N_PARTIAL" || _names_failed=1
 	_tot=$((N_NEW+N_CHG+N_SAME))
 	say "  серверов $_tot (новых $N_NEW, изменено $N_CHG, снято $N_DEL, пропущено $((N_SKIP+N_BAD)))"
 	CH_TOTAL=$((CH_TOTAL+N_NEW+N_CHG+N_DEL))
@@ -1983,12 +2067,13 @@ update_one() {
 	# The run's record for the panel (the toast of «Обновить серверы», the «Автообновление» card, the journal) is put together
 	# BELOW, after the active config and the exits: the hardware walk of 13.10.2026 showed a green «серверов 3 (… изменено 1 …)»
 	# over a run whose new config of the ACTIVE server had not come up — the person learnt of it from the bell alone.
-	_sumrec="«$_lab»: серверов $_tot (новых $N_NEW, изменено $N_CHG, снято $N_DEL)${_local_note:+ · $_local_note}"
+	_sumrec="«$_lab»: серверов $_tot (новых $N_NEW, изменено $N_CHG, снято $N_DEL)${_local_note:+ · $_local_note}${_unsup_note:+ · $_unsup_note}"
 	if [ -n "$ACT_GONE" ]; then
 		for _ag in $ACT_GONE; do
-			say "  ВНИМАНИЕ: активный сервер «$_ag» исчез из подписки — конфиг ОСТАВЛЕН"
+			_agd=$(disp_of "$_ag")
+			say "  ВНИМАНИЕ: активный сервер «$_agd» исчез из подписки — конфиг ОСТАВЛЕН"
 			ev "subs-active-gone" 21600 "Активный сервер исчез из подписки" \
-				"Сервер «$_ag» больше не приходит в подписке «$_lab». Конфиг на роутере оставлен (несущую по расписанию не рвём) — выберите другой сервер в панели."
+				"Сервер «$_agd» больше не приходит в подписке «$_lab». Конфиг на роутере оставлен (несущую по расписанию не рвём) — выберите другой сервер в панели."
 		done
 	fi
 	# The same for a config left under an exit («name:exits»): it stays, and the person is told which exit to look at.
@@ -2016,7 +2101,7 @@ update_one() {
 	[ "$_sumk" = 0 ] || _sumrec="$_sumrec; занятых оставлено $_sumk"
 	case "$AWG_LAGS" in
 		1) _sumrec="$_sumrec; новый конфиг активного сервера не применён — работает прежний" ;;
-		2) _sumrec="$_sumrec; новый конфиг активного сервера не применён, прежний не отвечает — роутер в прямом режиме" ;;
+		2) [ ! -f "$ENODIA_STATE/.killswitch" ] || ks_notice; _sumrec="$_sumrec; новый конфиг активного сервера не применён, прежний не отвечает — ${KS_MODE_RU:-роутер в прямом режиме}" ;;
 	esac
 	[ "$RA_FAIL" != 1 ] || _sumrec="$_sumrec; ${RA_MSG:-новый конфиг активного сервера не применён}"
 	if [ -n "$N_SAVE_STOP" ]; then
@@ -2030,7 +2115,7 @@ update_one() {
 		FAILED=$((FAILED+1))
 		if [ "$N_HWID" -gt 0 ]; then _import_fail=hwid
 		elif [ -n "$N_SAVE_STOP$N_LOCAL_REFUSE" ] || [ "$_names_failed" = 1 ] || [ "$RA_FAIL" = 1 ]; then _import_fail=fail; fi
-		sub_info_put "$_t" "$_import_fail"
+		sub_info_put "$_t" "$_import_fail" "$N_STUB_REASON"
 		SUMMARY="$SUMMARY$_sumrec. "
 		return 1
 	fi
@@ -2193,7 +2278,10 @@ cmd_parse() {
 	case "$P_PROTO" in
 		awg) cat "$P_CONF" ;;
 		hy2) emit_hy2 ;;
-		*)   emit_cfg ;;
+		*)   if command -v xp_transport_unsupported >/dev/null 2>&1 && xp_transport_unsupported "$P_TYPE"; then
+				xp_h2_reason >&2; return 1
+		     fi
+		     emit_cfg ;;
 	esac
 }
 
@@ -2329,7 +2417,7 @@ cmd_vpn_conf() {
 	( umask 077; lbl_commit_out "$2" cat "$P_CONF" ) 2>/dev/null
 }
 
-# put <tag> <family> <name> <src> <display> — ONE server laid out by a source that brings them one at a time (Amnezia Premium:
+# put <tag> <family> <name> <src> <display> [op] — ONE server laid out by a source that brings them one at a time (Amnezia Premium:
 # premium.sh asks the API, this owner lays the file out): the config whole or not at all (600), its real name in `.sub-names`, and —
 # when the name is in use (the active server, an exit) — brought into service the way a run does it (refresh_active, reup_exits),
 # with the same refusals and events. Under the run's lock (the caller takes it): the same files as a run.
@@ -2348,8 +2436,15 @@ cmd_put() {
 		case "$(sub_url_of "$_put")" in vpn://*) ;; *) echo "подписки «$_put» уже нет — конфиг не разложен"; return 1 ;; esac ;;
 	esac
 	if name_elsewhere "$_pun"; then echo "имя «$_pun» занято конфигом другого протокола"; return 1; fi
+	if [ "$_pufam" = xray ] && command -v xp_file_unsupported_transport >/dev/null 2>&1 && xp_file_unsupported_transport "$_pus"; then
+		xp_h2_reason; return 1
+	fi
 	( umask 077; mkdir -p "$FAM_DIR" ) 2>/dev/null
 	_puf="$FAM_DIR/$_pun.$FAM_EXT"
+	# A put already spawned when its parent died can arrive after unpick. Only a pick may create a file.
+	case "${6:-}" in refresh|refresh-all)
+		[ -f "$_puf" ] || { echo "эта страна уже не отмечена — новый ключ ей не нужен"; return 1; } ;;
+	esac
 	sh "$ENODIA_DIR/transport.sh" select-edit "${_puf#"$ENODIA_STATE/"}" "$_pus" || {
 		echo "не удалось записать конфиг — повторите обновление"; return 1;
 	}
@@ -2393,7 +2488,7 @@ cmd_unput() {
 		if [ "$_unfam" = awg ] && [ "$_unn" = "$(cat "$ENODIA_STATE/.failover-home" 2>/dev/null | tr -d ' \r\n"\\')" ]; then
 			echo "«$_und» — «дом» резерва: сторож вернётся на него; сперва выберите основным другой сервер"; return 2
 		fi
-		_unx=$(held_by "$FAM_TNAME" "$_unn")
+		_unx=$(held_by "$FAM_TNAME" "$_unn") || { echo 'Не удалось проверить выходы — повторите удаление.'; return 2; }
 		[ -z "$_unx" ] || { echo "на «$_und» стоит выход №$(printf '%s' "$_unx" | sed 's/,/, №/g') — сперва смените выходу сервер"; return 2; }
 		cfg_gone "$_unf" "$_unn"
 		case "$?" in
@@ -2458,7 +2553,8 @@ delete_saved_cfg() (   # kind, file, expected digest, wire lock pid, manual|prun
 	fi
 	# Preserve disabled bindings for subscription removals and the non-AWG manual actions.
 	if [ "$5" = prune ] || [ "$_da_kind" != awg ]; then
-		_da_holder=$(held_by "$_da_kind" "$_da_name")
+		_da_holder=$(held_by "$_da_kind" "$_da_name") ||
+			{ echo 'Не удалось проверить выходы — повторите удаление.'; exit 1; }
 		[ -z "$_da_holder" ] || { echo "конфиг $_da_name держит выход №${_da_holder%%,*} — сначала удалите выход или смените его сервер"; exit 2; }
 	fi
 	_da_names="$ENODIA_STATE/.cfg-names"; _da_favs="$ENODIA_STATE/.server-favs"
@@ -2559,11 +2655,12 @@ take_job() {
 	[ "$_sj_rc" = 0 ] || return 1
 	SUBS_LOCK_MINE=0; SUBS_JOB_MINE=1
 }
-subs_job_live() {
-	[ -d "$LOCK.run" ] || return 1
-	_sj_pid=$(cat "$LOCK.run/pid" 2>/dev/null | tr -cd '0-9')
-	if [ -n "$_sj_pid" ]; then [ -d "/proc/$_sj_pid" ]; else unpublished_lock_live "$LOCK.run"; fi
+subs_lock_live() {
+	[ -d "$1" ] || return 1
+	_sj_pid=$(cat "$1/pid" 2>/dev/null | tr -cd '0-9')
+	if [ -n "$_sj_pid" ]; then [ -d "/proc/$_sj_pid" ]; else unpublished_lock_live "$1"; fi
 }
+subs_job_live() { subs_lock_live "$LOCK.run"; }
 drop_job() { [ "$SUBS_JOB_MINE" = 0 ] || rm -rf "$LOCK.run"; SUBS_JOB_MINE=0; }
 
 # The CGI owns launch until spawn_bg publishes the worker PID. Only the
@@ -2634,7 +2731,11 @@ trim_log() {
 }
 
 # Public status shares the real job admission, including the unpublished lock.
-if [ "$1" = running ]; then subs_job_live; exit $?; fi
+if [ "$1" = running ]; then
+	# A put also needs the short state lease, which can be held independently of a download.
+	subs_job_live || { [ "${2:-}" = put ] && subs_lock_live "$LOCK"; }
+	exit $?
+fi
 if [ "$1" = refresh-status ]; then refresh_status "$2"; exit $?; fi
 case "$1" in
 	workspace-sweep) subs_work_sweep; exit $? ;;  # the relay CGI calls before allocating its body
@@ -2684,6 +2785,7 @@ case "$1" in
 			# The caller has moved the kept servers out of this subscription.
 			lbl_commit_out "$NAMES" sub_names_keep_other "$2" "$NAMES" || exit 1
 		fi
+		[ "$1" != registry-del ] || write_unusable "$2" /dev/null || exit 1
 		( umask 077; lbl_commit_out "$ENODIA_STATE/.subs" lbl_without "$ENODIA_STATE/.subs" "^$2$TAB" "$_reg_row" )
 		exit $? ;;
 	names-replace)
@@ -2722,7 +2824,7 @@ case "$1" in
 		# The run's lock, as `drop`: these write a run's files. Its refusal is the caller's answer (code 1, words on stdout).
 		take_job && take_lock || exit 1
 		case "$1" in
-			put) cmd_put "$2" "$3" "$4" "$5" "$6" ;;
+			put) cmd_put "$2" "$3" "$4" "$5" "$6" "${7:-}" ;;
 			unput) cmd_unput "$2" "$3" "$4" ;;
 		esac
 		rc=$?

@@ -11,7 +11,7 @@ DS_SPAWN_MAX=20   # ceiling, s: a normal start answers at once, under heavy load
 export ENODIA_DIR ENODIA_BIN ENODIA_STATE
 if [ -f "$ENODIA_DIR/clock-lib.sh" ]; then . "$ENODIA_DIR/clock-lib.sh"; fi
 command -v uptime_s >/dev/null 2>&1 || uptime_s() { _cl_u=$(awk '{print int($1)}' /proc/uptime 2>/dev/null); case "$_cl_u" in ''|*[!0-9]*) _cl_u=999999999 ;; esac; echo "$_cl_u"; }
-for _ds_lib in label-lib.sh doh-lib.sh dns-probe-lib.sh; do
+for _ds_lib in label-lib.sh ip-lib.sh doh-lib.sh dns-probe-lib.sh; do
 	[ -f "$ENODIA_DIR/$_ds_lib" ] || { printf '{"engine":false,"ok":false,"reason":"scripts_missing"}\n'; exit 1; }
 	. "$ENODIA_DIR/$_ds_lib"
 done
@@ -250,9 +250,7 @@ ds_route_plan() {
   _ds_mss=$((_ds_mtu-40))
  fi
  for _ds_ip in $DP_IPS; do
-  _ds_route=$(ip route get "$_ds_ip" mark "$_ds_mark") || return 1 # not-wan: destination-specific marked lookup, not discovery of the WAN or carrier.
-  _ds_dev=$(printf '%s\n' "$_ds_route" | awk '{for(i=1;i<=NF;i++)if($i=="dev"){print $(i+1);exit}}') # not-wan: verify this marked destination against the interface supplied by ip-lib.
-  [ "$_ds_dev" = "$DS_IFACE" ] || return 1
+  [ "$(ip_route_dev "$_ds_ip" "$_ds_mark")" = "$DS_IFACE" ] || return 1
  done
  # Recipe precedes any rule: interruption removes only this diagnostic UID tuple.
  for _ds_ip in $DP_IPS; do printf '%s|%s|%s|%s|%s|%s\n' "$_ds_ip" "$DP_L4" "$DP_PORT" "$_ds_mark" "$DS_IFACE" "$_ds_mss"; done > "$DS_CELL.rules"

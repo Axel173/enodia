@@ -52,12 +52,98 @@ slot_hev_pid()    { echo "/tmp/enodia-hev-s$1.pid"; }
 slot_hev_log()    { echo "/tmp/enodia-hev-s$1.log"; }
 slot_hev_yaml()   { echo "$ENODIA_STATE/hev-s$1.yaml"; }
 
+hev_main_path() { printf '%s/hev-main.yaml\n' "$ENODIA_STATE"; }
+
+# BE3600 (176 MiB) completed five multi-connection speed tests with 128 sessions; 256 still rebooted.
+HEV_CAP_AUTO=128
+hev_cap_valid() {
+    case "$1" in ''|0*|*[!0-9]*) return 1 ;; esac
+    [ "$1" -ge 64 ] && [ "$1" -le 4096 ]
+} 2>/dev/null
+
+hev_cap_auto() {
+    awk -v cap="$HEV_CAP_AUTO" '$1=="MemTotal:" && $2 ~ /^[0-9]+$/ {
+        if ($2 > 0 && $2 < 262144) print cap
+        exit
+    }' "${MEMINFO:-/proc/meminfo}" 2>/dev/null
+}
+
+hev_yaml_cap_line() {
+    if _hy_cap=$(ENODIA_DIR="$ENODIA_DIR" ENODIA_STATE="$ENODIA_STATE" sh "$ENODIA_DIR/net-tune.sh" hev-cap-value 2>/dev/null); then
+        case "$_hy_cap" in
+            'usage: net-tune.sh '*hev-cap-*) ;;
+            'usage: net-tune.sh apply|'*) return 0 ;;  # Older net-tune prints its usage for an unknown verb.
+        esac
+        if [ "$_hy_cap" = 0 ] || hev_cap_valid "$_hy_cap"; then
+            printf '  max-session-count: %s\n' "$_hy_cap"
+            return $?
+        fi
+    fi
+    # A roomy router (or unreadable meminfo) keeps the pre-cap behaviour: no line, hev unlimited. Refusing to render
+    # here would keep the tunnel DOWN on a model that never needed a cap — a lookup glitch must not cost the VPN.
+    if ! _hy_cap=$(hev_cap_auto) || [ -z "$_hy_cap" ]; then
+        log 'hev: не удалось прочитать лимит подключений, запускаю без лимита (памяти достаточно)' >&2
+        return 0
+    fi
+    log "hev: не удалось прочитать лимит подключений, используется $_hy_cap" >&2
+    printf '  max-session-count: %s\n' "$_hy_cap"
+}
+
+hev_main_render() { cat "$1" && hev_yaml_cap_line; }
+
+hev_yaml_commit() (
+    _hy_dest=$1; shift
+    if ! command -v lbl_commit_out >/dev/null 2>&1 && [ -f "$ENODIA_DIR/label-lib.sh" ]; then . "$ENODIA_DIR/label-lib.sh"; fi
+    if command -v lbl_commit_out >/dev/null 2>&1; then
+        lbl_commit_out "$_hy_dest" "$@"
+    else
+        _hy_yaml=$("$@") && printf '%s\n' "$_hy_yaml" > "$_hy_dest"
+    fi
+)
+
+# Generate beside the existing exit YAMLs. A live daemon's config is left intact for diagnostics.
+hev_main_yaml() {
+    _hy_main=$(hev_main_path)
+    hev_yaml_commit "$_hy_main" hev_main_render "$1" && printf '%s\n' "$_hy_main"
+}
+
+# id and cap for each owned live hev, including the uncapped layout from older builds.
+# Read the path the process was started with. The saved preference may already have changed.
+hev_cap_live() (
+    for _hc_id in 1 2 3 4 5 6 7; do
+        if [ "$_hc_id" = 1 ]; then
+            _hc_pf=${HEV_MAIN_PID:-/tmp/enodia-hev.pid}; _hc_expected=$(hev_main_path)
+        else
+            _hc_pf=$(slot_hev_pid "$_hc_id"); _hc_expected=$(slot_hev_yaml "$_hc_id")
+        fi
+        [ -f "$_hc_pf" ] && read -r _hc_pid < "$_hc_pf" || continue
+        case "$_hc_pid" in ''|0*|*[!0-9]*) continue ;; esac
+        _hc_args=$(tr '\000' '\n' 2>/dev/null < "${GO_PROC:-/proc}/$_hc_pid/cmdline") || continue
+        _hc_exe=$(printf '%s\n' "$_hc_args" | sed -n '1p')
+        case "${_hc_exe##*/}" in hev|hev-socks5-tunnel) ;; *) continue ;; esac
+        _hc_cfg=$(printf '%s\n' "$_hc_args" | sed -n '2p')
+        case "$_hc_cfg" in
+            "$_hc_expected") ;;
+            "$ENODIA_DIR/hev.yaml") [ "$_hc_id" = 1 ] || continue ;;
+            *) continue ;;
+        esac
+        _hc_value=$(awk '
+            /^misc:[[:space:]]*$/ { misc=1; next }
+            /^[^[:space:]#]/ { misc=0 }
+            misc && $1=="max-session-count:" { seen=1; value=$2 }
+            END { if (!seen) print 0; else if (value ~ /^(0|[1-9][0-9]*)$/) print value }
+        ' "$_hc_cfg" 2>/dev/null) || _hc_value=
+        printf '%s %s\n' "$_hc_id" "${_hc_value:-unknown}"
+    done
+)
+
 # per-slot hev.yaml: свой tun/порт/ipv4. 198.18.<id>.1 — бенчмарк-диапазон (RFC 2544), не
 # пересекается ни с LAN, ни с реальными сетями ⇒ адрес TUN слота ничего не затеняет.
 # As in the main hev.yaml, disable jumbo and TSO: the slot forwards to LAN too, where TCP super-segments stall on wired BE6500.
-slot_write_hev_yaml() {   # $1 = id
+slot_write_hev_yaml() { hev_yaml_commit "$(slot_hev_yaml "$1")" slot_hev_render "$1"; }
+slot_hev_render() {   # $1 = id
     _id="$1"
-    cat > "$(slot_hev_yaml "$_id")" <<YAML
+    cat <<YAML || return 1
 tunnel:
   name: xtun$_id
   mtu: 8500
@@ -73,6 +159,7 @@ misc:
   log-file: $(slot_hev_log "$_id")
   log-level: warn
 YAML
+    hev_yaml_cap_line
 }
 
 # Дождаться, пока socks-порт слота начнёт слушать. Ждать «пока жив процесс, но не дольше
@@ -141,8 +228,8 @@ slot_socks_is_ours() {   # $1 = port ; $2 = свой пидфайл
 slot_hev_up() {   # $1 = id
     _id="$1"; _tun=$(slot_tun "$_id")
     [ -x "$HEV" ] || { log "слот №$_id: НЕТ бинаря hev ($HEV)"; return 1; }
-    slot_write_hev_yaml "$_id"
     if ! proc_alive "$(slot_hev_pid "$_id")"; then
+        slot_write_hev_yaml "$_id" || { log "слот №$_id: не удалось записать конфиг hev"; return 1; }
         log "слот №$_id: запускаю hev (tun2socks -> $_tun)…"
         if command -v xray_hev_start >/dev/null 2>&1; then
             xray_hev_start "$_id" "$(slot_hev_pid "$_id")" "$(slot_hev_yaml "$_id")" "$_tun" || return 1

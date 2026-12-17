@@ -68,6 +68,9 @@ if [ -f "$ENODIA_DIR/ipt-lib.sh" ]; then . "$ENODIA_DIR/ipt-lib.sh"; fi
 # Имя WAN-интерфейса — у владельца (ip-lib.sh::wan_iface, следит C81): его спрашивает гейт «WAN
 # жив?» ниже. Шим = прежняя строка на случай частичной установки.
 if [ -f "$ENODIA_DIR/ip-lib.sh" ]; then . "$ENODIA_DIR/ip-lib.sh"; fi
+if [ -f "$ENODIA_DIR/mount-lib.sh" ]; then . "$ENODIA_DIR/mount-lib.sh"; fi
+if ! command -v uptime_s >/dev/null 2>&1 && [ -f "$ENODIA_DIR/clock-lib.sh" ]; then . "$ENODIA_DIR/clock-lib.sh"; fi
+command -v uptime_s >/dev/null 2>&1 || uptime_s() { _cl_u=$(awk '{print int($1)}' /proc/uptime 2>/dev/null); case "$_cl_u" in ''|*[!0-9]*) _cl_u=999999999 ;; esac; echo "$_cl_u"; }
 command -v wan_iface >/dev/null 2>&1 || wan_iface() { ip route show default 2>/dev/null | awk '/^default/{d=""; for(i=1;i<=NF;i++) if($i=="dev") d=$(i+1); if(d!="" && d !~ /^(awg|xtun|tt[0-9])/){print d; exit}}'; }
 if ! command -v ct_flush_dst >/dev/null 2>&1; then
     ct_flush_dst()  { [ -n "$1" ] && conntrack -D -p tcp -d "$1" --dport "$2" >/dev/null 2>&1; return 0; }
@@ -77,22 +80,32 @@ KEY="$ENODIA_STATE/.support-key"          # стоячий приватный к
 CODEKEY=/tmp/.enodia-support-code-key     # приватный ключ, доставленный «кодом поддержки» (RAM, 0600, транзитный)
 PIDFILE=/tmp/enodia-support-tunnel.pid
 LOG=/tmp/enodia-support.log
-ACTIVE=/tmp/.enodia-support-active        # рантайм: "PORT EXPIRE_EPOCH RELAY_IP RELAY_PORT" (RAM)
+ACTIVE=/tmp/.enodia-support-active        # confirmed forward: "PORT EXPIRE_EPOCH RELAY_IP RELAY_PORT PID START" (RAM)
+ATTEMPT=/tmp/.enodia-support-attempt     # private attempt directory until the receipt is published or the process exits
 CLOSING=/tmp/.enodia-support-closing      # relay coordinates until shutdown and guard cleanup are verified
 SUPPORT_LOCK=/tmp/enodia-support.lock
+SUPPORT_UNTIL=                            # monotonic deadline shared by recovery and its cleanup
 FWMARK=0x1
 TABLE=1000
 TTL_DEF=1800                              # 30 мин по умолчанию
 TTL_CAP=7200                              # жёсткий потолок 2 ч
-PORT_LO=20000
-PORT_HI=39999
 
 log() { echo "[$(date '+%H:%M:%S' 2>/dev/null)] $*" >> "$LOG" 2>/dev/null; }
 
-# Пустой/0-байтовый пидфайл = НЕ жив (busybox `kill -0 ""` возвращает 0 → ложное «жив»). Зеркало плагинов.
-# ВАЖНО: внутренняя переменная — `_ap` (НЕ `p`): busybox sh без `local`, а cmd_up держит порт в `$pt`;
-# раньше internal `p` затирал бы его (баг: в статус попадал PID вместо порта туннеля). Держим имя редким.
-proc_alive() { _ap=$(cat "$1" 2>/dev/null | tr -d ' \r\n'); [ -n "$_ap" ] && kill -0 "$_ap" 2>/dev/null; }
+# A four-field session predates identity records. Validate the executable,
+# reverse-forward argument and relay before trusting its pidfile.
+legacy_ref() {
+    case "$1" in ''|*[!0-9.]*) return 1 ;; esac
+    _lg_host=$(printf '%s' "$1" | sed 's/\./[.]/g')
+    read -r _lg_pid < "$PIDFILE" || return 1
+    _lg_start=$(proc_start_id "$_lg_pid") && [ -n "$_lg_start" ] || return 1
+    pid_runs "$_lg_pid" '^([^ ]*/)?(dbclient|dropbearmulti|dropbear) ' &&
+        pid_runs "$_lg_pid" ' -R (127[.]0[.]0[.]1:)?[0-9]+:127[.]0[.]0[.]1:22 ' &&
+        pid_runs "$_lg_pid" " $_lg_host *\$" &&
+        proc_ref_alive "$_lg_pid" "$_lg_start"
+}
+
+support_time_left() { [ -z "$SUPPORT_UNTIL" ] || [ "$(uptime_s)" -lt "$SUPPORT_UNTIL" ]; }
 
 # WAN жив? Ответ ОДИН на проект — ip-lib.sh::wan_up (сорсится выше; следит C81). Зеркало сторожа
 # тут стояло с пометкой DRY: сорсить watchdog.sh нельзя (он прогонит весь тик), и копия честно
@@ -154,80 +167,228 @@ guard_check() {
     iptables -t mangle -C OUTPUT -d "$1" -p tcp --dport "$2" -j ACCEPT 2>/dev/null
 }
 
-# Случайный порт релея (busybox awk есть rand/srand; /dev/urandom без od не распарсить).
-rand_port() { awk "BEGIN{srand(); print $PORT_LO+int(rand()*($PORT_HI-$PORT_LO+1))}"; }
-
-# dbclient поддерживает `-o OPT`? (usage печатается на пустой вызов). Если да — добавим
-# ExitOnForwardFailure=yes, чтобы dbclient ВЫШЕЛ при неудачном remote-bind (иначе висит «живой»
-# с нерабочим форвардом → ложный успех). Первичная защита от коллизии — широкий рандом-диапазон.
-eof_opt() {
-    if dbclient 2>&1 | grep -q -- '-o '; then echo '-o ExitOnForwardFailure=yes'; fi
+# Check directories before their children so an untrusted parent cannot redirect the path.
+client_trusted() {
+    case "$1" in /mnt|/mnt/*|/tmp|/tmp/*) return 1 ;; esac
+    _ct_parent=${1%/*}
+    while [ -n "$_ct_parent" ]; do
+        set -- "$_ct_parent" "$@"
+        _ct_parent=${_ct_parent%/*}
+    done
+    set -- / "$@"
+    for _ct_path do
+        [ ! -L "$_ct_path" ] || return 1
+        case "$(stat -c '%u:%a' "$_ct_path" 2>/dev/null)" in
+            0:*[2367]?|0:*[2367]) return 1 ;;
+            0:*) ;;
+            *) return 1 ;;
+        esac
+    done
 }
 
-# Ключ для dbclient → $AUTH. Приоритет — ключ ИЗ КОДА, стоячий $KEY — фолбэк; 1 = креда нет вовсе.
-# ЗАЧЕМ функцией, а не строками в cmd_up: спрашивают ДВОЕ — открытие доступа и ПЕРЕПОДЪЁМ из
-# сторожа. У второго нет ни `$SUPPORT_KEY_FILE` (то env одного вызова open-code), ни человека,
-# который введёт код заново, — поэтому ключ из кода ищется и ПО ПУТИ ($CODEKEY), пока жива сессия.
-auth_opt() {
-    AUTH=""
-    if [ -n "$SUPPORT_KEY_FILE" ] && [ -r "$SUPPORT_KEY_FILE" ]; then AUTH="-i $SUPPORT_KEY_FILE"; return 0; fi
-    if [ -r "$CODEKEY" ]; then AUTH="-i $CODEKEY"; return 0; fi
-    if [ -r "$KEY" ]; then AUTH="-i $KEY"; return 0; fi
-    return 1
-}
-
-# Поднять dbclient В ФОНЕ и записать $ACTIVE. $1 = предпочтительный порт (пусто → случайный),
-# $2 = момент истечения (epoch), $3 = сколько попыток. Успех: 0 и $port = живой порт.
-# ЗАЧЕМ отдельной функцией: подъём нужен ДВУМ вызывателям с РАЗНОЙ политикой. Открытие доступа —
-# три попытки, порт каждый раз новый (коллизия на релее). Переподъём из сторожа — две попытки за
-# тик (тик не имеет права стоять девять секунд), и ПЕРВАЯ на ПРЕЖНЕМ порту: человек уже
-# подключается по нему, смена порта с его стороны неотличима от «доступ пропал».
-tunnel_spawn() {
-    _tsp="$1"; _tse="$2"; _tsn="$3"; case "$_tsn" in ''|*[!0-9]*) _tsn=1 ;; esac
-    _eo=$(eof_opt)
-    port=""; _tsi=0
-    while [ "$_tsi" -lt "$_tsn" ]; do
-        _tsi=$((_tsi+1))
-        # pt (НЕ p): proc_alive внутри трогает свою переменную — не путать с портом.
-        if [ "$_tsi" = 1 ] && [ -n "$_tsp" ]; then pt="$_tsp"; else pt=$(rand_port); fi
-        log "попытка $_tsi: порт $pt → dbclient -R 127.0.0.1:$pt:127.0.0.1:22 к $RELAY_USER@$RELAY_IP:$RELAY_PORT"
-        # sh -c 'exec … >>log' — переоткрыть stdio ПОСЛЕ демонизации (start-stop-daemon -b уводит в
-        # /dev/null), сохранив PID для pidfile (как spawn_hysteria). -y -y = не проверять host key релея.
-        # СРОК ДЕРЖИТ САМ ТУННЕЛЬ, А НЕ ТОЛЬКО СТОРОЖ (ревью шага 6d): `reap` зовёт тик сторожа, а после деактивации его cron-строки нет
-        # — сессия не истекала бы до ребута при обещании «закроется сам». busybox `timeout -t` запускает программу В ТОМ ЖЕ pid (свой
-        # сторож — дочерним процессом; замер BE7000 23.09.2026), поэтому пидфайл остаётся пидом dbclient. Нет `timeout -t` — как раньше.
-        _tsl=$(( _tse - $(date +%s) )); _tst=""
-        [ "$_tsl" -gt 0 ] && timeout -t 1 true >/dev/null 2>&1 && _tst="timeout -t $_tsl "
-        daemon_exec_nofile start-stop-daemon -S -b -m -p "$PIDFILE" -x /bin/sh -- -c \
-            "exec ${_tst}dbclient -N -y -y -K 30 $_eo $AUTH -R 127.0.0.1:$pt:127.0.0.1:22 -p $RELAY_PORT $RELAY_USER@$RELAY_IP >>'$LOG' 2>&1"
-        sleep 3
-        if proc_alive "$PIDFILE"; then
-            port="$pt"
-            printf '%s %s %s %s\n' "$port" "$_tse" "$RELAY_IP" "$RELAY_PORT" > "$ACTIVE.new" && mv -f "$ACTIVE.new" "$ACTIVE" && return 0
-            tunnel_stop
-            return 1
+# Walk the path in lookup order, including intermediate symlinks. Checking only
+# the final readlink -f result would miss a writable directory along the way.
+client_stock_path() {
+    command -v mount_path_readonly >/dev/null 2>&1 || return 1
+    [ "$(stat -c %u / 2>/dev/null)" = 0 ] && mount_path_readonly / || return 1
+    _cs_base=; _cs_pending=${1#/}; _cs_links=0
+    while [ -n "$_cs_pending" ]; do
+        _cs_part=${_cs_pending%%/*}
+        _cs_pending=${_cs_pending#"$_cs_part"}; _cs_pending=${_cs_pending#/}
+        case "$_cs_part" in
+            ''|.) continue ;;
+            ..) _cs_base=${_cs_base%/*}; continue ;;
+        esac
+        _cs_path="$_cs_base/$_cs_part"
+        case "$_cs_path" in /mnt|/mnt/*|/tmp|/tmp/*) return 1 ;; esac
+        [ "$(stat -c %u "$_cs_path" 2>/dev/null)" = 0 ] || return 1
+        mount_path_readonly "$_cs_path" || return 1
+        if [ -L "$_cs_path" ]; then
+            _cs_links=$((_cs_links + 1))
+            [ "$_cs_links" -le 40 ] || return 1
+            _cs_link=$(readlink "$_cs_path" && printf .) || return 1
+            _cs_link=${_cs_link%?.}  # Strip readlink's newline and keep any in the path itself.
+            case "$_cs_link" in /*) _cs_base=; _cs_link=${_cs_link#/} ;; esac
+            _cs_pending="$_cs_link${_cs_pending:+/$_cs_pending}"
+        else
+            _cs_base=$_cs_path
         fi
-        log "попытка $_tsi: dbclient умер за 3с (порт занят / кред / сеть)"
-        start-stop-daemon -K -p "$PIDFILE" >/dev/null 2>&1; rm -f "$PIDFILE" 2>/dev/null
+    done
+}
+
+client_help() (
+    # A size-limited regular file lets the probe return even if a wrapper's child
+    # inherits its output descriptors. Help must fit and the client must exit.
+    ulimit -c 0
+    ulimit -f 8 || exit 1
+    _ch_file=$(mktemp /tmp/enodia-support-help.XXXXXX) || exit 1
+    trap 'rm -f "$_ch_file"' EXIT
+    timeout -t 1 -s KILL "$@" -h </dev/null > "$_ch_file" 2>&1
+    case "$?" in 0|1) ;; *) exit 1 ;; esac
+    [ "$(wc -c < "$_ch_file")" -lt 4096 ] &&
+        grep -q '^Dropbear SSH client v' "$_ch_file" &&
+        grep -q '^-i ' "$_ch_file" &&
+        grep -q '^-R ' "$_ch_file" &&
+        grep -q '^-o ' "$_ch_file"
+)
+
+client_try() {
+    [ -n "$1" ] || return 1
+    _cp=
+    case "${1%/*}" in
+        /bin|/sbin|/usr/bin|/usr/sbin)
+            if client_stock_path "$1"; then
+                # The stock name selects the applet.
+                _cp=$1
+            else
+                [ ! -L "$1" ] || return 1
+            fi ;;
+    esac
+    if [ -z "$_cp" ]; then
+        _cp=$(readlink -f "$1") || return 1
+        client_trusted "$_cp" || return 1
+    fi
+    [ -f "$_cp" ] && [ -x "$_cp" ] || return 1
+    _ca=${2:-}
+    if [ -z "$_ca" ] && [ "${_cp##*/}" != "${1##*/}" ]; then _ca=${1##*/}; fi
+    [ "$(uptime_s)" -lt "$_client_until" ] || return 1
+    client_help "$_cp" ${_ca:+"$_ca"} 2>/dev/null || return 1
+    CLIENT="$_cp"; CLIENT_APPLET="$_ca"
+}
+
+client_select() {
+    _client_now=$(uptime_s) || return 1
+    [ "$_client_now" -lt 999999999 ] || return 1
+    _client_until=$((_client_now + 3))
+    if [ -n "$SUPPORT_UNTIL" ] && [ "$SUPPORT_UNTIL" -lt "$_client_until" ]; then _client_until=$SUPPORT_UNTIL; fi
+    client_try "$(command -v dbclient)" && return 0
+    client_try "$(command -v dropbearmulti)" dbclient && return 0
+    # Fixed locations used by SSH kits. Never invoke a bare `dropbear` server.
+    for _cd in /data/ /data/auto_ssh/ /data/ssh/ /data/etc/crontabs/ /data/etc/crontabs/dropbearmulti/; do
+        client_try "${_cd}dbclient" && return 0
+        client_try "${_cd}dropbearmulti" dbclient && return 0
     done
     return 1
 }
 
+# Ключ для dbclient → $AUTH_KEY. Приоритет — ключ ИЗ КОДА, стоячий $KEY — фолбэк; 1 = креда нет вовсе.
+# ЗАЧЕМ функцией, а не строками в cmd_up: спрашивают ДВОЕ — открытие доступа и ПЕРЕПОДЪЁМ из
+# сторожа. У второго нет ни `$SUPPORT_KEY_FILE` (то env одного вызова open-code), ни человека,
+# который введёт код заново, — поэтому ключ из кода ищется и ПО ПУТИ ($CODEKEY), пока жива сессия.
+auth_opt() {
+    if [ -n "$SUPPORT_KEY_FILE" ] && [ -r "$SUPPORT_KEY_FILE" ]; then AUTH_KEY="$SUPPORT_KEY_FILE"; return 0; fi
+    if [ -r "$CODEKEY" ]; then AUTH_KEY="$CODEKEY"; return 0; fi
+    if [ -r "$KEY" ]; then AUTH_KEY="$KEY"; return 0; fi
+    return 1
+}
+
+# Dropbear writes the allocated port only after SSH_MSG_REQUEST_SUCCESS for -R with port 0.
+# A fixed port has no positive acknowledgement in its log. Restrict the receipt to this
+# attempt, and bind the published port to the process identity so recovery cannot inherit it.
+tunnel_spawn() {
+    _tse="$1"; _tsn="$2"
+    port=""; _tsi=0; _ts_error=tunnel-failed
+    while [ "$_tsi" -lt "$_tsn" ] && support_time_left; do
+        _tsl=$(( _tse - $(date +%s) ))
+        [ "$_tsl" -gt 0 ] || return 1
+        _tsi=$((_tsi+1))
+        _ts_pid=; _ts_id=
+        log "attempt $_tsi: request a reverse forward from $RELAY_IP:$RELAY_PORT"
+        _ts_dir=$(mktemp -d /tmp/enodia-support-attempt.XXXXXX) || return 1
+        if ! ( umask 077; set -C; printf '%s\n' "$_ts_dir" > "$ATTEMPT" ); then
+            rmdir "$_ts_dir"
+            return 1
+        fi
+        : > "$_ts_dir/go" || return 1
+        # СРОК ДЕРЖИТ САМ ТУННЕЛЬ, А НЕ ТОЛЬКО СТОРОЖ (ревью шага 6d): `reap` зовёт тик сторожа, а после деактивации его cron-строки нет
+        # — сессия не истекала бы до ребута при обещании «закроется сам». busybox `timeout -t` запускает программу В ТОМ ЖЕ pid (свой
+        # сторож — дочерним процессом; замер BE7000 23.09.2026), поэтому пидфайл остаётся пидом dbclient.
+        set -- -o ExitOnForwardFailure=yes -N -y -y -K 30 -i "$AUTH_KEY" -R 127.0.0.1:0:127.0.0.1:22 -p "$RELAY_PORT" -l "$RELAY_USER" "$RELAY_IP"
+        set -- "$CLIENT" ${CLIENT_APPLET:+"$CLIENT_APPLET"} "$@"
+        set -- timeout -t "$_tsl" "$@"
+        rm -f "$PIDFILE" || return 1
+        # Publish our own PID/start before exec. Removing go cancels a
+        # wrapper that has not published yet. Neither path trusts the pidfile.
+        daemon_exec_nofile start-stop-daemon -S -b -m -p "$PIDFILE" -x /bin/sh -- -c \
+            'dir=$1; lib=$2; shift 2
+             . "$lib" || exit 1
+             start=$(proc_start_id "$$") && [ -n "$start" ] || exit 1
+             printf "%s %s\n" "$$" "$start" > "$dir/ref.new" && mv -f "$dir/ref.new" "$dir/ref" || exit 1
+             [ -f "$dir/go" ] || exit 1
+             exec "$@" >> "$dir/receipt" 2>&1' sh "$_ts_dir" "$ENODIA_DIR/daemon-lib.sh" "$@"
+        for _ts_poll in 1 2 3 4 5; do
+            support_time_left || break
+            sleep 1
+            [ "$(date +%s)" -lt "$_tse" ] || break
+            [ -s "$_ts_dir/ref" ] || continue
+            read -r _ts_pid _ts_id < "$_ts_dir/ref" || break
+            proc_ref_alive "$_ts_pid" "$_ts_id" || break
+            port=$(sed -n 's/^[^ ]*: Allocated port \([1-9][0-9]\{0,4\}\) for remote forward to 127\.0\.0\.1:22$/\1/p' "$_ts_dir/receipt" 2>/dev/null | tail -n 1)
+            [ -n "$port" ] && [ "$port" -le 65535 ] || continue
+            if printf '%s %s %s %s %s %s\n' "$port" "$_tse" "$RELAY_IP" "$RELAY_PORT" "$_ts_pid" "$_ts_id" > "$ACTIVE.new" &&
+                mv -f "$ACTIVE.new" "$ACTIVE"; then attempt_clear "$_ts_dir"; return $?; fi
+            break
+        done
+        if [ "$_ts_poll" = 5 ] && proc_ref_alive "$_ts_pid" "$_ts_id"; then _ts_error=relay-timeout; fi
+        attempt_stop || return 1
+        log "attempt $_tsi ended without a confirmed reverse forward"
+    done
+    return 1
+}
+
+stop_ref() {
+    proc_ref_alive "$1" "$2" || return 0
+    kill -TERM "$1" 2>/dev/null
+    _sr_until=$(( $(uptime_s) + 5 ))
+    while proc_ref_alive "$1" "$2"; do
+        support_time_left && [ "$(uptime_s)" -lt "$_sr_until" ] || return 1
+        sleep 1
+    done
+}
+
+attempt_clear() {
+    if [ -d "$1" ]; then
+        if [ -f "$1/receipt" ]; then cat "$1/receipt" >> "$LOG" 2>/dev/null; fi
+        rm -f "$1/go" "$1/ref" "$1/ref.new" "$1/receipt" && rmdir "$1" || return 1
+    fi
+    rm -f "$ATTEMPT"
+}
+
+attempt_stop() {
+    [ -e "$ATTEMPT" ] || [ -L "$ATTEMPT" ] || return 0
+    _as_uid=$(id -u)
+    [ ! -L "$ATTEMPT" ] && [ -f "$ATTEMPT" ] &&
+        [ "$(stat -c '%u %a' "$ATTEMPT" 2>/dev/null)" = "$_as_uid 600" ] || return 1
+    if [ ! -s "$ATTEMPT" ]; then rm -f "$ATTEMPT"; return $?; fi
+    read -r _as_dir < "$ATTEMPT" || return 1
+    case "$_as_dir" in /tmp/enodia-support-attempt.??????) ;; *) return 1 ;; esac
+    if [ ! -e "$_as_dir" ] && [ ! -L "$_as_dir" ]; then rm -f "$ATTEMPT"; return $?; fi
+    [ ! -L "$_as_dir" ] && [ -d "$_as_dir" ] &&
+        [ "$(stat -c '%u %a' "$_as_dir" 2>/dev/null)" = "$_as_uid 700" ] || return 1
+    rm -f "$_as_dir/go" || return 1
+    if [ -s "$_as_dir/ref" ]; then
+        read -r _as_pid _as_start < "$_as_dir/ref" || return 1
+        stop_ref "$_as_pid" "$_as_start" || return 1
+    fi
+    attempt_clear "$_as_dir" && rm -f "$PIDFILE"
+}
+
 tunnel_stop() {
-    _st_pid=$(cat "$PIDFILE" 2>/dev/null)
-    case "$_st_pid" in
-        ''|0|1|*[!0-9]*) ;;
-        *)
-            start-stop-daemon -K -p "$PIDFILE" >/dev/null 2>&1
-            daemon_wait_gone "$_st_pid" 5 || return 1 ;;
-    esac
+    if [ -s "$ACTIVE" ]; then
+        read -r _st_port _st_exp _st_ip _st_relay_port _st_pid _st_start < "$ACTIVE" || return 1
+        if [ -z "$_st_pid" ] && legacy_ref "$_st_ip" 2>/dev/null; then
+            _st_pid=$_lg_pid; _st_start=$_lg_start
+        fi
+        stop_ref "$_st_pid" "$_st_start" || return 1
+    fi
+    attempt_stop || return 1
     rm -f "$PIDFILE"
 }
 
 support_close() {
     _sc_ip=; _sc_port=
     if [ -f "$CLOSING" ]; then
-        read -r _sc_ip _sc_port < "$CLOSING"
+        read -r _sc_ip _sc_port _unused < "$CLOSING"
     else
         if [ -s "$ACTIVE" ]; then read -r _sc_unused _sc_unused _sc_ip _sc_port _sc_unused < "$ACTIVE"; fi
         if [ -z "$_sc_ip" ]; then
@@ -237,8 +398,8 @@ support_close() {
 $_sc_relay
 EOF
         fi
-        printf '%s %s\n' "$_sc_ip" "$_sc_port" > "$CLOSING.new" && mv -f "$CLOSING.new" "$CLOSING" || return 1
     fi
+    printf '%s %s\n' "$_sc_ip" "$_sc_port" > "$CLOSING.new" && mv -f "$CLOSING.new" "$CLOSING" || return 1
     # Keep admission closed and retain the original relay across cleanup failures.
     tunnel_stop || return 1
     rm -f "$ACTIVE" || return 1
@@ -261,15 +422,19 @@ cmd_up() {
     }
 
     # Сессии не случилось — ключу из кода жить незачем (тот же довод, что у `tunnel-failed` ниже).
-    wan_up || { log "WAN мёртв — туннелю некуда идти"; rm -f "$CODEKEY" 2>/dev/null; echo '{"active":0,"error":"wan-down"}'; return 1; }
+    wan_up || {
+        log "WAN мёртв — туннелю некуда идти"
+        if [ ! -s "$ACTIVE" ] && [ ! -f "$CLOSING" ] && [ ! -e "$ATTEMPT" ]; then rm -f "$CODEKEY"; fi
+        echo '{"active":0,"error":"wan-down"}'; return 1
+    }
 
     : > "$LOG" 2>/dev/null || true
-    if [ -f "$CLOSING" ] || [ -s "$ACTIVE" ] || [ -f "$PIDFILE" ]; then
+    if [ -f "$CLOSING" ] || [ -s "$ACTIVE" ] || [ -e "$ATTEMPT" ] || [ -f "$PIDFILE" ]; then
         support_close keep-key || { echo '{"error":"close-pending"}'; return 1; }
     fi
     # Keep cleanup coordinates even when installing the guard or publishing
     # ACTIVE fails partway through startup.
-    printf '%s %s\n' "$RELAY_IP" "$RELAY_PORT" > "$CLOSING" || return 1
+    printf '%s %s opening\n' "$RELAY_IP" "$RELAY_PORT" > "$CLOSING" || return 1
     if ! guard_on; then
         support_close down
         echo '{"active":0,"error":"guard-failed"}'; return 1
@@ -282,13 +447,11 @@ cmd_up() {
     # невозможен, и режим поддержки гас ровно на том действии, ради разбора которого его
     # открывали (замерено вживую 01.09.2026). Секрет живёт не дольше сессии: его сносит cmd_down
     # (в том числе по TTL из reap), а /tmp пуст после ребута.
-    if ! tunnel_spawn "" "$expire" 3; then
-        support_close down
-        # Сессии не случилось ⇒ ключу из кода жить незачем: держим его в RAM РОВНО пока есть что
-        # переподнимать. Иначе неудачная попытка оставляла бы секрет лежать до самого ребута.
-        rm -f "$CODEKEY" 2>/dev/null
+    if ! tunnel_spawn "$expire" 3; then
+        if ! support_close down; then echo '{"error":"close-pending"}'; return 1; fi
         log "туннель не поднялся за 3 попытки — см. лог выше"
-        echo '{"active":0,"error":"tunnel-failed"}'; return 1
+        printf '{"active":0,"error":"%s","relay":"%s"}\n' "$_ts_error" "$RELAY_IP"
+        return 1
     fi
 
     rm -f "$CLOSING" || return 1
@@ -303,16 +466,11 @@ cmd_up() {
 # `conntrack -F` — вся таблица. `dbclient -N` не переподключается вовсе, поэтому доступ гас
 # ровно на том действии, ради разбора которого его открывали. Гард маршрута тут не спасает: он
 # защищает МАРШРУТ (релей мимо маркировки), а рвётся СОЕДИНЕНИЕ — разные вопросы.
-# Судим по ФАКТУ (`proc_alive`), а не по флагу: живая запись $ACTIVE — это НАМЕРЕНИЕ человека
-# «доступ открыт до такого-то времени», а жив ли туннель, знает только процесс.
-# ДВЕ попытки за вызов, и вторая — СО СЛУЧАЙНЫМ портом. Одной было бы мало: прежний порт на релее
-# может быть ещё занят полумёртвым форвардом, и тик за тиком мы ломились бы в него вечно (ACTIVE
-# помнит только его). Три, как при открытии, тоже нельзя — тик сторожа не имеет права стоять
-# девять секунд. Первая попытка всегда на ПРЕЖНЕМ порту: по нему уже подключается человек.
+# Recovery keeps the consent deadline. The relay allocates a fresh port on each successful connection.
 cmd_reup() {
-    if [ -f "$CLOSING" ]; then support_close down; return $?; fi
+    if [ -f "$CLOSING" ] || [ -e "$ATTEMPT" ]; then support_close down; return $?; fi
     [ -s "$ACTIVE" ] || return 0          # доступ не открыт — не наше дело (штатный no-op после ребута)
-    read -r _rp _re _rip _rpt _rr < "$ACTIVE"
+    read -r _rp _re _rip _rpt _rpid _rid < "$ACTIVE"
     case "$_re" in ''|*[!0-9]*) _re=0 ;; esac
     _rnow=$(date +%s)
     [ "$_rnow" -ge "$_re" ] && return 1   # TTL истёк — поднимать нечего, закрытие за reap
@@ -322,19 +480,21 @@ cmd_reup() {
     [ -n "$RELAY_USER" ] || RELAY_USER=support
     if [ -n "$_rip" ] && [ -n "$_rpt" ]; then RELAY_IP="$_rip"; RELAY_PORT="$_rpt"; fi
     [ -n "$RELAY_IP" ] && [ -n "$RELAY_PORT" ] || { log "reup: координат релея нет ни в записи, ни в конфиге"; return 1; }
-    if proc_alive "$PIDFILE"; then
+    if proc_ref_alive "$_rpid" "$_rid"; then
         # Туннель жив — переподнимать нечего, но ГАРД мог унести mark-core (он пересобирает mangle
         # OUTPUT целиком). Ставим молча и только когда правила действительно нет.
         guard_on; return $?
     fi
+    if [ -z "$_rpid" ] && legacy_ref "$_rip" 2>/dev/null; then return 1; fi
     wan_up || { log "reup: туннель мёртв, но и WAN мёртв — жду следующего тика"; return 1; }
     auth_opt || { log "reup: туннель мёртв, а ключа для переподъёма нет (сессия открыта старым кодом?) — закрываю"; return 1; }
+    client_select || { log 'reup: SSH client unavailable'; return 1; }
     guard_on || return 1
-    if tunnel_spawn "$_rp" "$_re" 2; then
-        [ "$port" = "$_rp" ] && log "reup: доступ восстановлен на ТОМ ЖЕ порту $port" \
-                             || log "reup: прежний порт $_rp занят — доступ восстановлен на порту $port (человеку нужен новый)"
+    if tunnel_spawn "$_re" 2; then
+        log "reup: confirmed reverse forward on port $port"
         return 0
     fi
+    if [ -e "$ATTEMPT" ]; then printf '%s %s\n' "$RELAY_IP" "$RELAY_PORT" > "$CLOSING"; fi
     log "reup: поднять не удалось — попробую на следующем тике (осталось $(( _re - _rnow ))с)"
     return 1
 }
@@ -349,13 +509,19 @@ cmd_down() {
     echo '{"active":0}'
 }
 
+status_off() {
+    _client_available=0
+    if client_select; then _client_available=1; fi
+    printf '{"active":0,"relay_set":%s,"need_cred":%s,"client_available":%s}\n' "$rset" "$ncred" "$_client_available"
+}
+
 cmd_status() {
     # ИСТЁКШУЮ СЕССИЮ ЗАКРЫВАЕМ И ЗДЕСЬ, а не только тиком сторожа (`reap`): после «Отключить VPN» сторожа нет, и ключ релея из кода,
     # запись и правило-гард лежали бы до ребута, а каждый опрос статуса форкал бы нас вечно (ревью шага 6d, круг 2). `reap` на
     # истёкшей записи — тот же `down`, идемпотентен; при живом стороже это тот же шаг на минуту раньше.
     # A pending close retries without reading the session record: `up` writes CLOSING before ACTIVE exists and a failed close
     # has already removed ACTIVE, so the read only printed «can't open» to stderr on every poll (the data CGI keeps stderr).
-    if [ -f "$CLOSING" ]; then
+    if [ -f "$CLOSING" ] || { [ -e "$ATTEMPT" ] && [ ! -s "$ACTIVE" ]; }; then
         # Status can be polled while up runs. Only the cleanup takes admission.
         sh "$0" reap >/dev/null 2>&1
     elif [ -s "$ACTIVE" ]; then
@@ -369,58 +535,57 @@ cmd_status() {
     # одноразового креда: есть стоячий ключ → 0 (просто кнопка), нет → 1 (per-session пароль).
     rset=0;  [ -s "$RELAY_CONF" ] && rset=1
     ncred=1; [ -r "$KEY" ] && ncred=0
-    if [ -s "$ACTIVE" ] && proc_alive "$PIDFILE"; then
-        read -r port expire _gip _gpt _r < "$ACTIVE"
-        now=$(date +%s); left=$(( expire - now )); [ "$left" -lt 0 ] && left=0
-        printf '{"active":1,"port":%s,"expires_in":%s,"relay_set":%s,"need_cred":%s}\n' "$port" "$left" "$rset" "$ncred"
-    elif [ ! -f "$CLOSING" ] && [ -s "$ACTIVE" ] && auth_opt; then
-        # СЕССИЯ ОТКРЫТА, А СОЕДИНЕНИЕ ОБОРВАНО — третье состояние, а не «выключено». Туннель рвёт любой сброс
-        # conntrack (смена транспорта), и до ближайшего тика сторожа (`reap` → `reup`, ≤2 мин) демона нет, а запись
-        # «доступ открыт до такого-то» жива. Отвечая `active:0`, панель показывала «выключен» с полем для кода —
-        # человек вставлял код заново поверх живой сессии, а шапка гасила «поддержка активна» при открытом доступе.
-        # Истёкшую запись и сессию без ключа сторож закроет сам — их не показываем открытыми.
-        read -r port expire _gip _gpt _r < "$ACTIVE"
-        case "$expire" in ''|*[!0-9]*) expire=0 ;; esac
-        case "$port" in ''|*[!0-9]*) port=0 ;; esac
-        now=$(date +%s); left=$(( expire - now ))
-        if [ "$left" -gt 0 ]; then
-            printf '{"active":0,"pending":1,"port":%s,"expires_in":%s,"relay_set":%s,"need_cred":%s}\n' "$port" "$left" "$rset" "$ncred"
+    if [ -s "$ACTIVE" ]; then
+        read -r port expire _gip _gpt _spid _sid < "$ACTIVE"
+    fi
+    case "$expire" in ''|*[!0-9]*) expire=0 ;; esac
+    case "$port" in ''|*[!0-9]*) port=0 ;; esac
+    left=$(( expire - $(date +%s) ))
+    if [ -f "$CLOSING" ]; then
+        read -r _unused _unused _phase 2>/dev/null < "$CLOSING"
+        if [ "$_phase" = opening ]; then
+            printf '{"active":0,"pending":1,"reconnecting":0,"relay_set":%s,"need_cred":%s}\n' "$rset" "$ncred"
         else
-            printf '{"active":0,"relay_set":%s,"need_cred":%s}\n' "$rset" "$ncred"
+            printf '{"active":0,"closing":1,"relay_set":%s,"need_cred":%s}\n' "$rset" "$ncred"
         fi
+    elif [ "$left" -gt 0 ] && proc_ref_alive "$_spid" "$_sid"; then
+        printf '{"active":1,"port":%s,"expires_in":%s,"relay_set":%s,"need_cred":%s}\n' "$port" "$left" "$rset" "$ncred"
+    elif [ "$left" -le 0 ] && proc_ref_alive "$_spid" "$_sid"; then
+        printf '{"active":0,"closing":1,"relay_set":%s,"need_cred":%s}\n' "$rset" "$ncred"
+    elif [ "$left" -gt 0 ] && auth_opt; then
+        # The confirmed record has a process identity. Legacy records without it may predate any relay confirmation.
+        reconnecting=0
+        if [ -n "$_spid" ] && [ -n "$_sid" ]; then reconnecting=1; fi
+        printf '{"active":0,"pending":1,"reconnecting":%s,"port":%s,"expires_in":%s,"relay_set":%s,"need_cred":%s}\n' "$reconnecting" "$port" "$left" "$rset" "$ncred"
+    elif [ -e "$ATTEMPT" ] || { [ -z "$_spid" ] && legacy_ref "$_gip" 2>/dev/null; }; then
+        printf '{"active":0,"closing":1,"relay_set":%s,"need_cred":%s}\n' "$rset" "$ncred"
     else
-        printf '{"active":0,"relay_set":%s,"need_cred":%s}\n' "$rset" "$ncred"
+        status_off
     fi
 }
 
 # Сборка мусора: экспайр по времени ИЛИ мёртвый демон при живой записи → закрыть. Зовёт watchdog
 # (cron */2 — DRY, не плодим демон). Плюс страховка на ребут: /tmp сброшен → ACTIVE нет → no-op.
 cmd_reap() {
-    if [ -f "$CLOSING" ]; then cmd_down >/dev/null; return $?; fi
+    if [ -f "$CLOSING" ] || [ -e "$ATTEMPT" ]; then cmd_down >/dev/null; return $?; fi
     [ -s "$ACTIVE" ] || return 0
-    read -r port expire _gip _gpt _r < "$ACTIVE"
-    now=$(date +%s)
-    case "$expire" in ''|*[!0-9]*) expire=0 ;; esac
-    # TTL — ПЕРВЫМ: истёкшую сессию закрываем, что бы ни было с демоном. Порядок был обратным, и
-    # это ровно та ошибка, из-за которой мёртвый демон хоронил ЖИВУЮ сессию: «демон мёртв» —
-    # не приговор доступу, а повод его переподнять (соединение рвёт любой ct_flush).
-    if [ "$now" -ge "$expire" ]; then
-        log "reap: TTL истёк (порт $port) — закрываю доступ"
-        cmd_down >/dev/null; return $?
-    fi
-    if ! proc_alive "$PIDFILE"; then
-        # Переподъём. Не вышло — запись НЕ трогаем: впереди ещё тики, а закрыть по TTL мы всегда
-        # успеем. Единственное исключение — нечем поднимать (нет ключа): тогда ждать нечего.
-        if cmd_reup; then return 0; fi
-        if ! auth_opt; then
-            log "reap: демон мёртв, переподнять нечем (ключа нет) — чищу"
-            cmd_down >/dev/null
+    read -r _reap_port _reap_expire _reap_ip _reap_relay_port _reap_pid _reap_start < "$ACTIVE"
+    case "$_reap_expire" in ''|*[!0-9]*) _reap_expire=0 ;; esac
+    if [ "$(date +%s)" -lt "$_reap_expire" ]; then
+        # Recovery checks the guard of a live tunnel and attempts to restart a dead one.
+        # A failed restart preserves consent for the next tick while the key and TTL remain.
+        _reap_rc=0
+        cmd_reup >/dev/null 2>&1 || _reap_rc=$?
+        if [ "$(date +%s)" -lt "$_reap_expire" ]; then
+            if [ "$_reap_rc" != 0 ] && ! proc_ref_alive "$_reap_pid" "$_reap_start" && ! auth_opt; then
+                log "reap: no key for an unconfirmed session; closing"
+                cmd_down >/dev/null
+            fi
+            return 0
         fi
-        return 0
     fi
-    # Туннель жив — проверим только гард (mark-core мог пересобрать mangle OUTPUT под нами).
-    cmd_reup >/dev/null 2>&1
-    return 0
+    log "reap: TTL истёк (порт $_reap_port) — закрываю доступ"
+    cmd_down >/dev/null
 }
 
 cmd_set_relay() {
@@ -439,7 +604,7 @@ cmd_set_relay() {
 # dropbear-ключа = ПОСЛЕДНЕЕ поле, без пробелов). Тестер вставляет её в панель → сюда приходит base64
 # ЧЕРЕЗ STDIN. Декодируем внешний base64, валидируем магию/IP/порт, пишем координаты (cmd_set_relay,
 # .support-relay — НЕ секрет), декодируем ключ во временный $CODEKEY (RAM, 0600) и поднимаем туннель
-# `dbclient -i` (cmd_up). Ключ — только транзитом: стирается сразу после старта dbclient, на буте /tmp пуст.
+# `dbclient -i` (cmd_up). The RAM key survives reconnects and is removed after verified shutdown.
 # NB: почему КЛЮЧ, а не пароль — dbclient на стоке БЕЗ парольной auth (см. шапку АУТЕНТИФИКАЦИЯ). Ключ
 # из кода БЬЁТ стоячий $KEY (cmd_up: $SUPPORT_KEY_FILE приоритетнее) — код работает ОДИНАКОВО на
 # приватной и широкой сборке. Магия BE7SUP2 отбивает случайную/битую вставку.
@@ -471,8 +636,12 @@ EOF
 case "$1" in
     up|down|reap|reup|set-relay|open-code)
         _sl_wait=20
-        case "$1" in reap|reup) _sl_wait=0 ;; esac
+        case "$1" in reap|reup) _sl_wait=0; SUPPORT_UNTIL=$(( $(uptime_s) + 6 )) ;; esac
         daemon_command_claim "$SUPPORT_LOCK" "$_sl_wait" || { echo '{"error":"busy"}'; exit 1; } ;;
+esac
+case "$1" in
+    up|open-code)
+        client_select || { echo '{"active":0,"error":"no-ssh-client"}'; exit 1; } ;;
 esac
 case "$1" in
     up)        cmd_up "$2" ;;

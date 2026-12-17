@@ -413,15 +413,15 @@ var EYE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-wid
 /* Поле — подпись над полем (`.dsfld`) и само поле (`.inp`) панели, как у формы входа. */
 /* ЧЕРНОВИК поля живёт в сеансе (`ST.draft`, ключ — экран и поле; обработчик `input` ниже): смена языка перерисовывает
    экран, и набранный пароль пропадал (ревью шага 8b). Ключ с экраном — у `rootpw` и `panelpw` поля одинаковых имён, а
-   пароли разные. Поле нового пароля root ведёт своя форма (`ST.acc`). `autocomplete` — как у панели: иначе менеджер
+   пароли разные. Оба пароля экрана «Доступ» ведёт своя форма (`ST.acc`). `autocomplete` — как у панели: иначе менеджер
    паролей по адресу 127.0.0.1 впишет сохранённое туда, где ждут НОВЫЙ пароль. */
 function Fld(id, lb, val, hint, type){
   var pw = type === 'password', dk = CUR + ':' + id;
-  var v = (REPAINT && id !== 'newpw' && Object.prototype.hasOwnProperty.call(ST.draft, dk)) ? ST.draft[dk] : (val || '');
+  var v = (REPAINT && id !== 'newpw' && id !== 'webpw' && Object.prototype.hasOwnProperty.call(ST.draft, dk)) ? ST.draft[dk] : (val || '');
   return '<label class="dsfld wzf">' + lb +
     '<span class="wzinp' + (pw ? ' pw' : '') + '">' +
     '<input class="inp wzi" id="' + id + '" type="' + (type || 'text') + '" value="' + esc(v) + '" spellcheck="false" autocomplete="' +
-    (pw ? (id === 'pw' ? 'current-password' : 'new-password') : 'off') + '">' +
+    (pw ? (id === 'pw' || id === 'webpw' ? 'current-password' : 'new-password') : 'off') + '">' +
     (pw ? '<button type="button" class="wzeye" data-eye="' + id + '" aria-label="' +
       T('Показать пароль', 'Show password') + '" title="' + T('Показать пароль', 'Show password') +
       '">' + EYE + '</button>' : '') + '</span>' +
@@ -544,7 +544,7 @@ var ST = {ip: '192.168.31.1', probe: null, conn: null, facts: null, agent: null,
           /* Форма открытия доступа. Живёт в сеансе, а не только в полях: экран перерисовывается сменой
              языка (набранный пароль пропадал бы), а отказ задания возвращает человека к форме — с тем, что
              он уже ввёл. Пароль — в памяти вкладки и только до успеха (снимаем его там же). */
-          acc: {bak: true, lang: false, pw: ''},
+          acc: {bak: true, lang: false, pw: '', web: ''},
           draft: {},                    /* набранное в полях — см. Fld */
           jobName: '',                  /* какое задание шло, когда страницу перезагрузили (экран resume) */
           rm: null,                     /* экран снятия: план роутера и исход — см. rmPaint */
@@ -915,12 +915,18 @@ scr('access', {step: 1, t: Lbl('Доступ к роутеру', 'Access to the 
        Sw('lang', T('Заодно поставить перевод интерфейса роутера (RU/EN)', 'Also install the router interface translation (RU/EN)'),
           T('необязательно: не встанет, доступ всё равно откроется', 'optional: if it fails, access still opens'), ST.acc.lang) +
      '</div>' +
+     /* The stock web password is its OWN field: the tool signs in there first. It used to share «Новый пароль root»,
+        and whoever typed a really new password was refused (BE3600, 10.12.2026). */
+     Fld('webpw', T('Пароль от заводской веб-морды', 'Stock web interface password'), ST.acc.web,
+         T('Тот, с которым вы входите на http://' + esc(ST.ip) + '. Его задают при первой настройке роутера, часто таким же, как пароль Wi-Fi.',
+           'The one you sign in with at http://' + esc(ST.ip) + '. It is set during the first router setup, often the same as the Wi-Fi password.'),
+         'password') +
      /* Правило формы — ДО отказа, а не в нём: агент проверяет форму раньше первого шага (правило одно с панелью). */
      Fld('newpw', T('Новый пароль root', 'New root password'), ST.acc.pw,
-         T('8–64 символа: латиница, цифры и знаки, без пробелов и кириллицы. Задам его сразу после открытия доступа — ' +
-           'прежний знать не нужно.',
-           '8–64 characters: Latin letters, digits and symbols, no spaces, no Cyrillic. I will set it right after access ' +
-           'is open — the old one is not needed.'), 'password') +
+         T('8–64 символа: латиница, цифры и знаки, без пробелов и кириллицы. Придумайте новый: задам его сразу после ' +
+           'открытия доступа.',
+           '8–64 characters: Latin letters, digits and symbols, no spaces, no Cyrillic. Make up a new one: I will set it ' +
+           'right after access is open.'), 'password') +
      '<div class="wzgap">' +
      Note(T('Открытие доступа — <b>вмешательство в прошивку роутера</b>. Оно обратимо, но делается на ваш страх и ' +
             'риск, и перед ним нужна резервная копия заводской прошивки.',
@@ -933,8 +939,10 @@ scr('access', {step: 1, t: Lbl('Доступ к роутеру', 'Access to the 
         {t: function(){ return accWay() === 'open' ? T('Открыть доступ', 'Open access') : T('Проверить пароль', 'Check the password'); },
          act: 'accgo', k: 'pri'}],
  enter: function(){
-   var i = document.getElementById('newpw');
-   if (i) i.addEventListener('keydown', function(e){ if (e.key === 'Enter') act('accgo', document.querySelector('#acts [data-act="accgo"]')); });
+   ['webpw', 'newpw'].forEach(function(id){
+     var i = document.getElementById(id);
+     if (i) i.addEventListener('keydown', function(e){ if (e.key === 'Enter') act('accgo', document.querySelector('#acts [data-act="accgo"]')); });
+   });
  }});
 
 /* Открытие доступа встроено: утилита (её агент качает сам, в проекте её нет) снимает резервную копию прошивки и включает
@@ -1185,9 +1193,11 @@ function showFacts(f){
           : {mk: 'wr', t: T('Интернет на роутере', 'Internet on the router'),
              d: T('панель встанет, но компоненты качать будет неоткуда',
                   'the panel will install, but there will be nowhere to fetch components from'), v: T('нет', 'no')},
-    f.dns ? null : {mk: 'wr', t: T('DNS на роутере не резолвит', 'DNS on the router does not resolve'),
+    f.dns === true ? null : f.dns === false ? {mk: 'wr', t: T('DNS на роутере не резолвит', 'DNS on the router does not resolve'),
                     d: T('маршрут есть, имена не разрешаются — GitHub будет недоступен',
-                         'the route works but names do not resolve — GitHub will be unreachable'), v: T('нет', 'no')},
+                         'the route works but names do not resolve — GitHub will be unreachable'), v: T('нет', 'no')}
+                  : {mk: 'wr', t: T('DNS не проверен', 'DNS not checked'),
+                     d: T('Вы можете запустить проверку ещё раз', 'You can run the check again'), v: '—'},
     f.installed ? {mk: 'wr', t: T('Панель уже стоит', 'The panel is already installed'),
                    d: T('это обновление, а не установка с нуля', 'this is an update, not a fresh install'),
                    v: f.version || '?'}
@@ -2323,6 +2333,7 @@ document.addEventListener('input', function(e){
   var t = e.target;
   if (!t || !t.id) return;
   if (t.id === 'newpw' && CUR === 'access') ST.acc.pw = t.value;
+  else if (t.id === 'webpw' && CUR === 'access') ST.acc.web = t.value;
   else if (t.tagName === 'INPUT' && t.type !== 'checkbox') ST.draft[CUR + ':' + t.id] = t.value;
 });
 /* Плитки, двери и сегменты — узлы с ролью кнопки: Enter и пробел нажимают их так же, как щелчок (у настоящей
@@ -2482,7 +2493,7 @@ function accessRun(){
       stepsEl = document.getElementById('accsteps'), acts = document.getElementById('acts');
   /* Сюда пришли без формы (её гард — у «Открыть доступ» на экране «Доступ»): задание не стартуем, отправляем к ней. */
   if (!ST.acc.pw) return go('access');
-  var body = {ip: ST.ip, backup: ST.acc.bak !== false, lang: !!ST.acc.lang, rootpw: ST.acc.pw};
+  var body = {ip: ST.ip, backup: ST.acc.bak !== false, lang: !!ST.acc.lang, rootpw: ST.acc.pw, webpw: ST.acc.web};
   /* Пока идёт — кнопок нет: уходить некуда, работа уже на роутере. */
   actsSet('');
   stepsEl.innerHTML = Rows([{mk: 'run', t: T('Запускаю…', 'Starting…'),
@@ -2494,8 +2505,9 @@ function accessRun(){
       /* Порт открыт — факт задания; пробы после F5 нет, и выдумывать её нельзя: поиск роутера нарисовал бы «никто не
          отвечает» при открытом SSH (ревью шага 8b, круг 3). */
       if (ST.probe) ST.probe.ssh = true;
-      /* Пароль сделал своё — в памяти вкладки ему больше делать нечего. */
+      /* Пароли сделали своё — в памяти вкладки им больше делать нечего. */
       ST.acc.pw = '';
+      ST.acc.web = '';
       /* Какой пароль спрашивать дальше — знает ТОЛЬКО агент, и он же говорит (`pw_set`).
          Утилита пароль со stdin не читает: после неё на роутере `root`, и меняет его на
          введённый уже агент — но лишь там, где утилита доступ и открывала. На роутере, где
@@ -2525,11 +2537,11 @@ function accessRun(){
             /* Единственная стадия, на которой прошивку ещё НЕ ТРОГАЛИ: форму пароля агент
                проверяет до первого шага (правило одно с панелью, второй копии в браузере
                не заводим). Назвать её обязательно — иначе отказ читается как поломка. */
-            rootpw: T('пароль', 'password')}[r.stage] || ''}]);
+            rootpw: T('пароль', 'password'), webpw: T('пароль веб-морды', 'web password')}[r.stage] || ''}]);
       /* «Назад» — к форме со всем набранным (поправить пароль), «Повторить» — те же значения: шаги идемпотентны.
-         Отказ ПО ФОРМЕ пароля (`rootpw`) детерминирован: повтор с тем же паролем — тот же отказ по кругу. Там главная —
+         Отказ ПО ПАРОЛЮ (`rootpw` — форма, `webpw` — веб-морда не приняла) детерминирован: повтор с тем же паролем — тот же отказ по кругу. Там главная —
          «Назад» к форме, а повтора нет (ревью шага 8b). */
-      var fixPw = r.stage === 'rootpw';
+      var fixPw = r.stage === 'rootpw' || r.stage === 'webpw';
       actsSet('<button class="btn ' + (fixPw ? 'pri' : 'gh') + '" data-go="access" data-bk="1">' + T('Назад', 'Back') + '</button>' + SP +
         (fixPw ? '' : '<button class="btn pri" data-act="reaccess">' + T('Повторить', 'Try again') + '</button>'));
     }
@@ -2562,6 +2574,8 @@ var SAID = {
       'This does not block the installation: you can continue with the old password and change it later.'), 'info') + '</div>' : '') +
     (d.lines && d.lines.length ? '<div class="wzgap">' + Log('wzlog') + '</div>' : ''); },
   mismatch: function(){ return Note(T('Пароли не совпадают — наберите заново.', 'The passwords do not match — type them again.'), 'warn'); },
+  noweb: function(){ return Note(T('Введите пароль от заводской веб-морды — без входа в неё доступ не открыть.',
+    'Enter the stock web interface password — access cannot be opened without signing in there.'), 'warn'); },
   nopw: function(){ return Note(T('Задайте новый пароль root — иначе после открытия доступа войти будет нечем.',
     'Set a new root password — otherwise there will be nothing to sign in with once access is open.'), 'warn'); }
 };
@@ -2646,6 +2660,8 @@ function act(name, node){
     /* Пустой пароль пропускать нельзя: утилита оставляет роутер с паролем `root`, который
        знает весь интернет, и мастер меняет его СРАЗУ после открытия доступа (это делает
        агент, а не утилита — она пароль со stdin не читает вовсе). Гард как у rootpw/panelpw. */
+    /* The web password is asked first (it stands first); with SSH already open the tool may do without it. */
+    if (!ST.acc.web && !(ST.probe && ST.probe.ssh)){ say('noweb'); var wp = document.getElementById('webpw'); if (wp) wp.focus(); return; }
     if (!ST.acc.pw){ say('nopw'); var np = document.getElementById('newpw'); if (np) np.focus(); return; }
     /* Открытие доступа встроено — уводим на экран с живым логом, задание стартует там. */
     return go('access-run');

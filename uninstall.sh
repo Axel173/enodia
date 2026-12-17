@@ -82,6 +82,8 @@ un_source daemon-lib.sh
 # Ожидание xtables-лока: ipt-lib.sh подменяет команду `iptables` и добавляет `-w`. Лок занят
 # чужим кроном ⇒ без ожидания правило МОЛЧА не встаёт. Нет файла — прежний путь байт-в-байт.
 un_source ipt-lib.sh
+# Load the staged layout before ct-lib can look in a damaged installation.
+_pbr_only=1; un_source ip-lib.sh; unset _pbr_only
 un_source ct-lib.sh
 # The standalone uninstaller also runs against older installations without this library verb.
 command -v ipt_device_queue_specs >/dev/null 2>&1 || ipt_device_queue_specs() { sed -nr '/^-A POSTROUTING -s [0-9.]+(\/32)? -p (tcp|udp) (-m (tcp|udp) )?--dport 443 -m connbytes (--connbytes 1:8 --connbytes-mode packets --connbytes-dir original|--connbytes-dir original --connbytes-mode packets --connbytes 1:8) -m mark ! --mark 0x40000000(\/0x40000000)? -j NFQUEUE --queue-num 212( --queue-bypass)?$/p'; }
@@ -410,7 +412,7 @@ EOF
 rule_drop() {
     _rm="$1"; _rp="$2"; shift 2
     _ri=0
-    while [ "$_ri" -lt 20 ] && ip rule show 2>/dev/null | grep -q "$_rp"; do
+    while [ "$_ri" -lt 20 ] && ip rule show 2>/dev/null | grep -qE "$_rp"; do
         _ri=$((_ri+1)); _n=$((_n+1))
         [ "$_rm" = del ] || break        # в режиме подсчёта хватает одного факта
         ip rule del "$@" 2>/dev/null || break
@@ -470,6 +472,17 @@ sweep_run() {        # $1 = count|del ; $2 = keep → цепочки ПАНЕЛ�
     # ТОЧНЫМ селектором. Слепое `ip rule del table 200` (и тем более `table main`!) унесло бы чужую
     # строку, появись такая в прошивке: в стоке AX3600 ни 200, ни 192.168.33.0/24 не упоминаются —
     # проверено грепом по /etc, но полагаться на это у соседних моделей нельзя.
+    # Outside TABLES. An interrupted update may have lost mark-core itself.
+    if ip rule show 2>/dev/null | grep -qE '^11[67]:[[:space:]]+from all fwmark 0x[1-7]'; then
+        for _km in 1 2 3 4 5 6 7; do
+            for _suffix in /0xffffffff "$PBR_SUFFIX"; do
+                _show=$_suffix
+                [ "$_suffix" != /0xffffffff ] || _show='(/0xffffffff)?'
+                rule_drop "$1" "^117:[[:space:]]*from all fwmark 0x$_km$_show (unreachable|7)[[:space:]]*$" fwmark "0x$_km$_suffix" unreachable pref 117
+                rule_drop "$1" "^116:[[:space:]]*from all fwmark 0x$_km$_show iif lo (lookup|table) (main|254)[[:space:]]*$" fwmark "0x$_km$_suffix" iif lo lookup main pref 116
+            done
+        done
+    fi
     rule_drop "$1" "$GUEST_RULE_SHOW"   $GUEST_RULE_DEL
     rule_drop "$1" "$GUEST_BYPASS_SHOW" $GUEST_BYPASS_DEL
     rule_drop "$1" "$GUEST_DNS_SHOW"    $GUEST_DNS_DEL
@@ -506,6 +519,11 @@ step_hosts() {
 #     пережившие удаление штамп/лок встречают ПЕРЕустановку: heal увидит свой бутовый лок и
 #     пропустит первый прогон, склейка dnsmasq — штамп «пары не менялись» и пропустит сборку.
 step_nfq_platform() {
+    if [ -f "$ENODIA_DIR/speed-cap.sh" ] && ! sh "$ENODIA_DIR/speed-cap.sh" teardown >> "$REPORT" 2>&1; then
+        set_state FAIL
+        log "Не удалось снять ограничение скорости. Проверьте очереди и повторите."
+        return 1
+    fi
     # Finalize after consumers and daemons stopped, before deleting a live mount's source.
     [ -f "$ENODIA_DIR/nfq-platform.sh" ] || return 0
     _unp=release; [ "$1" != full ] || _unp=remove
@@ -531,6 +549,7 @@ step_ram() {         # $1 = full → вместе с логами и снимк�
             case "$_rf" in "${PJ_ROOT:-}"|"${PJ_FENCE:-}") continue ;; esac
             [ "$_rf" = "$SELF" ] && continue     # мы ИЗ него сейчас и читаемся (busybox дочитывает по ходу)
             case "$UN_HERE/" in "$_rf/"*) continue ;; esac   # The PC owns the package workspace and removes it after this command.
+            if [ "$_rf" = "${IMG_ROOT:-/tmp/enodia-img}" ] && grep -q " ${_rf}/" "${ENODIA_MOUNTS:-${MOUNTS:-/proc/mounts}}" 2>/dev/null; then continue; fi
             rm -rf "$_rf" 2>/dev/null; _rn=$((_rn+1))
         done
     done
@@ -547,7 +566,13 @@ step_ram() {         # $1 = full → вместе с логами и снимк�
 # форкался на каждую пару «каталог × демон» для каждого процесса — 18 форков на процесс, а снятие зовёт функцию до 12 раз: на
 # роутере с полутора сотнями процессов это десятки тысяч форков, стенд под общей нагрузкой шёл 400 с вместо 46 (замер 24.09.2026).
 # Критерий прежний — полный путь бинаря и пробел за ним; pid печатается один раз, даже если совпало несколько пар.
+img_holders_pids() {   # live processes holding a mounted or detached squashfs-xz image
+    command -v img_procs_from_ls >/dev/null 2>&1 || return 0
+    _ihp_p=${UN_PROC:-/proc}
+    ls -l "$_ihp_p"/[0-9]*/exe 2>/dev/null | img_procs_from_ls "$_ihp_p" | awk '{ print $1 }'
+}
 daemons_pids() {      # $1 = дополнительные демоны (только purge, см. DAEMONS_PURGE)
+    _un_ihp=" $(img_holders_pids | tr '\n' ' ') "
     for _pp in /proc/[0-9]*; do
         [ -r "$_pp/cmdline" ] || continue
         _cl="$(tr '\0' ' ' 2>/dev/null < "$_pp/cmdline") "
@@ -557,7 +582,17 @@ daemons_pids() {      # $1 = дополнительные демоны (толь
                 case "$_cl" in *"$_dp/$_db "*) _dh=1 ;; esac
             done
         done
-        [ "$_dh" = 1 ] && echo "${_pp#/proc/}"
+        if [ "$_dh" = 0 ]; then
+            _dir_img=${IMG_ROOT:-/tmp/enodia-img}
+            for _db in $DAEMONS $1; do
+                case "$_cl" in *"$_dir_img/$_db/$_db "*) _dh=1 ;; esac
+            done
+        fi
+        _dpid="${_pp#/proc/}"
+        if [ "$_dh" = 0 ]; then
+            case "$_un_ihp" in *" $_dpid "*) _dh=1 ;; esac
+        fi
+        [ "$_dh" = 1 ] && echo "$_dpid"
     done
     return 0
 }
@@ -622,6 +657,25 @@ step_daemons() {      # $1 = дополнительные демоны (толь
     for _if in $IFACES; do ip link del "$_if" 2>/dev/null; done
     rm -rf /var/run/amneziawg /var/run/wireguard 2>/dev/null   # stale UAPI-сокеты
     log "Демонов остановлено: $_n; интерфейсы сняты."
+}
+
+# 2b. Образы squashfs-xz (/tmp/enodia-img/*): размонтируем ПОСЛЕ демонов и ДО удаления файлов.
+step_img_unmount() {
+    _siu_root=${IMG_ROOT:-/tmp/enodia-img}
+    _siu_mf=${ENODIA_MOUNTS:-${MOUNTS:-/proc/mounts}}
+    _siu_had=0
+    grep -q " ${_siu_root}/" "$_siu_mf" 2>/dev/null && _siu_had=1
+    if command -v img_unmount_all >/dev/null 2>&1; then
+        img_unmount_all >/dev/null 2>&1 || :
+    elif [ -r "$_siu_mf" ]; then
+        for _siu_mp in $(awk -v p="${_siu_root}/" 'substr($2, 1, length(p)) == p { print $2 }' "$_siu_mf" 2>/dev/null); do
+            umount "$_siu_mp" 2>/dev/null || umount -l "$_siu_mp" 2>/dev/null || :
+            rmdir "$_siu_mp" 2>/dev/null || :
+        done
+        rmdir "$_siu_root" 2>/dev/null || :
+    fi
+    [ "$_siu_had" = 0 ] || log "Образы бинарей размонтированы ($_siu_root)."
+    return 0
 }
 
 # 3. Cron. Наши строки узнаются по ПУТИ (`cron_ours`: бутстрап или каталог кода) — перечислять скрипты
@@ -1310,6 +1364,11 @@ step_verify() {      # $1 = дополнительные демоны (как у
     fi
     _dl=$(daemons_pids "$1")
     [ -n "$_dl" ] && _left="$_left демоны($(echo "$_dl" | tr '\n' ',' | sed 's/,$//'))"
+    if grep -q " ${IMG_ROOT:-/tmp/enodia-img}/" "${ENODIA_MOUNTS:-${MOUNTS:-/proc/mounts}}" 2>/dev/null; then
+        _left="$_left образы(${IMG_ROOT:-/tmp/enodia-img})"
+    fi
+    _ih=$(img_holders_pids)
+    [ -n "$_ih" ] && _left="$_left образы-держатели($(echo "$_ih" | tr '\n' ',' | sed 's/,$//'))"
     # Строку панели, оставленную намеренно, считать «не снятым» нельзя: иначе честная деактивация
     # подписывалась бы вердиктом FAIL, а человек шёл искать несуществующий недоснятый хвост.
     if [ "$2" = keep ]; then _cn=$(cron_ours /etc/crontabs/root 2>/dev/null | grep -vcF "$CRON_PANEL")
@@ -1417,14 +1476,18 @@ cmd_deactivate() {
     un_gate "деактивация" || return 4
     : > "$REPORT"
     set_state RUNNING
-    # НАМЕРЕНИЕ — ТЕМ ЖЕ ФЛАГОМ, ЧТО У ТУМБЛЕРА (`vpn-toggle.sh off` пишет его так же и так же первым). Без
-    # него после деактивации шапка панели не знала, что VPN выключили НАМЕРЕННО: правил и демона нет,
-    # флага нет ⇒ «VPN включён, но не везёт» — поломка там, где человек сам всё снял. С флагом шапка
-    # говорит «выключен вами», а её тумблер — это `vpn_on`, то есть и есть обещанное «включить обратно
-    # отсюда же» (он же возвращает расписание: `cron-restore`). Сторож и heal с флагом тоже молчат.
+    # Publish the same intent as the panel toggle before teardown so the watchdog and heal do not
+    # revive the VPN. The panel toggle still brings back the rules and schedule via cron-restore.
     mkdir -p "$ENODIA_STATE" 2>/dev/null
     : > "$ENODIA_STATE/.vpn-deactivated" || { set_state FAIL; return 1; }
-    date +%s > "$ENODIA_STATE/.vpn-off" 2>/dev/null
+    if command -v lbl_commit_out >/dev/null 2>&1; then
+        lbl_commit_out "$ENODIA_STATE/.vpn-off" date +%s
+    else
+        date +%s > "$ENODIA_STATE/.vpn-off" 2>/dev/null
+    fi &&
+        _off_token=$(stat -c '%Y:%s:%i' "$ENODIA_STATE/.vpn-off" 2>/dev/null) &&
+        ENODIA_DIR="$ENODIA_DIR" ENODIA_STATE="$ENODIA_STATE" \
+            sh "$ENODIA_DIR/vpn-toggle.sh" off-note deactivate "$_off_token" >/dev/null 2>&1 || :
     # «ДОСТУП ДОМОЙ» ВКЛЮЧЁН — ЭТО НАСТРОЙКА, А НЕ ОБВЯЗКА. `vpn-server.sh down` гасит сервер и стирает флаг `server/.on` (для
     # тумблера панели это и есть «выключить»), а «включить обратно» (`heal.sh replay`) поднимает сервер только по флагу — после
     # деактивации телефон больше не заходил домой и после включения (ревью шага 6d). Демон и правила снимаем, флаг возвращаем.
@@ -1446,6 +1509,7 @@ cmd_deactivate() {
     # оставленное намеренно вернулось бы строкой «НЕ СНЯТО».
     step_sweep keep     # то, что владелец не снял (его может не быть — ранние версии)
     step_daemons
+    step_img_unmount
     step_nfq_platform || return 1
     step_sets
     step_cron keep
@@ -1553,6 +1617,7 @@ cmd_purge() {
     step_rules
     step_sweep keep     # PANEL_WAN* stays alive until step_panel succeeds (WAN HTTPS verdict)
     step_daemons        # panel-tls stays alive until step_panel succeeds (HTTPS :8443 verdict)
+    step_img_unmount
     step_nfq_platform full || return 1
     step_sets
     step_cron keep      # panel cron stays intact until step_panel succeeds (survives reboot on FAIL)
@@ -1579,6 +1644,7 @@ cmd_purge() {
     step_panel_finish
     step_sweep
     step_daemons "$DAEMONS_PURGE"
+    step_img_unmount
     step_cron
     step_dnsmasq
     step_fwzone         # ДО вердикта: он про uci-след спрашивает (и только purge — см. шаг 4b)

@@ -50,7 +50,7 @@
 # имя, а «тот же ли это гость, что вчера» вопрос не к нам.
 #
 # Вербы:
-#   json (деф.) — один срез для панели: {"ok":1,"n":N,"sta":[…]}
+#   json (деф.) — один срез для панели: {"ok":1,"n":N,"sta":[…],"wired":[…]}
 #   tsv         — то же плоским текстом (диагностика, dump.sh)
 
 ENODIA_DIR="${ENODIA_DIR:-/data/usr/app/enodia}"
@@ -202,21 +202,29 @@ ws_stream() {
     # пропускало CR ручной правки в JSON (ревью 27.09.2026).
     if [ -f "$ENODIA_DIR/dev-names.sh" ]; then printf '###NAMES###\n'; sh "$ENODIA_DIR/dev-names.sh" list 2>/dev/null; fi
     printf '###STA###\n'
-    printf '%s\n' "$1"
+    # An empty scan has no station rows. Printing a blank record would produce invalid JSON.
+    [ -z "$1" ] || printf '%s\n' "$1"
 }
 
 cmd_json() {
+    # Keep the Wi-Fi result contract for its other callers. Wired evidence is independent.
+    _wired=null
+    if [ -f "$ENODIA_DIR/lan-links.sh" ] && [ -f "$ENODIA_DIR/router-lib.sh" ]; then
+        . "$ENODIA_DIR/router-lib.sh"
+        . "$ENODIA_DIR/lan-links.sh"
+        _wired=$(lan_links_json) || _wired=null
+    fi
     if ! command -v wlanconfig >/dev/null 2>&1; then
         # Честная причина вместо пустого списка: панель обязана отличать «никого нет в эфире»
         # от «спросить нечем» (другая модель роутера, урезанная прошивка).
-        printf '{"ok":0,"err":"no-wlanconfig","n":0,"sta":[]}\n'
+        printf '{"ok":0,"err":"no-wlanconfig","n":0,"sta":[],"wired":%s}\n' "$_wired"
         return 0
     fi
     _raw=$(ws_collect)
     _cnt=$(printf '%s\n' "$_raw" | grep -c . 2>/dev/null || true)
     [ -n "$_cnt" ] || _cnt=0
     _body=$(ws_stream "$_raw" | ws_emit json)
-    printf '{"ok":1,"n":%s,"sta":[%s]}\n' "$_cnt" "$_body"
+    printf '{"ok":1,"n":%s,"sta":[%s],"wired":%s}\n' "$_cnt" "$_body" "$_wired"
 }
 
 cmd_tsv() {

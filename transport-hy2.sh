@@ -244,6 +244,7 @@ set_direct_dns() {
     # оставлял `mangle OUTPUT -d 1.1.1.1/8.8.8.8 -j MARK 0x1` жить после релинквиша.
     for d in "$DNS1" "$DNS2"; do
         iptables -t mangle -D OUTPUT -d "$d" -j MARK --set-mark $FWMARK 2>/dev/null
+        iptables -t mangle -D OUTPUT -d "$d" -j MARK --set-mark $FWMARK$PBR_SUFFIX 2>/dev/null
     done
     if doh_apply_dns direct; then return 0; else [ "$?" = 1 ] || return 1; fi
     dns_upstream_put "$DNS1" "$DNS2"
@@ -343,7 +344,8 @@ start_daemons() {
     fi
     if ! proc_alive "$HEV_PID"; then
         log "запускаю hev (tun2socks)…"
-        daemon_exec_nofile start-stop-daemon -S -b -m -p "$HEV_PID" -x "$HEV" -- "$HEV_YAML"
+        _hy2_hev_yaml=$(hev_main_yaml "$HEV_YAML") || { log "не удалось записать конфиг hev"; return 1; }
+        daemon_exec_nofile start-stop-daemon -S -b -m -p "$HEV_PID" -x "$HEV" -- "$_hy2_hev_yaml"
     fi
     daemon_wait_dev "$HEV_PID" hev 6 "$TUN" || {
         log "tun $TUN не создан: $DAEMON_WAIT_WHY. Лог hev:"; tail -n 15 "$HEV_LOG" 2>/dev/null; return 1; }
@@ -632,6 +634,7 @@ cmd_health() {
 # Под `[ -f ]`: провалившийся `.` убил бы весь плагин (вместе с ОСНОВНОЙ несущей) из-за отсутствия
 # слотового слоя. Нет файла ⇒ деградация по контракту: слот-вербы отвечают «не умею» (код 2).
 if [ -f "$ENODIA_DIR/slot-tun-lib.sh" ]; then . "$ENODIA_DIR/slot-tun-lib.sh"; else SLOT_LIB_MISSING=1; fi
+command -v hev_main_yaml >/dev/null 2>&1 || hev_main_yaml() { printf '%s\n' "$1"; }
 slot_lib_ok() { [ -z "$SLOT_LIB_MISSING" ] && return 0
     echo "[hy2] слот-слой недоступен: нет $ENODIA_DIR/slot-tun-lib.sh — обновите скрипты" >&2; return 1; }
 # Сверка «порт держит НАШ pid» нужна и ОСНОВНОМУ пути (socks_ours в шапке), а единственная
