@@ -1,15 +1,15 @@
 ---
 title: VPN and split tunneling for Xiaomi routers on stock firmware
 description: >-
-  AmneziaWG, Xray (VLESS), Hysteria2, WARP, ByeDPI and Zapret on Xiaomi BE3600, BE6500, BE7000, BE10000 and AX3600
+  AmneziaWG, Xray (VLESS), Hysteria2, TrustTunnel, WARP over MASQUE, Proton VPN, ByeDPI and Zapret on Xiaomi BE3600, BE6500, BE7000, BE10000 and AX3600
   without flashing OpenWrt. Blocked sites go through the VPN, the rest goes direct; managed from a web panel.
 ---
 
 # VPN and split tunneling for Xiaomi routers — without OpenWrt
 
-**Enodia** is a free, open-source project for Xiaomi routers **on stock firmware**. Blocked sites go through your VPN
-server or open without any server at all, all other traffic goes direct at your ISP's full speed. Everything is
-configured in a web panel on the router itself; no reflashing needed.
+**Enodia** is a free, open-source project for Xiaomi routers **on stock firmware**. You can send blocked sites through
+a VPN or try opening them without a VPN server. Other traffic goes direct. You manage Enodia from the router's web panel
+without installing OpenWrt.
 
 <video class="clip" autoplay loop muted playsinline preload="metadata" poster="../media/overview-en.jpg"
        aria-label="The Enodia web panel: VPN status, traffic and where it goes">
@@ -37,12 +37,13 @@ The project has been run and worked on these models with stock firmware:
 - **Split tunneling.** Only the sites and services you choose go through the VPN — by domains, subnets, geo
   categories and rule groups, separately for devices and Wi-Fi networks. The rest goes direct.
 - **Several protocols:** [AmneziaWG](protocols.md#amneziawg), [Xray (VLESS, Reality)](protocols.md#xray),
-  [Hysteria2](protocols.md#hysteria2), [WARP](protocols.md#warp) — and bypassing blocks without a server of your own:
+  [Hysteria2](protocols.md#hysteria2), [TrustTunnel](protocols.md#trusttunnel), [WARP](protocols.md#warp), and bypassing blocks without a server of your own:
   [ByeDPI](protocols.md#byedpi) and [Zapret](protocols.md#zapret).
-- **Up to six additional exits** through other servers: one site through the Netherlands, another through Finland.
-- **Subscriptions and Amnezia Premium:** servers from one link, 3x-ui included, updated on a schedule.
-- **Watchdog:** restarts the tunnel, switches to a backup server, emails you about failures. If the VPS is down, the
-  home does not lose the internet.
+- **Up to 12 additional exits** through other servers. Choose different exits for different sites or devices.
+- **Subscriptions** update on a schedule, including 3x-ui. **Amnezia Premium** requests keys only when you ask.
+- **[Free connections](features.md#free-connections):** WARP over AmneziaWG or MASQUE, Proton VPN Free, and server search from a public list.
+- **The watchdog** tries to restore the VPN or switch to a backup server. If both attempts fail, the router can send
+  traffic direct when allowed. Email alerts are available.
 - **Home access**, **encrypted DNS**, **ad blocking**, **access schedules for children**, **traffic by device** —
   [all features](features.md).
 

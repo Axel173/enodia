@@ -1,0 +1,44 @@
+#!/bin/sh
+# Keep the gate in Core so an absent optional owner has an explicit answer.
+_cgid=${0%/web/cgi-bin/*}; [ "$_cgid" = "$0" ] && _cgid=
+if [ -n "$_cgid" ] && [ -f "$_cgid/cgi-paths.sh" ]; then . "$_cgid/cgi-paths.sh"; fi
+if [ -f "$ENODIA_DIR/totp.sh" ]; then
+	TOTP_LIB=1; . "$ENODIA_DIR/totp.sh"
+	command -v pw_verify >/dev/null 2>&1 || {
+		echo "Status: 403 Forbidden"; echo "Content-Type: application/json; charset=utf-8"
+		echo "Cache-Control: no-store"; echo ""
+		printf '{"ok":false,"need_login":true,"msg":"totp.sh старее формы входа (обновите панель)"}\n'; exit 0; }
+	totp_gate_deny
+else
+	echo "Status: 403 Forbidden"; echo "Content-Type: application/json; charset=utf-8"
+	echo "Cache-Control: no-store"; echo ""
+	printf '{"ok":false,"need_login":true,"msg":"totp.sh не установлен (обновите панель)"}\n'; exit 0
+fi
+echo "Content-Type: application/json; charset=utf-8"
+echo "Cache-Control: no-store"
+echo ""
+
+ENODIA_DIR=${ENODIA_DIR:-/data/usr/app/enodia}
+ENODIA_STATE=${ENODIA_STATE:-/data/usr/app/enodia-state}
+export ENODIA_DIR ENODIA_STATE
+umask 077
+fail() { printf '{"ok":false,"error":"%s","err":"%s"}\n' "$1" "$1"; exit 0; }
+[ -f "$ENODIA_DIR/modules-lib.sh" ] || fail module_absent
+. "$ENODIA_DIR/modules-lib.sh"
+mod_code_installed mod-dns-tools && [ -f "$ENODIA_DIR/dns-fwd.sh" ] || fail module_absent
+case "$REQUEST_METHOD" in
+    GET)
+        case "$QUERY_STRING" in
+            geo=*) exec sh "$ENODIA_DIR/dns-fwd.sh" geo "${QUERY_STRING#geo=}" ;;
+            *) exec sh "$ENODIA_DIR/dns-fwd.sh" list ;;
+        esac ;;
+    POST) ;;
+    *) fail invalid ;;
+esac
+case "$CONTENT_TYPE" in application/x-www-form-urlencoded*) ;; *) fail invalid ;; esac
+case "$CONTENT_LENGTH" in ''|*[!0-9]*) fail invalid ;; esac
+[ "$CONTENT_LENGTH" -gt 0 ] && [ "$CONTENT_LENGTH" -le 524288 ] || fail limit
+# Pass the complete request by descriptor. No form data in process arguments. The
+# child owns the switch until commit even if uhttpd kills the waiting parent.
+[ -s /tmp/enodia-panel-token ] || fail token
+head -c "$CONTENT_LENGTH" | sh "$ENODIA_DIR/dns-fwd.sh" post "$CONTENT_LENGTH" 5>&-

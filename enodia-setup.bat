@@ -74,7 +74,7 @@ if errorlevel 1 pause
 goto done
 
 :cli
-%PYEXE% "%~dp0enodia.py" --cli
+%PYEXE% "%~dp0enodia.py" --cli %2 %3 %4 %5
 if errorlevel 1 pause
 goto done
 

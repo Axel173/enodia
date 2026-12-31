@@ -1,0 +1,49 @@
+#!/bin/sh
+# uhttpd's .gz interpreter serves precompressed assets as gzip or decoded identity.
+f="$1"
+[ -n "$f" ] || f="$PATH_TRANSLATED"
+[ -n "$f" ] || f="$SCRIPT_FILENAME"
+
+if ! { [ -f "$f" ] && command exec 3< "$f" && [ -f "/proc/$$/fd/3" ]; } 2>/dev/null; then
+	printf 'Status: 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\n\r\nnot found\n'
+	exit 0
+fi
+
+case "$f" in
+	*.js.gz) mime='application/javascript; charset=utf-8' ;;
+	*.css.gz) mime='text/css; charset=utf-8' ;;
+	*) mime='application/octet-stream' ;;
+esac
+
+# Only code-versioned filenames (*-<CODE>.{js,css}.gz) are immutable; stock uhttpd drops If-None-Match.
+cache='no-cache'
+base=${f##*/}
+case "$base" in
+	*-[0-9]*.js.gz|*-[0-9]*.css.gz)
+		ver=${base%.gz}; ver=${ver%.*}; ver=${ver##*-}
+		case "$ver" in ''|*[!0-9]*) ;; *) cache='public, max-age=31536000, immutable' ;; esac ;;
+esac
+
+# uhttpd adds chunked framing to interpreter responses. It owns the message length.
+printf 'Content-Type: %s\r\nVary: Accept-Encoding\r\nCache-Control: %s\r\n' "$mime" "$cache"
+if printf '%s\n' "$HTTP_ACCEPT_ENCODING" | awk '
+	BEGIN { RS=","; FS=";" }
+	function trim(s) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s }
+	{
+		coding=tolower(trim($1))
+		if (coding != "gzip" && coding != "x-gzip") next
+		q=1
+		for (i=2; i<=NF; i++) {
+			p=tolower(trim($i))
+			if (p !~ /^q[[:space:]]*=/) continue
+			sub(/^q[[:space:]]*=[[:space:]]*/, "", p)
+			q=(p ~ /^(0(\.[0-9]?[0-9]?[0-9]?)?|1(\.0?0?0?)?)$/) ? p+0 : 0
+		}
+		if (q>0) found=1
+	}
+	END { exit !found }'; then
+	printf 'Content-Encoding: gzip\r\n\r\n'
+	exec cat <&3
+fi
+printf '\r\n'
+exec zcat <&3

@@ -7,7 +7,7 @@ site_name: Enodia
 site_url: https://axel173.github.io/enodia/
 site_description: >-
   VPN и раздельная маршрутизация для роутеров Xiaomi на стоковой прошивке (BE3600, BE6500, BE7000, BE10000, AX3600):
-  AmneziaWG, Xray/VLESS, Hysteria2, WARP, ByeDPI и Zapret, настройка в веб-панели.
+  AmneziaWG, Xray/VLESS, Hysteria2, TrustTunnel, WARP, ByeDPI и Zapret, настройка в веб-панели.
 site_author: Axel173
 repo_url: https://github.com/Axel173/enodia
 repo_name: Axel173/enodia
@@ -71,7 +71,7 @@ plugins:
           build: true
           site_description: >-
             VPN and split tunneling for Xiaomi routers on stock firmware (BE3600, BE6500, BE7000, BE10000, AX3600):
-            AmneziaWG, Xray/VLESS, Hysteria2, WARP, ByeDPI and Zapret, managed from a web panel.
+            AmneziaWG, Xray/VLESS, Hysteria2, TrustTunnel, WARP, ByeDPI and Zapret, managed from a web panel.
           nav_translations:
             Главная: Home
             Установка: Installation

@@ -3,7 +3,95 @@
 Формат — по мотивам [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версионирование — [SemVer](https://semver.org/lang/ru/): `MAJOR.MINOR.PATCH`.
 
-## [Не выпущено]
+## [2.0.0] — 2026-12-31
+
+### Добавлено
+
+- **Отдельные компоненты вместо одного набора.** В «Роутер → Компоненты» вы сами выбираете, какие протоколы и функции держать на роутере. Настройки снятых компонентов сохраняются и возвращаются после повторной установки.
+- **Составы «Лёгкий» и «Полный».** При первой установке мастер предлагает «Лёгкий» или «Полный» состав, а обновление с 1.x сохраняет все прежние функции. Переключить состав и доставить программу можно позже в «Компонентах».
+- **Обновление переживает отключение питания.** Если посреди обновления пропадёт свет, роутер сам вернёт прежнюю версию. Если он не смог восстановиться сам, запустите мастер с компьютера: он починит систему и сохранит настройки.
+- **Выбор языка панели.** При установке можно выбрать «Только русский» или «Русский + English», чтобы лишний перевод не занимал место на флеше. Переключить язык можно позже в «Роутер → Компоненты».
+- **Освобождение памяти при заполненном флеше.** Ненужные компоненты теперь снимаются в «Компонентах», даже если свободного места на роутере не осталось. Zapret ставится и удаляется вместе с другими компонентами за один раз.
+- **Надёжное восстановление из резервной копии.** Восстановление теперь идёт на роутере в фоне, поэтому закрытая вкладка его не прервёт, а итог останется на экране архива и в журнале. Новые задачи и устройства «Доступа домой» из архива приходят выключенными, чтобы вы проверили их перед запуском.
+- **Адреса провайдера и VPN рядом.** На «Обзоре» в одной строке видно, с каким адресом вы выходите напрямую и с каким через VPN. Если файл выбранного сервера пропал, «Обзор» об этом предупредит.
+- **Меньше нагрузки на роутер и панель.** Роутер тратит меньше процессора и реже пишет на флеш при обычной работе, а фоновые вкладки панели не опрашивают его зря. Панель занимает меньше памяти и открывается быстрее.
+- **Защита от подбора пароля и 2FA.** При серии неверных паролей роутер замедляет вход в панель. После серии неверных кодов 2FA пароль придётся ввести заново.
+- **Безопаснее профили подписок и AmneziaWG.** Роутер отсекает опасные настройки в профилях Xray из подписок. Адреса туннелей AmneziaWG больше не могут перекрыть вашу домашнюю сеть.
+- **Запасной источник владельца IP (`ip-api.com`).** Если основные сервисы в «Что запрашивает» не ответили, роутер спросит `ip-api.com`. Этот запрос идёт без шифрования, под списком об этом сказано.
+- **До 12 дополнительных выходов.** Устройствам, сайтам и группам можно назначить разные подключения. Для каждого выхода можно выбрать запасной путь. Число одновременных подключений зависит от свободной памяти.
+- **WARP через MASQUE.** Добавьте отдельный компонент для подключения к Cloudflare через HTTP/2 или HTTP/3. Его можно выбрать основным VPN или дополнительным выходом.
+- **Поиск более быстрого WARP.** В «WARP от Cloudflare» режим «Самый быстрый» сравнивает доступные адреса по скорости загрузки. Если замеры не показали достаточного выигрыша, роутер оставит прежний адрес. Там же можно ввести ключ WARP+.
+- **Proton VPN Free.** Откройте «Серверы и конфиги», выберите AmneziaWG и добавьте файл WireGuard из своего аккаунта Proton. Роутер найдёт рабочий путь, проверит 170 бесплатных серверов Proton в разных странах и покажет те, что отвечают у вас. Искать можно и только напрямую, без дополнительных выходов. Маскировку, с которой провайдер пропускает Proton, роутер подбирает сам. Роутер хранит файл Proton и результаты. Серверы можно проверить снова, отфильтровать по стране и отсортировать по столбцам. В списке видны IP-адреса. Можно сравнить отклик и скорость и сохранить понравившийся. Ключ Proton работает только с одним сервером одновременно.
+- **Бесплатные серверы.** Кнопка «Найти серверы» на экране «Серверы и конфиги» проверяет открытый список. Скорость каждого измеряется несколькими потоками сразу, поэтому результат близок к настоящему. Серверы, которые нельзя проверить по сертификату, отмечены в списке: брать их или нет, решаете вы. Выбранные серверы можно сохранить.
+- **Amnezia Premium вручную.** Роутер обращается к Amnezia только по вашей команде. На подписку можно выбрать до трёх подключений по странам (до двух протоколов на страну, каждый занимает место). Между запросами действует пауза. При выборе новой страны прежний ключ может перестать работать.
+- **DNS для отдельных сайтов.** Выберите отдельный DNS для списка сайтов. Кнопка «Проверить» покажет, какое правило применяется. В правилах сайтов можно писать имена кириллицей.
+- **Пауза и перерывы.** Поставьте интернет для устройства на паузу с его карточки. В «Расписаниях доступа» можно задать обязательные перерывы после заданного времени в интернете.
+- **Правила для одного устройства.** Назначьте отдельный маршрут для сайта или гео-категории в карточке устройства. Панель объясняет, почему лимит скорости недоступен. Лимиты скачивания и отдачи через VPN проверены на Wi-Fi 5 ГГц у BE7000.
+- **Сети Wi-Fi и подсети.** В разделе «Сеть» видно, какие сети включены, какие скрыты и к какой сети вы подключены. Подсети можно дать имя в панели.
+- **Новая раскладка экранов.** Серверы, рейтинг, выходы и устройства «Доступа домой» теперь в плотных таблицах с сортировкой, у сервера сразу виден адрес. Серверы AmneziaWG и Hysteria2, как и Xray, можно сгруппировать по подпискам. На широких экранах стало меньше пустого места, на телефоне списки короче.
+
+### Исправлено
+
+- **Резерв серверов не работал в 1.7.0.** Если основной сервер перестал отвечать, сторож снова переключает Xray и Hysteria 2 на запасной. TrustTunnel теперь ждёт ответа сервера перед переключением.
+- **Выбранный сервер AmneziaWG остаётся.** Если выбрать сервер, пока работает другой протокол, а потом перейти на AmneziaWG, сторож в режиме возврата больше не переключает роутер на прежний основной сервер.
+- **Подключение AmneziaWG с первого раза.** Если сервер молчит в начале подключения, роутер сам пробует соединиться с другого порта. Раньше такое подключение могло зависнуть и отмениться.
+- **Проверка серверов рядом с двумя выходами.** На роутерах с 400 МБ памяти, например AX3600, проверка сервера и поиск WARP отвечали «не хватает памяти», если вместе с основным VPN работали два выхода. Теперь они запускаются, а выходы продолжают работать.
+- **Ссылки VLESS и Trojan с XHTTP.** Роутер больше не теряет дополнительные параметры (`extra`) из таких ссылок и подписок. Из-за этого часть серверов отвечала ошибкой 400. Обновите подписку или вставьте ссылку заново.
+- **Возврат в VPN после сбоя.** После аварийного перехода на прямое соединение Xray и Hysteria 2 снова сами находят рабочий сервер. Раньше после такого сбоя туннель не поднимался сам.
+- **Шифрованный DNS при зависании туннеля.** Если VPN-сервер замолчал при включённом ODoH через туннель, сайты сразу продолжают открываться без паузы. Если новую настройку DNS не удалось сохранить, роутер оставляет прежнюю рабочую.
+- **Кнопка «Отключить VPN» в «Удалении».** Отключение VPN больше не обрывается на первом шаге и снимает правила до конца. После повторного включения сторож больше не шлёт ложных тревог.
+- **Проводная сеть на BE6500.** Переключатель TSO мог обрывать проводную сеть на BE6500 и похожих моделях. Теперь он там не меняет сами порты: пакеты нарезает процессор роутера. Обновление сбросит старую настройку. Если по кабелю скачивание через VPN заметно медленнее, чем по Wi-Fi, выключите TSO в «Сеть → Параметры сети». Если кабель перестал работать ещё до обновления, перезагрузите роутер.
+- **Бэкап: сервер через другой выход.** Подключение сервера через другой выход теперь сохраняется при восстановлении бэкапа на чистую систему.
+- **Имена и список устройств.** Имена устройств теперь совпадают в «Устройствах», «Кто грузит канал» и «Трафике». Устройства со стороны провайдера больше не попадают в список вашей домашней сети.
+- **Отклик экрана «Обновление».** После запуска обновления или отката панель сразу подтверждает, что роутер принял команду. Если роутер замолчал на время перезапуска, панель спокойно ждёт его возвращения.
+- **Мастер при неполной установке.** Мастер больше не принимает оставшиеся настройки за рабочую систему. Если панель установлена без пароля, он прямо пишет об этом и предлагает задать пароль.
+- **Xray и Hysteria2 при загруженном сервере.** Роутер дольше ждёт ответа, поэтому реже принимает занятый сервер за неработающий и зря не уходит на запасной.
+- **Расписания доступа.** На роутерах без утилиты conntrack, например AX3600, закрытие доступа теперь прерывает и уже открытые соединения проводных устройств.
+- **Удаление сайтов и отмена импорта.** Пакетное удаление сайтов применяет правила за один раз. Импорт можно отменить, даже если его вкладка была закрыта.
+
+### Added (EN)
+
+- **Individual components instead of one bundle.** In “Router → Components”, you choose which protocols and features to keep on the router. Settings of removed components stay saved and return when you install them again.
+- **“Lite” and “Full” presets.** On a fresh install, the wizard offers “Lite” or “Full”, while updating from 1.x keeps all your features. You can switch presets and add programs later in “Components”.
+- **Updates survive a power cut.** If power fails mid-update, the router restores the previous version on startup. Otherwise, run the computer setup wizard to repair the system and keep your settings.
+- **Panel language choice.** During setup, choose “Russian only” or “Russian + English” so unused translations take no flash space. You can switch or add English later in “Router → Components”.
+- **Removing components on full flash.** You can now remove unneeded components in “Components” even when no free flash space is left. Zapret installs and removes together with other components in one step.
+- **Reliable backup restore.** Restore now runs on the router in the background, so closing the tab does not stop it, and the result stays on the backup screen and in the event log. New tasks and “Home access” devices arrive switched off until you enable them.
+- **ISP and VPN addresses side by side.** One line on the Overview shows the address you use directly and the one you use through the VPN. The Overview also warns you if the selected server's file has gone missing.
+- **Lighter load on router and panel.** Routine checks use less CPU and write to flash less often, while background browser tabs pause polling. The panel takes less space and opens faster.
+- **Brute-force protection for login and 2FA.** Repeated wrong passwords slow down panel login. Repeated wrong 2FA codes reset the session and ask for the password again.
+- **Safer subscription profiles and AmneziaWG addresses.** The router blocks unsafe settings in Xray profiles from subscriptions. AmneziaWG tunnel addresses can no longer overlap your home network.
+- **Fallback IP owner lookup (`ip-api.com`).** When the main services in “What the device requests” do not reply, the router asks `ip-api.com`. This request is not encrypted, and a note under the list says so.
+- **Up to 12 additional exits.** Assign different connections to devices, sites or groups. You can choose a fallback for each exit. The number of simultaneous connections depends on available memory.
+- **WARP over MASQUE.** Add a separate component to connect to Cloudflare over HTTP/2 or HTTP/3. Use it as your main VPN or as an additional exit.
+- **Search for a faster WARP address.** Under “WARP from Cloudflare”, “Fastest” compares the download speeds of available addresses. If the tests find no clear improvement, the router keeps the old address. You can also enter a WARP+ licence key there.
+- **Proton VPN Free.** Open “Servers & configs”, choose AmneziaWG and add a WireGuard file from your Proton account. The router finds a working path, checks 170 free Proton servers in different countries and shows the ones that respond from your network. You can also search over the direct connection only, without additional exits. The router finds the masking your provider lets through to Proton by itself. The router keeps the Proton file and results. Recheck servers, filter by country and sort by column. The list shows IP addresses. Compare response time and speed, then save the one you like. A Proton key works with one server at a time.
+- **Free servers.** “Find servers” under “Servers & configs” checks a public list. Speed is measured over several streams at once, so the result is close to what you will really get. Servers whose certificate cannot be verified are marked in the list, and you decide whether to use them. Save the servers you choose.
+- **Manual Amnezia Premium requests.** The router contacts Amnezia only when you ask. Pick up to three connections by country per subscription (up to two protocols per country, each counted separately). Requests are spaced out. Choosing a new country may stop an earlier key from working.
+- **DNS for specific sites.** Choose a separate DNS server for a list of sites. “Check” shows which rule applies. You can enter Cyrillic names in site rules.
+- **Pause and take breaks.** Pause internet access for a device from its card. Under “Access schedules”, you can require a break after a set time online.
+- **Rules for individual devices.** Set a route for a specific site or geo category from a device card. The panel explains when speed limits are unavailable. Download and VPN upload limits have been tested on BE7000's 5 GHz Wi-Fi.
+- **Wi-Fi networks and subnets.** The Network section shows which networks are on or hidden and which one you are connected to. You can name a subnet in the panel.
+- **New screen layout.** Servers, ranking, exits and Home access devices are now compact sortable tables, and each server shows its address. AmneziaWG and Hysteria2 servers can now be grouped by subscription, like Xray. Wide screens have less empty space, and lists are shorter on phones.
+
+### Fixed (EN)
+
+- **Backup failover broke in 1.7.0.** When the main server stops answering, the watchdog again switches Xray and Hysteria 2 to a backup one. TrustTunnel now waits for a server reply before routing traffic.
+- **Your AmneziaWG server stays selected.** If you pick a server while another protocol is running and then switch to AmneziaWG, the watchdog in return mode no longer moves the router back to the previous main server.
+- **AmneziaWG connects the first time.** If a server stays silent at the start, the router tries again from another port. Previously such a connection could hang and be cancelled.
+- **Server checks beside two exits.** On routers with 400 MB of RAM, such as AX3600, server checks and the WARP search answered “not enough memory” when two exits ran next to the main VPN. They now start, and the exits keep working.
+- **VLESS and Trojan links with XHTTP.** The router no longer drops the additional settings (`extra`) from such links and subscriptions, which made some servers answer with error 400. Refresh the subscription or paste the link again.
+- **Returning to VPN after an outage.** After an emergency fallback to direct mode, Xray and Hysteria 2 find a working server on their own again. Previously the tunnel did not come back by itself after such an outage.
+- **Encrypted DNS on a stalled tunnel.** With ODoH over the tunnel, sites keep opening if the VPN server goes silent. If a new DNS setting fails to save, the router keeps the old one.
+- **“Turn the VPN off” in Removal.** Turning VPN off no longer cuts itself short and clears all routing rules. Re-enabling VPN afterward no longer triggers false watchdog alerts.
+- **Wired LAN on BE6500.** The TSO toggle could break wired LAN on BE6500 and similar models. It no longer changes the ports there: the router's CPU splits the packets instead. The update resets the old setting. If downloads over the VPN are noticeably slower on a cable than over Wi-Fi, turn TSO off in “Network → Network settings”. If wired LAN was already down before the update, reboot the router.
+- **Backup: server via another exit.** Routing a server via another exit now survives restoring a backup onto a fresh install.
+- **Device names and home device list.** Device names now match across “Devices”, live load, and “Traffic”. Neighbours on the ISP side no longer show up in your home network list.
+- **Clearer status on the Update screen.** After you start an update or rollback, the panel immediately confirms the router accepted it. If the router restarts, the panel waits calmly for it to return.
+- **Setup wizard on partial installs.** The wizard no longer mistakes leftover settings for a working system. When the panel has no password yet, it says so clearly and offers to set one.
+- **Xray and Hysteria2 with a busy server.** The router waits longer for an answer, so it is less likely to take a busy server for a dead one and switch to a backup for nothing.
+- **Access schedules.** On routers without the conntrack tool, such as AX3600, closing access now also cuts the open connections of wired devices.
+- **Deleting sites and undoing an import.** Deleting a batch of sites applies the rules in one go. You can undo an import after closing its tab.
 
 ## [1.7.0] — 2026-12-18
 

@@ -45,7 +45,7 @@ from contextlib import contextmanager
 
 # Версия PC-стороны проекта. Держится В СИНХРОНЕ с `version` в pyproject.toml и requirements.txt
 # (копии сознательные — uv-путь и pip-путь; разъезд ловит C35). См. CHANGELOG.md.
-PROJECT_VERSION = "1.7.0"
+PROJECT_VERSION = "2.0.0"
 
 # --- Зависимость paramiko (in-process SSH) — с авто-доустановкой ---
 # paramiko ОБЯЗАТЕЛЕН (in-process SSH). Если его нет — НЕ падаем молча с кодом 1: на
@@ -321,7 +321,9 @@ SETUP_FILES = ("enodia.py", "VERSION", "requirements.txt", "pyproject.toml",
 PKG_PATH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
 # Где пакет лежит на роутере до установки — ОЗУ (флеш 20 МБ, важен ПИК); префикс enodia- обязателен:
 # namespace /tmp общий со стоком.
-PKG_TMP = "/tmp/enodia-pkg-pc"
+PKG_TMP = "/tmp/enodia-pkg-pc"          # a PREFIX: every run stages in its own directory (App._new_pkg_dir)
+PKG_STALE_S = 1800                      # twice PKG_INSTALL_WAIT: nobody is still reading the outcome there
+PKG_LOCK = "/tmp/enodia-pkg-install.lock"   # pkg-install.sh::PI_LOCKD: its pid is the installer at work
 # Потолок ОЖИДАНИЯ установщика с ПК (не срок его жизни: он отцеплен и доработает сам). Замер BE7000 30.09.2026 — ~40–90 с вместе
 # с install.sh; накопитель вдесятеро медленнее флеша — отсюда запас. Вышел потолок — ПК говорит «ещё идёт» и ничего не трогает.
 PKG_INSTALL_WAIT = 900
@@ -361,6 +363,7 @@ BIN_NAMES = (
 )
 # Additional artifacts ship only for the listed userspace and CPU capabilities.
 BIN_ARCH_ONLY = {
+    "usque.user": ("arm64", "armv7"),
     "trusttunnel-client.user": ("arm64", "armv7"),
     "trusttunnel-client.sqfs.user": ("arm64", "armv7"),
 }
@@ -387,6 +390,8 @@ DEFAULT_ARCH = "arm64"
 #     ради чего роутер и настраивают: у части провайдеров raw.githubusercontent душат по SNI.
 # Итого ~0.4 МБ против ~15 МБ прежнего набора — и дистрибутив, и пик занятого флеша.
 BOOTSTRAP_BINS = ("byedpi.user", "nfqws.user", "hev.user")
+# The code module each of them serves. The router decides (install.sh drops the unneeded ones); this copy only spares the upload.
+BOOTSTRAP_MODULES = {"byedpi.user": "proto-byedpi", "nfqws.user": "proto-zapret", "hev.user": "shared-socks-tun"}
 
 
 def _shq(v):
@@ -397,8 +402,9 @@ def _shq(v):
 
 def _sh_tt_running(plugin: str) -> str:
     return (
-        f"if grep -q '^    running)' {plugin} 2>/dev/null; then "
+        f"if grep -qE '^[[:space:]]*running\\)' {plugin} 2>/dev/null; then "
         f"sh {plugin} running >/dev/null 2>&1; "
+        f"elif [ ! -f {plugin} ]; then false; "
         f"else {SH_CARRIER_ROUTE} && "
         "netstat -ltn 2>/dev/null | grep -q '127[.]0[.]0[.]1:10808[[:space:]]'; fi"
     )
@@ -533,6 +539,14 @@ def bootstrap_verdict(arch):
     return out, bad
 
 
+def _wizard_asset_path(name):
+    direct = os.path.join(SCRIPT_DIR, "web", "assets", name)
+    if os.path.isfile(direct):
+        return direct
+    moved = os.path.join(SCRIPT_DIR, "router", "core", "panel", "web", "assets", name)
+    return moved if os.path.isfile(moved) else direct
+
+
 def payload_file(name):
     """Байты роутерного файла, который ПК читает сам (uninstall.sh, dump.sh, store-lib.sh): ИЗ ПАКЕТА — он и есть код,
     который стоит или встанет на роутер, и в архиве установщика исходников рядом нет (SETUP_FILES). Пакета нет (битый
@@ -544,7 +558,19 @@ def payload_file(name):
         with open(os.path.join(SCRIPT_DIR, name), "rb") as fh:
             return fh.read()
     except OSError:
-        return None
+        pass
+    rdir = os.path.join(SCRIPT_DIR, "router")
+    if os.path.isdir(rdir):
+        parts = name.replace("\\", "/").lstrip("/").split("/")
+        for dpath, _, _ in os.walk(rdir):
+            cand = os.path.join(dpath, *parts)
+            if os.path.isfile(cand):
+                try:
+                    with open(cand, "rb") as fh:
+                        return fh.read()
+                except OSError:
+                    return None
+    return None
 
 
 def _package_probe():
@@ -570,7 +596,8 @@ def _package_probe():
             return {"error": L("Пакет кода не собрался: ", "The code package did not build: ") + tail}
     try:
         with open(os.path.join(where, PKG_RELEASE), "rb") as fh:
-            kv = dict(ln.split("=", 1) for ln in fh.read().decode("ascii", "replace").split("\n")
+            receipt = fh.read()
+            kv = dict(ln.split("=", 1) for ln in receipt.decode("ascii", "replace").split("\n")
                       if "=" in ln and not ln.startswith("SIG="))
     except OSError:
         return {"error": L(f"Рядом со скриптом нет {PKG_RELEASE} — архив неполный",
@@ -604,8 +631,10 @@ def _package_probe():
         with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as tf:
             members = tf.getmembers()
             names = {m.name for m in members}
-            vf = tf.extractfile("VERSION") if "VERSION" in names else None
-            vtxt = vf.read().decode("utf-8", "replace") if vf else ""
+            vtxt = (tf.extractfile("VERSION").read().decode("utf-8", "replace")
+                    if "VERSION" in names and tf.getmember("VERSION").isreg() else "")
+            catalog = (tf.extractfile("modules-lib.sh").read().decode("utf-8", "replace")
+                       if "modules-lib.sh" in names and tf.getmember("modules-lib.sh").isreg() else "")
     except (tarfile.TarError, OSError, EOFError):
         return {"error": L(f"{pkg} не читается как архив", f"{pkg} cannot be read as an archive") + again}
     bad = [m.name for m in members
@@ -620,9 +649,45 @@ def _package_probe():
         return {"error": L(f"Версия внутри {pkg} не та, что в {PKG_RELEASE}",
                            f"The version inside {pkg} is not the one in {PKG_RELEASE}") + again}
     sizes = [x.size for x in members]
+    mod_sizes = {}
+    profile_sizes = {}
+    core_paths = set()
+    rows = re.search(r"^MOD_FILES='([^']*)'$", catalog, re.M)
+    if rows:
+        for row in rows[1].splitlines():
+            fields = row.split("|")
+            if len(fields) == 4 and fields[2].isdigit():
+                mod_sizes[fields[0]] = mod_sizes.get(fields[0], 0) + int(fields[2])
+                if fields[0] == "core":
+                    core_paths.add(fields[1])
+    meta = re.search(r"^MOD_META='([^']*)'$", catalog, re.M)
+    if meta and mod_sizes:
+        modules = {}
+        for row in meta[1].splitlines():
+            fields = row.split("|")
+            if len(fields) == 5:
+                modules[fields[0]] = (fields[1].split(), fields[3] == "1")
+        base_bytes = mod_sizes.get("core", 0) + sum(
+            member.size for member in members if member.name in ("modules-lib.sh", "update-manifest.txt"))
+        for preset in ("full", "lite"):
+            for language in ("ru", "en"):
+                selected = {mid for mid, (_, lite) in modules.items()
+                            if mid != "lang-en" and (preset == "full" or lite)}
+                if language == "en" and "lang-en" in modules:
+                    selected.add("lang-en")
+                pending = list(selected)
+                while pending:
+                    deps, _ = modules.get(pending.pop(), ([], False))
+                    for dep in deps:
+                        if dep not in selected:
+                            selected.add(dep)
+                            pending.append(dep)
+                profile_sizes[f"{preset}_{language}"] = base_bytes + sum(mod_sizes.get(mid, 0) for mid in selected)
+    core_big = max((m.size for m in members if m.name in core_paths), default=0)
     return {"path": os.path.join(where, pkg), "version": kv.get("VERSION", ""), "code": rcode, "size": len(blob),
             "files": len(members), "raw_kb": (sum(sizes) + 1023) // 1024, "big_kb": (max(sizes) + 1023) // 1024,
-            "blob": blob}
+            "blob": blob, "receipt": receipt, "module_sizes": mod_sizes, "profile_sizes": profile_sizes,
+            "core_big_kb": (core_big + 1023) // 1024}
 
 
 def detect_router_arch(router):
@@ -820,6 +885,19 @@ def ask_secret(prompt):
 # кириллицу не берёт, да и раскладка на телефоне подводит ⇒ можно задать пароль, которым потом
 # не войти. Второй копии правила не заводить — разъехавшиеся правила на двух входах мы уже чинили.
 PANEL_PW_RE = r"^[!-~]{8,64}$"
+def sh_no_password(web_ui):
+    """sh: prints «NOPASS yes» only when the router's own password owner says there is none (`web-ui.sh haspass`, code 1) —
+    then `web-ui.sh start` refuses and the installed panel is NOT running. A version without the verb, a failed probe
+    or no panel at all print nothing: the screens keep their usual text."""
+    return (f"grep -q 'haspass)' {web_ui} 2>/dev/null && {{ sh {web_ui} haspass >/dev/null 2>&1; "
+            '[ $? -eq 1 ] && echo "NOPASS yes"; }')
+
+
+def no_password_text():
+    return L(f"Панель установлена, но не запущена: пароль панели не задан. Задайте его: меню -> «{MENU_ACCESS}» -> пароль панели.",
+             "The panel is installed but not running: there is no panel password. Set it: menu -> panel access -> panel password.")
+
+
 def panel_pw_hint(root=False):
     """Требование к паролю панели. ФУНКЦИЯ, а не константа: язык мастера выбирается в
     рантайме, а модульная строка вычислилась бы один раз при импорте — всегда по-русски.
@@ -888,37 +966,6 @@ def has(text, *needles):
     return any(n in text for n in needles)
 
 
-def flush_local_dns():
-    # Кроссплатформенная замена `ipconfig /flushdns`. Это лишь УДОБСТВО на стороне
-    # ПК (чтобы старый DNS-ответ не залип в кэше после смены маршрута) — реальная
-    # маршрутизация/conntrack меняются на роутере. Best-effort: True, если сброс
-    # реально отработал; иначе тихо False (НЕ врём «сброшено»).
-    try:
-        if os.name == "nt":
-            subprocess.run(["ipconfig", "/flushdns"],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            return True
-        if sys.platform == "darwin":
-            rc = subprocess.run(["dscacheutil", "-flushcache"],
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
-            # killall -HUP mDNSResponder требует root — пробуем без sudo, не настаиваем.
-            subprocess.run(["killall", "-HUP", "mDNSResponder"],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            return rc == 0
-        # Linux: известные резолверы (любой успех = ок). Нет ни одного — обычно
-        # локального DNS-кэша и нет (glibc не кэширует), сбрасывать нечего.
-        for cmd in (["resolvectl", "flush-caches"], ["systemd-resolve", "--flush-caches"]):
-            try:
-                if subprocess.run(cmd, stdout=subprocess.DEVNULL,
-                                  stderr=subprocess.DEVNULL).returncode == 0:
-                    return True
-            except FileNotFoundError:
-                continue
-        return False
-    except Exception:
-        return False
-
-
 # ============================================================
 # Пароль root (keyring + фолбэк chmod-600 файл)
 # ============================================================
@@ -960,23 +1007,30 @@ def store_password(pw, host=None):
         except Exception as e:
             warn(L(f"Системное хранилище недоступно ({e}); сохраняю в файл chmod 600.",
                    f"The system store is unavailable ({e}); saving to a chmod 600 file instead."))
-    _save_password_file(pw)
+    _save_password_file(pw, host)
     return True
 
 
-def _save_password_file(pw):
+def _cred_file(host):
+    """The fallback file is per address too: one file for all routers lost the password of the first one."""
+    h = (host or "").strip()
+    return os.path.join(os.path.dirname(CRED_FILE), "cred-%s.dat" % h) if test_ip_string(h) else CRED_FILE
+
+
+def _save_password_file(pw, host=None):
+    path = _cred_file(host)
     if not os.path.isdir(CRED_DIR):
         os.makedirs(CRED_DIR, exist_ok=True)
     # base64 — не шифрование, а защита от случайного подглядывания; права 600 — основная мера.
     data = base64.b64encode(pw.encode("utf-8")).decode("ascii")
-    with open(CRED_FILE, "w", encoding="ascii") as f:
+    with open(path, "w", encoding="ascii") as f:
         f.write(data)
     try:
-        os.chmod(CRED_FILE, 0o600)
+        os.chmod(path, 0o600)
     except Exception:
         pass
-    ok(L(f"Пароль сохранён (файл chmod 600, {CRED_FILE})",
-         f"Password saved (chmod 600 file, {CRED_FILE})"))
+    ok(L(f"Пароль сохранён (файл chmod 600, {path})",
+         f"Password saved (chmod 600 file, {path})"))
 
 
 def get_stored_password(host=None):
@@ -984,7 +1038,10 @@ def get_stored_password(host=None):
     (`root@<ip>`), затем ОБЩАЯ легаси-запись (так хранили до 02.09.2026 — у кого один роутер,
     она и продолжает работать), затем совсем старая (`vpn-toggle`), затем файл-фолбэк.
     Перекладывать найденное в новое имя здесь НЕЛЬЗЯ: пароль ещё не проверен, а хранилище
-    правит только УДАЧНЫЙ вход (store_password у вызывающего)."""
+    правит только УДАЧНЫЙ вход (store_password у вызывающего).
+    The common entries belong to the router they were saved for (common_pw_host): the password of one router must not be sent
+    to another. No saved address yet: they are all we have."""
+    common = not (host or "").strip() or common_pw_host() in (None, host.strip())
     if _HAVE_KEYRING:
         try:
             acc = _kr_account(host)
@@ -992,17 +1049,18 @@ def get_stored_password(host=None):
                 pw = _keyring.get_password(KEYRING_SERVICE, acc)
                 if pw:
                     return pw
-            pw = _keyring.get_password(KEYRING_SERVICE, KEYRING_ACCOUNT)
+            pw = _keyring.get_password(KEYRING_SERVICE, KEYRING_ACCOUNT) if common else None
             if pw:
                 return pw
-            pw = _keyring.get_password(KEYRING_SERVICE_OLD, KEYRING_ACCOUNT_OLD)
+            pw = _keyring.get_password(KEYRING_SERVICE_OLD, KEYRING_ACCOUNT_OLD) if common else None
             if pw:
                 return pw
         except Exception:
             pass
-    if os.path.isfile(CRED_FILE):
+    path = next((p for p in (_cred_file(host), CRED_FILE if common else "") if os.path.isfile(p)), None)
+    if path:
         try:
-            with open(CRED_FILE, "r", encoding="ascii") as f:
+            with open(path, "r", encoding="ascii") as f:
                 raw = f.read().strip()
             return base64.b64decode(raw).decode("utf-8")
         except Exception as e:
@@ -1034,13 +1092,13 @@ def get_lan_subnet(ip):
     return ip.rsplit(".", 1)[0] + "."
 
 
-def load_router_host():
+def _setting_ip(key):
     if not os.path.isfile(SETTINGS_FILE):
         return None
     try:
         with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
             j = json.load(f)
-        ip = j.get("RouterIp")
+        ip = j.get(key)
         if ip and test_ip_string(ip):
             return ip
     except Exception:
@@ -1048,26 +1106,21 @@ def load_router_host():
     return None
 
 
+def load_router_host():
+    return _setting_ip("RouterIp")
+
+
+def common_pw_host():
+    """The router the common password entry was saved for: the first saved address. A later change of the address does not move it."""
+    return _setting_ip("LegacyIp") or load_router_host()
+
+
 def save_router_host(ip):
     if not os.path.isdir(CRED_DIR):
         os.makedirs(CRED_DIR, exist_ok=True)
+    legacy = common_pw_host() or ip
     with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
-        json.dump({"RouterIp": ip}, f)
-
-
-def get_my_lan_ip(router_ip):
-    # Трюк без зависимостей: UDP-«коннект» к роутеру (пакеты НЕ шлёт) и читаем
-    # локальный адрес сокета — это IP ЭТОГО ПК в сети роутера. Заменяет
-    # Get-NetIPAddress/Get-NetRoute (которых нет на Mac/Linux).
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            s.connect((router_ip, 9))
-            return s.getsockname()[0]
-        finally:
-            s.close()
-    except Exception:
-        return None
+        json.dump({"RouterIp": ip, "LegacyIp": legacy}, f)
 
 
 # Результат SSH-команды: текст (stdout+stderr, как plink 2>&1) + код возврата.
@@ -1410,14 +1463,57 @@ def test_router_reachable(host):
         return False
 
 
+def repair_full_text():
+    """What a repair may do besides repairing: with no trustworthy record of the selection the installer returns the full set, or Lite when that does not fit."""
+    return L("Если сведений о прежнем составе не осталось, вернутся все компоненты, а если они не поместятся — лёгкий набор и модули установленных программ. Лишнее снимете в «Компонентах».",
+             "If nothing is left to tell the previous set, all components come back, or, if they do not fit, the Lite set and the modules of the installed programs. Remove the extra ones in Components.")
+
+
+def router_refusal(line):
+    """The router's refusal for the person: its own words after our sentence. pkg-install.sh speaks Russian only; a refusal that needs
+    steps carries a stable key («СТОП: REPAIR_NO_SPACE: …»), and in English its numbers and its command are said in full."""
+    m = re.match(r"СТОП:\s*(?:([A-Z][A-Z_]+):\s*)?(.*)", line, re.S)
+    key, text = (m.group(1) or "", m.group(2)) if m else ("", line)
+    lead = L("Установщик на роутере отказался продолжать", "The installer on the router refused to continue")
+    nums = re.search(r"свободно (\d+) КБ, для восстановления нужно (\d+) КБ", text)
+    if WIZARD_LANG == "en" and key == "REPAIR_NO_SPACE" and nums:
+        cmd = re.search(r"rm -f '[^']+'", text)
+        how = f" with this command: {cmd.group(0)}" if cmd else ""
+        if cmd and "«Компоненты»" in text:
+            how += " (Components brings the program back later; if it is running, the space is freed after a reboot)"
+        elif cmd and "прежняя точка отката" in text:
+            how += " (the previous rollback point)"
+        return (f"{lead}: the repair needs {nums.group(2)} KB on the router and {nums.group(1)} KB is free. The panel does not work "
+                f"until the repair is done. Free up space over SSH{how}, then install again from this computer."
+                + ("" if cmd else " Do not delete the VPN programs there: they may be running or on standby, and without them the VPN stops working."))
+    return f"{lead} — СТОП: {text}"
+
+
+def _installer_stop_reason(lines):
+    """First 'СТОП: …' refusal line emitted by pkg-install.sh, without the [apply] tag."""
+    for ln in lines or ():
+        m = re.search(r"(?:^|\])\s*(СТОП:\s*.+)", str(ln))
+        if m:
+            return m.group(1).strip()
+    return ""
+
+
 # ============================================================
 # Приложение: состояние + действия + меню
 # ============================================================
 class App:
-    def __init__(self, force_install=False, force_manage=False, no_rollback=False):
+    def __init__(self, force_install=False, force_manage=False, no_rollback=False, host=None):
+        self.host_override = host      # `--host`: this run only, the saved address stays as it was
         self.router_ip = DEFAULT_ROUTER_IP
         self.lan_subnet = DEFAULT_LAN_SUBNET
         self.awg_state = "UNKNOWN"     # INSTALLED | FRESH | UNKNOWN
+        self._install_state = None     # FRESH | EXISTING | None (single owner for install runs)
+        self._install_state_err = ""
+        self._recovery_marker = None   # True | False | None (ENODIA_BOOT/.mod-recovery left by a DEAD transaction)
+        self._install_live = False     # the same marker, but its installer or component job is still at work
+        self._inst_err = ""            # last router refusal line (СТОП: …) from pkg-install.sh
+        self._uploaded_bs = None       # bootstrap paths uploaded by this run (scoped for _upload_undo)
+        self._last_install_skipped_bs = False
         self.unknown_reason = ""       # 'offline' | 'auth'
         self.router_summary = None     # список строк для шапки
         self.last_verify_carrier_up = False  # итог _verify_install: несущая поднялась?
@@ -1443,7 +1539,9 @@ class App:
             p = {"mode": "", "dir": ENODIA_DIR, "state": ENODIA_STATE, "bin": ENODIA_BIN}
             try:
                 out = self.router.get(
-                    f'[ -f {ENODIA_BOOT}/boot.sh ] && sh {ENODIA_BOOT}/boot.sh paths 2>/dev/null')
+                    f'[ -f {ENODIA_BOOT}/boot.sh ] && {{ sh {ENODIA_BOOT}/boot.sh paths 2>/dev/null; '
+                    f'for f in {ENODIA_BOOT}/.full-store {ENODIA_BOOT}/.store-cache {ENODIA_BOOT}/.mod-recovery '
+                    f'{ENODIA_STATE}/.bin-store {ENODIA_DIR}/heal.sh; do [ ! -e "$f" ] || exit 0; done; echo bare=1; }}')
             except Exception:
                 out = ""
             for line in (out or "").splitlines():
@@ -1453,6 +1551,9 @@ class App:
                     p["mode"] = val
                 elif key in ("dir", "state", "bin") and val.startswith("/"):
                     p[key] = val
+                elif key == "bare" and p["mode"] == "none":
+                    # A launcher alone, with no trace of a drive layout, is a leftover: a fresh router, not a lost drive.
+                    p.update(mode="", bare="bare")
             self._paths = p
         return self._paths
 
@@ -1560,6 +1661,10 @@ class App:
     def set_router_host(self, ip):
         if ip != self.router_ip:
             self.awg_state = "UNKNOWN"
+            self._install_state = None
+            self._recovery_marker = None
+            self._install_live = False
+            self._inst_err = ""
             self.unknown_reason = ""
         self.router_ip = ip
         sub = get_lan_subnet(ip)
@@ -1587,7 +1692,7 @@ class App:
     def initialize_router_host(self):
         # Первый запуск: спросить IP роутера (Enter = дефолт) и запомнить. Зачем: роутер
         # не всегда на .1 (бывает .100) — без этого скрипт стучался не туда.
-        saved = load_router_host()
+        saved = self.host_override or load_router_host()
         if saved:
             self.set_router_host(saved)
             return
@@ -1607,30 +1712,143 @@ class App:
         ok(f"Адрес роутера сохранён: {self.router_ip}")
 
     # ---- детект состояния роутера ----
-    def detect_awg_state(self):
-        # INSTALLED = на роутере есть НАША ПАНЕЛЬ (web-ui.sh + дерево web/). Прежде признаком был
-        # «switch-vpn.sh + конфиг/бинарь ЛЮБОГО транспорта», и после реформы это стало неверным
-        # ровно для типовой установки: панель стоит, транспорта нет ВООБЩЕ — а скрипт объявлял бы
-        # роутер свежим и предлагал ставить заново поверх рабочей системы. Судим по тому, что мы
-        # действительно ставим.
-        # Гард `-f`, а не `-x`: панель поднимают через `sh $D/web-ui.sh start` (короткие команды
-        # на роутере не работают — симлинков нет), значит бит исполнения ей не нужен ВООБЩЕ, и
-        # спрашивать про него — спрашивать не о том. Слетает он буднично: 15.08.2026 на BE7000
-        # так лежал clock-lib.sh — 644 после точечной заливки, единственный из 64. Цена
-        # ошибки здесь максимальна из всех мест этого класса: «панель не найдена» ⇒ предложение
-        # поставить систему ПОВЕРХ работающей. То же самое ниже, в TCFG сводки.
+    def in_recovery(self):
+        """True when the install-state probe saw $ENODIA_BOOT/.mod-recovery and nobody working under it."""
+        return bool(getattr(self, "_recovery_marker", False))
+
+    def _layout_unresolved(self):
+        """True when boot.sh paths did not resolve a layout (empty or missing drive)."""
+        return self.router_paths().get("mode", "") not in ("data", "bins", "full")
+
+    # Is the installer at work — asked of its lock and /proc alone: no library of anybody's tree is trusted with this question.
+    LOCK_WORKS = (
+        'pid_works() {\n'
+        '  _p=$(printf "%s" "$1" | tr -cd 0-9)\n'
+        '  [ -n "$_p" ] && [ -r "/proc/$_p/cmdline" ] &&\n'
+        "    tr '\\000' ' ' < \"/proc/$_p/cmdline\" 2>/dev/null | grep -qE '(pkg-install|packages)\\.sh'\n"
+        '}\n'
+        'lock_works() {\n'
+        '  [ -d "$1" ] || return 1\n'
+        '  _l=$(cat "$1/pid" 2>/dev/null)\n'
+        '  [ -n "$_l" ] || { sleep 1; _l=$(cat "$1/pid" 2>/dev/null); }\n'
+        '  pid_works "$_l"\n'
+        '}\n')
+
+    def probe_install_state(self):
+        """Single owner of 'FRESH' vs 'EXISTING' vs 'UNKNOWN' on the router,
+        plus the recovery marker ($ENODIA_BOOT/.mod-recovery) as a separate fact.
+        THE MARKER ITSELF MEANS «A TRANSACTION IS OPEN», NOT «IT BROKE»: every healthy install, update and
+        component job holds it for most of its run. So the same round asks who is alive (_install_live), and
+        only a marker without a worker is an interrupted update (in_recovery). `mod-recover.sh fence` is the
+        resident read-only answer, but a forward repair works under the OLD owner's marker and fence calls that
+        one dead — hence the pids in both installer locks and in the marker. The code tree is never sourced here:
+        it may be the one under repair, and a fresh router has none — the installer's lock is asked with or without the marker. mod-recover.sh in the lock is the router's own retry, not a worker.
+        A launcher that exists but names no layout leaves the flash defaults unproven: no FRESH from them.
+        Joins panel detection and installation markers (VERSION, panel files, module
+        catalog) in the CODE dir only: a removal that keeps the settings leaves
+        .code-modules in the state dir, and there is nothing to upgrade then. Any sign
+        of an installation or an existing recovery marker is EXISTING; only confirmed
+        absence of all signs with exit code 0 is FRESH; non-zero exit code or
+        unexpected output is UNKNOWN."""
+        self._recovery_marker = False
+        self._install_live = False
+        _rp = self.router_paths()
         probe = (
-            f'D={_shq(self.code_dir())}\n'
-            'if [ -f "$D/web-ui.sh" ] && [ -f "$D/web/index.html" ]; then\n'
-            '  echo INSTALLED\n'
+            f'D={_shq(_rp["dir"])}\n'
+            f'B={_shq(ENODIA_BOOT)}\n'
+            f'L={_shq(PKG_LOCK)}\n'
+            f'M={_shq(_rp.get("mode", "") or _rp.get("bare", ""))}\n'
+            + self.LOCK_WORKS +
+            '[ -r "/proc/$$/cmdline" ] || exit 3\n'
+            'if [ -f "$B/.mod-recovery" ]; then\n'
+            '  if { [ -f "$B/mod-recover.sh" ] && ENODIA_BOOT="$B" sh "$B/mod-recover.sh" fence >/dev/null 2>&1; } ||\n'
+            '     lock_works "$L" || lock_works "$B/.mod-recovery.lock" ||\n'
+            '     pid_works "$(sed -n "s/^pid=//p" "$B/.mod-recovery")"; then echo LIVE; else echo RECOVERY; fi\n'
+            'elif lock_works "$L" || lock_works "$B/.mod-recovery.lock"; then echo LIVE\n'
+            'fi\n'
+            'if [ -f "$D/VERSION" ] || [ -f "$D/web-ui.sh" ] || [ -f "$D/web/index.html" ] '
+            '|| [ -f "$D/modules-lib.sh" ] || [ -f "$D/update-manifest.txt" ]; then\n'
+            '  echo EXISTING\n'
+            'elif [ -z "$M" ] && [ -f "$B/boot.sh" ] && [ ! -f "$B/.mod-recovery" ]; then\n'
+            '  echo NOLAYOUT\n'
             'else\n'
             '  echo FRESH\n'
             'fi\n'
         )
-        out = self.router.run_script(probe, silent=True).out
-        if "INSTALLED" in out:
+        res = self.router.run_script(probe, silent=True)
+        if getattr(res, "code", 1) != 0:
+            self.paths_forget()
+            return "UNKNOWN"
+        lines = [ln.strip() for ln in (getattr(res, "out", "") or "").splitlines() if ln.strip()]
+        if lines == ["EXISTING"]:
+            return "EXISTING"
+        if lines == ["FRESH"]:
+            return "FRESH"
+        if lines in (["RECOVERY", "EXISTING"], ["RECOVERY", "FRESH"], ["RECOVERY"]):
+            self._recovery_marker = True
+            return "EXISTING"
+        if lines in (["LIVE", "EXISTING"], ["LIVE", "FRESH"]):
+            self._install_live = True
+            return "EXISTING"
+        # A worker is a worker even when the layout stayed unknown.
+        self._install_live = "LIVE" in lines
+        # Ask the launcher again next time: a cached empty answer would repeat this verdict for the whole session.
+        self.paths_forget()
+        return "UNKNOWN"
+
+    def _expected_install_state(self):
+        st = getattr(self, "_install_state", None)
+        if st in ("FRESH", "EXISTING"):
+            return st
+        awg = getattr(self, "awg_state", None)
+        if awg == "FRESH":
+            return "FRESH"
+        if awg == "INSTALLED":
+            return "EXISTING"
+        return None
+
+    def _confirm_install_state(self, phase, left):
+        """Re-probe fresh/existing state (and recovery marker) via the single owner right
+        before writes or installer launch. Returns 'FRESH' or 'EXISTING' only when confirmed
+        and unchanged; logs a clear ru/en error and returns None otherwise.
+        `left` says what this run has done so far — the caller knows, a common «nothing was written» lied after the upload."""
+        expected = self._expected_install_state()
+        expected_rec = getattr(self, "_recovery_marker", None)
+        now = self.probe_install_state()
+        if self._install_live:
+            msg = self.busy_text("pkg") + f" ({left})"
+            self._install_state_err = msg
+            err(msg)
+            return None
+        if now == "UNKNOWN":
+            msg = L(f"Не удалось подтвердить состояние установки на роутере ({phase}) — остановка, {left}",
+                    f"Could not confirm the installation state on the router ({phase}) — stopping, {left}")
+            self._install_state_err = msg
+            err(msg)
+            return None
+        if expected is not None and now != expected:
+            msg = L(f"Состояние установки на роутере изменилось ({expected} -> {now}, {phase}) — остановка, {left}; проверьте роутер снова",
+                    f"The installation state on the router changed ({expected} -> {now}, {phase}) — stopping, {left}; check the router again")
+            self._install_state_err = msg
+            err(msg)
+            return None
+        if expected_rec is not None and self._recovery_marker != expected_rec:
+            msg = L(f"Состояние восстановления на роутере изменилось ({phase}) — остановка, {left}; проверьте роутер снова",
+                    f"The recovery state on the router changed ({phase}) — stopping, {left}; check the router again")
+            self._install_state_err = msg
+            err(msg)
+            return None
+        self._install_state = now
+        self.awg_state = "INSTALLED" if now == "EXISTING" else "FRESH"
+        return now
+
+    def detect_awg_state(self):
+        # INSTALLED = any sign of an existing installation in the active dirs (via probe_install_state).
+        # Гард `-f`, а не `-x`: панель поднимают через `sh $D/web-ui.sh start`, бит исполнения не нужен.
+        st = self.probe_install_state()
+        if st == "EXISTING":
             return "INSTALLED"
-        if "FRESH" in out:
+        if st == "FRESH":
             return "FRESH"
         return "UNKNOWN"
 
@@ -1953,12 +2171,17 @@ printf 'OURMP %s\n' "${_ourmp:-/data}"
 _fd="$CODE_DIR"; while [ -n "$_fd" ] && [ ! -e "$_fd" ]; do _fd="${_fd%/*}"; done
 _destmp=$(_dfl "${_fd:-/}" | { read -r _t _a _m; printf '%s' "$_m"; })
 printf 'DESTMP %s\n' "${_destmp:-${_ourmp:-/data}}"
+[ -e "$CODE_DIR" ] || [ -L "$CODE_DIR" ] || echo CODEABSENT
 [ "$_destmp" = "${_ourmp:-/data}" ] && _destmp=""
 for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=$1; a=$2; sub(/^[0-9]+ [0-9]+ /, ""); printf "DISK %.1fM %.1fM %.0f%% %.0f %s\n",a/1024,t/1024,(t-a)*100/t,a,$0}'; done
+_fmp="${_destmp:-${_ourmp:-/data}}"
+awk -v p="$_fmp" '{m=$2; gsub(/\\040/," ",m); if((m=="/"||p==m||index(p,m "/")==1)&&length(m)>=n){n=length(m); fs=$3; op=$4}} END{if(fs!=""){raw=(fs=="ext4" || (fs=="ubifs" && index("," op ",",",compr=none,")>0)); if(raw) print "RAWFS", p}}' /proc/mounts 2>/dev/null
 { [ -f "$CODE_DIR/clean.sh" ] && sh "$CODE_DIR/clean.sh" ramlogs-list 2>/dev/null; } | while read -r p; do ls -l "$p" 2>/dev/null; done | awk '{s+=$5}END{printf "LOGS %d %d\n",(s+1023)/1024,NR}'
 """
         r = self.router.run_script(res_script, silent=True).out
         self.disk_free_kb = {}
+        self.disk_raw_mp = None
+        self.disk_code_absent = False
         # ИМЯ НАШЕГО ТОМА — ОТ РОУТЕРА, не литералом. Ключи disk_free_kb — точки монтирования, и
         # гард места ищет в них СВОЮ: на BE10000 она зовётся /data/usr, и поиск по «/data» дал бы
         # промах, то есть «место узнать не удалось — ставлю без проверки» ровно там, где флеш
@@ -1999,6 +2222,10 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
                     self.disk_free_kb[_mp] = int(p[4])
                 except ValueError:
                     pass
+            elif p[0] == "RAWFS" and len(p) >= 2:
+                self.disk_raw_mp = ln.strip().split(None, 1)[1]
+            elif p[0] == "CODEABSENT":
+                self.disk_code_absent = True
             elif p[0] == "LOGS" and len(p) >= 3:
                 cprint(L(f"Логи /tmp (наши): {p[1]} КБ в {p[2]} файл(ах)",
                          f"Our logs in /tmp: {p[1]} KB in {p[2]} file(s)"), C.GRAY)
@@ -2042,6 +2269,11 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
         # в панели, а протоколы она качает сама — проверять на ПК нечего, кроме того, что мы реально везём.
         section(L("Pre-flight проверки", "Pre-flight checks"))
         info(L(f"Папка скрипта: {SCRIPT_DIR}", f"Script directory: {SCRIPT_DIR}"))
+        self._install_state = None
+        self._install_state_err = ""
+        self._recovery_marker = None
+        self._install_live = False
+        self._inst_err = ""
         # КУДА СТАВИТЬ — спрашиваем заново: кэш путей живёт весь сеанс (у мастера — с экрана проверки, у меню — со старта), а
         # раскладку могли сменить из панели в соседней вкладке. С кэшем свежая установка шла бы по литералам флеша рядом с
         # системой, уехавшей на накопитель, или пакет ложился бы туда, откуда система уже ушла (ревью ветки pkg-update, круг 2).
@@ -2055,46 +2287,88 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
              f"{round(pk['size'] / 1024)} КБ (распакованным {pk['raw_kb']} КБ), размер и sha256 сошлись",
              f"Code package {pk['version']} (code {pk['code']}): {pk['files']} files, "
              f"{round(pk['size'] / 1024)} KB ({pk['raw_kb']} KB unpacked), size and sha256 match"))
+        psize = pk.get("profile_sizes")
+        if psize:
+            lk_ru, lk_en, fk_ru, fk_en = ((psize[k] + 1023) // 1024 for k in ("lite_ru", "lite_en", "full_ru", "full_en"))
+            info(L(f"Код на роутере (русский / английский): Lite {lk_ru} / {lk_en} КБ, Full {fk_ru} / {fk_en} КБ",
+                   f"Installed code (Russian / English): Lite {lk_ru} / {lk_en} KB, Full {fk_ru} / {fk_en} KB"))
         # Какой набор проверять — решает АРКА РОУТЕРА, а не наши догадки: на BE3600 нужен
         # bin/armv7/. Спрашиваем до проверки, иначе проверили бы не тот набор. Связи нет —
         # берём дефолт и молчим: честную ошибку про связь выдаст _preflight_remote ниже.
         arch = self.bin_arch()
         info(L(f"Архитектура роутера: {arch} -> набор bin/{arch}/",
                f"Router architecture: {arch} -> the bin/{arch}/ set"))
-        _bv_lines, bin_bad = bootstrap_verdict(arch)
-        for _bv_kind, _bv_text in _bv_lines:
-            {"warn": warn, "err": err, "ok": ok}[_bv_kind](_bv_text)
-        if bin_bad:
-            err(L("Бинарник(и) битые -- исправьте и перезапустите",
-                  "Some binaries are broken -- fix them and start again")); return False
         if not self._preflight_remote():
             return False
-        # Прежняя установка рядом — отказ ДО заливки. install.sh это тоже ловит, но там уже лежит
-        # привезённый payload: на 20-МБ флеше, где старая копия занимает свои мегабайты, заливка
-        # ради последующего «нельзя» способна добить место. Мастер спрашивает то же в wizard_facts.
-        if self.legacy_install_blocks():
+        # Decide fresh vs existing (and recovery marker) once via the single owner before
+        # storage/busy gates, write-test, resources, bootstrap validation, and space budgeting;
+        # stop on UNKNOWN with nothing written.
+        _st = self.probe_install_state()
+        self.awg_state = "INSTALLED" if _st == "EXISTING" else _st
+        self.unknown_reason = self.unknown_reason_from_router() if _st == "UNKNOWN" else ""
+        if self._install_live:
+            self._install_state_err = self.busy_text("pkg")
+            self.busy_err("pkg")
             return False
-        if self.store_install_blocks():
+        if _st == "UNKNOWN":
+            msg = L("Не удалось определить состояние установки на роутере — установка остановлена, ничего не записано",
+                    "Could not determine the installation state on the router — installation stopped, nothing was written")
+            self._install_state_err = msg
+            err(msg)
             return False
-        _busy = self.router_busy()
-        if _busy:
-            self.busy_err(_busy)
-            return False
+        self._install_state = _st
+        if self.in_recovery():
+            # Repair installs stage only in RAM and let the incoming installer resolve the
+            # real layout and emit its own refusal reason; do not block on guessed flash paths
+            # or source the tree under repair.
+            info(L("Предыдущее обновление было прервано — установка восстановит систему, настройки останутся",
+                   "The previous update was interrupted — the installation will repair the system, settings stay"))
+            info(repair_full_text())
+        else:
+            # Прежняя установка рядом — отказ ДО заливки. install.sh это тоже ловит, но там уже лежит
+            # привезённый payload: на 20-МБ флеше, где старая копия занимает свои мегабайты, заливка
+            # ради последующего «нельзя» способна добить место. Мастер спрашивает то же в wizard_facts.
+            if self.legacy_install_blocks():
+                return False
+            if self.store_install_blocks():
+                return False
+            _busy = self.router_busy()
+            if _busy:
+                self.busy_err(_busy)
+                return False
         ok(L("SSH работает", "SSH works"))
         writable, r = self.dir_writable()
         D, S, B = self.install_dirs()
         if not writable:
-            err(L(f"{D} / {S} / {B}: не записывается. Возможно SSH под не-root.",
-                  f"{D} / {S} / {B}: not writable. The SSH session may not be root."))
+            if self.in_recovery():
+                err(L("/tmp (ОЗУ): не записывается. Возможно SSH под не-root.",
+                      "/tmp (RAM): not writable. The SSH session may not be root."))
+            else:
+                err(L(f"{D} / {S} / {B}: не записывается. Возможно SSH под не-root.",
+                      f"{D} / {S} / {B}: not writable. The SSH session may not be root."))
             if r.strip():
                 cprint(r, C.GRAY)
             return False
-        ok(L(f"{D} (+ настройки, бинари) доступны для записи",
-             f"{D} (+ settings, binaries) are writable"))
+        if self.in_recovery():
+            ok(L("/tmp (ОЗУ) доступен для записи под root",
+                 "/tmp (RAM) is writable as root"))
+        else:
+            ok(L(f"{D} (+ настройки, бинари) доступны для записи",
+                 f"{D} (+ settings, binaries) are writable"))
         self.show_router_resources(L("Ресурсы роутера (до установки)", "Router resources (before installing)"))
-        # Only a current positive detection can relax the fresh-install space limits.
-        self.awg_state = self.detect_awg_state()
-        self.unknown_reason = self.unknown_reason_from_router() if self.awg_state == "UNKNOWN" else ""
+        if self.in_recovery():
+            info(L("Режим восстановления: бутстрап-бинари не везу — пакет едет только в ОЗУ",
+                   "Repair mode: skipping bootstrap binaries — staging the signed package in RAM only"))
+        elif self._skip_bootstrap():
+            info(L("Состав «Лёгкий» (новая установка): бутстрап-бинари не везу — протоколы ставятся из панели",
+                   "Lite preset (fresh install): skipping bootstrap binaries — protocols are installed from the panel"))
+        else:
+            _bv_lines, bin_bad = bootstrap_verdict(arch)
+            for _bv_kind, _bv_text in _bv_lines:
+                {"warn": warn, "err": err, "ok": ok}[_bv_kind](_bv_text)
+            if bin_bad:
+                err(L("Бинарник(и) битые -- исправьте и перезапустите",
+                      "Some binaries are broken -- fix them and start again")); return False
         if not self._check_data_space(dry, tight_ok):
             return False
         ok("Pre-flight OK")
@@ -2141,6 +2415,8 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
         ROUTER's, by its one owner stock-backup.sh — taken FROM THE PACKAGE and run before anything is installed (the script carries
         shims of its libraries), into the dirs the install will use. No copy of what it knows lives here (C1). `verb`: status | off.
         Returns the owner's one-line JSON as a dict, or None — no package, no answer, not JSON."""
+        if self.in_recovery():
+            return None
         data = payload_file("stock-backup.sh")
         if data is None or verb not in ("status", "off"):
             return None
@@ -2171,26 +2447,62 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
         return getattr(self, "disk_dest_mp", None) or getattr(self, "disk_our_mp", "/data")
 
     def dir_writable(self):
-        """Пишутся ли ВСЕ ТРИ наших каталога (мы там root или нет). Возвращает (bool, ответ).
-        Проба одна на обе стороны: консольный preflight и экран проверки в мастере.
+        """Check the destination ancestors without writing to flash.
 
-        Каталогов три, и проверять надо каждый: установка кладёт код в один, настройки во
-        второй, бинари в третий. Проба ОДНОГО каталога отвечала бы «места хватит, права
-        есть» — а спотыкалась установка уже на середине, когда откатывать нечего.
-        ПРОБА НИЧЕГО НЕ СОЗДАЁТ (ревью ветки pkg-update, круг 2): прежний `mkdir -p` трёх каталогов стоял ДО снимка «что было»
-        (_upload_all_files) — откат неудачной установки считал их прежними и не снимал никогда, а простой экран проверки при
-        системе на пропавшем накопителе растил на флеше пустых двойников. Каталога ещё нет — пишем в ближайшего СУЩЕСТВУЮЩЕГО
-        предка: права там и решают, создастся ли он. Проба живёт доли секунды, имя с префиксом enodia- (вне наших каталогов)."""
-        dirs = " ".join(_shq(d) for d in self.install_dirs())
+        `[ -w ]` alone says yes to root on a read-only file system (busybox test stops at stat), so the options of the
+        mount that holds the ancestor are asked too.
+        """
+        if self.in_recovery():
+            dirs, root_check = "/tmp", '[ "$(id -u)" = 0 ] || exit 1; '
+        else:
+            dirs, root_check = " ".join(map(_shq, self.install_dirs())), ""
         r = self.router.run(
-            f'for d in {dirs}; do a="$d"; while [ -n "$a" ] && [ ! -d "$a" ]; do a="${{a%/*}}"; done; '
-            f't="${{a:-}}/.enodia-write-test.$$"; touch "$t" 2>/dev/null && rm -f "$t" || {{ echo "нет записи: ${{a:-/}}"; exit 1; }}; '
-            f'done; echo ::WRITABLE::',
+            root_check +
+            f'for d in {dirs}; do a="$d"; while [ -n "$a" ] && [ ! -e "$a" ]; do a="${{a%/*}}"; done; '
+            '[ -d "${a:-/}" ] && [ -w "${a:-/}" ] || { echo "нет записи: ${a:-/}"; exit 1; }; '
+            # The longest mount point wins, a later line over an earlier one (an overmount); /proc/mounts writes a space
+            # of a drive label as \\040.
+            'o=$(awk -v p="${a%/}/" \'{ m=$2; gsub(/\\\\040/, " ", m); sub("/$", "", m); m=m "/"; '
+            'if (index(p, m) == 1 && length(m) >= n) { n=length(m); o=$4 } } END { print o }\' /proc/mounts 2>/dev/null); '
+            'case ",$o," in *,ro,*) echo "только чтение: ${a:-/}"; exit 1 ;; esac; '
+            'done; echo ::WRITABLE::',
             silent=True).out
         # Метка, а не «OK» подстрокой: отказ печатает путь, а метка тома бывает BOOKS/TOKEN (ревью ветки, круг 3).
         return ("::WRITABLE::" in r.splitlines()), r
 
-    def _payload_kb(self):
+    def _effective_preset(self, preset=None):
+        """Effective modular preset ('full' or 'lite') for fresh installs."""
+        p = preset if preset in ("full", "lite") else getattr(self, "install_preset", None)
+        if p not in ("full", "lite"):
+            p = os.environ.get("INSTALL_PRESET", "full")
+        return p if p in ("full", "lite") else "full"
+
+    def _effective_lang_en(self, preset=None, lang_en=None):
+        """Effective INSTALL_LANG_EN ('0' or '1') matching pkg-install.sh defaults."""
+        en = lang_en if lang_en in ("0", "1") else getattr(self, "install_lang_en", None)
+        if en not in ("0", "1"):
+            en = os.environ.get("INSTALL_LANG_EN")
+        if en in ("0", "1"):
+            return en
+        return "0" if self._effective_preset(preset) == "lite" else "1"
+
+    def _is_confirmed_fresh(self, fresh=None):
+        """True only when the single install-state owner confirmed FRESH."""
+        if fresh is not None:
+            return bool(fresh)
+        st = getattr(self, "_install_state", None)
+        if st in ("FRESH", "EXISTING"):
+            return st == "FRESH"
+        return getattr(self, "awg_state", None) == "FRESH"
+
+    def _skip_bootstrap(self, preset=None, fresh=None):
+        """Skip uploading BOOTSTRAP_BINS only on a confirmed fresh modular Lite install."""
+        if not self._is_confirmed_fresh(fresh) or self._effective_preset(preset) != "lite":
+            return False
+        pk = local_package()
+        return bool(not pk.get("error") and (pk.get("profile_sizes") or pk.get("module_sizes")))
+
+    def _payload_kb(self, preset=None, lang_en=None):
         # Сколько килобайт мы РЕАЛЬНО повезём на флеш: пакет кода РАСПАКОВАННЫМ (сам архив лежит в ОЗУ) плюс
         # бутстрап-бинари под арку роутера. Считаем по файлам, а не константой — константа протухла бы на первой
         # же новой подсистеме, причём в ту сторону, где гард бесполезен (пропустит установку, которой не хватит).
@@ -2198,39 +2510,48 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
         # pkg-install.sh кладёт <файл>.new рядом и лишь потом делает mv). Пакета нет — считаем без него: ставить
         # всё равно нечем, и это скажет preflight (мастеру — факт pkg_ok).
         pk = local_package()
-        total = 0 if pk.get("error") else pk["raw_kb"] * 1024
-        biggest = 0 if pk.get("error") else pk["big_kb"] * 1024
-        for p in bootstrap_files(self.bin_arch())[0].values():
-            sz = os.path.getsize(p)
-            total += sz
-            biggest = max(biggest, sz)
+        if pk.get("error"):
+            total = 0
+            biggest = 0
+        else:
+            psize = pk.get("profile_sizes") or {}
+            if self._is_confirmed_fresh() and psize:
+                eff_p = self._effective_preset(preset)
+                eff_en = self._effective_lang_en(eff_p, lang_en)
+                key = f"{eff_p}_{'en' if eff_en == '1' else 'ru'}"
+                if key in psize:
+                    total = int(psize[key])
+                    biggest = min(pk["big_kb"] * 1024, total) if total > 0 else pk["big_kb"] * 1024
+                else:
+                    total = pk["raw_kb"] * 1024
+                    biggest = pk["big_kb"] * 1024
+            else:
+                total = pk["raw_kb"] * 1024
+                biggest = pk["big_kb"] * 1024
+        if not self.in_recovery() and not self._skip_bootstrap(preset=preset):
+            for p in bootstrap_files(self.bin_arch())[0].values():
+                sz = os.path.getsize(p)
+                total += sz
+                biggest = max(biggest, sz)
         return (total + 1023) // 1024, (biggest + 1023) // 1024
 
-    def space_verdict(self):
-        """ЕДИНСТВЕННЫЙ владелец ответа «влезет ли payload на НАШ том флеша».
-        Возвращает (вердикт, free, total, biggest, reserve):
-          none — с нуля свободно меньше крупнейшего файла · tight — с нуля меньше всего payload ·
-          near — мало места · ok — есть запас · unknown — не спросили df.
-        For an in-place update the largest raw member is an estimate. Identical files
-        skip the copy and UBIFS can compress changed files. pkg-install.sh measures
-        the actual code volume and accounts for growth, overlap and the reserve.
-        Отдельным методом — потому что то же число показывает ЭКРАН мастера, а вторая копия
-        этой арифметики дала бы два разных ответа про одно место (уже чинили в панели)."""
-        # Ключ — точка монтирования, которую назвал РОУТЕР (OURMP), а не литерал «/data»:
-        # на BE10000 наш том зовётся /data/usr, и по литералу гард получал бы промах ⇒ «место
-        # узнать не удалось» ровно на той модели, где томов три и ошибиться легче всего.
-        free = getattr(self, "disk_free_kb", {}).get(self.space_mp())
-        total, biggest = self._payload_kb()
+    def space_verdict(self, preset=None, lang_en=None):
+        """Estimate from the archive before staging. Only a proven file bound can block."""
         reserve = data_reserve_kb()
+        if self.in_recovery() and self._layout_unresolved():
+            return "unknown", None, 0, 0, reserve
+        mp = self.space_mp()
+        free = getattr(self, "disk_free_kb", {}).get(mp)
+        total, biggest = self._payload_kb(preset=preset, lang_en=lang_en)
         if free is None:
             return "unknown", None, total, biggest, reserve
-        if self.awg_state != "INSTALLED":
-            if free < biggest:
-                return "none", free, total, biggest, reserve
-            if free < total:
-                return "tight", free, total, biggest, reserve
+        if self._is_confirmed_fresh() and getattr(self, "disk_code_absent", False) and mp == getattr(self, "disk_raw_mp", None):
+            core_big = local_package().get("core_big_kb", 0)
+            if free < core_big:
+                return "none", free, total, core_big, reserve
         if free < total + reserve:
-            return "near", free, total, biggest, reserve
+            verdict = "tight" if self._is_confirmed_fresh() else "near"
+            return verdict, free, total, biggest, reserve
         return "ok", free, total, biggest, reserve
 
     def _check_data_space(self, dry=False, tight_ok=None):
@@ -2238,43 +2559,49 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
         # доходила до конца и рапортовала успех, а geo.sh и packages.sh на роутер не доезжали —
         # человек видел в панели «движок компонентов не установлен» и искал причину в панели.
         # Спросить df ДО заливки стоит один SSH-раунд, который мы всё равно уже сделали.
+        if self.in_recovery() and self._layout_unresolved():
+            info(L("Раскладка после прерванного обновления пока не определена — свободное место проверит сам установщик на роутере",
+                   "The layout after the interrupted update is unresolved — the installer on the router will check free space there"))
+            return True
         verdict, free, total, biggest, reserve = self.space_verdict()
         # ИМЯ ТОМА — от роутера: те же числа под чужой подписью читаются как «он смотрит не туда».
         mp = self.space_mp()
         if verdict == "unknown":
-            info(L(f"Свободное место на {mp} узнать не удалось — ставлю без проверки",
-                   f"Could not read free space on {mp} — installing without that check"))
+            info(L(f"Свободное место на {mp} узнает установщик на роутере",
+                   f"Could not read free space on {mp} — the installer will check it on the router"))
             return True
         # The stock settings backup is said where space is short (the wizard shows its own block with the price and the button).
-        if verdict in ("none", "tight", "near"):
+        if verdict in ("none", "tight", "near") and not self.in_recovery():
             sb = self.stock_backup("status") or {}
             # …only when the short volume IS the copy's: with the code on a USB drive the flash copy frees nothing there (review s.139).
             if sb.get("offer") is True and sb.get("copy") is True and sb.get("mp") == mp:
-                info(L(f"  Прошивка держит копию своих настроек — около {int(sb.get('est_b') or 0) // 1024} КБ; выключить её можно в мастере "
-                       f"(проверка перед установкой) или в панели: «Роутер → Место и накопитель».",
-                       f"  The firmware keeps a copy of its settings — about {int(sb.get('est_b') or 0) // 1024} KB; it can be turned off in "
-                       f"the wizard (checks before installing) or in the panel: “Router → Space and drive”."))
+                _sb_kb = int(sb.get("est_b") or 0) // 1024
+                if self.awg_state == "INSTALLED":
+                    info(L(f"  Прошивка держит копию своих настроек — около {_sb_kb} КБ; выключить её можно в мастере "
+                           f"(проверка перед установкой) или в панели: «Роутер → Место и накопитель».",
+                           f"  The firmware keeps a copy of its settings — about {_sb_kb} KB; it can be turned off in "
+                           f"the wizard (checks before installing) or in the panel: “Router → Space and drive”."))
+                else:
+                    info(L(f"  Прошивка держит копию своих настроек — около {_sb_kb} КБ; выключить её можно в мастере "
+                           f"(проверка перед установкой).",
+                           f"  The firmware keeps a copy of its settings — about {_sb_kb} KB; it can be turned off in "
+                           f"the wizard (checks before installing)."))
         if verdict == "none":
-            err(L(f"На {mp} свободно {free} КБ, а самый крупный файл payload — {biggest} КБ.",
-                  f"{mp} has {free} KB free, and the largest payload file is {biggest} KB."))
-            info(L("  Не влезет даже он — пробовать бессмысленно.",
-                   "  Not even that fits — there is no point in trying."))
+            err(L(f"На {mp} свободно {free} КБ, а для одного файла нужно {biggest} КБ.",
+                  f"{mp} has {free} KB free, and a single required file needs {biggest} KB."))
             info(L("  Чем занят флеш и что можно снять (по SSH под root):",
                    "  What the flash is holding and what can go (over SSH as root):"))
             info(f"    du -xsk {mp}/* | sort -n | tail -15")
-            info(L(f"    sh {ENODIA_BOOT}/boot.sh clean.sh dryrun   # если система уже стояла — покажет мусор",
-                   f"    sh {ENODIA_BOOT}/boot.sh clean.sh dryrun   # if the system was installed before — lists the leftovers"))
+            if self.awg_state == "INSTALLED":
+                info(L(f"    sh {ENODIA_BOOT}/boot.sh clean.sh dryrun   # покажет мусор",
+                       f"    sh {ENODIA_BOOT}/boot.sh clean.sh dryrun   # lists the leftovers"))
             info(L("  Освободите место и повторите установку.", "  Free some space and run the installation again."))
             return False
         if verdict == "tight":
-            warn(L(f"На {mp} свободно {free} КБ, а payload занимает {total} КБ (на ПК, без сжатия).",
-                   f"{mp} has {free} KB free, and the payload takes {total} KB (on the computer, uncompressed)."))
-            info(L("  UBIFS сжимает, так что шанс есть; не хватит — установка снимет положенное сама,",
-                   "  UBIFS compresses, so it may still fit; if it does not, the installation removes what"))
-            info(L("  и роутер останется таким, каким был.",
-                   "  it placed on its own, and the router stays as it was."))
-            info(L(f"  Надёжнее сперва освободить место: du -xsk {mp}/* | sort -n | tail -15",
-                   f"  Freeing space first is safer: du -xsk {mp}/* | sort -n | tail -15"))
+            warn(L(f"На {mp} может не хватить места ({free} КБ свободно, {total} КБ без сжатия). "
+                   "Место проверит установщик до записи на роутер.",
+                   f"{mp} may be short on space ({free} KB free, {total} KB uncompressed). "
+                   "The installer will check available space before writing."))
             # `dry` — это пункт меню «Pre-flight проверка (без изменений)»: там ПРОБОВАТЬ нечего,
             # и вопрос «всё равно пробовать?» был бы про действие, которого не будет. Проверке
             # принадлежит вердикт, вопрос — установке.
@@ -2288,17 +2615,11 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
                 return bool(tight_ok)
             return confirm(L("Всё равно пробовать?", "Try anyway?"))
         if verdict == "near":
-            if self.awg_state == "INSTALLED":
-                warn(L(f"На {mp} свободно {free} КБ. Установщик проверит место для замены файлов на роутере.",
-                       f"{mp} has {free} KB free. The installer will check space for file replacement on the router."))
-                return True
-            warn(L(f"На {mp} свободно {free} КБ: payload {total} КБ + неснижаемый резерв {reserve} КБ — впритык",
-                   f"{mp} has {free} KB free: payload {total} KB + a {reserve} KB reserve that cannot be used — only just"))
-            info(L("  Поставится, но списки и обновление потом могут упереться в флеш.",
-                   "  It will install, but the lists and later updates may hit the flash limit."))
-            return True
-        ok(L(f"Место на {mp}: {free} КБ свободно (payload {total} КБ + резерв {reserve} КБ)",
-             f"Space on {mp}: {free} KB free (payload {total} KB + {reserve} KB reserve)"))
+            warn(L(f"На {mp} свободно {free} КБ. Установщик проверит место на роутере.",
+                   f"{mp} has {free} KB free. The installer will check space on the router."))
+        else:
+            ok(L(f"Место на {mp}: {free} КБ свободно (оценка пакета: {total} КБ)",
+                 f"Space on {mp}: {free} KB free (estimated package size: {total} KB)"))
         return True
 
     def action_diagnose(self):
@@ -2422,59 +2743,153 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
             fh.write(data)
         return out_file, ""
 
+    def _fresh_install_options(self):
+        preset = self._effective_preset()
+        en = self._effective_lang_en(preset)
+        return f"INSTALL_PRESET={preset} INSTALL_LANG_EN={en} "
+
+    def _check_staged_space(self, root, dirs, bootstrap):
+        sizes = " ".join(str(os.path.getsize(path)) for path in bootstrap.values())
+        d, state, bins = map(_shq, dirs)
+        r = self.router.run(
+            f"ENODIA_DIR={d} ENODIA_STATE={state} ENODIA_BIN={bins} ENODIA_BOOT={ENODIA_BOOT} "
+            f"{self._fresh_install_options()}sh {root}/pkg-install.sh space-plan {root} {sizes}",
+            silent=True, timeout=120)
+        plan = dict(line.split("=", 1) for line in r.out.splitlines() if "=" in line)
+        verdict = plan.get("verdict")
+        free, need, volume = (plan.get(key, "") for key in ("free", "need", "volume"))
+        if r.code == 0 and free.isascii() and free.isdigit() and need.isascii() and need.isdigit() and volume:
+            if verdict == "ok" and int(free) >= int(need):
+                return True
+            if verdict == "none" and int(free) < int(need):
+                # Name Lite as a way out only when the person chose Full and Lite genuinely needs less space.
+                lite_smaller = (self._effective_preset() == "full"
+                                and self._payload_kb(preset="lite")[0] < self._payload_kb(preset="full")[0])
+                if lite_smaller:
+                    self._install_state_err = L(
+                        f"На {volume} свободно {free} КБ, для установки нужно {need} КБ. "
+                        f"Освободите место или выберите состав «Лёгкий» и повторите.",
+                        f"{volume} has {free} KB free and installation needs {need} KB. "
+                        f"Free some space or choose Lite and try again.")
+                else:
+                    self._install_state_err = L(
+                        f"На {volume} свободно {free} КБ, для установки нужно {need} КБ. Освободите место и повторите.",
+                        f"{volume} has {free} KB free and installation needs {need} KB. Free some space and try again.")
+        if verdict == "leftovers" and plan.get("dir"):
+            where = plan["dir"]
+            self._install_state_err = L(
+                f"В каталоге {where} остались файлы прежней установки, поэтому новая не начинается. Удалите этот каталог "
+                "(в нём только программные файлы) и повторите проверку.",
+                f"{where} still holds files of an earlier installation, so a new one does not start. Delete this directory "
+                "(it holds program files only) and run the check again.")
+        if not self._install_state_err:
+            self._install_state_err = L("Не удалось проверить место на роутере. Повторите проверку.",
+                                        "Could not check the space on the router. Run the check again.")
+            if r.out.strip():
+                info(r.out.strip())
+        err(self._install_state_err)
+        return False
+
     def _upload_all_files(self):
-        D, S, B = self.install_dirs()
-        section(L(f"Заливаю на роутер бутстрап и пакет кода ({D})",
-                  f"Uploading the bootstrap and the code package to the router ({D})"))
-        # ЧТО БЫЛО ДО НАС — чтобы неудача оставила роутер таким, каким он был (ревью ветки, круг 1): прежде на свежем роутере после
-        # отказа установщика на флеше оставались созданные каталоги и стейдж-бинари, а экран «места впритык»
-        # обещал, что роутер останется прежним. Снимаем ТОЛЬКО то, чего не было (_upload_undo).
-        had = self.router.get("for d in " + " ".join(_shq(x) for x in (D, S, B)) + "; do [ -e \"$d\" ] && echo 1 || echo 0; done")
-        self._had_dirs = [x.strip() == "1" for x in had.splitlines() if x.strip() in ("0", "1")][:3]
+        self._upload_wrote = False
+        self._last_install_skipped_bs = False
+        self._had_dirs = [True, True, True]
+        self._uploaded_bs = []
+        D, S, B = self._upload_dirs = self.install_dirs()
+        st = self._confirm_install_state(L("перед загрузкой", "before uploading"),
+                                         L("ничего не записано", "nothing was written"))
+        if st is None:
+            return False
+        pk = local_package()
+        if pk.get("error"):
+            err(pk["error"])
+            return False
+        section(L("Загружаю пакет кода в ОЗУ роутера", "Uploading the code package to router RAM"))
+        tmp = self._new_pkg_dir()
+        if not self._stage_package(pk, tmp):
+            return False
+        if self.in_recovery():
+            return True
+
+        skip_bs = self._skip_bootstrap(fresh=(st == "FRESH"))
+        ready, skipped = ({}, {}) if skip_bs else bootstrap_files(self.bin_arch())
+        if st == "FRESH" and pk.get("module_sizes"):
+            if not self._check_staged_space(tmp + "/root", (D, S, B), ready):
+                return False
+        if self._confirm_install_state(L("перед записью", "before writing"),
+                                       L("на флеш ничего не записано", "nothing was written to flash")) is None:
+            return False
+        self.paths_forget()
+        if self.install_dirs() != (D, S, B):
+            self._install_state_err = L("Раскладка изменилась. Проверьте роутер и повторите.",
+                                        "The storage layout changed. Check the router and try again.")
+            err(self._install_state_err)
+            return False
+        if st == "EXISTING":
+            for k in self._bootstrap_unneeded(D, S):
+                if ready.pop(k, None):
+                    info(L(f"  bin/{k} пропущен: его компонент не установлен",
+                           f"  Skipping bin/{k}: its component is absent"))
+        had = self.router.get("for d in " + " ".join(_shq(x) for x in (D, S, B)) +
+                              '; do [ -e "$d" ] && echo 1 || echo 0; done')
+        self._had_dirs = [x.strip() == "1" for x in had.splitlines() if x.strip() in ("0", "1")]
+        if len(self._had_dirs) != 3:
+            return False
+        self._upload_wrote = True
         if "OK" not in self.router.get(
                 f"mkdir -p {_shq(D)} {_shq(D + '/bin')} {_shq(S + '/configs')} {_shq(B)} "
                 f"&& chmod 700 {_shq(S)} && echo OK"):
-            err(L(f"Не смог создать каталоги на роутере ({D} / {S} / {B})",
-                  f"Could not create the directories on the router ({D} / {S} / {B})"))
+            err(L(f"Не удалось создать каталоги ({D} / {S} / {B})",
+                  f"Could not create the directories ({D} / {S} / {B})"))
             return False
-        # Манифест бинарей (размеры, версии, суммы) отдельно больше НЕ возим: он едет В ПАКЕТЕ кода, под его подписью
-        # (update-manifest.txt), и ложится в каталог кода вместе с ним — второй копии в настройках не бывает.
-        # БУТСТРАП-БИНАРИ (byedpi/nfqws/hev, ~0.4 МБ). Прежде здесь жила арифметика «какой альт
-        # везём, какой сносим ради места» — она ушла вместе с заливкой тяжёлых бинарей: их теперь
-        # ставит панель («Компоненты»), она же и считает бюджет флеша (packages.sh plan). ПК
-        # больше НИЧЕГО не сносит с роутера: снос — самое разрушительное, что делала установка,
-        # и повод для него («не влезет») здесь больше не возникает.
-        # Кладём в СТЕЙДЖ $ENODIA_DIR/bin/ ДО установщика: его забирает install.sh (он в пакете), а
-        # pkg-install.sh файлов вне манифеста не касается.
-        ready, skipped = bootstrap_files(self.bin_arch())
+        self._last_install_skipped_bs = skip_bs
         for k, why in skipped.items():
-            if why == "other":
-                warn(L(f"  bin/{self.bin_arch()}/{k} — не та сборка, что знает пакет кода: не везу (останется прежняя копия, если была)",
-                       f"  bin/{self.bin_arch()}/{k} is not the build the code package knows: not taking it (the previous copy stays, if any)"))
-            else:
-                warn(L(f"  локально НЕТ bin/{self.bin_arch()}/{k} — на роутере останется прежняя копия (если была)",
-                       f"  bin/{self.bin_arch()}/{k} is MISSING locally — the router keeps the previous copy (if any)"))
-        for k, local in ready.items():
+            detail = (L("другая сборка", "different build") if why == "other" else L("файл отсутствует", "file missing"))
+            warn(f"bin/{self.bin_arch()}/{k}: {detail}")
+        for k, path in ready.items():
+            remote = f"{D}/bin/{k}"
+            self._uploaded_bs.append(remote)
             info(f"  -> bin/{k}")
-            if not self.router.upload(local, f"{D}/bin/{k}"):
-                err(L(f"Загрузка bin/{k} сорвалась", f"Uploading bin/{k} failed")); return False
-        self.router.run(f"chmod +x {_shq(D)}/bin/*.user 2>/dev/null; true", silent=True)
-        # configs/*.conf с ПК больше не возим: серверы (awg/vless/hy2) заводятся в панели, и это
-        # единственное место, где они заводятся. Класть секреты рядом с установщиком незачем.
-        # ПАКЕТ КОДА — в ОЗУ и распаковкой там же: на флеш ляжет только то, что поставит pkg-install.sh, и
-        # оборванная заливка флеша не касается вовсе. Мерка места в ОЗУ — та же, что у апдейтера
-        # (gh-update.sh::cmd_apply): текст жмётся примерно вчетверо, плюс запас.
-        pk = local_package()
-        if pk.get("error"):
-            err(pk["error"]); return False
-        if not self._stage_package(pk, PKG_TMP):
-            return False
-        ok(L("Бутстрап залит, пакет кода распакован в ОЗУ роутера", "Bootstrap uploaded, code package unpacked in the router RAM"))
+            if not self.router.upload(path, remote):
+                err(L(f"Загрузка bin/{k} сорвалась", f"Uploading bin/{k} failed"))
+                return False
+        if ready:
+            self.router.run(f"chmod +x {_shq(D)}/bin/*.user 2>/dev/null; true", silent=True)
         return True
+
+    def _bootstrap_unneeded(self, D, S):
+        """Bootstrap programs whose module the router's own receipt does not list (a Lite set). No receipt, a receipt of other
+        code or silence — nothing to spare: a pre-modular router holds every module."""
+        out = self.router.get(
+            f"r={_shq(S)}/.code-modules; c=$(sed -n 's/^CODE=//p' {_shq(D)}/VERSION 2>/dev/null); "
+            f"[ -n \"$c\" ] && [ \"$(sed -n 's/^code=//p' \"$r\" 2>/dev/null)\" = \"$c\" ] && "
+            f"sed -n 's/^modules=/MODULES /p' \"$r\"")
+        words = out.split()
+        if words[:1] != ["MODULES"]:
+            return []
+        return [k for k in BOOTSTRAP_BINS if BOOTSTRAP_MODULES[k] not in words]
+
+    def _new_pkg_dir(self):
+        """A PRIVATE staging directory of this run: package, pid, log and exit code live there, and only this run removes it. With one
+        shared name a second wizard cleared the package from under a detached installer before the router's lock could refuse it."""
+        self._pkg_dir = f"{PKG_TMP}.{uuid.uuid4().hex}"
+        return self._pkg_dir
+
+    def _reap_pkg_dirs(self):
+        """RAM of runs nobody finishes (the PC went away mid-upload or before it read the outcome): a directory silent for half an
+        hour that no process on the router names. The next run from any PC cleans it; a reboot and the full removal do too."""
+        self.router.run(
+            f'n=$(date +%s); for d in {PKG_TMP} {PKG_TMP}.* {PKG_TMP}-uninstall.*; do '
+            '[ -d "$d" ] && [ ! -L "$d" ] || continue; t=0; '
+            'for f in "$d" "$d"/root "$d"/pkg.tar.gz "$d"/run.*; do '
+            'm=$(stat -c %Y "$f" 2>/dev/null) && [ "$m" -gt "$t" ] && t=$m; done; '
+            f'[ $((n - t)) -ge {PKG_STALE_S} ] || continue; '
+            'grep -qsF "$d/" /proc/[0-9]*/cmdline || rm -rf "$d"; done; true', silent=True)
 
     def _stage_package(self, pk, tmp):
         """Leave the extracted package in tmp/root on success. Its caller owns that workspace."""
         staged = False
+        self._reap_pkg_dirs()
         try:
             need = pk["size"] * 6 // 1024 + 2048
             r = self.router.run(
@@ -2492,6 +2907,11 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
             r = self.router.run(f"tar -xzf {tmp}/pkg.tar.gz -C {tmp}/root && rm -f {tmp}/pkg.tar.gz && echo UNPACKED",
                                 silent=True)
             staged = "UNPACKED" in r.out
+            own = tmp == getattr(self, "_pkg_dir", None)
+            if staged and own and pk.get("receipt"):
+                staged = self.router.upload_data(pk["receipt"], f"{tmp}/root/{PKG_RELEASE}", PKG_RELEASE)
+            if staged and own:
+                self._staged_package = pk
             if not staged:
                 err(L(f"{name} не распаковался на роутере (мало памяти?)", f"{name} did not unpack on the router (low memory?)"))
                 if r.out.strip():
@@ -2513,11 +2933,11 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
         в busybox нет, без пидфайла ждать было бы нечего). Инструмента нет — синхронно (страховка от обрыва, а не условие работы).
         СЛЕЖЕНИЕ ОТЛИЧАЕТ «кончился» от «роутер не ответил»: каждый опрос кончается меткой, и опрос без неё — обрыв связи, после
         которого ждём дальше (paramiko переподключается сам), а не объявляем работу законченной.
-        `cmd` не содержит двойных кавычек: он уезжает внутрь `sh -c "…"`."""
+        The command is passed as one shell program to the inner sh."""
         import time
         # `started`: True — запущен; False — роутер ответил, что НЕ запущен (убирать за собой можно); None — исход неизвестен
         # (роутер замолчал на старте): процесс мог уже работать, трогать нельзя ничего (ревью ветки, круг 3).
-        res = {"started": None, "alive": False, "rc": None, "detached": False}
+        res = {"started": None, "alive": False, "rc": None, "detached": False, "lines": []}
         # «Есть ли start-stop-daemon» — ответ yes|no. Молчание (обрыв) — не «нет»: синхронный запуск по рвущемуся каналу хуже всего.
         _sd = ""
         for _i in range(2):
@@ -2529,10 +2949,10 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
         detached = res["detached"] = _sd == "yes"
         if not detached and sync_note:
             warn(sync_note)
-        inner = f"{cmd} > {logf} 2>&1" + (f"; echo \\$? > {rcf}" if rcf else "")
+        inner = shlex.quote(f"{cmd} > {logf} 2>&1" + (f"; echo $? > {rcf}" if rcf else ""))
         start = self.router.run(
             pre + f"rm -f {pidf} {logf}" + (f" {rcf}" if rcf else "") + "; " +
-            (f'start-stop-daemon -S -b -m -p {pidf} -x /bin/sh -- -c "{inner}"' if detached else f'sh -c "{inner}"'),
+            (f'start-stop-daemon -S -b -m -p {pidf} -x /bin/sh -- -c {inner}' if detached else f'sh -c {inner}'),
             silent=True, timeout=None if detached else wait)
         if detached and start.code != 0:
             # Отказ старта ≠ «не запустился»: канал мог оборваться ПОСЛЕ отцепления, и процесс уже работает. Один вопрос роутеру:
@@ -2569,6 +2989,7 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
                     alive = True
                 elif line != "::POLL::":
                     seen += 1
+                    res["lines"].append(line)
                     print(line)
             if not alive:
                 break
@@ -2600,20 +3021,46 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
         # PKG_INSTALL_VERBOSE — вывод install.sh целиком в консоль человека, как было до пакета (в журнал
         # обновления панели он идёт одной строкой). Пути — явно: наследованию окружения SSH тут не верим.
         # ОТЦЕПЛЕННО (run_followed): обрыв связи с ПК установку не прерывает и не превращает в «неудачу», за которой ПК убирал бы
-        # из-под живого установщика его источник. Лог, пидфайл и код — внутри PKG_TMP: снимаются вместе с ним, и ТОЛЬКО когда
-        # установщик кончился. Код различает, что осталось на роутере (_upload_undo): 0 — готово; 3 — файлы новой версии уже на
-        # месте, упал install.sh; прочее — ничего не заменено или прежний набор возвращён.
+        # из-под живого установщика его источник. Лог, пидфайл и код — внутри своего каталога (_new_pkg_dir): снимаются вместе с ним, и ТОЛЬКО когда
+        # установка завершилась или подтверждён её отказ. Код обёртки сам по себе не подтверждает откат.
         # self._inst_rc: None — исход неизвестен (установщик жив после потолка или роутер не ответил): трогать нельзя ничего.
+        self._inst_state_abort = False
+        self._inst_err = ""
+        self.paths_forget()
         D, S, B = self.install_dirs()
+        # Re-check fresh vs existing via the single owner right before starting pkg-install.sh;
+        # unknown or changed state stops immediately without launching the installer.
+        st = self._confirm_install_state(L("перед запуском установщика", "before starting the installer"),
+                                         L("установщик не запускался", "the installer was not started"))
+        if st is None:
+            self._inst_state_abort = True
+            self._inst_rc = 1
+            return False
         snap_ack = "PKG_SNAP_ACK=1 " if self.no_rollback else ""
+        pkg = getattr(self, "_staged_package", {})
+        module_opts = ""
+        lang_opt = ""
+        if st == "FRESH":
+            install_lang = WIZARD_LANG
+            if pkg.get("module_sizes"):
+                module_opts = "PKG_SPACE_PLANNED=1 " + self._fresh_install_options()
+                if self._effective_lang_en() == "0":
+                    install_lang = "ru"
+            lang_opt = f"INSTALL_LANG={install_lang} "
+        tmp = getattr(self, "_pkg_dir", None) or self._new_pkg_dir()
+        prefix, entry = "", f"{tmp}/root/pkg-install.sh"
+        if "module_sizes" in pkg and not pkg["module_sizes"]:
+            prefix = (f'pi={entry}; if test -f {_shq(D)}/modules-lib.sh; '
+                      f'then pi={_shq(D)}/pkg-install.sh; fi; ')
+            entry = '"$pi"'
+        installer = (f'{prefix}ENODIA_DIR={_shq(D)} ENODIA_STATE={_shq(S)} ENODIA_BIN={_shq(B)} ENODIA_BOOT={ENODIA_BOOT} '
+                     f'{lang_opt}PKG_INSTALL_VERBOSE=1 {snap_ack}{module_opts}sh {entry} install {tmp}/root')
         res = self.run_followed(
-            f"ENODIA_DIR={_shq(D)} ENODIA_STATE={_shq(S)} ENODIA_BIN={_shq(B)} ENODIA_BOOT={ENODIA_BOOT} "
-            f"INSTALL_LANG={WIZARD_LANG} PKG_INSTALL_VERBOSE=1 {snap_ack}sh {PKG_TMP}/root/pkg-install.sh install {PKG_TMP}/root",
-            f"{PKG_TMP}/run.pid", f"{PKG_TMP}/run.log", PKG_INSTALL_WAIT, rcf=f"{PKG_TMP}/run.rc")
+            installer,
+            f"{tmp}/run.pid", f"{tmp}/run.log", PKG_INSTALL_WAIT, rcf=f"{tmp}/run.rc")
         self._inst_rc = res["rc"]
         if res["started"] is False:          # роутер ответил: не запущен (None — исход неизвестен, ниже: ничего не трогаем)
             err(L("Установщик на роутере не запустился", "The installer on the router did not start"))
-            self.router.run(f"rm -rf {PKG_TMP}", silent=True)
             self._inst_rc = 1
             return False
         if res["alive"] or res["rc"] is None:
@@ -2624,39 +3071,86 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
                    "Check again in a couple of minutes: the check will tell whether the installation has finished."))
             self._inst_rc = None
             return False
-        self.router.run(f"rm -rf {PKG_TMP}", silent=True)
         if res["rc"] != 0:
-            err(L(f"Установщик вернул код {res['rc']}", f"The installer returned code {res['rc']}"))
+            stop_why = _installer_stop_reason(res.get("lines")) or str(res.get("stop") or "").strip()
+            if stop_why:
+                self._inst_err = stop_why
+                err(stop_why)
+            else:
+                err(L(f"Установщик вернул код {res['rc']}", f"The installer returned code {res['rc']}"))
             return False
+        self.router.run(f"rm -rf {tmp}", silent=True)
         return True
 
-    def _upload_undo(self):
-        """Неудача установки — снять то, что положил ПК, и ТОЛЬКО это: стейдж-бинари (их забирает install.sh, а до него дело не
-        дошло) и каталоги, которых до нас не было (свежий роутер). Существовавшие каталоги не трогаем — там чужое и прежнее."""
-        D, S, B = self.install_dirs()
-        cmd = "rm -f " + " ".join(_shq(f"{D}/bin/{k}") for k in BOOTSTRAP_BINS) + "; "
+    def _upload_undo(self, staged=None):
+        """Неудача установки — снять то, что положил ПК, и ТОЛЬКО это: стейдж-бинари, которые
+        залил ЭТОТ прогон, и каталоги, которых до нас не было (свежий роутер). Существовавшие
+        каталоги и нетронутые файлы не трогаем — там чужое и прежнее."""
+        D, S, B = getattr(self, "_upload_dirs", None) or self.install_dirs()
+        bs = getattr(self, "_uploaded_bs", None)
+        if bs is None:
+            bs = [f"{D}/bin/{k}" for k in BOOTSTRAP_BINS]
         had = getattr(self, "_had_dirs", [True, True, True])
-        for d, h in zip((D, S, B), had):
-            if not h:
-                cmd += f"rm -rf {_shq(d)}; "
-        self.router.run(cmd + "true", silent=True)
-        if not all(had):
+        rm_dirs = [d for d, h in zip((D, S, B), had) if not h]
+        if not bs and not rm_dirs and not staged:
+            return True
+        cmd = self.LOCK_WORKS + (
+            f'[ -r "/proc/$$/cmdline" ] && [ ! -e {_shq(ENODIA_BOOT + "/.mod-recovery")} ] && '
+            f'[ ! -d {_shq(ENODIA_BOOT + "/.mod-recovery.lock")} ] && ! lock_works {_shq(PKG_LOCK)} || exit 1\n')
+        if bs:
+            cmd += "rm -f " + " ".join(_shq(p) for p in bs) + " || exit 1\n"
+        for d in rm_dirs:
+            cmd += f"rm -rf {_shq(d)} || exit 1\n"
+        if staged:
+            cmd += f"rm -rf {_shq(staged)} || exit 1\n"
+        cleaned = self.router.run(cmd + "echo ::CLEAN::", silent=True).out.strip() == "::CLEAN::"
+        if cleaned and rm_dirs:
             info(L("Роутер возвращён к виду до установки: созданные ею каталоги сняты.",
                    "The router is back to how it was: the directories the installation created are removed."))
+        return cleaned
+
+    def _unstarted_undo(self):
+        """The installer was never started: take back what THIS run put on the router and say how it went.
+        The state has just changed or gone silent, so somebody else may be at work in the install directories: the bootstrap programs
+        in bin/ have the same names for every computer and always stay, directories go only while empty (rmdir) and nobody is alive."""
+        tmp = getattr(self, "_pkg_dir", None)
+        dirs = getattr(self, "_upload_dirs", None) or self.install_dirs()
+        bs = list(getattr(self, "_uploaded_bs", None) or [])
+        made = [d for d, h in zip(dirs, getattr(self, "_had_dirs", [True, True, True])) if not h]
+        kept = bs + (made if self._install_live else [])
+        cmd = f"k=1; rm -rf {tmp} || k=0; " if tmp else "k=1; "
+        if not self._install_live:
+            for d in made:
+                cmd += (f"for d in {_shq(d + '/bin')} {_shq(d + '/configs')} {_shq(d)}; do "
+                        f"[ ! -d \"$d\" ] || rmdir \"$d\" 2>/dev/null || [ -n \"$(ls -A \"$d\" 2>/dev/null)\" ] || k=0; done; ")
+        out = self.router.run(cmd + "[ $k = 1 ] && echo ::CLEAN::", silent=True).out
+        if "::CLEAN::" not in out.splitlines():
+            left = ", ".join(([tmp] if tmp else []) + bs + made)
+            say = L(f"Убрать загруженное не удалось — на роутере могли остаться: {left}",
+                    f"Could not remove what was uploaded — these may remain on the router: {left}")
+        elif kept:
+            left = ", ".join(kept)
+            say = L(f"Пакет убран, а это оставлено — может быть нужно другой установке: {left}",
+                    f"The package has been removed; these were left because another installation may need them: {left}")
+        else:
+            say = L("Загруженное с этого компьютера убрано.", "What this computer uploaded has been removed.")
+        info(say)
+        self._install_state_err = f"{self._install_state_err}. {say}"
 
     def router_busy(self):
         """Чем занят роутер из того, что запрещает ставить поверх: "upd" — обновление или откат из панели (ответ у апдейтера,
         `gh-update.sh upd-busy`); "pkg" — идёт установка кода (прежний запуск с ПК доработывает отцепленно, `pkg_install_alive`);
         "mode" — смена раскладки (`store_mode_alive`: переезд копирует и сносит те самые каталоги); "" — свободен.
-        Установщик и сам откажет по своему локу, но ПОСЛЕ заливки: ПК к тому времени снёс бы источник пакета живого прогона
-        (`rm -rf` PKG_TMP), подложил стейдж и каталоги в переезжающее дерево (ревью ветки pkg-update, круги 1–2). Причина нужна
-        словами и ДО заливки. Ответы — у владельцев на роутере (daemon-lib.sh): библиотеку берём из установленного кода, а на
-        свежем роутере — из пакета ещё идущего прогона; её нет или она старше вопросов — «свободен», как было."""
+        Установщик и сам откажет по своему локу, но ПОСЛЕ заливки: ПК к тому времени занял бы ОЗУ вторым
+        пакетом, подложил стейдж и каталоги в переезжающее дерево (ревью ветки pkg-update, круги 1–2). Причина нужна
+        словами и ДО заливки. Ответы — у владельцев на роутере (daemon-lib.sh): библиотеку берём ТОЛЬКО из установленного кода. На
+        свежем роутере её нет, и об установщике отвечает его лок (LOCK_WORKS): пакет чужого прогона мог быть залит наполовину."""
         D = self.install_dirs()[0]
         out = self.router.get(
             self.renv() +
-            f'for _dl in {_shq(D + "/daemon-lib.sh")} {PKG_TMP}/root/daemon-lib.sh; do '
-            f'if [ -f "$_dl" ]; then . "$_dl"; break; fi; done; '
+            self.LOCK_WORKS +
+            f'if [ -f {_shq(D + "/daemon-lib.sh")} ]; then . {_shq(D + "/daemon-lib.sh")}; fi; '
+            f'lock_works {_shq(PKG_LOCK)} && echo PKG; '
             f'[ -f {_shq(D + "/gh-update.sh")} ] && sh {_shq(D + "/gh-update.sh")} upd-busy && echo UPD; '
             f'type pkg_install_alive >/dev/null 2>&1 && pkg_install_alive && echo PKG; '
             f'type store_mode_alive >/dev/null 2>&1 && store_mode_alive && echo MODE; '
@@ -2684,17 +3178,24 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
         err(self.busy_text(why))
 
     def _verify_install(self):
+        """Says what is in place and returns True only when the files, the launcher and every boot job were SEEN there: the callers
+        may promise «cron and autostart are in place» on nothing less (a repair of a cut first install could lack them)."""
+        seen = True
         # Проверяем ровно то, что установили: файлы на месте, cron заведён, панель поднимается.
         # Про несущую тут больше нет ни слова — её на этой установке нет по замыслу, и прежние
         # «handshake не пришёл»/«egress не прошёл» были бы не диагностикой, а пугалом.
         section(L("Проверка после установки", "Checks after installing"))
         miss = self.router.get(
-            f"cd {_shq(self.install_dirs()[0])} 2>/dev/null && for f in web-ui.sh transport.sh heal.sh packages.sh "
-            f"gh-update.sh uninstall.sh; do [ -f \"$f\" ] || echo \"$f\"; done; echo END")
+            f"cd {_shq(self.install_dirs()[0])} 2>/dev/null && {{ for f in web-ui.sh transport.sh heal.sh packages.sh "
+            f"gh-update.sh uninstall.sh; do [ -f \"$f\" ] || echo \"$f\"; done; echo END; }}")
         gone = [l for l in miss.splitlines() if l.strip() and l.strip() != "END"]
+        if gone or "END" not in miss.split():
+            seen = False
         if gone:
             err(L(f"На роутере НЕТ файлов: {', '.join(gone)} — payload доехал не целиком",
                   f"Files are MISSING on the router: {', '.join(gone)} — the payload did not arrive in full"))
+        elif not seen:
+            warn(L("Каталог системы на роутере проверить не удалось", "The system directory on the router could not be checked"))
         else:
             ok(L("Скрипты на месте (панель, оркестратор, heal, компоненты, апдейтер, удаление)",
                  "Scripts are in place (panel, orchestrator, heal, components, updater, uninstaller)"))
@@ -2707,11 +3208,12 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
         # тоном о живой системе. Настоящая авария — строки ЗОВУТ бутстрап, а его нет.
         _bs = self.router.get(
             f"[ -f {ENODIA_BOOT}/boot.sh ] && echo HAVE || echo NONE; "
-            f"grep -q {ENODIA_BOOT}/boot.sh /etc/crontabs/root 2>/dev/null && echo CRONBOOT || echo CRONOLD")
+            f"grep -q '^[^#]*{ENODIA_BOOT}/boot.sh' /etc/crontabs/root 2>/dev/null && echo CRONBOOT || echo CRONOLD")
         if "HAVE" in _bs:
             ok(L("Бутстрап на месте (его зовёт cron, он же ищет накопитель)",
                  "The bootstrap is in place (cron calls it, and it finds the storage device)"))
-        elif "CRONBOOT" in _bs:
+        elif "CRONBOOT" in _bs or "CRONOLD" not in _bs:
+            seen = False
             err(L(f"НЕТ {ENODIA_BOOT}/boot.sh — cron-строки ссылаются в пустоту, после ребута ничего не поднимется",
                   f"{ENODIA_BOOT}/boot.sh is MISSING — cron points nowhere, nothing will come up after a reboot"))
         else:
@@ -2719,12 +3221,16 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
                    "No bootstrap: cron calls the code directly (the pre-September-2026 form). It works, but the"))
             info(L("«всё на накопителе» так не включить — переустановите отсюда же или обновите из панели.",
                    "“everything on the drive” layout needs it — reinstall from here or update from the panel."))
+        deactivated = self.router.get(f"[ -f {_shq(self.install_dirs()[1] + '/.vpn-deactivated')} ] && echo DEACTIVATED")
         for job, label in (("heal.sh", L("восстановление после ребута", "recovery after a reboot")),
                            ("watchdog.sh", L("сторож", "the watchdog")),
                            ("web-ui.sh", L("подъём панели", "bringing the panel up"))):
-            if "OK" in self.router.get(f"grep -qF {job} /etc/crontabs/root && echo OK || echo NONE"):
+            if deactivated == "DEACTIVATED" and job != "web-ui.sh":
+                continue
+            if "OK" in self.router.get(f"grep -q '^[^#]*{job}' /etc/crontabs/root && echo OK || echo NONE"):
                 ok(L(f"{job} в cron ({label})", f"{job} is in cron ({label})"))
             else:
+                seen = False
                 warn(L(f"{job} НЕ в cron ({label} не будет работать)",
                        f"{job} is NOT in cron ({label} will not work)"))
         # Транспорт спрашиваем у оркестратора, а не гадаем по файлам: «нет транспорта» — штатное
@@ -2746,11 +3252,20 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
             warn(L("Бутстрап-бинарей нет — панель будет качать всё с GitHub напрямую",
                    "No bootstrap binaries — the panel will download everything from GitHub directly"))
         self.show_router_resources(L("Ресурсы роутера (после установки)", "Router resources (after installing)"))
+        return seen
+
     def panel_has_password(self):
         """Задан ли пароль панели — ответ роутера (`web-ui.sh haspass`, владелец пароля — totp.sh). Не ответил (или
         сборка старее верба) — False: тогда спрашиваем пароль, как на свежем роутере, — это безопасная сторона."""
+        self.paths_forget()
         out = self.router.get(self.renv() + f"sh {_shq(self.code_dir())}/web-ui.sh haspass >/dev/null 2>&1 && echo HASPASS")
         return out.strip() == "HASPASS"
+
+    def panel_no_password(self):
+        """True only on the router's own «no» (see sh_no_password): then the installed panel is not running."""
+        self.paths_forget()
+        web = _shq(self.code_dir() + "/web-ui.sh")
+        return self.router.get(self.renv() + sh_no_password(web)).strip() == "NOPASS yes"
 
     def _finish_panel_setup(self):
         # ЕДИНСТВЕННЫЙ путь поднять панель после установки — и он ОБЯЗАТЕЛЬНЫЙ, а не «по желанию».
@@ -2790,20 +3305,26 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
         return False
 
     def action_install(self):
-        # ЕДИНСТВЕННАЯ установка: веб-панель + вся обвязка + бутстрап-десинк. Транспорт НЕ
+        # ЕДИНСТВЕННАЯ установка: веб-панель + вся обвязка (+ бутстрап-десинк для Full). Транспорт НЕ
         # выбирается и НЕ активируется — протоколы, серверы, сайты, Wi-Fi и режимы человек
         # настраивает в браузере. Она же и «переустановить/починить»: идемпотентна, персист и
         # настройки не трогает (их владельцы — подсистемы на роутере, а не ПК).
         section("Установка веб-панели")
         cprint("  Поставлю: веб-панель :8088 + скрипты + cron (автозапуск, сторож, обновления).", C.GRAY)
-        cprint("  Плюс десинк без VPS (ByeDPI/Zapret, ~0.4 МБ) — он же аварийный канал до GitHub.", C.GRAY)
+        if self._effective_preset() == "lite" and self.awg_state != "INSTALLED":
+            cprint("  Состав «Лёгкий» (новая установка): без ByeDPI/Zapret и аварийного канала до GitHub — "
+                   "загрузки с GitHub идут напрямую, пока вы не добавите программы в панели («Компоненты»). "
+                   "На существующей установке прежний состав сохранится.", C.GRAY)
+        else:
+            cprint("  Плюс десинк без VPS (ByeDPI/Zapret, ~0.4 МБ) — он же аварийный канал до GitHub.", C.GRAY)
         cprint("  ТРАНСПОРТ НЕ ВКЛЮЧАЕТСЯ: до вашего выбора роутер работает ровно как из коробки.", C.GRAY)
         cprint("  Всё остальное — протоколы, серверы, сайты, Wi-Fi — в браузере, в панели.", C.GRAY)
         if not confirm("Продолжить?"):
             warn("Отмена"); return
         done, stage = self.install_panel()
         if not done:
-            err({"preflight": "Pre-flight не прошёл -- установка отменена",
+            _detail = getattr(self, "_install_state_err", "") or getattr(self, "_inst_err", "")
+            err(_detail or {"preflight": "Pre-flight не прошёл -- установка отменена",
                  "arch": package_arch_reason(),
                  "upload": "Загрузка файлов сорвалась — на роутере остались прежние версии",
                  "installer": "Инсталлер упал — смотрите вывод выше и меню «Диагностика»",
@@ -2813,35 +3334,66 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
         ok("Теперь пароль панели — без него она не отдаётся никому.")
         self._finish_panel_setup()
         print()
+        if getattr(self, "_boot_jobs_ok", None) is not True:
+            warn("Файлы установлены, но автозапуск подтвердить не удалось (что именно — в проверке выше). Повторите установку: "
+                 "без автозапуска панель и сторож не поднимутся после перезагрузки роутера.")
+            return
         ok("Готово. Дальше всё — в браузере.")
         info(f"Откройте панель: http://{self.router_ip}:8088 — панель спросит пароль формой.")
         info("Шаг 1 — карточка «Компоненты»: поставить нужные протоколы (качаются с GitHub).")
         info("Шаг 2 — карточка «Серверы»: перетащить vless://, hy2:// или awg-конфиг и включить.")
-        info("Нет сервера и не нужен — включите десинк (ByeDPI/Zapret) там же, он работает без VPS.")
+        if getattr(self, "_last_install_skipped_bs", False):
+            info("В составе «Лёгкий» ByeDPI/Zapret и аварийный канал не ставятся — пока программы не добавлены, загрузки с GitHub идут напрямую.")
+            info("Нужен десинк без VPS — добавьте ByeDPI или Zapret позже в карточке «Компоненты».")
+        else:
+            info("Нет сервера и не нужен — включите десинк (ByeDPI/Zapret) там же, он работает без VPS.")
 
     def install_panel(self, tight_ok=None):
         """Установка панели БЕЗ единого вопроса: preflight → заливка → инсталлер → проверка.
         Возвращает (ok, стадия) — стадия и есть ответ «на чём споткнулись». Ядро общее для
         меню и мастера: порядок установки существует в одном экземпляре, спрашивают по-разному
         (консоль — confirm, мастер — экраном), а решение «место впритык» приезжает готовым."""
+        self._install_state_err = ""
+        self._inst_err = ""
+        self._inst_hint = ""
+        self._last_install_skipped_bs = False
         if not self.preflight(tight_ok=tight_ok):
             return False, "preflight"
         if not package_arch_supported(self.bin_arch()):
             return False, "arch"
+        self._pkg_dir = None
         if not self._upload_all_files():
-            self._upload_undo()
+            if self._pkg_dir:
+                self.router.run(f"rm -rf {self._pkg_dir}", silent=True)
+            if getattr(self, "_upload_wrote", False):
+                self._upload_undo()
             return False, "upload"
         if not self._run_installer():
-            # Убираем за собой ТОЛЬКО когда установщик сказал, что роутер как был. Исход неизвестен (жив после потолка, роутер не
-            # ответил) — не трогаем ничего: его источник и стейдж ещё нужны ему самому. Код 3 — файлы новой версии уже на месте и
-            # install.sh мог завести cron: снести каталоги значило бы оставить cron-строки в пустоту; лечит повтор установки.
+            if getattr(self, "_inst_state_abort", False):
+                self._unstarted_undo()
+                return False, "installer"
             if self._inst_rc is None:
                 return False, "running"
-            if self._inst_rc != 3:
-                self._upload_undo()
+            # Only the normal abort status can authorize cleanup. A killed child can leave
+            # its journal and undo in directories the PC made on a fresh install.
+            self.paths_forget()
+            if (self._inst_rc == 1 and self.probe_install_state() == self._expected_install_state()
+                    and not self._recovery_marker and not self._install_live
+                    and self.install_dirs() == self._upload_dirs and self._upload_undo(self._pkg_dir)):
+                return False, "installer"
+            hint = L("Файлы на роутере могут остаться. Подождите пару минут, затем снова запустите проверку мастера для завершения или восстановления установки.",
+                     "Router files may remain. Wait a couple of minutes, then run the wizard checks again to finish or recover the installation.")
+            warn(hint)
+            self._inst_hint = hint
             return False, "installer"
-        self._verify_install()
+        self._recovery_marker = False
+        self._install_live = False
+        # Re-resolve paths after install/repair: an unresolved full-storage recovery
+        # cached flash defaults before pkg-install.sh repaired and retired .mod-recovery.
+        self.paths_forget()
+        self._boot_jobs_ok = self._verify_install()
         self.awg_state = "INSTALLED"
+        self._install_state = "EXISTING"
         self.refresh_summary()
         return True, "ok"
 
@@ -3024,6 +3576,8 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
             if "GONE" in left and res.code == 0:
                 ok(L("Роутер вернулся к стоковому состоянию.", "The router is back to its stock state."))
                 self.awg_state = "FRESH"
+                self._install_state = None
+                self._recovery_marker = False
                 self.router_summary = None
                 self.paths_forget()
                 return True, L("Роутер вернулся к стоковому состоянию.", "The router is back to its stock state.")
@@ -3031,6 +3585,8 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
                 warn(L("Файлы удалены. Роутер не подтвердил полную очистку сетевых настроек.",
                        "Files removed. The router could not confirm that all network settings were cleared."))
                 self.awg_state = "FRESH"
+                self._install_state = None
+                self._recovery_marker = False
                 self.router_summary = None
                 self.paths_forget()
                 return False, L("Файлы удалены. Подробности проверки — в отчёте на роутере.",
@@ -3155,6 +3711,7 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
         # Задать пароль веб-панели (форма входа) и поднять её. Пароль base64 на stdin (не в argv).
         # Общий код для интерактивной смены пароля и установки «только панель». Возврат True/False.
         self._panel_apply_err = ""
+        self.paths_forget()
         b64 = base64.b64encode(pw.encode("utf-8")).decode("ascii")
         cmd = self.renv() + f'p=$(base64 -d); sh {_shq(self.code_dir())}/web-ui.sh setpass "$p" && sh {_shq(self.code_dir())}/web-ui.sh start'
         r = self.router.run(cmd, stdin_data=b64).out
@@ -3253,6 +3810,9 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
         url = f"http://{self.router_ip}:8088"
         section("Веб-панель управления")
         cprint(f"Адрес: {url}", C.CYAN)
+        if self.panel_no_password():
+            warn(no_password_text())
+            return
         st = self.router.get(self.renv() + f"sh {_shq(self.code_dir())}/web-ui.sh status 2>/dev/null")
         if st:
             print(st)
@@ -3271,6 +3831,9 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
         # Перезапуск uhttpd веб-панели (stop -> start). Rescue, когда панель зависла.
         section("Перезапуск веб-панели")
         if not self._preflight_remote():
+            return
+        if self.panel_no_password():
+            warn(no_password_text())     # `start` would refuse: no «done» over a panel that did not come up
             return
         out = self.router.run(self.renv() + f"sh {_shq(self.code_dir())}/web-ui.sh stop 2>/dev/null; sh {_shq(self.code_dir())}/web-ui.sh start").out
         if out:
@@ -3311,12 +3874,17 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
         # Порог 180 с — не с потолка: панель поднимает первый же тик cron'а (до 60 с), а до неё heal
         # успевает пройти свои шаги. Замер на BE7000: uhttpd панели стартовал на 49-й секунде.
         boot_grace = (0 <= up < 180)
+        nopw = self.panel_no_password()
+        if nopw:
+            warn(no_password_text())     # neither waiting nor a restart would bring it up
         # TCP-connect на :8088 прямо с ПК — то, что реально нужно браузеру.
         try:
             socket.create_connection((self.router_ip, 8088), timeout=4).close()
             ok(f"Порт 8088 доступен с ПК — панель: http://{self.router_ip}:8088")
         except Exception as e:
-            if boot_grace:
+            if nopw:
+                pass                     # the reason is named above
+            elif boot_grace:
                 info(f"С ПК до :8088 пока не достучаться ({e}).")
                 info(f"Роутер загрузился {up} с назад — панель поднимается автоматически в первую минуту после")
                 info("загрузки. Подождите и повторите проверку; «Перезапустить панель» тут не нужно.")
@@ -3480,7 +4048,8 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
         if not self.force_manage:
             if self.awg_state == "FRESH":
                 warn("Панель на роутере не найдена (роутер свежий или систему сняли).")
-                if confirm("Установить веб-панель сейчас?"):
+                # The address is part of the question: with two routers in the house the saved one may be the other.
+                if confirm(f"Установить веб-панель на роутер {self.router_ip}?"):
                     self.action_install()
                 else:
                     info("Ок — установка первым пунктом меню.")
@@ -3494,6 +4063,7 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
         return True
 
     def main_loop(self):
+        access_probe = {}
         while True:
             clear_screen()
             self.show_header()
@@ -3508,9 +4078,19 @@ for m in "${_ourmp:-/data}" ${_destmp:+"$_destmp"} /tmp; do _dfl "$m" | awk '{t=
                         warn("Роутер на связи, но войти по SSH не удалось — пароль не сохранён или неверен.")
                         info(f"Сначала «{MENU_ACCESS}» -> пароль root; установка заработает после входа.")
                     else:
-                        warn("Роутер недоступен — нет сети, SSH закрыт или идёт перезагрузка.")
-                        info("Установка и управление невозможны, пока роутер не ответит — дождитесь загрузки или почините связь.")
-                        info("Сейчас осмысленны только: смена сохранённого пароля и локальная диагностика.")
+                        if access_probe.get("ip") != self.router_ip:
+                            access_probe = wizard_probe(self.router_ip)
+                        if access_probe.get("web") and access_probe.get("code") and not access_probe.get("ssh"):
+                            _, help_text = root_access_help(access_probe)
+                            for line in help_text["lines"][:-1]:
+                                info(line)
+                            info(help_text["query"])
+                            info(help_text["lines"][-1])
+                            info(f'{help_text["more"]} {help_text["url"]}')
+                        else:
+                            warn("Роутер недоступен — нет сети, SSH закрыт или идёт перезагрузка.")
+                            info("Установка и управление невозможны, пока роутер не ответит — дождитесь загрузки или почините связь.")
+                            info("Сейчас осмысленны только: смена сохранённого пароля и локальная диагностика.")
                 else:
                     warn("Веб-панель на роутере не установлена.")
                     info("Первый пункт меню поставит её; всё остальное настраивается уже в браузере.")
@@ -3557,13 +4137,15 @@ def parse_args(argv):
             print("Использование: python enodia.py [--cli|--install [--no-rollback]|--manage]")
             print("  без аргументов  — мастер установки в браузере (то же, что --wizard)")
             print("  --cli           — текстовое меню: диагностика и служебные операции")
+            print("  --host <ip>     — другой роутер на этот запуск (сохранённый адрес не меняется)")
             print("  --no-rollback   — с --install на тесном флеше удалить прежнюю точку отката и не создавать новую")
             sys.exit(0)
     return force_install, force_manage
 
 
 def _pop_host_override(argv):
-    # Вынуть `--host <ip>` (алиас `--ip`) из argv — разовый оверрайд адреса роутера для --exec/--push
+    # Вынуть `--host <ip>` (алиас `--ip`, можно `--host=<ip>`) из argv — разовый оверрайд адреса роутера для ЛЮБОГО режима
+    # (до 24.12.2026 `--install`/`--manage`/`--cli` флаг молча теряли и шли на СОХРАНЁННЫЙ роутер — установка не туда)
     # БЕЗ правки settings.json. Нужно для мульти-роутерной работы (BE7000 .1 + AX3600 .128 за ним):
     # settings.json держит ОДИН RouterIp, а флаг целит другой хост на ОДНУ команду. Флаг ищем в любой
     # позиции (можно до или после --push/--exec). Невалидный IP → ошибка (не молчим — иначе тихо
@@ -3571,6 +4153,9 @@ def _pop_host_override(argv):
     out = []; host = None; i = 0
     while i < len(argv):
         a = argv[i]
+        if a.startswith(("--host=", "--ip=")):
+            argv = argv[:i] + a.split("=", 1) + argv[i + 1:]
+            a = argv[i]
         if a in ("--host", "--ip"):
             if i + 1 >= len(argv):
                 sys.stderr.write("[FAIL] --host требует IP-аргумент\n"); sys.exit(3)
@@ -3951,19 +4536,21 @@ def _wizard_line(text):
     logdbg("wizard job: " + text)
 
 
-def wizard_job_start(name, fn):
+def wizard_job_start(name, fn, preset=None, lang_en=None, scr="", upd=False):
     """Запустить действие в фоне. ОДНО ЗА РАЗ: все задания ходят на ОДИН роутер по ОДНОМУ
     SSH-коннекту, и второе задание рвало бы первому канал посреди заливки. Возвращает
-    (стартовали?, имя идущего). Мастер закрывается (/api/bye принят) — (False, ""): процесс вот-вот выйдет, и задание умерло
+    (стартовали?, ID нового задания или имя уже идущего). Мастер закрывается (/api/bye принят) — (False, ""): процесс вот-вот выйдет, и задание умерло
     бы посреди SSH; флаг ставится под этим же локом."""
     with WIZARD_JOB_LOCK:
         if WIZARD_JOB.get("closing"):
             return False, ""
         if WIZARD_JOB["state"] == "run":
             return False, WIZARD_JOB["name"]
-        WIZARD_JOB.update({"name": name, "state": "run", "lines": [], "result": {}, "drop": 0})
+        job_id = uuid.uuid4().hex
+        WIZARD_JOB.update(name=name, id=job_id, preset=preset, lang_en=lang_en, scr=scr, upd=upd,
+                          state="run", lines=[], result={}, drop=0)
     threading.Thread(target=_wizard_job_run, args=(name, fn), daemon=True).start()
-    return True, name
+    return True, job_id
 
 
 def _wizard_job_run(name, fn):
@@ -4019,6 +4606,8 @@ def wizard_job_view(since=0):
         # чем показать их повторно (в логе установки повтор читается как второй прогон).
         start = max(0, min(start, len(lines)))
         return {"name": WIZARD_JOB["name"], "state": WIZARD_JOB["state"],
+                "id": WIZARD_JOB.get("id"), "preset": WIZARD_JOB.get("preset"), "lang_en": WIZARD_JOB.get("lang_en"),
+                "scr": WIZARD_JOB.get("scr"), "upd": WIZARD_JOB.get("upd", False),
                 "lines": lines[start:], "next": drop + len(lines), "result": WIZARD_JOB["result"]}
 
 
@@ -4061,9 +4650,11 @@ def payload_version():
 
 
 def wizard_router_state(app):
-    """Что уже стоит на роутере: наша панель (владелец критерия — detect_awg_state), её
+    """Что уже стоит на роутере: единый владелец состояния установки (probe_install_state),
     версия и активный транспорт. Версию и транспорт берём ОДНИМ раундом."""
-    app.awg_state = app.detect_awg_state()
+    st = app.probe_install_state()
+    app.awg_state = "INSTALLED" if st == "EXISTING" else st
+    app._install_state = st if st in ("FRESH", "EXISTING") else None
     # PWRESET — «вернёт ли сток заводской пароль root на следующей загрузке». Спрашиваем РОУТЕР,
     # а не сверяемся с таблицей моделей: причина в прошивке, а не в имени, и второй список «где
     # так бывает» протух бы первым же новым роутером.
@@ -4103,15 +4694,19 @@ else
   esac
 fi
 """
+    probe += 'export ENODIA_DIR="$D" ENODIA_STATE="$ST"\n' + sh_no_password('"$D/web-ui.sh"') + "\n"
     out = app.router.run_script(probe, silent=True).out
     got = {}
     for ln in out.splitlines():
         p = ln.replace("\r", "").strip().split(None, 1)
         if p:
             got[p[0]] = p[1].strip() if len(p) > 1 else ""
-    return {"installed": app.awg_state == "INSTALLED", "version": got.get("VER", ""),
+    return {"installed": st == "EXISTING", "fresh": st == "FRESH", "state": st,
+            "recovery": bool(getattr(app, "_recovery_marker", False)),
+            "version": got.get("VER", ""),
             "code": got.get("CODE", ""), "transport": got.get("TRANSPORT", ""),
-            "pw_resets": got.get("PWRESET", "") == "yes"}
+            "pw_resets": got.get("PWRESET", "") == "yes",
+            "no_pw": got.get("NOPASS", "") == "yes"}
 
 
 def wizard_connect(app, state, ip, password):
@@ -4159,9 +4754,15 @@ def wizard_connect(app, state, ip, password):
     # становится значением по умолчанию для следующего запуска.
     if password:
         store_password(password, ip)
-    save_router_host(ip)
+    if ip != state.get("override"):   # `--host` is for this run only
+        save_router_host(ip)
     ok(L("Вошли на роутер по SSH", "Signed in to the router over SSH"))
     st = wizard_router_state(app)
+    if st.get("state") == "UNKNOWN":
+        msg = L("Не удалось определить состояние установки на роутере — проверьте связь и повторите вход",
+                "Could not determine the installation state on the router — check the connection and sign in again")
+        err(msg)
+        return {"ok": False, "kind": "net", "error": msg}
     pv, pc = payload_version()
     # Вошли ЗАВОДСКИМ паролем? Экран «Смените пароль root» говорит «сейчас у роутера пароль по умолчанию» — и после
     # доступа, открытого с новым паролем, звал сменить его второй раз (ревью шага 8b, круг 3). Страница его показывает
@@ -4169,7 +4770,12 @@ def wizard_connect(app, state, ip, password):
     used = password or get_stored_password(ip) or ""
     st.update({"ok": True, "kind": "ok", "ip": ip, "payload_version": pv, "payload_code": pc,
                "pw_default": used == PATCHER_DEFAULT_PW})
-    if st["installed"]:
+    if getattr(app, "_install_live", False):
+        info(app.busy_text("pkg"))
+    elif st.get("recovery"):
+        info(L("Предыдущее обновление было прервано — установка восстановит систему, настройки останутся",
+               "The previous update was interrupted — the installation will repair the system, settings stay"))
+    elif st["installed"]:
         info(L(f"На роутере уже стоит панель (версия {st['version'] or '?'})",
                f"The panel is already installed on the router (version {st['version'] or '?'})"))
     else:
@@ -4248,6 +4854,39 @@ fi
 """
 
 
+# Read-only USB host and external drive probe on a fresh router (zero mounts/writes).
+# Prints raw 512-byte sector counts so 32-bit armv7 BusyBox never overflows >= 2 TB drives.
+WIZARD_USB_PROBE = r"""
+usb_port=0
+for u in /sys/bus/usb/devices/usb[0-9]*; do
+    [ -e "$u" ] && { usb_port=1; break; }
+done
+echo "USB_PORT $usb_port"
+# ext-dev: read-only pre-install /sys/block probe matching mount-lib.sh::ext_is_disk before mount-lib.sh is installed
+for d in /sys/block/sd[a-z] /sys/block/nvme[0-9]n[0-9]; do
+    [ -r "$d/size" ] || continue
+    read -r s < "$d/size" 2>/dev/null || continue
+    case "$s" in ''|0|*[!0-9]*) continue ;; esac
+    echo "USB_DRIVE_SECTORS $s"
+done
+"""
+
+
+def parse_usb_probe(out):
+    """Parse WIZARD_USB_PROBE output into (usb_port, usb_drive, usb_drive_bytes)."""
+    usb_port = False
+    max_sectors = 0
+    for line in (out or "").splitlines():
+        parts = line.strip().split()
+        if len(parts) == 2 and parts[0] == "USB_PORT":
+            usb_port = parts[1] == "1"
+        elif len(parts) == 2 and parts[0] == "USB_DRIVE_SECTORS" and parts[1].isdigit():
+            sec = int(parts[1])
+            if sec > max_sectors:
+                max_sectors = sec
+    return usb_port, max_sectors > 0, max_sectors * 512
+
+
 def wizard_facts(app, state):
     """Числа, по которым человек решает «ставить ли»: модель, арка, место, каталог, интернет.
     Тестер 23.08.2026 получил «успех» на забитом /data и пошёл искать причину в панели —
@@ -4270,17 +4909,58 @@ def wizard_facts(app, state):
     if pk.get("error"):
         err(pk["error"])
     st = wizard_router_state(app)
+    if st.get("state") == "UNKNOWN":
+        msg = L("Не удалось определить состояние установки на роутере — проверьте связь и повторите проверку",
+                "Could not determine the installation state on the router — check the connection and try again")
+        err(msg)
+        return {"ok": False, "error": msg}
     arch = app.bin_arch()
     app.show_router_resources(L("Ресурсы роутера (до установки)", "Router resources (before installing)"))
-    verdict, free, total, biggest, reserve = app.space_verdict()
+    usb_out = app.router.run_script(WIZARD_USB_PROBE, silent=True).out
+    usb_port, usb_drive, usb_drive_bytes = parse_usb_probe(usb_out)
+    profile_sizes = dict(pk.get("profile_sizes") or {}) if not pk.get("error") else {}
+    en_delta_b = max(0, int(profile_sizes.get("lite_en", 0)) - int(profile_sizes.get("lite_ru", 0))) if profile_sizes else 0
+    bs_bytes = sum(os.path.getsize(p) for p in bootstrap_files(arch)[0].values())
+    bootstrap_kb = (bs_bytes + 1023) // 1024
+    free_probe = getattr(app, "disk_free_kb", {}).get(app.space_mp())
+    is_fresh = (st.get("state") == "FRESH") if "state" in st else (not st["installed"] and getattr(app, "awg_state", None) == "FRESH")
+    fresh_modular = is_fresh and bool(profile_sizes)
+    if fresh_modular:
+        preset_recommend = "full" if (usb_drive or (usb_port and (free_probe is None or free_probe >= 10240))) else "lite"
+        space_map = {}
+        for _pr in ("lite", "full"):
+            for _lg, _en in (("ru", "0"), ("en", "1")):
+                _sv, _sf, _st, _sb, _sr = app.space_verdict(preset=_pr, lang_en=_en)
+                space_map[f"{_pr}_{_lg}"] = {
+                    "space": _sv, "payload_kb": _st, "peak_kb": _sb, "reserve_kb": _sr,
+                }
+        # Derive top-level Check verdict from space_map for the recommended preset and
+        # the wizard's current default language — never from a prior run's install_* fields.
+        default_lang = "en" if WIZARD_LANG == "en" else "ru"
+        top = space_map[f"{preset_recommend}_{default_lang}"]
+        verdict = top["space"]
+        free = free_probe
+        total = top["payload_kb"]
+        biggest = top["peak_kb"]
+        reserve = top["reserve_kb"]
+    else:
+        verdict, free, total, biggest, reserve = app.space_verdict()
+        free_eff = free if free_probe is None else free_probe
+        preset_recommend = "full" if (usb_drive or (usb_port and (free_eff is None or free_eff >= 10240))) else "lite"
+        space_map = {}
+    in_rec = bool(st.get("recovery"))
     writable, raw = app.dir_writable()
     _dD, _dS, _dB = app.install_dirs()
     if not writable:
-        err(L(f"{_dD} / {_dS} / {_dB}: не записывается — SSH под не-root?",
-              f"{_dD} / {_dS} / {_dB}: not writable — is the SSH session root?"))
+        if in_rec:
+            err(L("/tmp (ОЗУ): не записывается — SSH под не-root?",
+                  "/tmp (RAM): not writable — is the SSH session root?"))
+        else:
+            err(L(f"{_dD} / {_dS} / {_dB}: не записывается — SSH под не-root?",
+                  f"{_dD} / {_dS} / {_dB}: not writable — is the SSH session root?"))
         if raw.strip():
             print(raw.strip())
-    net = app.router.run_script(f"WIZARD_CODE_DIR={shlex.quote(_dD)}\n" + WIZARD_NET_PROBE, silent=True).out
+    net = app.router.run_script(f"WIZARD_CODE_DIR={shlex.quote('' if in_rec else _dD)}\n" + WIZARD_NET_PROBE, silent=True).out
     if "ICMP yes" in net:
         print(L("Роутер отвечает на ping, но не получил ответ по HTTP.",
                 "The router can ping the probe address, but received no HTTP response."))
@@ -4294,16 +4974,17 @@ def wizard_facts(app, state):
     # Спрашиваем ТЕМ ЖЕ методом, что и меню: он и отвечает «блокирует ли», и печатает, чем это
     # снимается — печатает в лог мастера, то есть человек видит причину там же, где видит отказ.
     # Своего вопроса и своего текста здесь не заводим: разошлись бы на первой же правке.
-    legacy = app.legacy_install_blocks()
+    legacy = False if in_rec else app.legacy_install_blocks()
     # СИСТЕМА НА НАКОПИТЕЛЕ — ТОЖЕ ОТКАЗ, и спросить о нём надо ЗДЕСЬ. Прежде экран проверки о
     # раскладке не знал: он зеленел, кнопка «Установить» включалась, и человек узнавал правду
     # только из лога установки — после клика по кнопке, которая делать этого была не должна.
     # Спрашиваем ТЕМ ЖЕ методом, что и preflight (store_install_blocks): он и отвечает
     # «блокирует ли», и печатает в лог, чем это снимается. Своего условия не заводим — оно
     # разошлось бы с настоящим гардом на первой же правке (тот же довод, что у legacy выше).
-    store_blocked = app.store_install_blocks()
+    store_blocked = False if in_rec else app.store_install_blocks()
     _sp = app.router_paths()
-    busy = app.router_busy()
+    # A live transaction is known from the state probe; an interrupted one has no trustworthy tree to ask.
+    busy = "pkg" if getattr(app, "_install_live", False) else ("" if in_rec else app.router_busy())
     if busy:
         app.busy_err(busy)
     probe = state.get("probe") or {}
@@ -4314,6 +4995,10 @@ def wizard_facts(app, state):
         "arch": arch, "arch_label": BIN_ARCH_LABELS[arch],
         "space": verdict, "free_kb": free, "payload_kb": total, "peak_kb": biggest,
         "reserve_kb": reserve,
+        "usb_port": usb_port, "usb_drive": usb_drive, "usb_drive_bytes": usb_drive_bytes,
+        "preset_recommend": preset_recommend,
+        "profile_sizes": profile_sizes, "en_delta_b": en_delta_b,
+        "bootstrap_kb": bootstrap_kb, "space_map": space_map,
         # Имя тома — от роутера (OURMP, его же кладёт show_router_resources выше). Без него
         # экран подписывал числа литералом «/data», а на BE10000 наш том зовётся /data/usr:
         # числа верные, подпись чужая — и человек ищет место не там, где оно кончилось.
@@ -4321,7 +5006,8 @@ def wizard_facts(app, state):
         "writable": writable, "dir": _dD,
         "net": "NET yes" in net,
         "dns": True if "DNS yes" in net else False if "DNS no" in net else None,
-        "installed": st["installed"], "version": st["version"], "transport": st["transport"],
+        "installed": st["installed"], "recovery": in_rec,
+        "version": st["version"], "transport": st["transport"],
         "legacy": legacy, "legacy_dir": LEGACY_DIR,
         # Раскладка: `store` = ставить нельзя, `store_mode` объясняет почему («full» — система
         # уехала на накопитель, «none» — уехала, а накопителя нет), `store_dir` — где она сейчас.
@@ -4394,13 +5080,29 @@ def wizard_stock_backup(app):
     return {"ok": False, "why": why, "error": L(words[0], words[1])}
 
 
-def wizard_install(app, tight_ok):
+def wizard_install_choices(preset, lang_en):
+    if isinstance(lang_en, bool):
+        lang_en = "1" if lang_en else "0"
+    return (preset if preset in ("full", "lite") else None,
+            lang_en if lang_en in ("0", "1") else None)
+
+
+def wizard_install(app, tight_ok, preset=None, lang_en=None):
     """Установка панели. Ядро — общее с меню (install_panel); решение «место впритык»
     приезжает сюда ГОТОВЫМ с экрана: в консоль мастер вопросов не задаёт."""
     section(L("Установка веб-панели", "Installing the web panel"))
+    # Always reset per-run selection so a previous fresh install never leaks into an upgrade.
+    app.install_preset, app.install_lang_en = wizard_install_choices(preset, lang_en)
     done, stage = app.install_panel(tight_ok=tight_ok)
     if not done:
-        return {"ok": False, "stage": stage, "error": {
+        state_err = getattr(app, "_install_state_err", "")
+        stop_why = getattr(app, "_inst_err", "")
+        if not state_err and stop_why:
+            state_err = router_refusal(stop_why)
+        hint = getattr(app, "_inst_hint", "")
+        if hint:
+            state_err = (state_err + ". " if state_err else "") + hint
+        return {"ok": False, "stage": stage, "error": state_err or {
             "preflight": L("Проверка перед установкой не прошла — установка не начиналась",
                            "The pre-install checks did not pass — the installation never started"),
             "arch": package_arch_reason(),
@@ -4411,7 +5113,9 @@ def wizard_install(app, tight_ok):
             "running": L("Установка на роутере ещё идёт — мастер её не прерывает; проверьте снова через пару минут",
                          "The installation on the router is still running — the wizard does not interrupt it; check again in a couple of minutes"),
         }.get(stage, L("Установка не прошла", "The installation did not go through"))}
-    return {"ok": True, "stage": "ok", "url": f"http://{app.router_ip}:8088"}
+    # Facts of the router for the last screen: a promise about autostart and «keep the current password» need both.
+    return {"ok": True, "stage": "ok", "url": f"http://{app.router_ip}:8088",
+            "jobs_ok": getattr(app, "_boot_jobs_ok", None) is True, "has_pw": app.panel_has_password()}
 
 
 def wizard_panel_password(app, pw):
@@ -4432,7 +5136,8 @@ def wizard_panel_password(app, pw):
         base = L("Пароль записан, но панель по нему не пустила",
                  "The password was written, but the panel did not accept it")
         reason = f"{base}: {why}" if why else base
-    return {"ok": False, "error": reason}
+    # Written but not confirmed is still written: the screens must not go on saying «no password».
+    return {"ok": False, "error": reason, "no_pw": app.panel_no_password()}
 
 
 # СКОЛЬКО ЖДЁМ ПЕРЕЕЗДА РАСКЛАДКИ, прежде чем признать его повисшим. Число не с потолка:
@@ -4454,6 +5159,7 @@ def wizard_store(app):
     """Что роутер знает про накопитель — для экрана выбора раскладки. Своих чисел не считаем:
     и режим, и кандидаты, и место приезжают от движка (`usb-offload.sh json`)."""
     section(L("Накопитель", "Storage drive"))
+    app.paths_forget()
     st = app.store_state()
     if not st:
         info(L("Движок накопителя не ответил — раскладку менять нечем",
@@ -5089,7 +5795,62 @@ def _patcher_warns(out, n=3):
     return w[-n:]
 
 
-def wizard_open_access(ip, do_backup=True, do_lang=False, root_pw="", web_pw=""):
+def root_access_help(probe, stage=""):
+    # Only use public model names and the stock version format in the shareable query.
+    # Unknown hardware values are free-form and must not be copied from the device.
+    facts = {}
+    model = WIZARD_MODELS.get(probe.get("code"), "")
+    firmware = probe.get("firmware", "").strip()
+    if model:
+        facts["model"] = model
+    if re.fullmatch(r"[0-9]{1,4}(?:\.[0-9]{1,4}){2}", firmware):
+        facts["firmware"] = firmware
+    device = " (" + ", ".join(facts.values()) + ")" if facts else ""
+    lines = []
+    if stage:
+        lines.append(L(f"Встроенный способ не подошёл к этой прошивке{device}.",
+                       f"The built-in method did not work on this firmware{device}."))
+    if stage == "connect":
+        lines.append(L("До резервной копии и установки дело не дошло.",
+                       "The backup and the installation were not started."))
+    lines.extend([
+        L("Enodia ставится, когда на роутере открыт вход по SSH под root. Как его открыть, зависит от модели и версии прошивки.",
+          "Enodia needs SSH access as root. How to open it depends on the model and the firmware version."),
+        L("Способ ищите в теме своей модели на 4PDA. Иногда сначала нужно поставить более старую прошивку. Берите её только для своей модели и региона: чужая может вывести роутер из строя. Потом повторите этот шаг.",
+          "Look for the method in your model’s thread on 4PDA. Sometimes an older firmware has to be installed first. Use only firmware for your exact model and region: another one can brick the router. Then repeat this step."),
+        L("Когда SSH откроется, вернитесь сюда и выберите «Доступ уже открыт». Дальше мастер всё сделает сам.",
+          "Once SSH is open, come back here and choose “Access is already open”. The wizard does the rest."),
+    ])
+    return facts, {
+        "lines": lines,
+        "query": " ".join([*facts.values(), "root SSH"]),
+        "copy": L("Скопировать запрос", "Copy search query"),
+        "copied": L("Запрос скопирован", "Search query copied"),
+        "more": L("Подробнее", "Learn more"),
+        "url": L("https://axel173.github.io/enodia/install/#root", "https://axel173.github.io/enodia/en/install/#root"),
+    }
+
+
+def _access_failure(ip, stage, error, prior_probe, probe=None):
+    result = {"ok": False, "stage": stage, "error": error}
+    current = wizard_probe(ip) if probe is None else probe
+    if not current.get("alive"):
+        return result
+    if stage == "connect" and not (current.get("code") or current.get("firmware")):
+        # A reachable address alone could be a different device.
+        return result
+    # Reuse the stock facts read before the job if the web page no longer yields them.
+    facts_probe = dict(current)
+    if (prior_probe and prior_probe.get("ip") == ip and
+            (not current.get("code") or current["code"] == prior_probe.get("code"))):
+        for field in ("code", "firmware"):
+            if not facts_probe.get(field):
+                facts_probe[field] = prior_probe.get(field, "")
+    facts, help_text = root_access_help(facts_probe, stage)
+    return dict(result, **facts, noroot=True, root_help=help_text)
+
+
+def wizard_open_access(ip, do_backup=True, do_lang=False, root_pw="", web_pw="", prior_probe=None):
     """Шаг «открыть доступ»: зовём утилиту как чёрный ящик и показываем её вывод. Её саму сюда
     достаёт `_patcher_ensure()` — в репозитории её НЕТ, качается из нашего форка по нужде.
 
@@ -5167,6 +5928,11 @@ def wizard_open_access(ip, do_backup=True, do_lang=False, root_pw="", web_pw="")
             # браузере остаётся крутиться на упавшем шаге. Дальше исключение ловит _wizard_job_run.
             print(f"::STEP::{sid}::fail")
             raise
+        if sid == "connect" and _patcher_web_refused(out, web_pw):
+            print(f"::STEP::{sid}::fail")
+            return {"ok": False, "stage": "webpw", "error": L(
+                f"заводская веб-морда не приняла пароль. Нужен тот, с которым вы входите на http://{ip}",
+                f"the stock web interface refused the password. Use the one you sign in with at http://{ip}")}
         if sid == "connect" and (rc == 0 or _patcher_says_already(out)):
             # Вход проверяем ДО того, как красить шаг и звать копию/SSH: иначе отказ всплывал
             # шагом позже чужой ошибкой («Can't found valid SSH server»), а настоящая причина —
@@ -5175,13 +5941,13 @@ def wizard_open_access(ip, do_backup=True, do_lang=False, root_pw="", web_pw="")
             if not chan:
                 print(f"::STEP::{sid}::fail")
                 why = _patcher_warns(out)
-                return {"ok": False, "stage": sid, "error": L(
+                return _access_failure(ip, sid, L(
                     "служебный вход не открылся: утилита перебрала способы, но ни SSH (порты 22, 122), ни telnet "
                     "(порт 23) не отвечают. Резервную копию и установку не запускали."
                     + (" Ответы способов: " + "; ".join(why) if why else " Подробности — в выводе выше."),
                     "service access did not open: the tool tried its methods, but neither SSH (ports 22, 122) nor "
                     "telnet (port 23) answers. The backup and installation were not started."
-                    + (" The methods reported: " + "; ".join(why) if why else " Details are in the output above."))}
+                    + (" The methods reported: " + "; ".join(why) if why else " Details are in the output above.")), prior_probe)
             info(L(f"Служебный вход открыт: {chan}", f"Service access is open: {chan}"))
             print(f"::STEP::{sid}::ok")
             continue
@@ -5195,12 +5961,8 @@ def wizard_open_access(ip, do_backup=True, do_lang=False, root_pw="", web_pw="")
                 print(f"::STEP::{sid}::ok")
                 continue
             print(f"::STEP::{sid}::fail")
-            if sid == "connect" and _patcher_web_refused(out, web_pw):
-                return {"ok": False, "stage": "webpw", "error": L(
-                    f"заводская веб-морда не приняла пароль. Нужен тот, с которым вы входите на http://{ip}",
-                    f"the stock web interface refused the password. Use the one you sign in with at http://{ip}")}
             if required:
-                return {"ok": False, "stage": sid, "error": failmsg}
+                return _access_failure(ip, sid, failmsg, prior_probe)
             # Необязательный шаг: запоминаем и ИДЁМ ДАЛЬШЕ. Вердикт по-прежнему выносит факт
             # (порт 22 ниже), а не сумма кодов возврата. КОПИМ списком, а не одной строкой:
             # второй такой шаг иначе молча стёр бы отказ первого.
@@ -5219,9 +5981,8 @@ def wizard_open_access(ip, do_backup=True, do_lang=False, root_pw="", web_pw="")
         print(f"::STEP::{sid}::ok")
     p = wizard_probe(ip)
     if not p.get("ssh"):
-        return {"ok": False, "stage": "verify",
-                "error": L("скрипты отработали, но порт 22 не отвечает — смотрите вывод",
-                           "the scripts ran, but port 22 does not answer — see the output")}
+        return _access_failure(ip, "verify", L("скрипты отработали, но порт 22 не отвечает — смотрите вывод",
+                                               "the scripts ran, but port 22 does not answer — see the output"), prior_probe, p)
     why = {}
     pw_set = _access_set_root_pw(ip, pw, warns, why)
     return {"ok": True, "ssh": True, "pw_set": pw_set, "pw_why": why.get("k", ""), "warn": "; ".join(warns)}
@@ -5388,7 +6149,7 @@ def _wizard_handler(app_state):
                                "text/plain; charset=utf-8"); return
                 # Без стилей панели страница — голый текст без единой рамки, и кнопки не отличить от подписей.
                 # Скажем причину словами, а не отдадим то, в чём человек не разберётся.
-                if not os.path.isfile(os.path.join(SCRIPT_DIR, "web", "assets", "panel.css")):
+                if not os.path.isfile(_wizard_asset_path("panel.css")):
                     self._send(500, L("нет web/assets/panel.css — распакуйте архив целиком",
                                       "web/assets/panel.css is missing — unpack the whole archive"),
                                "text/plain; charset=utf-8"); return
@@ -5412,7 +6173,7 @@ def _wizard_handler(app_state):
             if path.startswith("/assets/"):
                 name = path[len("/assets/"):]
                 ctype = WIZARD_ASSETS.get(name)
-                fp = os.path.join(SCRIPT_DIR, "web", "assets", name) if ctype else ""
+                fp = _wizard_asset_path(name) if ctype else ""
                 if not ctype or not os.path.isfile(fp):
                     self._send(404, "not found", "text/plain; charset=utf-8"); return
                 with open(fp, "rb") as fh:
@@ -5439,6 +6200,10 @@ def _wizard_handler(app_state):
                         # живой SSH-сессии он не терял.
                         "job": _jv["state"],
                         "job_name": _jv["name"],
+                        "job_id": _jv["id"],
+                        "preset": _jv["preset"],
+                        "lang_en": _jv["lang_en"],
+                        "scr": _jv["scr"], "upd": _jv["upd"],
                         "connected": bool(app_state.get("app") is not None
                                           and app_state["app"].router.is_connected()),
                     })
@@ -5482,13 +6247,14 @@ def _wizard_handler(app_state):
             if WIZARD_JOB.get("closing"):
                 self._json({"error": L("мастер закрывается", "the wizard is closing")}, 409); return
             app = wizard_app(app_state)
-            # Каждое действие — ЗАДАНИЕ: браузер получает имя и опрашивает /api/job.
+            setup = wizard_install_choices(body.get("preset"), body.get("lang_en")) if path == "/api/install" else (None, None)
+            # Each admission returns the ID required to read its own result.
             jobs = {
                 "/api/connect": lambda: wizard_connect(app, app_state,
                                                        str(body.get("ip") or "").strip(),
                                                        str(body.get("password") or "")),
                 "/api/facts": lambda: wizard_facts(app, app_state),
-                "/api/install": lambda: wizard_install(app, body.get("tight_ok")),
+                "/api/install": lambda: wizard_install(app, body.get("tight_ok"), *setup),
                 "/api/stockbak": lambda: wizard_stock_backup(app),
                 "/api/rootpw": lambda: wizard_root_password(app, str(body.get("password") or "")),
                 "/api/panelpw": lambda: wizard_panel_password(app, str(body.get("password") or "")),
@@ -5503,15 +6269,18 @@ def _wizard_handler(app_state):
                     bool(body.get("backup", True)),
                     bool(body.get("lang", False)),
                     str(body.get("rootpw") or ""),
-                    str(body.get("webpw") or "")),
+                    str(body.get("webpw") or ""),
+                    app_state.get("probe")),
             }
             if path in jobs:
-                started, running = wizard_job_start(path.rsplit("/", 1)[1], jobs[path])
+                name = path.rsplit("/", 1)[1]
+                started, running = wizard_job_start(name, jobs[path], *setup,
+                                                    scr=str(body.get("scr") or "")[:32], upd=body.get("upd") is True)
                 if not started and not running:
                     self._json({"error": L("мастер закрывается", "the wizard is closing")}, 409); return
                 if not started:
                     self._json({"error": L(f"уже идёт «{running}»", f"“{running}” is already running")}, 409); return
-                self._json({"job": running}, 202); return
+                self._json({"job": name, "id": running}, 202); return
             if path == "/api/bye":
                 # КОНЕЦ МАСТЕРА — КНОПКОЙ, А НЕ КОНСОЛЬЮ (30.09.2026). Установка у человека только в браузере, а окно, из
                 # которого запущен агент, он не трогает: прежде «Мастер больше не нужен» вёл на приветствие, агент жил до
@@ -5608,7 +6377,7 @@ def run_wizard(argv):
     # WIZARD_MODE). Диалог целиком ведёт страница.
     WIZARD_MODE = True
     state = {"host": host_override or load_router_host() or DEFAULT_ROUTER_IP,
-             "port": 0, "app": None, "probe": {}}
+             "override": host_override, "port": 0, "app": None, "probe": {}}
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _wizard_handler(state))
     state["port"] = srv.server_port
     state["srv"] = srv          # остановка кнопкой из браузера (/api/bye)
@@ -5658,9 +6427,10 @@ def main():
     run_wizard(sys.argv[1:])          # мастер установки в браузере (--wizard); serve_forever + sys.exit
     _enable_ansi()
     logdbg("=== старт: " + _env_banner() + " ===")
-    force_install, force_manage = parse_args(sys.argv[1:])
+    host, argv = _pop_host_override(sys.argv[1:])
+    force_install, force_manage = parse_args(argv)
     app = App(force_install=force_install, force_manage=force_manage,
-              no_rollback=force_install and "--no-rollback" in sys.argv[1:])
+              no_rollback=force_install and "--no-rollback" in argv, host=host)
     try:
         app.run()
     finally:

@@ -135,6 +135,10 @@ body{min-height:100vh}
 .note2+.wzchk{margin-top:14px}
 .note2+.note2{margin-top:9px}
 .note2.acc{background:var(--acc-soft);color:var(--acc-deep)}
+.wzroot-copy{margin:0 0 8px}
+.wzroot-query{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 8px}
+.wzroot-query input{flex:1 1 17em;min-width:0;width:100%;font-family:var(--font-mono)}
+.wzroot-link{color:inherit}
 /* Настройка шага (снять копию прошивки, поставить перевод) — тумблер `.sw` панели СЛЕВА и одна мелкая строка рядом
    (`WChk` макета): это оговорка к выбранной плитке, а не строка-факт, и весить как факт (имя 14/500 + пояснение, тумблер
    справа — так было до шага 7 пачки 5) она не должна. Вся строка — подпись поля: нажать можно по тексту. */
@@ -179,6 +183,28 @@ body{min-height:100vh}
   .wzopt.o3{grid-template-columns:repeat(2,minmax(0,1fr))}
 }
 @media (max-width:360px){ .wzopt,.wzopt.o3{grid-template-columns:minmax(0,1fr)} }   /* карточка уже 300 px — плитки столбиком, как `@container card (max-width:300px)` макета */
+/* Шаг «Состав установки» (Лёгкий / Полный + язык панели): раскладка макета `local/redesign-proto.html`,
+   цвета — строго токенами panel.css (C110). */
+.wzcomp{display:grid;gap:12px}
+.wzc-opts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.wzc-opt{display:flex;flex-direction:column;align-items:flex-start;gap:5px;min-width:0;padding:11px;border:1.5px solid var(--line);border-radius:var(--r);background:var(--soft);cursor:pointer}
+.wzc-opt:has(:checked),.wzc-opt.on{background:var(--acc-soft);border-color:var(--acc)}
+.wzc-opt input,.wzc-lopt input{accent-color:var(--acc);margin:0;flex:none}
+.wzc-row{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.wzc-rec{font-size:11px;padding:1px 6px}
+.wzc-ds{color:var(--ink2)}
+.wzc-lang{margin:0;border:0;padding:0;min-width:0}
+.wzc-legend{font-size:13px;font-weight:600;padding:0 0 6px}
+.wzc-lrow{display:flex;gap:7px;flex-wrap:wrap}
+.wzc-lopt{display:inline-flex;align-items:center;gap:6px;background:var(--soft);border:1.5px solid var(--line);border-radius:99px;padding:5px 10px;cursor:pointer;font-size:13px}
+.wzc-lopt:has(:checked),.wzc-lopt.on{background:var(--acc-soft);border-color:var(--acc)}
+.wzc-est{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 10px;background:var(--soft);border-radius:var(--r);font-size:13px}
+.wzc-inc{font-size:13px}
+.wzc-sum{cursor:pointer;font-weight:500;color:var(--ink)}
+.wzc-list{margin:6px 0 0;padding-inline-start:20px;color:var(--ink2);font-size:12.5px;line-height:1.5}
+.wzc-note{margin:6px 0 0}
+.wzc-chip{margin-bottom:10px}
+@media (max-width:420px){ .wzc-opts{grid-template-columns:minmax(0,1fr)} }
 </style>
 </head>
 <body>
@@ -286,6 +312,7 @@ var api  = function(path, params){ return req('GET', path, params, null); };
    Прежде «Не смог проверить: Failed to fetch» читалось как «роутер не ответил», хотя молчал агент. */
 function failTxt(pre, e){ return (e && e.http) ? pre + esc(e.message) : lostTxt(e); }
 function lostTxt(e){
+  if (e && e.superseded) return esc(e.message);
   return (e && e.http ? T('Агент отказал: ', 'The agent refused: ') : T('Связь с агентом потерялась: ', 'Lost contact with the agent: ')) +
     esc(e && e.message); }
 var post = function(path, body){ return req('POST', path, null, body || {}); };
@@ -312,7 +339,7 @@ var PROBE_BUSY = false;   /* проба роутера летит — см. act(
    страницу перезагрузили посреди работы: задание крутится в агенте, а вкладка о нём не знала и
    уходила на #welcome — человек терял и прогресс, и результат (поймано на живом стенде
    02.09.2026). Второй копии цикла не заводим: runJob ниже зовёт этот же watchJob после POST. */
-function watchJob(onLine, seq, queued){
+function watchJob(onLine, seq, queued, id){
   /* `seq` — снимок RENDER_SEQ, СДЕЛАННЫЙ ВЫЗЫВАЮЩИМ. У runJob он снимается ДО POST, и это не
      мелочь: экран можно сменить, пока запрос летит, и результат обязан достаться тому экрану,
      который задание начал (иначе таблица «проверки» приезжает на «Диагностику» — воспроизведено
@@ -323,12 +350,18 @@ function watchJob(onLine, seq, queued){
   var p = new Promise(function(resolve, reject){
     (function tick(){
       api('/api/job', {since: since}).then(function(j){
+        if (seq !== RENDER_SEQ) gone = true;
+        if (!id || j.id !== id){
+          if (gone) return resolve({ok: false, gone: true});
+          var e = new Error(T('Результат задания уже заменён новым заданием', 'A newer job replaced this result'));
+          e.superseded = true;
+          return reject(e);
+        }
         miss = 0;
         since = j.next;
         /* Экран сменили — ничего больше не рисуем (узлы чужие), но задание на роутере ИДЁТ: опрос продолжается
            молча до его конца, и замок держится до него же. Бросить опрос значило бы отпереть язык и следующее
            действие поверх занятого агента. */
-        if (seq !== RENDER_SEQ) gone = true;
         if (!gone && onLine && j.lines.length) onLine(j.lines);
         if (j.state === 'run') return setTimeout(tick, 600);
         if (gone) return resolve({ok: false, gone: true});
@@ -369,11 +402,10 @@ function runJob(path, body, onLine){
     if (seq !== RENDER_SEQ) return {ok: false, gone: true};
     /* Что менялось на роутере в этом сеансе — для честной строки «пока мастер только смотрит» у поиска роутера. */
     if (/^\/api\/(access|rootpw|install|panelpw|storemode|remove)$/.test(path)) ST.touched = true;
-    /* С какого экрана и в каком режиме начато задание — в хранилище вкладки: имя задания агент знает, а экран — нет
-       (`panelpw` у установки и у «Сменить пароль панели» одно), и F5 вёл смену пароля в «Готово» установки, а
-       обновление — к паролю панели без «Оставить прежний» (ревью шага 8b, круг 3). */
-    try { sessionStorage.setItem('enodia_wizard_job', JSON.stringify({scr: CUR, upd: !!ST.upd})); } catch (e) {}
-    return post(path, body).then(function(){ return watchJob(onLine, seq, true); });
+    /* The agent keeps the screen and upgrade intent with the accepted job, including when F5 cuts the reply. */
+    return post(path, Object.assign({}, body, {scr: CUR, upd: !!ST.upd})).then(function(a){
+      return watchJob(onLine, seq, true, a.id);
+    });
   /* Отказ ушедшего экрана — тоже «ушёл»: опрос бросает после четырёх сбоев сети и для экрана, с которого ушли, а
      `catch` вызывателя брал `#res`/`#acts` ТЕКУЩЕГО экрана — «Связь потерялась» и чужие кнопки на экране входа (ревью
      шага 8b, круг 3). */
@@ -530,11 +562,19 @@ function hb(b){
   if (big) u = u / 1024;
   var s = u.toFixed(1);
   return T(s.replace('.', ',') + (big ? ' ГБ' : ' МБ'), s + (big ? ' GB' : ' MB')); }
+/* Размер модуля/профиля в байтах (КБ ниже 1 МБ, МБ с двумя знаками выше — как в макете Step 3). */
+function szB(b){
+  var v = Number(b);
+  if (!(v > 0)) return '—';
+  if (v < 1048576) return Math.round(v / 1024) + T(' КБ', ' KB');
+  var m = (v / 1048576).toFixed(2);
+  return T(m.replace('.', ',') + ' МБ', m + ' MB'); }
 
 /* ─── состояние сеанса ───────────────────────────────────────────────────────
    Ровно то, что мастер УЗНАЛ, а не то, что он предполагает. Пустое поле = «не спрашивали». */
 var ST = {ip: '192.168.31.1', probe: null, conn: null, facts: null, agent: null, tight: false,
           pwAsked: false, pwWhy: '',    /* показывать ли поле пароля и почему — см. экран login */
+          compPreset: null, compLang: null, compIncludes: false, /* выбор состава на свежей установке */
           store: null,                  /* срез движка накопителя (usb-offload.sh json) */
           storeMode: '', storeDev: '',  /* что выбрал человек на экране раскладки */
           storeDone: '',                /* раскладка, в которую РЕАЛЬНО переехали (для экрана «Готово») */
@@ -1107,6 +1147,7 @@ scr('check', {step: 2, picks: ['tight', 'sbkok', 'stlost'], t: Lbl('Провер
    if (REPAINT && ST.facts) return showFacts(ST.facts);
    if (REPAINT && ST.factsErr) return checkStuck(ST.factsErr);
    ST.rmLost = false;
+   ST.compPreset = null; ST.compLang = null; ST.compIncludes = false;
    ST.facts = null; ST.factsErr = null;
    /* Исход «Освободить» — в СЕАНСЕ, не только в DOM: смена языка перерисовывает экран из ST.facts, и предупреждение «выбор не
       запомнился» (единственный путь назад) пропадало, а устаревший блок снова предлагал «Освободить» (ревью с.139, круг 3).
@@ -1155,20 +1196,18 @@ function showFacts(f){
                 'a layout switch is running — the installation would write into the directories being copied right now.')}
   };
   var space = {
-    /* The agent reports the largest raw package file. The router checks the swap peak. */
-    ok:   {mk: 'ok', d: T('повезу ' + kb(f.payload_kb) + ', при заливке временно ещё ' + kb(f.peak_kb),
-                          'bringing ' + kb(f.payload_kb) + ', plus ' + kb(f.peak_kb) + ' held temporarily while uploading')},
-    near: {mk: 'wr', d: f.installed
-         ? T('установщик проверит место для замены файлов на роутере', 'the installer will check space for file replacement on the router')
-         : T('впритык: payload ' + kb(f.payload_kb) + ' + неснижаемый резерв ' + kb(f.reserve_kb),
-             'only just: payload ' + kb(f.payload_kb) + ' + a reserve of ' + kb(f.reserve_kb) + ' that cannot be used')},
-    tight:{mk: 'wr', d: T('меньше, чем payload ' + kb(f.payload_kb) + ' — но UBIFS сжимает, шанс есть',
-                          'less than the payload (' + kb(f.payload_kb) + ') — but UBIFS compresses, so it may still fit')},
-    none: {mk: 'no', d: T('не влезет даже самый крупный файл (' + kb(f.peak_kb) + ')',
-                          'not even the largest single file fits (' + kb(f.peak_kb) + ')')},
-    unknown: {mk: 'wr', d: T('df на роутере не ответил — поставлю без проверки',
-                             'df on the router did not answer — installing without this check')}
+    ok:   {mk: 'ok', d: T('оценка пакета: ' + kb(f.payload_kb), 'estimated package size: ' + kb(f.payload_kb))},
+    near: {mk: 'wr', d: T('место для замены проверит установщик', 'the installer will check space for file replacement')},
+    tight:{mk: 'wr', d: T('может не хватить места', 'space may be insufficient')},
+    none: {mk: 'no', d: T('не влезет обязательный файл (' + kb(f.peak_kb) + ')',
+                           'a required file will not fit (' + kb(f.peak_kb) + ')')},
+    unknown: {mk: 'wr', d: f.recovery
+      ? T('раскладка уточнится на роутере — место проверит сам установщик',
+          'the layout will be resolved on the router — the installer will check space there')
+      : T('свободное место проверит установщик',
+          'the installer will check free space')}
   }[f.space];
+  var recUnres = !!(f.recovery && (!f.store_mode || f.store_mode === 'none'));
   res.innerHTML = Rows([
     {mk: 'ok', t: T('Модель и архитектура', 'Model and architecture'),
      d: T('арку опознал по /bin/busybox, а не по названию',
@@ -1183,10 +1222,15 @@ function showFacts(f){
     {mk: space.mk, t: T('Место на ' + spmp, 'Space on ' + spmp), d: space.d,
      v: f.free_kb == null ? '—' : T('свободно ' + kb(f.free_kb), kb(f.free_kb) + ' free')},
     f.writable ? {mk: 'ok', t: T('Каталог установки', 'Install directory'),
-                  d: esc(f.dir) + T(' — записывается', ' — writable'), v: T('готов', 'ready')}
+                  d: recUnres
+                    ? T('пакет загрузится в ОЗУ роутера; каталоги уточнит установщик',
+                        'the package stages in router RAM; the installer resolves the directories')
+                    : (esc(f.dir) + T(' — записывается', ' — writable')), v: T('готов', 'ready')}
                : {mk: 'no', t: T('Каталог установки', 'Install directory'),
-                  d: esc(f.dir) + T(' не записывается: вход не под root?',
-                               ' is not writable — signed in as someone other than root?'), v: T('нет', 'no')},
+                  d: recUnres
+                    ? T('/tmp не записывается: вход не под root?', '/tmp is not writable — signed in as someone other than root?')
+                    : (esc(f.dir) + T(' не записывается: вход не под root?',
+                               ' is not writable — signed in as someone other than root?')), v: T('нет', 'no')},
     f.net ? {mk: 'ok', t: T('Интернет на роутере', 'Internet on the router'),
              d: T('нужен, чтобы панель потом сама скачала протоколы',
                   'needed so the panel can download the protocols itself later'), v: T('есть', 'yes')}
@@ -1198,11 +1242,16 @@ function showFacts(f){
                          'the route works but names do not resolve — GitHub will be unreachable'), v: T('нет', 'no')}
                   : {mk: 'wr', t: T('DNS не проверен', 'DNS not checked'),
                      d: T('Вы можете запустить проверку ещё раз', 'You can run the check again'), v: '—'},
-    f.installed ? {mk: 'wr', t: T('Панель уже стоит', 'The panel is already installed'),
-                   d: T('это обновление, а не установка с нуля', 'this is an update, not a fresh install'),
+    f.recovery ? {mk: 'wr', t: T('Прерванное обновление', 'Interrupted update'),
+                  d: T('установка восстановит систему, настройки останутся',
+                       'the installation will repair the system, settings stay'),
+                  v: f.version || T('ремонт', 'repair')}
+               : (f.installed ? {mk: 'wr', t: T('Панель уже стоит', 'The panel is already installed'),
+                   d: T('это обновление, а не установка с нуля', 'this is an update, not a fresh install') +
+                      (f.no_pw ? T('. Сейчас панель не запущена: пароль панели не задан', '. The panel is not running now: no panel password is set') : ''),
                    v: f.version || '?'}
                 : {mk: 'wr', t: T('Панели ещё нет', 'No panel yet'),
-                   d: T('это установка с нуля, а не обновление', 'this is a fresh install, not an update'), v: '—'},
+                   d: T('это установка с нуля, а не обновление', 'this is a fresh install, not an update'), v: '—'}),
     /* Прежняя установка рядом — ОТКАЗ, а не предупреждение: две копии дерутся за одни iptables
        и cron. Строка стоит ПОСЛЕДНЕЙ намеренно: она отменяет вывод предыдущей («панели ещё
        нет» — правда про НАШ каталог и неправда про роутер в целом). */
@@ -1227,6 +1276,10 @@ function showFacts(f){
                 v: T('нельзя ставить', 'cannot install')} : null
   ]);
   var blocked = (f.space === 'none') || !f.writable || !!f.legacy || !!f.store || !!f.busy || !f.pkg_ok;
+  var comp = hasComposition(f);
+  var compSpaceNone = (f.space === 'none') &&
+    !(f.space_map && f.space_map.lite_ru && f.space_map.lite_ru.space !== 'none');
+  var compBlocked = checkOtherBlocked(f) || compSpaceNone;
   /* КОПИЯ НАСТРОЕК ПРОШИВКИ (stock-backup.sh; решение 15.10.2026). Предлагает РОУТЕР (`stockbak.offer`) — на любом роутере, где
      прошивка держит копию своего хранилища настроек (на BE6500 — 3,8 МБ из 19,5, и Xray не влезал). Цена — ДО кнопки, галочка
      снята по умолчанию; «Освободить» — задание /api/stockbak, потом проверка заново (место пересчитано). Тесно — жёлтая рамка.
@@ -1305,23 +1358,29 @@ function showFacts(f){
   if (ST.sbkShow && sb.offer !== true)
     sbHtml += '<div class="wzgap"><div id="sbkmsg">' + sbSaid + '</div>' + (ST.sbkShow.recheck
       ? '<div class="wzgap"><button class="btn" data-act="recheck">' + T('Проверить снова', 'Check again') + '</button></div>' : '') + '</div>';
+  var whatNote =
+    (comp
+      ? Note(T('<b>Что поставлю:</b> веб-панель :8088, скрипты, автозапуск и сторож в cron. ' +
+               'Состав модулей и язык панели выберите на следующем шаге.',
+               '<b>What gets installed:</b> the :8088 web panel, the scripts, autostart and the watchdog in cron. ' +
+               'Choose the module preset and panel language on the next step.'), 'acc')
+      : Note(T('<b>Что поставлю:</b> веб-панель :8088, скрипты, автозапуск и сторож в cron, плюс два маленьких ' +
+               'компонента обхода блокировок без сервера (ByeDPI и Zapret) — они же аварийный канал до GitHub.',
+               '<b>What gets installed:</b> the :8088 web panel, the scripts, autostart and the watchdog in cron, ' +
+               'plus two small server-less circumvention components (ByeDPI and Zapret) — which double as an ' +
+               'emergency channel to GitHub.'), 'acc'));
   extra.innerHTML =
-    Note(T('<b>Что поставлю:</b> веб-панель :8088, скрипты, автозапуск и сторож в cron, плюс два маленьких ' +
-           'компонента обхода блокировок без сервера (ByeDPI и Zapret) — они же аварийный канал до GitHub.',
-           '<b>What gets installed:</b> the :8088 web panel, the scripts, autostart and the watchdog in cron, ' +
-           'plus two small server-less circumvention components (ByeDPI and Zapret) — which double as an ' +
-           'emergency channel to GitHub.'), 'acc') +
+    (f.recovery
+      ? recNote()
+      : whatNote) +
     '<div class="wzchips"><span class="chip wzcp">' + T('заводская морда не трогается', 'the stock web interface is untouched') +
     '</span><span class="chip wzcp">' + T('Wi-Fi и настройки сети остаются вашими', 'Wi-Fi and network settings stay yours') +
     '</span><span class="chip wzcp">' + T('снимается целиком — из панели или мастером', 'fully removable — from the panel or this wizard') + '</span></div>' +
-    (f.space === 'tight' ? '<div class="wzgap">' +
-       Note(T('Места меньше, чем занимает payload на компьютере. UBIFS сжимает, и обычно этого хватает — ' +
-              'а если не хватит, установка сама снимет то, что успела положить, и роутер останется прежним.',
-              'There is less free space than the payload takes on the computer. UBIFS compresses, and usually ' +
-              'that is enough — and if it is not, the installation removes what it managed to place, and the ' +
-              'router stays as it was.'), 'warn') +
+    (!comp && f.space === 'tight' ? '<div class="wzgap">' +
+       Note(T('Может не хватить места. Установщик проверит его до записи на роутер.',
+              'Space may be insufficient. The installer will check before writing to the router.'), 'warn') +
        Chk('tight', T('Понимаю и всё равно пробую', 'I understand and want to try anyway')) + '</div>' : '') +
-    (f.space === 'none' ? '<div class="wzgap">' +
+    ((comp ? compSpaceNone : f.space === 'none') ? '<div class="wzgap">' +
        Note(T('<b>Установка не начнётся.</b> Чистить чужой роутер молча мастер не станет. Освободите место ' +
               '(по SSH: <code>du -xsk ' + spmp + '/* | sort -n | tail -15</code>) и проверьте снова.',
               '<b>The installation will not start.</b> The wizard will not clean out someone else’s router on ' +
@@ -1388,11 +1447,162 @@ function showFacts(f){
     /* Панель стоит — пришли с «Панель уже стоит», туда и дорога назад (`data-bk`: «назад» браузера идёт по ней). */
     (f.installed ? '<button class="btn" data-go="exists" data-bk="1">' + T('Что с ней можно сделать', 'What can be done with it') +
       '</button>' : '') +
-    '<button class="btn pri" data-act="install"' + (blocked ? ' disabled data-blocked="1"' : '') +
-    (f.space === 'tight' ? ' data-need="tight"' : '') + '>' +
-    (f.installed ? T('Обновить', 'Update') : T('Установить', 'Install')) + '</button>');
+    (comp
+      ? '<button class="btn pri" data-act="tocomp"' + (compBlocked ? ' disabled data-blocked="1"' : '') + '>' +
+        T('Дальше · состав', 'Next · setup') + '</button>'
+      : '<button class="btn pri" data-act="install"' + (blocked ? ' disabled data-blocked="1"' : '') +
+        (f.space === 'tight' ? ' data-need="tight"' : '') + '>' +
+        (f.installed ? T('Обновить', 'Update') : T('Установить', 'Install')) + '</button>'));
   syncNeed();
 }
+
+/* ═══ 6б. СОСТАВ УСТАНОВКИ (Лёгкий / Полный + язык панели).
+   Показывается ТОЛЬКО на свежей модульной установке (`hasComposition(f)`): обновление всегда
+   сохраняет текущий набор модулей и идёт напрямую в `install`. Вся арифметика размеров и
+   вердикты места приезжают от агента (`profile_sizes`, `en_delta_b`, `space_map`). ══════════ */
+/* Ремонт после прерванного обновления: без сведений о прежнем составе установщик возвращает ПОЛНЫЙ набор (не помещается — «Лёгкий» с модулями программ), и человек
+   с «Лёгким» обязан узнать это до кнопки, а не по выросшему списку «Компонентов». */
+function recNote(){
+  return Note(T('Предыдущее обновление было прервано — установка восстановит систему, настройки останутся. ' +
+                'Если сведений о прежнем составе не осталось, вернутся все компоненты, а если они не поместятся — лёгкий набор и модули установленных программ. Лишнее снимете в «Компонентах».',
+                'The previous update was interrupted — the installation will repair the system, settings stay. ' +
+                'If nothing is left to tell the previous set, all components come back, or, if they do not fit, the Lite set and the modules of the installed programs. Remove the extra ones in Components.'), 'warn');
+}
+function hasComposition(f){
+  if (f && f.recovery) return false;
+  var ps = f && f.profile_sizes;
+  return !!(f && !f.installed && ps && Number(ps.lite_ru) > 0 && Number(ps.full_ru) > 0);
+}
+function compPreset(){
+  if (ST.compPreset === 'lite' || ST.compPreset === 'full') return ST.compPreset;
+  return (ST.facts && ST.facts.preset_recommend === 'full') ? 'full' : 'lite';
+}
+function compLang(){
+  if (ST.compLang === 'ru' || ST.compLang === 'en') return ST.compLang;
+  return LANG === 'en' ? 'en' : 'ru';
+}
+function compSpace(f, pr, lg){
+  var sm = f && f.space_map && f.space_map[pr + '_' + lg];
+  return sm || {space: f ? f.space : 'unknown', payload_kb: f ? f.payload_kb : 0,
+                peak_kb: f ? f.peak_kb : 0, reserve_kb: f ? f.reserve_kb : 0};
+}
+function compChipHtml(){
+  if (ST.upd || !ST.compPreset) return '';
+  var pName = ST.compPreset === 'lite' ? T('Лёгкий', 'Lite') : T('Полный', 'Full');
+  var lName = ST.compLang === 'en' ? 'RU + EN' : 'RU';
+  var ps = ST.facts && ST.facts.profile_sizes;
+  var sz = ps ? Number(ps[ST.compPreset + '_' + (ST.compLang === 'en' ? 'en' : 'ru')]) : 0;
+  return '<div class="wzc-chip"><span class="chip acc wzcp" id="wz-comp-chip">' +
+    T('Выбранный состав: ', 'Selected setup: ') + pName + ' · ' + lName +
+    (sz > 0 ? ' · ≈ ' + szB(sz) : '') + '</span></div>';
+}
+function checkOtherBlocked(f){
+  return !!(!f || !f.writable || f.legacy || f.store || f.busy || !f.pkg_ok);
+}
+function compActs(){
+  var f = ST.facts || {}, pr = compPreset(), lg = compLang(), sp = compSpace(f, pr, lg);
+  var isNone = (sp.space === 'none') || checkOtherBlocked(f), isTight = sp.space === 'tight';
+  actsSet('<button class="btn gh" data-go="check" data-bk="1">' + T('Назад', 'Back') + '</button>' + SP +
+    '<button class="btn pri" data-act="compinstall"' + (isNone ? ' disabled data-blocked="1"' : '') +
+    (isTight ? ' data-need="tight"' : '') + '>' + T('Установить панель', 'Install panel') + '</button>');
+  syncNeed();
+}
+scr('composition', {step: 2, picks: ['tight'], t: Lbl('Состав установки', 'Installation setup'),
+ sub: Lbl('Выберите набор модулей и язык панели. Любой компонент можно добавить или снять позже в «Компонентах».',
+          'Choose the module set and panel language. You can add or remove any component later in Components.'),
+ body: function(){
+   var f = ST.facts || {}, ps = f.profile_sizes || {};
+   var rec = f.preset_recommend === 'full' ? 'full' : 'lite';
+   var sel = compPreset(), lg = compLang(), sp = compSpace(f, sel, lg);
+   var model = f.model || T('роутер', 'router');
+   var hasUsb = !!(f.usb_drive || f.usb_port);
+   var probeTone = (f.usb_drive || (f.usb_port && rec === 'full')) ? 'acc' : 'info';
+   var probeDesc = f.usb_drive
+     ? (Number(f.usb_drive_bytes) > 0
+         ? T('Подключён накопитель на ' + hb(f.usb_drive_bytes) + '. Рекомендуем «Полный» и перенос на накопитель.',
+             'A ' + hb(f.usb_drive_bytes) + ' drive is connected. We recommend Full and moving the system to the drive.')
+         : T('Подключён внешний накопитель. Рекомендуем «Полный» и перенос на накопитель.',
+             'An external drive is connected. We recommend Full and moving the system to the drive.'))
+     : (f.usb_port && rec === 'full'
+         ? T('Есть USB-порт' + (f.free_kb != null ? ' · свободно ' + kb(f.free_kb) : '') + '. Рекомендуем «Полный».',
+             'USB port detected' + (f.free_kb != null ? ' · ' + kb(f.free_kb) + ' free' : '') + '. We recommend Full.')
+         : (f.usb_port
+             ? T('Есть USB-порт, накопитель не подключён' + (f.free_kb != null ? ' · свободно ' + kb(f.free_kb) : '') + '. Рекомендуем «Лёгкий».',
+                 'USB port detected, no drive connected' + (f.free_kb != null ? ' · ' + kb(f.free_kb) + ' free' : '') + '. We recommend Lite.')
+             : T('Без USB' + (f.free_kb != null ? ' · на флеше свободно ' + kb(f.free_kb) : '') + '. Рекомендуем «Лёгкий».',
+                 'No USB' + (f.free_kb != null ? ' · ' + kb(f.free_kb) + ' free on flash' : '') + '. We recommend Lite.')));
+   var probe = Note('<b>' + T('Найден ', 'Detected ') + esc(model) + '</b><div>' + probeDesc + '</div>', probeTone);
+   var copy = {
+     lite: [T('Панель, базовые списки, гео-списки, шифрованный DNS и службы прошивки.',
+              'Panel, basic lists, geo lists, encrypted DNS and firmware services.'),
+            T('Оставляет больше места для Xray и обновлений. Любой модуль можно добавить позже в «Компонентах».',
+              'Leaves more room for Xray and updates. You can add any module later in Components.')],
+     full: [T('Все доступные модули Enodia · выходы, подписки, Proton VPN, расписания и другие функции.',
+              'All available Enodia modules · extra exits, subscriptions, Proton VPN, schedules and more.'),
+            f.usb_drive
+              ? T('После установки мастер предложит перенос, если роутер найдёт подходящий накопитель.',
+                  'After installation, the wizard offers to move the system if the router finds a suitable drive.')
+              : f.usb_port
+                ? T('Если роутер найдёт подходящий USB-накопитель, после установки мастер предложит перенос на него.',
+                    'If the router finds a suitable USB drive, the wizard offers to move the system to it after installation.')
+                : T('Модули разместятся во встроенной памяти.',
+                    'Modules will be installed on internal storage.')]
+   };
+   var cards = ['lite', 'full'].map(function(pr){
+     var checked = sel === pr;
+     var title = pr === 'lite' ? T('Лёгкий', 'Lite') : T('Полный', 'Full');
+     var sz = Number(ps[pr + '_ru']) || 0;
+     return '<label class="wzc-opt' + (checked ? ' on' : '') + '">' +
+       '<span class="wzc-row"><input type="radio" name="wz-preset" value="' + pr + '"' + (checked ? ' checked' : '') + '><strong>' + title + '</strong></span>' +
+       (rec === pr ? '<span class="chip acc wzc-rec">' + T('Рекомендуем', 'Recommended') + '</span>' : '') +
+       '<strong>≈ ' + szB(sz) + '</strong>' +
+       '<span class="tiny wzc-ds">' + copy[pr][0] + '</span>' +
+       '<span class="tiny wzc-ds">' + copy[pr][1] + '</span>' +
+     '</label>';
+   }).join('');
+   var enDelta = Number(f.en_delta_b) || 0;
+   var langBox = '<fieldset class="wzc-lang"><legend class="wzc-legend">' + T('Язык панели', 'Panel language') + '</legend>' +
+     '<div class="wzc-lrow">' +
+     '<label class="wzc-lopt' + (lg === 'ru' ? ' on' : '') + '"><input type="radio" name="wz-lang" value="ru"' + (lg === 'ru' ? ' checked' : '') + '>' +
+       T('Только русский', 'Russian only') + '</label>' +
+     '<label class="wzc-lopt' + (lg === 'en' ? ' on' : '') + '"><input type="radio" name="wz-lang" value="en"' + (lg === 'en' ? ' checked' : '') + '>' +
+       T('Русский + English', 'Russian + English') + (enDelta > 0 ? ' <span class="tiny">+' + szB(enDelta) + '</span>' : '') + '</label>' +
+     '</div></fieldset>';
+   var estBytes = Number(ps[sel + '_' + lg]) || 0;
+   var bsKb = (sel === 'full' && Number(f.bootstrap_kb) > 0) ? Number(f.bootstrap_kb) : 0;
+   var est = '<div class="wzc-est" id="wz-comp-est" aria-live="polite"><span>' + T('Код на флеше', 'Code on flash') + '</span>' +
+     '<strong>≈ ' + szB(estBytes) + (bsKb > 0 ? ' · +' + kb(bsKb) + T(' для запуска', ' for startup') : '') + '</strong></div>';
+   var includes = '<details class="wzc-inc" id="wz-includes"' + (ST.compIncludes ? ' open' : '') + '>' +
+     '<summary class="wzc-sum">' + T('Что входит в выбранный состав', 'What’s included') + '</summary>' +
+     '<ul class="wzc-list">' +
+     '<li>' + T('Панель, диагностика, резервные копии и службы прошивки', 'Panel, diagnostics, backups and firmware services') + '</li>' +
+     '<li>' + T('Базовые и гео-списки, импорт, блокировка рекламы и шифрованный DNS', 'Basic and geo lists, import, ad blocking and encrypted DNS') + '</li>' +
+     (sel === 'full'
+       ? '<li>' + T('Поддержка шести протоколов, подписки, дополнительные выходы и доступ домой', 'Support for six protocols, subscriptions, extra exits and home access') + '</li>' +
+         '<li>' + T('Инструменты сети, HTTPS, расписания, мониторинг и уведомления', 'Network tools, HTTPS, schedules, monitoring and notifications') +
+         (hasUsb ? T(' · перенос на USB', ' · transfer to USB') : '') + '</li>'
+       : '') +
+     (lg === 'en' ? '<li>' + T('Английский перевод панели', 'English panel translation') + '</li>' : '') +
+     '</ul><p class="tiny wzc-note">' + T('Программы для протоколов и DNS можно скачать позже в «Компонентах».',
+       'Download protocol and DNS programs later in Components.') + '</p></details>';
+   var spmp = esc(f.mount || '/data');
+   var gate = sp.space === 'tight'
+     ? Note(T('Для выбранного состава может не хватить места. Установщик проверит его до записи на роутер.',
+              'Space may be insufficient for this setup. The installer will check before writing to the router.'), 'warn') +
+       Chk('tight', T('Понимаю и всё равно пробую', 'I understand and want to try anyway'))
+     : (sp.space === 'none'
+         ? Note(T('На ' + spmp + ' не помещается обязательный файл (' + kb(sp.peak_kb) + '). Освободите место.',
+                  'A required file (' + kb(sp.peak_kb) + ') will not fit on ' + spmp + '. Free some space.'), 'bad')
+         : '');
+   return '<div class="wzcomp">' + probe +
+     '<div class="wzc-opts" role="group" aria-label="' + esc(T('Состав установки', 'Installation setup')) + '">' + cards + '</div>' +
+     langBox + est + includes + gate + '</div>';
+ },
+ acts: [{t: Lbl('Назад', 'Back'), go: 'check', k: 'gh', bk: 1}],
+ enter: function(){
+   if (!hasComposition(ST.facts)) return go('check');
+   compActs();
+ }});
 
 /* ═══ 7. УСТАНОВКА. Прогресс ЭТАПАМИ и живой лог: этапы разной длины, и человек должен
    видеть, что процесс идёт, а не завис. ═══════════════════════════════════════ */
@@ -1400,25 +1610,26 @@ scr('install', {step: 2, once: true, t: Lbl('Ставлю панель', 'Instal
  sub: Lbl('Полторы-две минуты. Роутер продолжает раздавать интернет — связь не прервётся.',
           'A minute or two. The router keeps serving the internet — your connection will not drop.'),
  body: function(){
-   return '<div id="res" role="status">' + Rows([{mk: 'run', t: T('Идёт установка…', 'Installing…'),
+   return compChipHtml() + '<div id="res" role="status">' + Rows([{mk: 'run', t: T('Идёт установка…', 'Installing…'),
      d: T('проверка → заливка → установщик → проверка', 'checks → upload → installer → verification')}]) + '</div>' +
      '<div class="wzgap">' + Log('wzlog') + '</div>';
  },
  acts: [],
  enter: function(){
    var res = document.getElementById('res'), log = document.getElementById('wzlog');
-   runJob('/api/install', {tight_ok: ST.tight === true}, function(lines){
+   var instPreset = ST.upd ? null : (ST.compPreset || null);
+   var instLangEn = ST.upd ? null : (ST.compLang ? (ST.compLang === 'en' ? '1' : '0') : null);
+   runJob('/api/install', {tight_ok: ST.tight === true, preset: instPreset, lang_en: instLangEn}, function(lines){
      logPush(log, lines);
    }).then(function(r){
      if (r.gone) return;
      if (r.ok){
        ST.panelUp = true;   /* экран «Мастер закрыт» называет адрес панели, только когда она правда стоит */
-       res.innerHTML = Rows([{mk: 'ok', t: T('Панель установлена', 'The panel is installed'),
-         d: T('файлы, cron и автозапуск на месте', 'files, cron and autostart are in place'), v: r.url || ''}]);
+       instOkPaint(res, r);
        /* Обновление (панель уже стояла) пароль панели не трогает: задать новый можно, но и оставить прежний — тоже.
           Прежде единственная дорога вела через «Задать пароль» (ревью шага 8b, круг 2). */
-       actsSet((ST.upd ? keepPwBtn() : '') +
-         SP + '<button class="btn pri" data-go="panelpw">' + T('Дальше · пароль панели', 'Continue · panel password') + '</button>');
+       actsSet((canKeepPw() ? keepPwBtn() : '') + SP + (r.jobs_ok ? '' : instAgainBtn()) +
+         '<button class="btn pri" data-go="panelpw">' + T('Дальше · пароль панели', 'Continue · panel password') + '</button>');
      } else if (r.stage === 'running'){
        /* Установщик на роутере ещё работает (он отцеплен и доработает сам) или роутер не ответил — это не неудача, и
           «Повторить» здесь вредно: вторая установка поверх первой откажет, а человек решит, что сломано. Дорога — к проверке:
@@ -1459,12 +1670,22 @@ scr('install', {step: 2, once: true, t: Lbl('Ставлю панель', 'Instal
    Отличий ровно два: в режиме смены экран говорит, что установку не трогает, и имеет дорогу
    НАЗАД — пришли не из потока, и человек вправе передумать; метка `bk` нужна, чтобы «назад»
    БРАУЗЕРА вела туда же, куда кнопка (иначе она увела бы вперёд и запустила чужое задание). */
+/* Панель установлена, но пароля нет — `web-ui.sh start` её не поднимает. Судим ответом роутера (`no_pw`); вход на
+   роутер свежее проверки. Нет ответа — прежние тексты. */
+function panelNoPw(){
+  var c = ST.conn || {}, f = ST.facts || {};
+  var v = c.no_pw !== undefined ? c.no_pw : f.no_pw;
+  return v === true;
+}
 function panelPwScreen(only){
  return {step: 2,
- t: only ? Lbl('Сменить пароль панели', 'Change the panel password')
+ t: only ? function(){ return panelNoPw() ? T('Задать пароль панели', 'Set the panel password') : T('Сменить пароль панели', 'Change the panel password'); }
          : Lbl('Пароль веб-панели', 'Web panel password'),
- sub: only ? Lbl('Забыли пароль от панели — задайте новый. Панель спросит его формой при открытии.',
-                 'Forgot the panel password — set a new one. The panel asks for it in a sign-in form when it opens.')
+ sub: only ? function(){ return panelNoPw()
+                 ? T('Пароль панели не задан, поэтому она не запущена. Задайте его — панель запустится и спросит его формой при открытии.',
+                     'No panel password is set, so the panel is not running. Set one: the panel starts and asks for it in a sign-in form.')
+                 : T('Забыли пароль от панели — задайте новый. Панель спросит его формой при открытии.',
+                     'Forgot the panel password — set a new one. The panel asks for it in a sign-in form when it opens.'); }
            : Lbl('Панель доступна всем, кто в вашей сети, — поэтому у неё свой пароль. Панель спросит его формой при открытии.',
                  'The panel is reachable by everyone on your network, so it has a password of its own. ' +
                  'The panel asks for it in a sign-in form when it opens.'),
@@ -1491,7 +1712,7 @@ function panelPwScreen(only){
  enter: function(){
    pwEnter('panelpw');
    /* Обновление — прежний пароль можно оставить и отсюда (сюда же ведёт F5 посреди обновления). */
-   if (!only && ST.upd){ var ka = document.getElementById('acts'); if (ka) ka.insertAdjacentHTML('afterbegin', keepPwBtn()); }
+   if (!only && canKeepPw()){ var ka = document.getElementById('acts'); if (ka) ka.insertAdjacentHTML('afterbegin', keepPwBtn()); }
    if (!REPAINT){ ST.pwDone = null; return; }
    if (only && ST.pwDone) pwDonePaint();
  }};
@@ -1499,6 +1720,22 @@ function panelPwScreen(only){
 /* Куда после заданного пароля панели: экран раскладки существует, ТОЛЬКО когда роутеру есть что предложить (накопитель
    виден и бутстрап назвал текущую раскладку). Спрашивает об этом задание пароля — тем же SSH-сеансом. Иначе экран мигнул
    бы и увёл дальше сам. Один разбор на экран пароля и на F5 (`RESUME`). */
+/* Оставить можно только пароль, который ЕСТЬ: прерванная первая установка его не дошла задать, а без него панель не поднимется.
+   Ответ даёт роутер (`has_pw` в итоге установки). */
+function canKeepPw(){ return !!ST.upd && ST.hasPw !== false; }
+function instAgainBtn(){ return '<button class="btn" data-go="install">' + T('Повторить установку', 'Install again') + '</button>'; }
+/* Итог установки словами роутера: «автозапуск на месте» — только когда проверка увидела каждое задание (`jobs_ok`). Один на экран
+   установки и на F5 посреди неё. */
+function instOkPaint(res, r){
+  ST.hasPw = r.has_pw !== false;
+  res.innerHTML = Rows([r.jobs_ok
+    ? {mk: 'ok', t: T('Панель установлена', 'The panel is installed'),
+       d: T('файлы, cron и автозапуск на месте', 'files, cron and autostart are in place'), v: r.url || ''}
+    : {mk: 'wr', t: T('Панель установлена, автозапуск не подтверждён', 'The panel is installed, autostart is not confirmed'),
+       d: T('проверка не увидела на роутере всех заданий автозапуска: после перезагрузки панель может не подняться. Повторите установку — настройки останутся',
+            'the check did not see every autostart job on the router: the panel may not come up after a reboot. Install again — the settings stay'),
+       v: r.url || ''}]);
+}
 function keepPwBtn(){ return '<button class="btn gh" data-act="keeppw">' + T('Оставить прежний пароль', 'Keep the current password') + '</button>'; }
 function pwNext(r){
   ST.store = r.store || null;
@@ -1856,7 +2093,7 @@ scr('storerun', {step: 2, once: true, t: Lbl('Переношу', 'Moving the sys
 var RESUME = {
   install:   {t: Lbl('Ставлю панель', 'Installing the panel'), ok: 'panelpw', bad: 'check', step: 2},
   access:    {t: Lbl('Открываю доступ', 'Opening access'), ok: 'login', bad: 'access', step: 1},
-  panelpw:   {t: function(){ return pwOnlyJob() ? T('Меняю пароль панели', 'Changing the panel password') : T('Задаю пароль панели', 'Setting the panel password'); },
+  panelpw:   {t: function(){ return pwOnlyJob() && !panelNoPw() ? T('Меняю пароль панели', 'Changing the panel password') : T('Задаю пароль панели', 'Setting the panel password'); },
               ok: function(r){ return pwOnlyJob() ? 'exists' : pwNext(r); }, bad: function(){ return pwOnlyJob() ? 'panelpw-only' : 'panelpw'; }, step: 2},
   rootpw:    {t: Lbl('Меняю пароль root', 'Changing the root password'), ok: 'check', bad: 'rootpw', step: 1},
   stockbak:  {t: Lbl('Выключаю копию настроек прошивки', 'Turning the firmware settings backup off'), ok: 'check', bad: 'check', step: 2},
@@ -1864,14 +2101,15 @@ var RESUME = {
   remove:    {t: Lbl('Снимаю с роутера', 'Removing from the router'), ok: 'scan', bad: 'remove', step: 2}};
 function resumeOf(){ return RESUME[ST.jobName] || null; }
 /* Пароль панели меняли с «Панель уже стоит» (не установка): итог — туда же, а не в «Готово» установки. */
-function pwOnlyJob(){ return !!(ST.jobCtx && ST.jobCtx.scr === 'panelpw-only'); }
+function pwOnlyJob(){ return ST.agent.scr === 'panelpw-only'; }
 scr('resume', {step: function(){ var j = resumeOf(); return j ? j.step : 2; }, once: true,
  t: function(){ var j = resumeOf(); return j ? j.t() : T('Работа уже идёт', 'A job is already running'); },
  sub: Lbl('Страницу перезагрузили, а задание никуда не делось — вот его вывод.',
           'The page was reloaded, but the job kept going — here is its output.'),
  body: function(){
    /* Куда поведёт исход — говорим, только когда знаем (задание есть в RESUME); иначе исход ведёт в начало. */
-   return '<div id="accsteps"></div><div id="res" role="status">' + Rows([{mk: 'run', t: T('Задание выполняется…', 'The job is running…'),
+   return (ST.jobName === 'install' ? compChipHtml() : '') +
+     '<div id="accsteps"></div><div id="res" role="status">' + Rows([{mk: 'run', t: T('Задание выполняется…', 'The job is running…'),
      d: resumeOf() ? T('мастер снова показывает его вывод; исход поведёт туда же, куда повёл бы экран задания',
                        'the wizard is showing its output again; the outcome leads where the job’s own screen would')
                    : T('мастер снова показывает его вывод', 'the wizard is showing its output again')}]) + '</div>' +
@@ -1881,21 +2119,23 @@ scr('resume', {step: function(){ var j = resumeOf(); return j ? j.step : 2; }, o
  enter: function(){
    var res = document.getElementById('res'), acts = document.getElementById('acts'), j = resumeOf();
    /* Маркеры шагов открытия доступа — тем же разбором, что на `access-run`: сырыми строками в логе им не место. */
-   watchJob(stepFeed(document.getElementById('accsteps'), document.getElementById('wzlog'))).then(function(r){
+   watchJob(stepFeed(document.getElementById('accsteps'), document.getElementById('wzlog')), undefined, false, ST.agent.job_id).then(function(r){
      if (r.gone) return;
      res.innerHTML = Rows([{mk: r.ok ? 'ok' : 'no',
        t: r.ok ? T('Задание завершено', 'The job has finished')
                : T('Задание завершилось ошибкой', 'The job failed'),
        d: r.ok ? T('можно продолжать', 'you can carry on')
-               : esc(r.error || T('причина — в выводе выше', 'the reason is in the output above'))}]);
+               : (r.noroot ? '' : esc(r.error || T('причина — в выводе выше', 'the reason is in the output above')))}]) + accessHelpHtml(r);
+     if (ST.jobName === 'install' && r.ok) instOkPaint(res, r);
      if (ST.jobName === 'access' && r.ok){ if (ST.probe) ST.probe.ssh = true; ST.pwAsked = true; ST.pwWhy = accPwWhy(r); }
      var to = j ? (r.ok ? j.ok : j.bad) : 'scan';
      if (typeof to === 'function') to = to(r);
-     actsSet(SP + '<button class="btn pri" data-go="' + to + '">' +
+     actsSet(SP + (ST.jobName === 'install' && r.ok && !r.jobs_ok ? instAgainBtn() : '') + '<button class="btn pri" data-go="' + to + '">' +
        (j ? T('Продолжить', 'Continue') : T('В начало', 'Start over')) + '</button>');
    }).catch(function(e){
-     res.innerHTML = Rows([{mk: 'no', t: e.http ? T('Агент отказал', 'The agent refused') : T('Связь с агентом потеряна', 'Lost contact with the agent'),
-       d: esc(e.message)}]);
+     res.innerHTML = Rows([{mk: 'no', t: e.superseded ? esc(e.message) :
+       e.http ? T('Агент отказал', 'The agent refused') : T('Связь с агентом потеряна', 'Lost contact with the agent'),
+       d: e.superseded ? '' : esc(e.message)}]);
      /* Не тупик: без кнопки выход был только через новую вкладку. */
      actsSet(SP + '<button class="btn pri" data-go="scan">' + T('В начало', 'Start over') + '</button>');
    });
@@ -1969,6 +2209,7 @@ scr('bye', {step: -1, t: Lbl('Мастер закрыт', 'The wizard is closed'
           'The agent has stopped. You can close the console window if it is still open, and this tab too.'),
  body: function(){
    if (!ST.ip || !(ST.panelUp || (ST.conn && ST.conn.installed))) return '';
+   if (panelNoPw()) return '';
    var url = panelUrl();
    return '<div class="cline" style="text-align:center">' + T('Панель: ', 'The panel: ') +
      '<a href="' + esc(url) + '" target="_blank" rel="noopener">' + esc(url) + '</a></div>';
@@ -1977,9 +2218,10 @@ scr('bye', {step: -1, t: Lbl('Мастер закрыт', 'The wizard is closed'
 
 /* ═══ 10. ПАНЕЛЬ УЖЕ СТОИТ. Мастер обязан это УЗНАТЬ и не предлагать «установить» как
    единственный путь: чаще всего человек пришёл обновиться. ════════════════════ */
-scr('exists', {step: 2, t: Lbl('Панель уже стоит', 'The panel is already installed'),
- sub: Lbl('Нашёл установленную панель — покажу, что с ней можно сделать.',
-          'Found an installed panel — here is what can be done with it.'),
+scr('exists', {step: 2,
+ t: function(){ return panelNoPw() ? T('Панель не запущена', 'The panel is not running') : T('Панель уже стоит', 'The panel is already installed'); },
+ sub: function(){ return panelNoPw() ? T('Панель установлена, но не работает — вот что сделать.', 'The panel is installed but does not work — here is what to do.')
+      : T('Нашёл установленную панель — покажу, что с ней можно сделать.', 'Found an installed panel — here is what can be done with it.'); },
  body: function(){
    var c = ST.conn || {}, f = ST.facts || {};
    /* Сравниваем ВЕРСИЮ СБОРКИ с версией сборки — номер enodia.py тут не при чём: он про
@@ -1997,7 +2239,12 @@ scr('exists', {step: 2, t: Lbl('Панель уже стоит', 'The panel is a
    var mc = parseInt(c.payload_code, 10), tc = parseInt(c.code, 10);
    var rel = same ? 'same' : (mc > tc ? 'new' : (mc < tc ? 'old' : ''));
    var nok = T('не знаю: в этот раз на роутер не входил', 'unknown: I have not signed in to the router this time');
-   return Rows([
+   var rec = !!(c.recovery || f.recovery);
+   var np = panelNoPw();
+   return (rec ? recNote() + '<div class="wzgap"></div>' : '') +
+   (np ? Note(T('<b>Панель сейчас не запущена:</b> пароль панели не задан, а без него она не включается. Задайте пароль — и она запустится.',
+                '<b>The panel is not running:</b> no panel password is set, and without one it does not start. Set a password and it will start.'), 'warn') +
+         '<div class="wzgap"></div>' : '') + Rows([
      {mk: there ? 'ok' : 'wait', t: T('Версия на роутере', 'Version on the router'), d: there ? esc(there) : nok},
      {mk: rel === 'old' ? 'wr' : (mine ? 'ok' : 'wait'), t: T('Версия у меня', 'Version I have'),
       d: (mine ? esc(mine) + ' — ' : '') +
@@ -2028,10 +2275,13 @@ scr('exists', {step: 2, t: Lbl('Панель уже стоит', 'The panel is a
            'Collect a report: what is installed, what is alive, what is in the logs')},
      {t: T('Удалить', 'Remove'), go: 'remove', c: 'var(--g5)', ic: 'i-trash',
       d: T('Выключить VPN или снять всё — сначала покажу, что уберётся', 'Switch the VPN off or remove everything — first I show what goes')}
-   ]) + '</div>';
+   ].filter(function(d){ return !(np && d.go === 'panelpw-only'); })) + '</div>';   /* без пароля это главная кнопка ниже */
  },
  acts: [{t: Lbl('Открыть панель', 'Open the panel'), act: 'openpanel', k: 'pri'}],
- enter: function(){ if (!REPAINT) ST.rmLost = false; }});
+ enter: function(){
+   if (!REPAINT) ST.rmLost = false;
+   if (panelNoPw()) actsSet(SP + '<button class="btn pri" data-go="panelpw-only">' + T('Задать пароль панели', 'Set the panel password') + '</button>');
+ }});
 
 /* ═══ 11. ДИАГНОСТИКА. Отчёт собирает и МАСКИРУЕТ сам роутер: решать, что считать секретом,
    на ПК нельзя — два места правды дадут два разных ответа. ═══════════════════ */
@@ -2308,6 +2558,9 @@ function syncNeed(){
     b.disabled = b.hasAttribute('data-blocked') || !(c && c.checked);
   });
 }
+function detailsOpen(el){
+  return !!(el && (typeof el.open === 'boolean' ? el.open : (el.hasAttribute && el.hasAttribute('open'))));
+}
 document.addEventListener('change', function(e){
   if (e.target && e.target.type === 'checkbox') syncNeed();
   /* Форма открытия доступа и согласие про съёмный накопитель живут в сеансе (разбор у ST.acc): экран, который
@@ -2326,7 +2579,23 @@ document.addEventListener('change', function(e){
     /* Список перерисован вместе с блоком — фокус обратно на него: иначе вторая стрелка листала страницу. */
     var sd2 = document.getElementById('storedev'); if (sd2) sd2.focus();
   }
+  var tnm = e.target && e.target.getAttribute ? e.target.getAttribute('name') : (e.target && e.target.name);
+  if (e.target && CUR === 'composition' && (tnm === 'wz-preset' || tnm === 'wz-lang')){
+    var inc = document.getElementById('wz-includes');
+    if (inc) ST.compIncludes = detailsOpen(inc);
+    var nm = tnm, val = e.target.value;
+    if (nm === 'wz-preset') ST.compPreset = val;
+    else ST.compLang = val;
+    ST.pick.tight = false;
+    REPAINT = true;
+    try { render('composition'); } finally { REPAINT = false; }
+    var ri = document.querySelector('input[name="' + nm + '"][value="' + val + '"]');
+    if (ri) ri.focus();
+  }
 });
+document.addEventListener('toggle', function(e){
+  if (e.target && e.target.id === 'wz-includes') ST.compIncludes = detailsOpen(e.target);
+}, true);
 /* Пароль формы доступа — по `input`, а не по `change`: `change` приходит только при уходе с поля, и перерисовка
    экрана (смена языка) унесла бы набранное до него. */
 document.addEventListener('input', function(e){
@@ -2488,6 +2757,21 @@ function stepFeed(stepsEl, log){
 function accPwWhy(r){ return r.pw_set ? 'access' : (r.pw_why === 'failed' ? 'defroot' : 'kept'); }
 /* ОТКРЫТИЕ ДОСТУПА — задание экрана `access-run`. Значения формы берём из сеанса (ST.acc): их набирали на экране
    «Доступ», и сюда без пароля не попасть (гард у `accgo`). */
+function accessHelpHtml(r){
+  if (!r.noroot || !r.root_help) return '';
+  var h = r.root_help;
+  return '<div id="root-help" class="wzgap">' + Note(
+    h.lines.slice(0, -1).map(function(line){ return '<p class="wzroot-copy">' + esc(line) + '</p>'; }).join('') +
+    '<div class="wzroot-query"><input id="root-query" class="inp" type="text" readonly aria-label="' +
+    T('Поисковый запрос', 'Search query') + '" value="' + esc(h.query) + '">' +
+    '<button type="button" class="btn sm" data-act="copy-root-query" data-copied="' + esc(h.copied) + '">' +
+    esc(h.copy) + '</button></div><div id="root-query-status" role="status"></div>' +
+    '<p class="wzroot-copy">' + esc(h.lines[h.lines.length - 1]) + '</p><a class="wzroot-link" href="' + esc(h.url) +
+    '" target="_blank" rel="noopener noreferrer">' + esc(h.more) + '</a>', 'info') +
+    '<details class="wzgap"><summary>' + T('Технические подробности', 'Technical details') +
+    '</summary><p>' + esc(r.error) + '</p></details></div>';
+}
+
 function accessRun(){
   var res = document.getElementById('res'), log = document.getElementById('wzlog'),
       stepsEl = document.getElementById('accsteps'), acts = document.getElementById('acts');
@@ -2531,13 +2815,13 @@ function accessRun(){
          «доступ не открылся» висело бы бодрое «идёт». Шагов не было — и строки быть не должно. */
       if (!feed.steps() && stepsEl) stepsEl.innerHTML = '';
       res.innerHTML = Rows([{mk: 'no', t: T('Доступ не открылся', 'Access was not opened'),
-        d: esc(r.error || T('смотрите вывод ниже', 'see the output below')),
+        d: r.noroot ? '' : esc(r.error || T('смотрите вывод ниже', 'see the output below')),
         v: {connect: T('подключение', 'connection'), backup: T('бэкап', 'backup'), ssh: 'SSH',
             lang: T('перевод', 'translation'), verify: T('проверка', 'verification'),
             /* Единственная стадия, на которой прошивку ещё НЕ ТРОГАЛИ: форму пароля агент
                проверяет до первого шага (правило одно с панелью, второй копии в браузере
                не заводим). Назвать её обязательно — иначе отказ читается как поломка. */
-            rootpw: T('пароль', 'password'), webpw: T('пароль веб-морды', 'web password')}[r.stage] || ''}]);
+            rootpw: T('пароль', 'password'), webpw: T('пароль веб-морды', 'web password')}[r.stage] || ''}]) + accessHelpHtml(r);
       /* «Назад» — к форме со всем набранным (поправить пароль), «Повторить» — те же значения: шаги идемпотентны.
          Отказ ПО ПАРОЛЮ (`rootpw` — форма, `webpw` — веб-морда не приняла) детерминирован: повтор с тем же паролем — тот же отказ по кругу. Там главная —
          «Назад» к форме, а повтора нет (ревью шага 8b). */
@@ -2620,6 +2904,14 @@ function act(name, node){
   /* Кнопка занята — действие уже идёт. Щелчок по запертой до сюда не доходит, а Enter в поле — доходил: два одинаковых
      задания подряд и подпись «Задаю…» навсегда (ревью шага 8b, круг 3). */
   if (node && node.disabled) return;
+  if (name === 'copy-root-query'){
+    var query = document.getElementById('root-query'), status = document.getElementById('root-query-status');
+    var selectQuery = function(){ query.focus(); query.select(); };
+    if (!navigator.clipboard) return selectQuery();
+    return navigator.clipboard.writeText(query.value).then(function(){
+      status.textContent = node.getAttribute('data-copied');
+    }, selectQuery);
+  }
   var res = document.getElementById('res');
   if (name === 'probe' || name === 'reprobe'){
     /* Проба уже летит (Enter в поле, пока ждём) — вторую параллельно не шлём. */
@@ -2742,11 +3034,27 @@ function act(name, node){
       if (ST.facts) showFacts(ST.facts);
     }).catch(function(e){ unbusy(node); say('fail', {e: e}); });
   }
+  if (name === 'tocomp'){
+    ST.upd = false;
+    ST.compPreset = compPreset();
+    ST.compLang = compLang();
+    return go('composition');
+  }
+  if (name === 'compinstall'){
+    var t2 = document.getElementById('tight');
+    ST.tight = !!(t2 && t2.checked);
+    ST.upd = false;
+    ST.compPreset = compPreset();
+    ST.compLang = compLang();
+    return go('install');
+  }
   if (name === 'install'){
     var t = document.getElementById('tight');
     ST.tight = !!(t && t.checked);
     /* Обновление или установка с нуля — факт проверки; живёт в сеансе и в контексте задания (F5). */
     ST.upd = !!(ST.facts && ST.facts.installed);
+    ST.compPreset = null;
+    ST.compLang = null;
     return go('install');
   }
   if (name === 'panelpw'){
@@ -2759,6 +3067,11 @@ function act(name, node){
     }).then(function(r){
       unbusy(node);
       if (r.gone) return;
+      /* A refusal says it too: the password may be written though the sign-in was not confirmed. */
+      if (r.ok || r.no_pw === false){
+        if (ST.conn) ST.conn.no_pw = false;
+        if (ST.facts) ST.facts.no_pw = false;
+      }
       if (r.ok){
         /* Экран «только пароль» остаётся на месте: набранный пароль не должен вернуться в поля сменой языка. */
         delete ST.draft[CUR + ':p1']; delete ST.draft[CUR + ':p2'];
@@ -2910,10 +3223,11 @@ api('/api/state').then(function(s){
      надо смотреть, и спрашиваем мы об этом не адрес, а АГЕНТА (`job` в /api/state). Без этого
      F5 посреди установки уводил на первый экран, а работа продолжалась вслепую. */
   ST.jobName = s.job === 'run' ? (s.job_name || '') : '';
-  /* Контекст идущего задания — из хранилища вкладки (см. runJob): с какого экрана и обновление ли. */
-  ST.jobCtx = null;
-  if (ST.jobName){ try { ST.jobCtx = JSON.parse(sessionStorage.getItem('enodia_wizard_job') || 'null'); } catch (e) {} }
-  if (ST.jobCtx && ST.jobCtx.upd) ST.upd = true;
+  if (ST.jobName && s.upd) ST.upd = true;
+   if (ST.jobName === 'install' && (s.preset === 'lite' || s.preset === 'full')){
+     ST.compPreset = s.preset;
+     ST.compLang = s.lang_en === '1' ? 'en' : 'ru';
+  }
   render(s.job === 'run' ? 'resume' : 'welcome');
 }).catch(function(e){
   /* 403 — агент ОТВЕТИЛ: жив, а у этой вкладки нет ключа (адрес скопирован в другую вкладку или браузер). Совет «окно

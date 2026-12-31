@@ -1,0 +1,788 @@
+#!/bin/sh
+# cgi-bin/status — отдаёт ЖИВОЙ статус роутера панели в JSON (read-only).
+# Зовётся uhttpd (CGI, -x /cgi-bin); доступ держит гейт сессии ниже (totp.sh), а не сервер.
+# Проба — тот же срез, что шапка меню enodia.py (токены FW/LOAD/RAM/DISK/
+# TPT/.active/LIVE), но сразу JSON-ом. Всё локально/мгновенно, без egress-проб и без
+# изменения состояния (ни одной команды, что трогает туннель/iptables/DNS).
+#
+# ГЕЙТ ВХОДА (одинаковым блоком во всех CGI, кроме token, login и 2fa): пока вход не пройден,
+# панель не отдаёт ни данных, ни действий. Логика ОДНА — в totp.sh; сорсим её, а не форкаем:
+# гейт бежит на КАЖДОМ поллинге статуса. НЕТ totp.sh — ОТКАЗ, а не пропуск: пропуск был верен,
+# пока дверь держал HTTP-Basic самого uhttpd, а с формой входа (03.09.2026) пускать больше
+# некому — разбор в totp.sh, у totp_gate_deny.
+# uhttpd НЕ ПЕРЕДАЁТ CGI своё окружение (замер на железе 01.09.2026 пробным CGI: все ENODIA_*
+# пусты), а в режиме «всё на накопителе» литералы указывают в пустоту — панель отвечала бы
+# «ничего не установлено» на живой системе, а ГЕЙТ ВТОРОГО ФАКТОРА ниже просто не находил бы
+# totp.sh и молча пропускал запрос. Каталог кода знаем бесплатно из $0, остальное разбирает
+# cgi-paths.sh: второй копии этого рассуждения в проекте быть не должно.
+_cgid=${0%/web/cgi-bin/*}; [ "$_cgid" = "$0" ] && _cgid=
+if [ -n "$_cgid" ] && [ -f "$_cgid/cgi-paths.sh" ]; then . "$_cgid/cgi-paths.sh"; fi
+if [ -f "$ENODIA_DIR/totp.sh" ]; then
+	TOTP_LIB=1; . "$ENODIA_DIR/totp.sh"
+	# СУДИМ ПО СПОСОБНОСТИ, А НЕ ПО НАЛИЧИЮ. totp.sh СТАРЕЕ формы входа сорсится успешно, но его
+	# гейт при выключенном 2FA пропускал всё — а uhttpd к этому моменту уже поднят БЕЗ `-c`, то
+	# есть панель отдавала бы данные и ДЕЙСТВИЯ без пароля. Признак эпохи — pw_verify (его же
+	# спрашивает cgi-bin/login).
+	command -v pw_verify >/dev/null 2>&1 || {
+		echo "Status: 403 Forbidden"; echo "Content-Type: application/json; charset=utf-8"
+		echo "Cache-Control: no-store"; echo ""
+		printf '{"ok":false,"need_login":true,"msg":"totp.sh старее формы входа (обновите панель)"}\n'; exit 0; }
+	totp_gate_deny
+else   # НЕТ totp.sh — ОТКАЗ, А НЕ ПРОПУСК: двери-Basic больше нет, пускать некому (разбор — в totp.sh, «Гейт»)
+	echo "Status: 403 Forbidden"; echo "Content-Type: application/json; charset=utf-8"
+	echo "Cache-Control: no-store"; echo ""
+	printf '{"ok":false,"need_login":true,"msg":"totp.sh не установлен (обновите панель)"}\n'; exit 0
+fi
+echo "Content-Type: application/json; charset=utf-8"
+echo "Cache-Control: no-store"
+echo ""
+
+D=${ENODIA_DIR:-/data/usr/app/enodia}
+B=${ENODIA_BOOT:-/data/usr/app/enodia-boot}
+DS=${ENODIA_STATE:-/data/usr/app/enodia-state}
+DB=${ENODIA_BIN:-/data/usr/app/enodia-bin}
+F=/usr/share/xiaoqiang/xiaoqiang_version
+
+# Устройство несущей — у владельца (ip-lib.sh::carrier_iface, следит C81): по нему шапка решает
+# «везёт ли VPN». Шим = та же строка на случай частичной установки.
+if [ -f "$D/ip-lib.sh" ]; then . "$D/ip-lib.sh"; fi
+command -v carrier_iface >/dev/null 2>&1 || carrier_iface() { if command -v slot_map >/dev/null 2>&1; then slot_map "${1:-0}" || return 1; else SM_TABLE=$((1000 + ${1:-0})); fi; ip route show table "$SM_TABLE" 2>/dev/null | awk '/^default/{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}'; }
+# Единый детект модели (та же логика, что у префикса писем/событий). Шим-фолбэк ниже.
+if [ -f "$D/router-lib.sh" ]; then . "$D/router-lib.sh"; fi
+
+# Возраст отметки времени с защитой от скачка часов. Шим = прежнее поведение.
+if [ -f "$D/clock-lib.sh" ]; then . "$D/clock-lib.sh"; fi
+command -v uptime_s >/dev/null 2>&1 || uptime_s() { _cl_u=; { read -r _cl_u _cl_r < /proc/uptime || :; } 2>/dev/null; _cl_u=${_cl_u%%.*}; case "$_cl_u" in ''|*[!0-9]*) _cl_u=999999999 ;; esac; echo "$_cl_u"; }
+command -v age_since >/dev/null 2>&1 || age_since() {
+	case "$1" in ''|*[!0-9]*) echo 999999; return ;; esac
+	[ "$1" -gt 0 ] && echo $(( $(date +%s) - $1 )) || echo 999999
+}
+
+# jesc <лимит> — «текст роутера → строка внутри JSON» (json-lib.sh, одна копия на проект; разбор у
+# cgi-bin/data). Шим = прежний конвейер, если либа не доехала.
+if [ -f "$D/json-lib.sh" ]; then . "$D/json-lib.sh"; fi
+command -v jesc >/dev/null 2>&1 || {
+	jesc() { tr -d '\033\r' | sed 's/\[[0-9;]*m//g' | tr '\n\t' '  ' | cut -c1-"$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+}
+command -v json_bare >/dev/null 2>&1 || json_bare() { if [ "${3:-}" = echo ]; then _jb=$(echo "$2" | tr -d '\000-\037"\\'); else _jb=$(printf '%s' "$2" | tr -d '\000-\037"\\'); fi; eval "$1=\$_jb"; }
+_st_cr=$(printf '\r')
+_st_tab=$(printf '\t')
+_st_nl='
+'
+# Read a tiny state file into _sr_v without forks; strips spaces, CR and LF (same as cat | tr -d ' \r\n').
+_st_trim() {
+	_sr_v=""
+	if [ -r "$1" ]; then
+		while IFS= read -r _sr_l || [ -n "$_sr_l" ]; do _sr_v="$_sr_v$_sr_l"; done 2>/dev/null < "$1"
+		while :; do
+			case "$_sr_v" in
+				*' '*)       _sr_v="${_sr_v%% *}${_sr_v#* }" ;;
+				*"$_st_cr"*) _sr_v="${_sr_v%%"$_st_cr"*}${_sr_v#*"$_st_cr"}" ;;
+				*) break ;;
+			esac
+		done
+	fi
+}
+# Read a small file into _sr_v keeping spaces and stripping trailing newlines (same as $(cat f)).
+_st_raw() {
+	_sr_v=""
+	if [ -r "$1" ]; then
+		_sr_first=1
+		while IFS= read -r _sr_l || [ -n "$_sr_l" ]; do
+			if [ "$_sr_first" = 1 ]; then _sr_v=$_sr_l; _sr_first=0
+			else _sr_v="$_sr_v$_st_nl$_sr_l"; fi
+		done 2>/dev/null < "$1"
+		while :; do case "$_sr_v" in *"$_st_nl") _sr_v=${_sr_v%"$_st_nl"} ;; *) break ;; esac; done
+	fi
+}
+
+rom=""; ch=""
+if [ -r "$F" ]; then
+	while IFS= read -r _fl || [ -n "$_fl" ]; do
+		case "$_fl" in
+			*"option ROM "*)     _fv=${_fl#*\'}; [ "$_fv" != "$_fl" ] && rom=${_fv%\'*} ;;
+			*"option CHANNEL "*) _fv=${_fl#*\'}; [ "$_fv" != "$_fl" ] && ch=${_fv%\'*} ;;
+		esac
+	done 2>/dev/null < "$F"
+fi
+[ -n "$rom" ] && fw="$rom${ch:+ ($ch)}" || fw="?"
+
+# Модель роутера для шапки (не хардкод — установка едет и на AX3600/BE3600). Детект в
+# router-lib.sh (router_model → «Xiaomi AX3600»), там же его использует префикс писем.
+# Шим: lib ещё не залит на роутер (первый полл после обновления) → мягкий дефолт «Xiaomi».
+model=$(command -v router_model >/dev/null 2>&1 && router_model)
+[ -n "$model" ] || model="Xiaomi"
+
+# Загрузка ЦП — РЕАЛЬНАЯ утилизация из /proc/stat (как top), а НЕ loadavg. loadavg — это
+# средняя длина очереди задач за 1 мин (плюс задачи в D-state), а НЕ %занятости CPU: на
+# роутере фантомная нагрузка ~1.0 (демон вечно в очереди) давала «25%» при top ~3% (жалоба
+# тестера, железо BE7000+AX3600). Считаем ДЕЛЬТУ занятых/всего тиков между ДВУМЯ поллами
+# статуса (снимок в /tmp = RAM): панель поллит статус каждые пару секунд ⇒ дельта = средний
+# %занятости за интервал, совпадает с top. Без sleep (не тормозим CGI). Первый полл (снимка
+# нет) или дельта≤0 (перезагрузка обнулила /tmp) → короткий РЕАЛЬНЫЙ сэмпл (1 с, как sysinfo),
+# а НЕ loadavg: на этом железе loadavg раздут (~1.0-1.4), и (l/cores)*100 врал бы ~35% в
+# ПЕРВОМ кадре после загрузки страницы — ровно та болезнь, от которой ушли к /proc/stat.
+CPU_SNAP=/tmp/.enodia-cpu-stat
+ptot=""; pidle=""
+[ -r "$CPU_SNAP" ] && read ptot pidle _r < "$CPU_SNAP" 2>/dev/null
+ntot=""; nidle=""; cpu=""
+if [ -r /proc/stat ]; then
+	while read -r _ck _cu _cn _cs _ci _cw _cq _cf _ct _cg _cgn _crest; do
+		if [ "$_ck" = cpu ]; then
+			[ -n "$_cw" ] || break
+			case "$_cu$_cn$_cs$_ci$_cw$_cq$_cf$_ct$_cg$_cgn" in
+				''|*[!0-9]*) break ;;
+			esac
+			ntot=$((_cu + _cn + _cs + _ci + _cw + ${_cq:-0} + ${_cf:-0} + ${_ct:-0} + ${_cg:-0} + ${_cgn:-0}))
+			nidle=$((_ci + _cw))
+			case "$ptot:$pidle" in
+				*:*[!0-9]*|:*|*[!0-9]*:*) ;;
+				*)
+					_cdt=$((ntot - ptot)); _cdi=$((nidle - pidle))
+					if [ "$_cdt" -gt 0 ] && [ "$_cdt" -lt 10000000 ]; then
+						_cnum=$((_cdt - _cdi))
+						if [ "$_cnum" -le 0 ]; then cpu=0
+						elif [ "$_cnum" -ge "$_cdt" ]; then cpu=100
+						else cpu=$(( (_cnum * 200 + _cdt) / (2 * _cdt) )); fi
+					elif [ "$_cdt" -gt 0 ]; then
+						cpu=$(awk -v dt="$_cdt" -v di="$_cdi" 'BEGIN{v=(1-di/dt)*100; if(v<0)v=0; if(v>100)v=100; printf "%d",v+0.5}')
+					fi ;;
+			esac
+			break
+		fi
+	done 2>/dev/null < /proc/stat
+fi
+[ -n "$ntot" ] && printf '%s %s\n' "$ntot" "$nidle" > "$CPU_SNAP" 2>/dev/null
+if [ -z "$cpu" ]; then
+	# Снимка ещё нет (первый полл после ребута/сброса /tmp) или дельта была ≤0. Берём короткий
+	# реальный сэмпл /proc/stat (1 с — busybox sleep без дробей), а не loadavg (см. коммент выше).
+	# Срабатывает лишь пока снимка нет ⇒ обычный 2-сек поллинг (снимок уже есть) НЕ тормозим.
+	sleep 1
+	set -- $(awk -v pt="$ntot" -v pi="$nidle" '/^cpu /{
+		tot=0; for(i=2;i<=NF;i++) tot+=$i; idle=$5+$6; c=""
+		if(pt!="" && tot!=""){ dt=tot-pt; di=idle-pi; if(dt<=0){c=0} else { v=(1-di/dt)*100; if(v<0)v=0; if(v>100)v=100; c=sprintf("%d",v+0.5) } }
+		print tot, idle, c; exit }' /proc/stat 2>/dev/null)
+	s2tot="$1"; s2idle="$2"; cpu="$3"
+	[ -n "$s2tot" ] && printf '%s %s\n' "$s2tot" "$s2idle" > "$CPU_SNAP" 2>/dev/null
+	[ -z "$cpu" ] && cpu=0
+fi
+
+_mf=""; _ma=""; _mt=""
+if [ -r /proc/meminfo ]; then
+	while read -r _mk _mv _mr; do
+		case "$_mk" in
+			MemTotal:)     _mt=$_mv ;;
+			MemFree:)      _mf=$_mv ;;
+			MemAvailable:) _ma=$_mv ;;
+		esac
+		[ -n "$_mt" ] && [ -n "$_mf" ] && [ -n "$_ma" ] && break
+	done 2>/dev/null < /proc/meminfo
+fi
+_rf=${_ma:-$_mf}
+case "$_rf" in ''|*[!0-9]*) _rf=0 ;; esac
+case "$_mt" in ''|*[!0-9]*) _mt=0 ;; esac
+ramfree=$((_rf / 1024))
+ramtot=$((_mt / 1024))
+
+# Флеш для бейджа шапки. ФОРМУЛА ОБЯЗАНА СОВПАДАТЬ С `cgi-bin/sysinfo` (там же и полный разбор):
+# «занято» = total − available, процент — от НЕГО, а НЕ готовая колонка `Use%` из df (та считает
+# used/(used+avail), то есть без неснижаемого резерва UBIFS, и на /data расходилась с показанными
+# рядом мегабайтами на 6 пунктов). Разъедутся эти два места — снова получим два ответа про одно
+# место на соседних экранах, ровно то, что чинили 16.08.2026.
+# ТОМ спрашиваем ПО ПУТИ каталога, а не по литералу `/data`: на BE10000 это ЧУЖОЙ том
+# (стоковый cfg), а мы живём на `/data/usr` — литерал показывал бы чужие 4.7 МБ (следит C50).
+# …НО «том, где лежит код» — это НЕ ВСЕГДА флеш роутера: в режиме «всё на накопителе» $D
+# указывает на флешку, и бейдж начинал отвечать 29 ГБ вместо 14 МБ, то есть переставал отвечать
+# на единственный вопрос, ради которого на него смотрят («сколько осталось НА РОУТЕРЕ»; флешку
+# показывает карточка хранилища). Якорь — бутстрап: он резидентен на /data ПО ОПРЕДЕЛЕНИЮ и в
+# любой раскладке лежит на том же томе, что и код в обычной. Откат на $D — для установок
+# старее бутстрапа: без него df по несуществующему пути дал бы 0/0 и прочерк в шапке.
+DF_AT="$B"; [ -d "$DF_AT" ] || DF_AT="$D"
+# ЗАНЯТОЕ — своим числом, а не разностью двух уже округлённых: панель показывает «занято из всего» подписью под мерой
+# (раздел «Роутер», шаг 6a), и разность расходилась с «О роутере» (sysinfo считает так же, как здесь) на мегабайт.
+# Нет df — пусто, и в JSON уходит null: «не знаю», а не ноль.
+disktot=""; diskfree=""; diskpct=""; diskused=""
+set -- $(df "$DF_AT" 2>/dev/null | awk '
+	{ last=$0 }
+	END {
+		sub(/^[[:space:]]+/, "", last)
+		n=split(last, a)
+		if(n>=5 && a[n-4]+0>0){
+			t=a[n-4]; f=a[n-2]
+			printf "%.0f %.0f %.0f%% %.0f\n", t/1024, f/1024, (t-f)*100/t, (t-f)/1024
+		}
+	}')
+disktot="$1"; diskfree="$2"; diskpct="$3"; diskused="$4"
+
+# НАКОПИТЕЛЬ — ЧЕТВЁРТАЯ МЕРА В ШАПКЕ. Спрашиваем ВЛАДЕЛЬЦА (store-lib.sh: маркер `.bin-store`
+# плюс сентинел каталога), а не `[ -d /mnt/… ]`: вся опциональность хранилища собрана там, и
+# литерала имени маркера здесь быть не должно.
+# ОТВЕТА ТРИ, и третий — не «нет»: маркер есть, а каталог не опознан ⇒ хранилище ВКЛЮЧЕНО, НО
+# НЕ НАЙДЕНО (флешку вынули, не смонтировалась, чужая разметка). Сегодня этот случай в шапке
+# не виден вовсе, а тяжёлые бинари при нём мертвы — потому он и получает свою меру, янтарную,
+# а не пустое место.
+# СКОЛЬКО ЗАНЯТО считает ТА ЖЕ пара функций, что и карточка хранилища (fs_total_b/fs_free_b и
+# их общий fs_line) — второй формулы «сколько занято» в проекте быть не должно.
+# Сорсим БЕЗУСЛОВНО, гарда «есть ли маркер» здесь нет: имя маркера знает библиотека, и литерал
+# `.bin-store` тут был бы второй копией. Цена замерена на BE7000 10.09.2026: 200 сорсингов — меньше
+# секунды (у store-lib.sh при сорсинге НЕТ форков вовсе), 200 сорсингов ВМЕСТЕ с df — ровно 1 с,
+# то есть ~5 мс на опрос при поллинге раз в 2 с. df при этом зовём, только когда есть что мерить.
+stst=none; storetot=0; storefree=0; storepct=0
+if [ -f "$D/store-lib.sh" ]; then . "$D/store-lib.sh"; fi
+if command -v store_state >/dev/null 2>&1; then
+	stst=$(store_state)
+	if [ "$stst" = ok ] || [ "$stst" = ro ]; then
+		# fs_line печатает «<всего_КБ> <свободно_КБ> <точка>»: точка ПОСЛЕДНЕЙ (в ней бывает пробел), числа
+		# берём С НАЧАЛА.
+		# КИЛОБАЙТЫ, а не байты: 32-ГБ накопитель в байтах — 3.4e10, а арифметика шелла
+		# тут не обязана быть 64-битной; КБ (3.3e7) помещаются с запасом.
+		_st_p=$(store_root); [ -n "$_st_p" ] || _st_p=$(store_ro_root)
+		_sl=$(fs_line "$_st_p")
+		unset _st_p
+		if [ -n "$_sl" ]; then
+			storetot=${_sl%% *}; _sl=${_sl#* }; storefree=${_sl%% *}
+			# ЧИСЛОВОЙ ГАРД ПЕРЕД АРИФМЕТИКОЙ, и он не formality: `$(( слово/1024 ))` в busybox ash —
+			# ФАТАЛЬНАЯ ошибка разбора: шелл умирает на месте, а панель получает ОБОРВАННЫЙ JSON вместо
+			# статуса. Разбор строки df у fs_line, но чужой формат df всё ещё может принести слово.
+			case "$storetot" in ''|*[!0-9]*) storetot=0 ;; esac
+			case "$storefree" in ''|*[!0-9]*) storefree=0 ;; esac
+			storetot=$((storetot/1024)); storefree=$((storefree/1024))
+			[ "$storetot" -gt 0 ] && storepct=$(( (storetot-storefree)*100/storetot ))
+		fi
+		unset _sl
+	fi
+fi
+
+# ВАЖНО: `cat || echo awg` НЕ ловит СУЩЕСТВУЮЩИЙ-но-ПУСТОЙ .transport (cat успешен → t="") →
+# case падал в *) (label=AmneziaWG, но live-проба шла по alt-socks 10808, а не awg-handshake) —
+# при пустом .transport шапка/трафик врали. Читаем с trim + дефолт awg.
+# ПОЧЕМУ ДЕФОЛТ `awg` ЗДЕСЬ ОСТАЁТСЯ, хотя в `cgi-bin/traffic` на том же месте стоит вопрос
+# оркестратору (`configured` → `t=none`). Пробовали 17.08.2026 — и откатили: у `traffic` от `t`
+# зависит РОВНО имя интерфейса, а здесь `t` расходится во ФРОНТ тремя путями, и `none` ломает все
+# три. `panel.js`: вкладка экрана «Серверы» по умолчанию = `cur.transport`, иначе 'xray' — на
+# свежей установке экран открылся бы на Xray вместо AmneziaWG; поле «Рукопожатие» уходит из
+# awg-ветки в вердикт сторожа; `openCfgMenu` ищет `d['none']`. Цена — реальная регрессия, выигрыш —
+# только гигиена сырого поля, которое панель и так гейтит по `configured`.
+# ЧТО ОСТАЁТСЯ ЗНАТЬ: `"transport":"awg"` при пустом флаге — НЕ утверждение «стоит AmneziaWG», а
+# исторический дефолт. Единственный честный ответ «настроен ли транспорт вообще» — поле
+# `configured` (его считает оркестратор), и КАЖДЫЙ новый потребитель обязан спросить именно его.
+# Cache .transport for this single status poll (read-only CGI; nobody changes .transport in this run).
+_st_trim "$DS/.transport"; t=$_sr_v; [ -n "$t" ] || t=awg
+case "$t" in
+	xray)   label="Xray";      _st_raw "$DS/.xray-active"; cfg=$_sr_v
+		# Протокол активного outbound'а: xray несёт vless/vmess/trojan/ss — помечаем в шапке
+		# (vless=норма → без пометки). Живой конфиг = xray.json, фолбэк — именованный по .xray-active.
+		xpf="$DS/xray.json"; [ -f "$xpf" ] || xpf="$DS/xray-configs/$(echo "$cfg" | tr -d ' \r\n').json"
+		xp=""
+		[ -r "$xpf" ] && xp=$(awk 'match($0, /"protocol"[[:space:]]*:[[:space:]]*"(vless|vmess|trojan|shadowsocks)"/){s=substr($0,RSTART,RLENGTH); sub(/.*"protocol"[[:space:]]*:[[:space:]]*"/,"",s); sub(/"$/,"",s); print s; exit}' "$xpf" 2>/dev/null)
+		case "$xp" in vmess) label="Xray · VMESS" ;; trojan) label="Xray · Trojan" ;; shadowsocks) label="Xray · Shadowsocks" ;; esac ;;
+	hy2)    label="Hysteria2"; _st_raw "$DS/.hy2-active"; cfg=$_sr_v ;;
+	masque)         label="MASQUE"; cfg=WARP-MASQUE ;;
+	trusttunnel)    label="TrustTunnel"; _st_raw "$DS/.trusttunnel-active"; cfg=$_sr_v ;;
+	# byedpi БЕЗ серверного конфига (DPI-десинк): «конфиг» = стратегия (.byedpi-args; нет → авто).
+	# Раньше byedpi проваливался в *) → шапка врала «AmneziaWG» + .active (см. seg-подсветку ByeDPI).
+	byedpi) label="ByeDPI";    [ -s "$DS/.byedpi-args" ] && cfg="своя стратегия" || cfg="авто" ;;
+	# zapret (десинк-direct без VPS, nfqws) — «конфиг» = стратегия (.zapret-args; нет → дефолт).
+	# Без явной ветки проваливался бы в *) → шапка врала «AmneziaWG».
+	zapret) label="Zapret";    [ -s "$DS/.zapret-args" ] && cfg="своя стратегия" || cfg="дефолт" ;;
+	*)      label="AmneziaWG"; _st_raw "$DS/.active"; cfg=$_sr_v ;;
+esac
+
+# Живость несущей. VPN РЕАЛЬНО несёт трафик только если выполнены ВСЕ три:
+#  1) ip rule fwmark 0x1 → table 1000 ПРИСУТСТВУЕТ. Это ключевое: `vpn-toggle off`
+#     снимает ИМЕННО это правило (default в table 1000 и бэкенд при этом остаются),
+#     и marked-трафик идёт напрямую = VPN выключен. Без проверки п.1 тумблер врал
+#     «включён» после выключения VPN.
+#  2) в table 1000 есть default (несущая awg0/xtun/tt0);
+#  3) бэкенд активного транспорта жив (awg → свежий handshake awg0 <180с; альт →
+#     socks 10808 слушается, TrustTunnel → клиент подключён к своей несущей tt0).
+# Бэкенд активного транспорта (НЕЗАВИСИМО от ip rule — чтобы «рукопожатие» в шапке
+# показывалось и при выключенном VPN): awg → возраст рукопожатия awg0 (сек); альт →
+# слушается ли socks 10808 (= QUIC/Reality-сессия установлена). hs_age=-1 → н/д
+# (альт или ещё ни одного рукопожатия), backend=1 → бэкенд жив (awg: handshake <180с).
+# Reuse epoch already read by totp_sess_level when available (avoids a duplicate `date +%s` fork per poll).
+case "${_lv_n:-}" in
+	''|*[!0-9]*) now=$(date +%s) ;;
+	*) now=$_lv_n ;;
+esac
+hs_age=-1; backend=0
+case "$t" in
+	awg)
+		_hs_line=$("$DB/awg" show awg0 latest-handshakes 2>/dev/null)
+		hs=""
+		if [ -n "$_hs_line" ]; then
+			_hs_line=${_hs_line%%"$_st_nl"*}
+			read -r _ hs _ <<EOF
+$_hs_line
+EOF
+		fi
+		case "$hs" in ''|*[!0-9]*) hs=0 ;; esac
+		# Возраст — через age_since (clock-lib.sh), НЕ «now - hs»: часы без RTC прыгают вперёд
+		# через ~13 мин после загрузки, и шапка честного туннеля показывала «рукопожатие 21 час
+		# назад» + backend=0, то есть «поднят, но не везёт». [[watchdog-clock-step-false-death]]
+		if [ "$hs" -gt 0 ]; then hs_age=$(age_since "$hs"); [ "$hs_age" -lt 180 ] && backend=1; fi ;;
+	# zapret — несущей нет (десинк на форварде): «бэкенд жив» = демон nfqws жив.
+	zapret)
+		_st_trim /tmp/enodia-zapret-nfqws.pid; zp=$_sr_v
+		{ [ -n "$zp" ] && kill -0 "$zp" 2>/dev/null; } && backend=1 ;;
+	masque)
+		[ -f "$D/transport-masque.sh" ] && sh "$D/transport-masque.sh" running >/dev/null 2>&1 && backend=1 ;;
+	trusttunnel)
+		[ -f "$D/transport-trusttunnel.sh" ] && sh "$D/transport-trusttunnel.sh" running >/dev/null 2>&1 && backend=1 ;;
+	*)
+		netstat -ltn 2>/dev/null | grep -q '127.0.0.1:10808' && backend=1 ;;
+esac
+
+# VPN РЕАЛЬНО несёт трафик только при ВСЕХ трёх: ip rule fwmark→1000 (его снимает
+# `vpn-toggle off`) + default в table 1000 + живой бэкенд активного транспорта.
+# ZAPRET — особый: туннеля (default в table 1000) НЕТ by design (весь трафик напрямую),
+# «активен» = демон nfqws жив + правило NFQUEUE на месте (десинк реально работает).
+# ВЕРДИКТ СТОРОЖА о несущей. Единственный, кто РЕАЛЬНО щупает egress, — watchdog.sh (раз в
+# 2 мин); панель поллится раз в 10 с и egress-проб не делает by design, поэтому её собственные
+# признаки живости у альтов вырождены: `backend` для xray/hy2/byedpi — это буквально «socks 10808
+# слушает», а слушает он и когда outbound давно не отвечает. Итог (жалоба тестера 09.08.2026):
+# шапка держала зелёное «VPN включён · Xray · сессия активна · пинг 47 мс», пока сторож уже
+# 15 минут писал «проба egress пуста» и держал прямой режим. Читаем его вердикт — файл дешёвый.
+# ФАЙЛА НЕТ = ВЕРДИКТА НЕТ, а НЕ «всё хорошо»: /tmp/enodia-watchdog.xstate пишет только сторож, а
+# КАЖДЫЙ плагин на up/down его СНОСИТ (grep `enodia-watchdog.xstate` — все пять) ⇒ сразу после
+# ручного переключения мы честно молчим до первого тика, вместо того чтобы врать в любую сторону.
+# awg ИСКЛЮЧЁН ЯВНО, а не «по факту того, что сторож ему xstate не пишет»: у awg есть точный
+# собственный признак (возраст handshake), а xstate от ПРЕДЫДУЩЕГО альта в /tmp пережил бы
+# переключение, не будь у каждого плагина `rm -f` на up/down — и панель показала бы «не везёт
+# трафик» поверх свежего рукопожатия. Не полагаемся на чужую уборку там, где хватает одной ветки.
+wd_carrier=""
+if [ "$t" != awg ]; then
+	_st_trim /tmp/enodia-watchdog.xstate
+	case "$_sr_v" in
+		HEALTHY) wd_carrier=ok ;;
+		SUSPECT) wd_carrier=suspect ;;
+		FAILED)  wd_carrier=fail ;;
+		*)       wd_carrier="" ;;
+	esac
+fi
+
+# Persisted off intent gates both Zapret pool checks and exit verdicts. Only the closed
+# vocabulary can enter JSON, and a flag from an older install has an unknown cause.
+voff=0; voff_by=''
+if [ -f "$DS/.vpn-off" ]; then
+	voff=1
+	if ! command -v lbl_off_read >/dev/null 2>&1 && [ -f "$D/label-lib.sh" ]; then . "$D/label-lib.sh"; fi
+	voff_by=unknown
+	if command -v lbl_off_read >/dev/null 2>&1; then lbl_off_read "$DS"; voff_by=$LBL_OFF_BY; fi
+fi
+
+live=0
+zapret_empty=false
+# One SUCCESSFUL `ip rule show` serves the whole poll (live, road, killswitch): nobody in this run changes the rules. A read that failed
+# is no answer — whoever needs the rules next asks the kernel again, and the owners' checks (slot_rules_show) see its failure.
+_st_rules=""; _st_rules_ok=0
+_st_rules_read() {
+	[ "$_st_rules_ok" = 0 ] || return 0
+	_st_rules=$(ip rule show 2>/dev/null) && _st_rules_ok=1
+}
+slot_rules_show() { _st_rules_read && printf '%s\n' "$_st_rules"; }
+_st_main_selector() {
+	if command -v carrier_rule_present >/dev/null 2>&1; then
+		case "$_st_rules_ok:$_st_ks" in
+			1:*) carrier_rule_present "$_st_rules" ;;
+			# Preserve the kill-switch retry inside slot_rules_show; only a successful read can match.
+			0:1) carrier_rule_present ;;
+			*) return 1 ;;
+		esac
+	else
+		[ "$_st_rules_ok" = 1 ] || return 1
+		# Older installs can have the route reader without the selector predicate.
+		printf '%s\n' "$_st_rules" | grep -qE "${PBR_MAIN_RE:-^[0-9]+:[[:space:]]+from all fwmark 0x1(/(0xf|0x7|0xffffffff))? (lookup|table) 1000[[:space:]]*$}"
+	fi
+}
+if [ "$t" = zapret ]; then
+	if [ "$backend" = 1 ]; then
+		# «NFQUEUE где-то в POSTROUTING» — НЕ ответ про транспорт: очередь общая у транспорта,
+		# доп-выхода и устройства «целиком в десинк» ⇒ живой ВЫХОД рисовал зелёное «Zapret активен»
+		# поверх транспорта, чьи правила снёс fw3 reload. Спрашиваем владельца. Код 2 = старая копия
+		# верба не знает (или файла нет) ⇒ судим как раньше: обновление ОДНОЙ панели не должно гасить
+		# шапку на роутере, где скрипты постарше.
+		# Fold pools-empty into the same t-wired fork when VPN is not off so a live poll pays one
+		# zapret.sh fork and one POSTROUTING dump; older scripts ignore $2 and stay false.
+		_zrc=2; _zout=""
+		if [ -f "$D/zapret.sh" ]; then
+			if [ "$voff" = 0 ]; then _zout=$(sh "$D/zapret.sh" t-wired empty 2>/dev/null); _zrc=$?
+			else sh "$D/zapret.sh" t-wired >/dev/null 2>&1; _zrc=$?; fi
+		fi
+		if [ "$_zrc" = 2 ]; then
+			_zout=""; _zrc=1; iptables -t mangle -S POSTROUTING 2>/dev/null | grep -q NFQUEUE && _zrc=0
+		fi
+		if [ "$_zrc" = 0 ]; then
+			live=1
+			[ "$voff" = 0 ] && [ "$_zout" = empty ] && zapret_empty=true
+		fi
+	fi
+else
+	_st_rules_read || :; _st_ks=0
+	if command -v ks_present >/dev/null 2>&1 && ks_present "$DS" "$_st_rules"; then _st_ks=1; fi
+	if _st_main_selector && [ -n "$(carrier_iface)" ] && [ "$backend" = 1 ]; then
+		# «Несущая держит маршрут» спрашиваем у владельца (ip-lib.sh::carrier_iface, следит C81):
+		# свой разбор `ip route show table 1000` тут был ЧЕТВЁРТОЙ копией того же ответа — а это
+		# вердикт «жив ли VPN» в ШАПКЕ панели (ревью 3, 06.09.2026).
+		live=1
+	fi
+fi
+
+# Сервер ПОДПИСКИ: из какой подписки активный сервер (по префиксу sub-<tag>-, tag из .subs) —
+# показываем в шапке «↳ подписка: …». cfg тут ещё СЫРОЕ имя файла (до подстановки имени ниже).
+# ALL THREE config families: the fork stood on `xray` alone, and the header of an active Hysteria2 (later AmneziaWG) server of
+# a subscription showed its file name «sub-…» and no subscription — the «fork forgot the alt» class.
+sub_label=""
+sub_fam=0; case "$t" in xray|hy2|awg) sub_fam=1 ;; esac
+if [ "$sub_fam" = 1 ] && [ -n "$cfg" ] && [ -f "$DS/.subs" ]; then
+	TAB=$(printf '\t')
+	# Владелец = ДЛИНЕЙШИЙ подходящий тег, НЕ первый по порядку в файле: теги подписок
+	# бывают префиксами друг друга («liberty» ⊂ «liberty-белые»), а «-» встречается и
+	# ВНУТРИ тега ⇒ break на первом совпадении показывал бы метку чужой подписки (симптом:
+	# конфиг верный, а «↳ подписка: …» врёт). Зеркало ownerTag() в panel.js и
+	# subs-update.sh (prune_stale, cmd_drop).
+	blen=-1
+	while IFS="$TAB" read -r tg u lab; do
+		[ -n "$tg" ] || continue
+		case "$cfg" in sub-"$tg"-*)
+			tl=${#tg}; [ "$tl" -gt "$blen" ] && { blen=$tl; sub_label="$lab"; } ;;
+		esac
+	done < "$DS/.subs"
+fi
+# Управляющие байты — вон вместе с кавычками: метка и ремарка (ниже) — ДАННЫЕ, их пишут панель и подписка, и сырой байт в JSON
+# ронял бы разбор статуса на КАЖДОМ опросе — шапка «роутер не ответил» (ревью приёмки, круг 3). Диапазон первым — C111.
+json_bare sub_label "$sub_label" echo
+
+# ИМЯ ФАЙЛА — ОТДЕЛЬНЫМ ПОЛЕМ (`config_file`), до подмены ниже: `config` у сервера подписки — ремарка провайдера, а сверять
+# «какой сервер активен» с именем файла по ремарке нельзя — экран активного сервера считал себя «не активным» на КАЖДОМ опросе
+# и перечитывался каждые 10 с, стирая правку (ревью пачки 2, круг 2). Имя файла — [A-Za-z0-9_.-], фильтр — на всякий случай.
+json_bare cfg_file "$cfg" echo
+status_config_display() {
+	_scd_out="$cfg_file"
+	[ -n "$cfg_file" ] || return 0
+	_scd_d=''
+	if [ "$t" = masque ]; then _scd_out=WARP; return 0; fi
+	case "$t" in awg|xray|hy2|trusttunnel)
+		# Skip the owner process when no custom names have been saved.
+		if [ -s "$DS/.cfg-names" ] && [ -f "$D/cfg-names.sh" ]; then
+			_scd_d=$(sh "$D/cfg-names.sh" get "$t" "$cfg_file" 2>/dev/null)
+		fi ;;
+	esac
+	if [ -z "$_scd_d" ] && [ "$sub_fam" = 1 ] && [ -s "$DS/.sub-names" ]; then
+		_scd_d=$(awk -F '\t' -v name="$cfg_file" '($1 "") == (name "") { print substr($0,length($1)+2); exit }' "$DS/.sub-names")
+	fi
+	if [ -z "$_scd_d" ] && [ "$t" = xray ]; then
+		case "$cfg_file" in pool-*|sub-*-pool-*)
+			if [ -f "$D/label-lib.sh" ]; then . "$D/label-lib.sh"; fi
+			if command -v lbl_profile_display >/dev/null 2>&1; then _scd_out=$(lbl_profile_display "$cfg_file"); return; fi ;;
+		esac
+	fi
+	_scd_out="${_scd_d:-$cfg_file}"
+}
+status_config_display
+cfg=$_scd_out
+json_bare cfg "$cfg" echo
+
+# full-tunnel («весь трафик через VPN») — для динамического подзаголовка шапки
+# (сплит vs весь-в-туннель). Флаг переживает ребут (на /data).
+ft=false; [ -f "$DS/.full-tunnel" ] && ft=true
+
+# Use the support card's confirmed-forward verdict for the header indicator.
+sup=0
+if [ -s /tmp/.enodia-support-active ] && [ -f "$D/support.sh" ] &&
+	sh "$D/support.sh" status 2>/dev/null | grep -q '^{"active":1,'; then
+	sup=1
+fi
+
+# Готовые транспорты (плагин+конфиг+бинарь), установленные (бинари) и флаг «выбран ли транспорт вообще».
+# Локально/быстро (только проверки файлов), без сети.
+# УСТАНОВЛЕН ≠ ГОТОВ. Пикер «Сменить транспорт» подписывал «не установлен» ВСЁ, чего нет в ready,
+# и на роутере, где «Компоненты» показывают AmneziaWG и Zapret ПОСТАВЛЕННЫМИ, это прямая ложь: у
+# первого просто нет сервера, у второго ядро не умеет NFQUEUE. Разницу считает роутер (ещё один
+# лёгкий прогон по файлам, сети не трогает), а панель по ней НАЗЫВАЕТ ПРИЧИНУ. Старая копия
+# скрипта верба не знает → список пуст ⇒ фронт ведёт себя как раньше.
+# ВЫБРАН ЛИ ТРАНСПОРТ ВООБЩЕ. Установка «только панель» — штатное первое состояние роутера:
+# панель есть, транспорта нет, правил в ядре нет. Шапке этого не вывести из полей выше: `t`
+# там уже подставлен дефолтом awg, и роутер, где ничего не выбирали, выглядел бы как роутер
+# со СЛОМАННЫМ AmneziaWG — то есть аварией вместо следующего шага. Ответ у оркестратора
+# (пустой `.transport` И нет awg.conf); код 2 = старая копия скрипта ⇒ считаем «выбран».
+# One call to `transport.sh summary` instead of three; falls back to list+installed+configured on older scripts.
+ready=""; inst=""; tcfg=1
+if [ -f "$D/transport.sh" ]; then
+	_tr_sum=$(sh "$D/transport.sh" summary 2>/dev/null); _tr_rc=$?
+	if [ "$_tr_rc" = 0 ] && case "$_tr_sum" in *configured=*) true ;; *) false ;; esac; then
+		while IFS='=' read -r _tk _tv || [ -n "$_tk" ]; do
+			case "$_tk" in
+				ready)      ready=$_tv ;;
+				installed)  inst=$_tv ;;
+				configured) [ "$_tv" = 0 ] && tcfg=0 ;;
+			esac
+		done <<EOF
+$_tr_sum
+EOF
+	else
+		ready=$(sh "$D/transport.sh" list 2>/dev/null)
+		inst=$(sh "$D/transport.sh" installed 2>/dev/null)
+		sh "$D/transport.sh" configured >/dev/null 2>&1
+		[ "$?" = 1 ] && tcfg=0
+	fi
+fi
+rj=""
+for r in $ready; do rj="$rj${rj:+,}\"$r\""; done
+ij=""
+for r in $inst; do ij="$ij${ij:+,}\"$r\""; done
+
+# Непрочитанные события — колокольчику в шапке. Считаем здесь, а не отдельным
+# запросом: шапка и так поллит статус, а лишний round-trip на каждый тик дороже,
+# чем awk по журналу (≤100 строк). Старая установка без events.sh → 0.
+# Гард `-f`, а НЕ `-x`: скрипт зовётся ЧЕРЕЗ `sh`, то есть бит исполнения ему не нужен вовсе,
+# а снятый (дрейф деплоя, ручная копия, чужой архиватор) молча обнулял бы колокольчик — панель
+# показывала бы «непрочитанных нет» при полном журнале. Класс граблей Б5-9.
+ev_unread=0
+if [ -f "$D/events.sh" ]; then
+	# Source events.sh in library mode (0 forks) when it advertises the unread helper;
+	# fall back to `sh events.sh unread` for older installs or minimal test stubs.
+	_ev_lib=0; _ev_ln=0
+	while IFS= read -r _ev_h; do
+		case "$_ev_h" in 'EVENTS_UNREAD_LIB=1') _ev_lib=1; break ;; esac
+		_ev_ln=$((_ev_ln + 1))
+		[ "$_ev_ln" -lt 8 ] || break
+	done 2>/dev/null < "$D/events.sh"
+	if [ "$_ev_lib" = 1 ]; then
+		EVENTS_LIB=1; . "$D/events.sh"; EVENTS_LIB=0
+		_ev_unread_v; ev_unread=$_eu_n
+	else
+		ev_unread=$(sh "$D/events.sh" unread 2>/dev/null)
+	fi
+fi
+case "$ev_unread" in ''|*[!0-9]*) ev_unread=0 ;; esac
+
+# Доп-выходы: сколько ВКЛЮЧЁННЫХ реально не везут свой трафик (`slots.sh state` — факты ядра,
+# без egress-проб). Шапка держит индикатор «выход не работает»: до этого включённый выход с
+# мёртвой несущей выглядел зелёным ВЕЗДЕ (реестр говорит on), а его сайты втихую ехали основным
+# туннелем — или, при fallback=direct, вообще напрямую мимо VPN. Считаем здесь по той же
+# причине, что и события: шапка и так поллит статус (10 с), отдельный round-trip дороже.
+
+# ГДЕ РОУТЕР СТОИТ ОТНОСИТЕЛЬНО ДОМА (дом / резерв / прямой режим) и вернётся ли. Вердикт — у СТОРОЖА
+# (`watchdog.sh standing`): правила возврата живут в его тике, и второго сравнения «текущее против
+# домашнего» здесь быть не должно — ровно такое сравнение в панели и называло резерв «домом».
+# ЗОВЁМ ТОЛЬКО ПО СТРОКЕ ВЕРБА В ФАЙЛЕ: старая копия сторожа аргументов не разбирает и на `standing`
+# прогнала бы ПОЛНЫЙ ТИК — перебор серверов и failover на каждом опросе шапки. Нет верба — поля
+# пустые (`back_in` = -1), и панель молчит, а не выдумывает. Это строка чужого stdout, а в JSON она уходит как есть:
+# перечисления — только из белого списка, имя (`back_to`) — через `jesc`.
+fo_st=""; fo_back=""; fo_to=""; fo_in=-1; fo_md=""; fo_why=""; fo_hw=""; fo_of=""; fo_ofa=""
+if [ -f "$D/watchdog.sh" ] && grep -q '^\[ "\$1" = standing \]' "$D/watchdog.sh"; then
+	while IFS='=' read -r k v; do
+		case "$k" in
+			standing) case "$v" in none|off|boot|direct|reserve|home|unset) fo_st=$v ;; esac ;;
+			back)     case "$v" in transport|server|none) fo_back=$v ;; esac ;;
+			back_to)  [ -n "$v" ] && fo_to=$(printf '%s' "$v" | jesc 64) || fo_to="" ;;
+			back_in)  case "$v" in -1) fo_in=-1 ;; ''|*[!0-9]*) ;; *) fo_in=$v ;; esac ;;
+			mode)     case "$v" in off|sticky|home) fo_md=$v ;; esac ;;
+			# …и ЧТО МЕШАЕТ ПОПЫТКЕ при обещанном возврате: wan|unhealthy (то же поле, другой вопрос).
+			# `noprog` — только в прямом режиме туннеля: программы активного протокола на роутере нет, сам не выйдет.
+			back_why) case "$v" in mode|noprog|pair|not_ready|blind|gone|no_orc|masque_opt_in|no_switch|wan|unhealthy|raising|switching|unwired|stuck) fo_why=$v ;; '') ;; *) fo_why=unknown ;; esac ;;
+			# Почему не вернётся домашний ПРОТОКОЛ при обещанном возврате сервера: набор тот же, что у
+			# back_why при back=none (стенд сверяет, что оба белых списка не разъехались).
+			home_why) case "$v" in mode|noprog|pair|not_ready|blind|gone|no_orc|masque_opt_in|no_switch) fo_hw=$v ;; '') ;; *) fo_hw=unknown ;; esac ;;
+			# «Куда уведёт падение» — имя транспорта; список тот же, что у SELECTABLE оркестратора.
+			back_on_fail) case "$v" in awg|xray|hy2|trusttunnel|masque|byedpi|zapret) fo_of=$v ;; esac ;;
+			# КОГДА случится переход по падению: сразу (режим «Выкл») или после перебора серверов.
+			back_on_fail_at) case "$v" in now|pool) fo_ofa=$v ;; esac ;;
+		esac
+	done <<EOF
+$(sh "$D/watchdog.sh" standing 2>/dev/null)
+EOF
+fi
+
+ex_on=0; ex_bad=0; ex_states=""; ex_paths=""; ex_dead=""; ex_paused=""; ex_unknown=""
+ex_kept=""; ex_kept_live=""; ex_kept_road_lost=""
+_ex_roads=""; _ex_roads_loaded=0
+if [ -f "$D/slots.sh" ] && [ -s "$DS/.slots" ]; then
+	if ! command -v slot_rows >/dev/null 2>&1 && [ -f "$D/daemon-lib.sh" ]; then . "$D/daemon-lib.sh"; fi
+	ex_states=$(sh "$D/slots.sh" state panel 2>/dev/null)   # id⇥state⇥path
+	# Reuse daemon-lib.sh::slot_rows (same owner as `slots.sh list-admitted off`) to avoid a second slots.sh child.
+	if command -v slot_rows >/dev/null 2>&1; then
+		ex_kept_rows=$(slot_rows off 2>/dev/null)
+	else
+		ex_kept_rows=$(sh "$D/slots.sh" list-admitted off 2>/dev/null)
+	fi
+	if [ "$voff" != 1 ] && [ -n "$ex_kept_rows" ] && [ -f "$D/road.sh" ]; then
+		case "
+$ex_kept_rows" in *"
+"[1-9]*) _ex_roads=$(sh "$D/road.sh" list 2>/dev/null) && _ex_roads_loaded=1 ;; esac
+	fi
+	_ex_parsed=$({
+		printf '__R__\n'
+		[ -n "$_ex_roads" ] && printf '%s\n' "$_ex_roads"
+		printf '__K__\n'
+		[ -n "$ex_kept_rows" ] && printf '%s\n' "$ex_kept_rows"
+		printf '__S__\n'
+		[ -n "$ex_states" ] && printf '%s\n' "$ex_states"
+	} | awk -F '\t' '
+		$0=="__R__" { sec="R"; next }
+		$0=="__K__" { sec="K"; next }
+		$0=="__S__" { sec="S"; next }
+		sec=="R" && NF==2 { road[$1]=$2; next }
+		sec=="K" && $1~/^([2-9]|1[0-3])$/ {
+			if (k != "") k = k ","; k = k $1; kmap[$1]=1
+			kn++; kid[kn]=$1; kt[kn]=$2; kc[kn]=$3
+			next
+		}
+		sec=="S" {
+			if ($1~/^([2-9]|1[0-3])$/) {
+				if (kmap[$1] && $2=="up" && $3=="self") { if (kl != "") kl = kl ","; kl = kl $1 }
+				if ($3~/^(main|direct|([2-9]|1[0-3]))$/) { if (ep != "") ep = ep ","; ep = ep "\"" $1 "\":\"" $3 "\"" }
+				if ($2=="dead") { if (ed != "") ed = ed ","; ed = ed $1 }
+				if ($2=="paused") { if (es != "") es = es ","; es = es $1 }
+				if ($2=="unknown") { if (eu != "") eu = eu ","; eu = eu $1 }
+			}
+			if ($2!="") { if (sts != "") sts = sts " "; sts = sts $2 }
+		}
+		END {
+			for (i=1; i<=kn; i++) {
+				via=road[kt[i] "/" kc[i]]
+				if (via!="" && !kmap[via]) { if (krl != "") krl = krl ","; krl = krl kid[i] }
+			}
+			printf "%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n", k, kl, krl, ep, ed, es, eu, sts
+		}')
+	{
+		IFS= read -r ex_kept
+		IFS= read -r ex_kept_live
+		IFS= read -r ex_kept_road_lost
+		IFS= read -r ex_paths
+		IFS= read -r ex_dead
+		IFS= read -r ex_paused
+		IFS= read -r ex_unknown
+		IFS= read -r _ex_sts
+	} <<EOF
+$_ex_parsed
+EOF
+	for st in $_ex_sts; do
+		case "$st" in
+			off) ;;
+			up|idle|paused|unknown) ex_on=$((ex_on+1)) ;;
+			# «НЕ РАБОТАЕТ» — ЭТО ДИАГНОЗ, а при выключенном человеком VPN опущенный выход
+			# НОРМА: с 02.09.2026 `off` гасит и несущие доп-выходов (иначе zapret-выход
+			# продолжал десинкать — замер на железе). Без этого гейта роутер, который человек
+			# сам же и выключил, показывал в шапке красную пилюлю «выход не работает» и звал
+			# чинить исправное. Флаг спрашиваем здесь, а не во фронте: своей арифметики у
+			# панели нет — она рисует то, что сказал роутер.
+			*) ex_on=$((ex_on+1)); [ "$voff" = 1 ] || ex_bad=$((ex_bad+1)) ;;
+		esac
+	done
+fi
+# The road owner reads destination rules and usable tables independently of the saved choice.
+road_id=""; road_nb=""; road_w=false; road_mq=false; road_up=true; road_configured=""
+if [ "$voff" = 0 ] && [ -f "$D/road.sh" ] &&
+	{ [ -s "$DS/.cfg-via" ] || { _st_rules_read || :; case "$_st_nl$_st_rules" in *"$_st_nl"[78][2-7]:*) true ;; *) false ;; esac; }; }; then
+	_rmp=$(sh "$D/road.sh" main-path "$t" "$cfg_file" 2>/dev/null)
+	while IFS= read -r _rml; do
+		case "$_rml" in [2-9]|1[0-3]) road_id=$_rml; break ;; esac
+	done <<EOF
+$_rmp
+EOF
+	if [ -s "$DS/.cfg-via" ] && [ -n "$cfg_file" ]; then
+		if [ "$_ex_roads_loaded" = 1 ]; then
+			case "$_st_nl$_ex_roads$_st_nl" in
+				*"$_st_nl$t/$cfg_file$_st_tab"*)
+					_rcg="$_st_nl$_ex_roads"; _rcg=${_rcg#*"$_st_nl$t/$cfg_file$_st_tab"}; _rcg=${_rcg%%"$_st_nl"*}
+					case "$_rcg" in [2-9]|1[0-3]) road_configured=$_rcg ;; esac ;;
+			esac
+		else
+			_rcg=$(sh "$D/road.sh" get "$t" "$cfg_file" 2>/dev/null)
+			while IFS= read -r _rcl; do
+				case "$_rcl" in [2-9]|1[0-3]) road_configured=$_rcl; break ;; esac
+			done <<EOF
+$_rcg
+EOF
+		fi
+	fi
+	if [ -z "$road_id" ] && [ -n "$road_configured" ]; then road_id=$road_configured; road_up=false; fi
+	if [ -n "$road_id" ] && [ -f "$D/slots.sh" ]; then
+		_rdl=$(sh "$D/slots.sh" show "$road_id" 2>/dev/null)
+		_rd_r=${_rdl#*"$_st_tab"}
+		if [ "$_rd_r" != "$_rdl" ]; then
+			road_nb=${_rd_r%%"$_st_tab"*}
+			case "$road_nb" in *[!A-Za-z0-9+/=]*) road_nb=$(printf '%s' "$road_nb" | tr -cd 'A-Za-z0-9+/=') ;; esac
+			_rd_r=${_rd_r#*"$_st_tab"}
+			[ "${_rd_r%%"$_st_tab"*}" != masque ] || road_mq=true
+			_rd_r=${_rd_r#*"$_st_tab"}
+			_rdc=${_rd_r%%"$_st_tab"*}
+		else
+			_rdc=""
+		fi
+		if [ "$road_mq" = true ]; then road_w=true
+		elif [ -n "$_rdc" ] && [ -f "$D/warp.sh" ] && sh "$D/warp.sh" list 2>/dev/null | cut -f1 | grep -qxF "$_rdc"; then road_w=true; fi
+	fi
+fi
+read -r soc tmin tcount thi tcrit <<EOF
+$(command -v router_thermal >/dev/null 2>&1 && router_thermal)
+EOF
+
+# The phone resource sheet shows uptime from the same status snapshot as its gauges.
+up=$(uptime_s)
+case "$up" in ''|999999999) up=null ;; esac
+vpn_action=null
+if [ -f "$D/panel-job-lib.sh" ]; then
+	. "$D/panel-job-lib.sh"
+	if ! command -v pid_runs >/dev/null 2>&1 && [ -f "$D/daemon-lib.sh" ]; then . "$D/daemon-lib.sh"; fi
+	if ! command -v lbl_commit_out_as >/dev/null 2>&1 && [ -f "$D/label-lib.sh" ]; then . "$D/label-lib.sh"; fi
+	vpn_action=$(pj_vpn_status "${QUERY_STRING#op=}") || vpn_action=null
+fi
+ks_j=''
+# A read that printed a part and failed is no answer either: the text's length says nothing, the reader itself does.
+_st_rules_read || :
+if [ "${_st_ks:-0}" = 1 ] || { command -v ks_present >/dev/null 2>&1 && ks_present "$DS" "$_st_rules"; }; then
+	ks_on=false; ks_act=false; ks_part=false; ks_dir=false
+	[ ! -f "$DS/.killswitch" ] || ks_on=true
+	if ks_mark_blocked 0x1 "$_st_rules"; then ks_act=true
+	elif ks_any_blocked "$_st_rules"; then ks_part=true
+	elif [ "$ks_on" = true ] && [ "$voff" = 0 ] && [ ! -f "$DS/.vpn-deactivated" ] && [ -f "$KS_DIRECT" ]; then ks_dir=true; fi
+	ks_j=$(printf ',"killswitch":%s,"killswitch_active":%s,"killswitch_partial":%s,"killswitch_direct":%s' "$ks_on" "$ks_act" "$ks_part" "$ks_dir")
+fi
+mod_j=',"mods_gen":0,"lang_en":true'
+_sm_gen=0; _sm_ids=""
+if [ -f "$D/modules-lib.sh" ]; then
+    . "$D/modules-lib.sh"
+    command -v mod_gen_read >/dev/null 2>&1 || mod_gen_read() {
+        MOD_GEN=$1
+        case "$MOD_GEN" in ''|*[!0-9]*|0?*) MOD_GEN=0 ;; esac
+    }
+    if command -v mod_snapshot_read >/dev/null 2>&1; then
+        mod_snapshot_read
+        _sm_gen=$MOD_SNAP_GEN; _sm_ids=$MOD_SNAP_IDS
+    else
+        read -r _sm_gen _sm_ids <<EOF
+$(mod_snapshot)
+EOF
+        if [ "$_sm_gen" != null ]; then mod_gen_read "$_sm_gen"; _sm_gen=$MOD_GEN; fi
+    fi
+    _sm_en=false
+    case " $_sm_ids " in *" lang-en "*) _sm_en=true ;; esac
+    [ "$_sm_gen" != null ] || _sm_en=null
+    _sm_mj=""
+    for _sm_m in $_sm_ids; do _sm_mj="$_sm_mj${_sm_mj:+,}\"$_sm_m\""; done
+    mod_j=$(printf ',"mods_gen":%s,"lang_en":%s,"mods":[%s]' "$_sm_gen" "$_sm_en" "$_sm_mj")
+fi
+# «Задачи»: how many and how many ended badly on their last run — the door of the router section shows it from this same
+# poll (a failed nightly task must be visible without opening the screen). Files only, no fork of tasks.sh: the registry gives
+# the count, the RAM history the last end; skips and a human's «stop» are not failures.
+tk_n=0; tk_bad=0
+if [ -f "$D/tasks.sh" ] && { [ ! -f "$D/modules-lib.sh" ] || { [ "$_sm_gen" != null ] && case " $_sm_ids " in *" mod-tasks "*) true ;; *) false ;; esac; } || { [ "$_sm_gen" = null ] && mod_code_installed mod-tasks; }; }; then
+_tk_tab=$(printf '\t')
+for _tkf in "$DS/tasks"/t*.task; do
+	[ -f "$_tkf" ] || continue
+	tk_n=$((tk_n+1)); _tki=${_tkf##*/}; _tki=${_tki%.task}
+	if [ -s "/tmp/enodia-tasks/$_tki.hist" ]; then
+		_tkl=""
+		while IFS= read -r _tkx || [ -n "$_tkx" ]; do _tkl=$_tkx; done 2>/dev/null < "/tmp/enodia-tasks/$_tki.hist"
+		_tkc="$_tkl$_tk_tab"
+		_tkc=${_tkc#*"$_tk_tab"}; _tkc=${_tkc#*"$_tk_tab"}; _tkc=${_tkc#*"$_tk_tab"}
+		_tkc=${_tkc#*"$_tk_tab"}; _tkc=${_tkc#*"$_tk_tab"}; _tks=${_tkc%%"$_tk_tab"*}
+		case "$_tks" in err|killed|cut|nodir) tk_bad=$((tk_bad+1)) ;; esac
+	fi
+done
+fi
+printf '{"transport":"%s","proto_label":"%s","config":"%s","config_file":"%s","sub_label":"%s","live":%s,"vpn_off":%s,"vpn_off_by":"%s","backend":%s,"carrier":"%s","standing":"%s","back":"%s","back_to":"%s","back_in":%s,"fo_mode":"%s","back_why":"%s","home_why":"%s","back_on_fail":"%s","back_on_fail_at":"%s","hs_age":%s,"ready":[%s],"installed":[%s],"configured":%s,"full_tunnel":%s,"support_active":%s,"events_unread":%s,"exits_on":%s,"exits_bad":%s,"exits_paths":{%s},"exits_dead":[%s],"exits_paused":[%s],"exits_unknown":[%s],"road":"%s","road_name_b64":"%s","road_warp":%s,"road_masque":%s,"road_up":%s,"road_configured":"%s","tasks_n":%s,"tasks_bad":%s,"model":"%s","fw":"%s","cpu_pct":%s,"uptime":%s,"temp":{"soc":%s,"min":%s,"count":%s,"hi":%s,"crit":%s},"ram_free":%s,"ram_total":%s,"disk_free":%s,"disk_total":%s,"disk_used":%s,"disk_used_pct":"%s","store_state":"%s","store_pct":%s,"store_free":%s,"store_total":%s,"ts":%s,"exits_kept":[%s],"exits_kept_live":[%s],"exits_kept_road_lost":[%s],"vpn_action":%s,"zapret_empty":%s%s}\n' \
+	"$t" "$label" "${cfg:-?}" "$cfg_file" "$sub_label" "${live:-0}" "$voff" "$voff_by" "${backend:-0}" "$wd_carrier" "$fo_st" "$fo_back" "$fo_to" "$fo_in" "$fo_md" "$fo_why" "$fo_hw" "$fo_of" "$fo_ofa" "${hs_age:--1}" "$rj" "$ij" "$tcfg" "$ft" "$sup" "$ev_unread" "$ex_on" "$ex_bad" "$ex_paths" "$ex_dead" "$ex_paused" "$ex_unknown" "$road_id" "$road_nb" "$road_w" "$road_mq" "$road_up" "$road_configured" "$tk_n" "$tk_bad" "$model" "$fw" "${cpu:-0}" "$up" "${soc:-0}" "${tmin:-0}" "${tcount:-0}" "${thi:-0}" "${tcrit:-0}" "${ramfree:-0}" "${ramtot:-0}" "${diskfree:-0}" "${disktot:-0}" "${diskused:-null}" "${diskpct:-?}" "$stst" "${storepct:-0}" "${storefree:-0}" "${storetot:-0}" "$now" "$ex_kept" "$ex_kept_live" "$ex_kept_road_lost" "$vpn_action" "$zapret_empty" "$ks_j$mod_j"
