@@ -38,6 +38,6 @@ description: >-
 
 Подробно — в разделе [Установка](../install.md).
 
-**Где купить (CN-версия):** [Xiaomi BE6500 Pro на Яндекс Маркете](https://market.yandex.ru/cc/BzSsvd){ rel="nofollow sponsored" target="_blank" } *(партнёрская ссылка)*.
+**Где купить (CN-версия):** [Xiaomi BE6500 Pro на Яндекс Маркете](https://market.yandex.ru/cc/BzSsvd){ rel="nofollow sponsored" target="_blank" }.
 
 Другие модели — в разделе [Роутеры](index.md).
