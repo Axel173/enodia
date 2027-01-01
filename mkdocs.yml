@@ -87,7 +87,9 @@ nav:
   - Роутеры:
       - Все модели: routers/index.md
       - Xiaomi BE3600: routers/be3600.md
+      - Xiaomi BE5000: routers/be5000.md
       - Xiaomi BE6500: routers/be6500.md
+      - Xiaomi BE6500 Pro: routers/be6500pro.md
       - Xiaomi BE7000: routers/be7000.md
       - Xiaomi BE10000: routers/be10000.md
       - Xiaomi AX3600: routers/ax3600.md
