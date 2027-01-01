@@ -77,6 +77,18 @@ access; a couple of minutes is usually enough.
 If the window title starts with **“Select”**, Windows has paused the program because of a mouse click inside the window.
 Press `Esc` and the installation continues.
 
+### SSH says “REMOTE HOST IDENTIFICATION HAS CHANGED”
+
+This is not a break-in: the SSH key of a Xiaomi router can change after a reboot, while the computer remembers the old one.
+Remove the old record and connect again:
+
+```
+ssh-keygen -R 192.168.31.1
+ssh root@192.168.31.1
+```
+
+If your router has another address, use that one. When asked whether to continue connecting, answer `yes`.
+
 ### I forgot the panel password or lost 2FA access
 
 - **Panel password** can be reset without losing any VPN settings: run the setup wizard (or `enodia-setup.bat cli`), or
