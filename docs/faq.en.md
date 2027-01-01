@@ -112,6 +112,28 @@ If your router has another address, use that one. When asked whether to continue
 
 ![Router → Space and drive screen: flash usage and offloading to storage](media/faq/disk-en.webp){ .clip loading=lazy }
 
+### “The storage is read-only or full”, although there is free space
+
+If several megabytes of flash are free, the firmware has most likely switched the internal memory to read-only by itself. This
+happens when a part of the flash can no longer be read. Check over SSH right after the error, without rebooting the router:
+
+```
+mount | grep ' /data '
+dmesg | grep -iE 'ecc|ubifs error' | tail
+```
+
+- `rw` in the brackets and no errors — the memory is writable and the cause is different: send the output to the chat.
+- `ro` in the brackets and lines with `ECC error` or `UBIFS error` — the router's flash memory is failing. A reboot may help,
+  but not for long.
+
+What you can do if the memory is failing:
+
+1. Write down your provider's connection details and the Wi-Fi settings: a reset erases them.
+2. Reset the router to factory settings and open SSH again.
+3. Before installing Enodia, run both commands again. If you now see `rw` and no errors, install it.
+
+A reset does not always help. If the errors come back, the memory is probably worn out or damaged: use the warranty.
+
 ### What does «Lite» leave out, and how do I add a component later?
 
 «Lite» includes the Core (Russian panel, basic lists, domain/group/device rules, watchdog, diagnostics, backups,
