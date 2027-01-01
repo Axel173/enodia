@@ -69,6 +69,14 @@ direct.
   accept the exception.
 - If the page looks broken or stuck after an update, reload bypassing cache (`Ctrl+Shift+R`).
 
+### The installer stopped at the line about paramiko
+
+This is not an error: the wizard is downloading the library it uses to talk to the router. The computer needs internet
+access; a couple of minutes is usually enough.
+
+If the window title starts with **“Select”**, Windows has paused the program because of a mouse click inside the window.
+Press `Esc` and the installation continues.
+
 ### I forgot the panel password or lost 2FA access
 
 - **Panel password** can be reset without losing any VPN settings: run the setup wizard (or `enodia-setup.bat cli`), or
@@ -327,7 +335,23 @@ The watchdog checks the tunnel every two minutes: it restarts it, switches to a 
 and direct fallback is not blocked, sends traffic direct. The home keeps its internet, and you can get email alerts
 («Panel» → «Notifications»).
 
+How the router moves to a backup server is set in “Connection” → “Mode & failover”:
+
+- **“Failover”** (default) — the router switches to a working server and stays on it;
+- **“Failover + failback”** — the router returns to the main server once it is back.
+
 ![Connection → Mode & failover screen: backup server failover and direct fallback](media/faq/failover-en.webp){ .clip loading=lazy }
+
+### Can the router change servers on a schedule, for example every night?
+
+It cannot rotate servers in turn, but it can pick the best one by itself at night:
+
+1. Open “Connection” → **“Server checks”** and find “Scheduled ranking”.
+2. Turn on “Check overnight”, then set the time and days.
+3. Under “After the check”, choose **“Activate the best”**.
+
+The router switches within the current protocol, and only when the gain is noticeable. This needs the “Auto-check, load balancing and rankings” component
+(“Router” → “Components”), which “Lite” does not include.
 
 ### How do I share logs when asking for help?
 
