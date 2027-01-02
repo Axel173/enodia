@@ -20,21 +20,34 @@ Tested and supported models are Xiaomi **BE3600**, **BE6500**, **BE7000**, **BE1
 details for each model are in [Routers](routers/index.md). If you have another OpenWrt-based stock Xiaomi router where
 SSH can be opened, Enodia will likely run on it too — a Diagnostics snapshot from the wizard helps check compatibility.
 
-### SSH won't open on the latest firmware — what should I do?
+### SSH won't open on the latest firmware — what should I do? { #ssh-closed }
 
 Newer Xiaomi firmware updates often patch the SSH unlock method used by the bundled `xmir-patcher`. If the wizard
 cannot open SSH:
 
 - avoid updating the firmware of a new router before installing Enodia;
-- try opening SSH with the upstream [xmir-patcher](https://github.com/openwrt-xiaomi/xmir-patcher) or
-  [xiaomi-rp01-root](https://github.com/perrywey/xiaomi-rp01-root#1-prerequisites) (useful on newer BE3600/BE6500
-  firmwares);
-- if that fails, downgrade the firmware to an earlier release (for example via MiWiFi Repair Tool) and run the setup
-  wizard again.
+- check the topic for your model on 4PDA (in Russian), where people write which firmware versions still open SSH and how:
+  [BE3600](https://4pda.to/forum/index.php?showtopic=1082660),
+  [BE3600 Pro](https://4pda.to/forum/index.php?showtopic=1096055),
+  [BE5000](https://4pda.to/forum/index.php?showtopic=1088946),
+  [BE6500](https://4pda.to/forum/index.php?showtopic=1092730),
+  [BE7000](https://4pda.to/forum/index.php?showtopic=1070166),
+  [BE10000](https://4pda.to/forum/index.php?showtopic=1059931),
+  [BE10000 Pro](https://4pda.to/forum/index.php?showtopic=1111865),
+  [AX3600](https://4pda.to/forum/index.php?showtopic=983152);
+- try the latest [xmir-patcher](https://github.com/openwrt-xiaomi/xmir-patcher). BE3600 Pro has its own guide,
+  [xiaomi-rp01-root](https://github.com/perrywey/xiaomi-rp01-root#1-prerequisites); users report it also worked on a
+  BE6500 with firmware 1.0.64;
+- if that fails, install an earlier firmware with Xiaomi's Windows utility
+  [MiWiFi Repair Tool](https://bigota.miwifi.com/xiaoqiang/tools/MIWIFIRepairTool.x86.zip). Use a firmware file only for your exact
+  model and region: a foreign one can brick the router.
+
+Once the `root` login works, return to the setup wizard, choose “Access is already open” at the Access step and enter
+the `root` password.
 
 ### What happens after a Xiaomi firmware update?
 
-A firmware update may close SSH access. Then run the setup wizard again — it opens access anew. Enodia's settings are
+A firmware update may close SSH access. Then run the setup wizard again — it opens access anew (if it cannot, see [SSH won't open](#ssh-closed)). Enodia's settings are
 kept apart from its code; before a firmware update, back them up in the panel just in case («Router» → «Settings
 backup»).
 

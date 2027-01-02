@@ -58,7 +58,7 @@ them by itself.
 Enodia needs SSH access as `root`. SSH availability depends on your router model and firmware version.
 
 1. Check the exact model, region and firmware version in the stock web interface. Look for your model’s thread on
-   4PDA. Search for `model version root SSH`, or use **Copy search query** in the wizard.
+   4PDA (links are in the [FAQ](faq.md#ssh-closed)). Search for `model version root SSH`, or use **Copy search query** in the wizard.
    You only need the model and firmware version for that search.
 2. Sometimes an older firmware has to be installed first. Use only firmware for your exact model and region: another one can
    brick the router. Then repeat the **Access** step in the wizard.

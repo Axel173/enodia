@@ -21,21 +21,34 @@ description: >-
 OpenWrt-основе и на ней открывается SSH, Enodia, скорее всего, заработает и там — по снимку «Диагностики» из мастера
 можно проверить совместимость.
 
-### Не открывается SSH на свежей прошивке — что делать?
+### Не открывается SSH на свежей прошивке — что делать? { #ssh-closed }
 
 Свежие обновления Xiaomi нередко закрывают способ открытия SSH, которым пользуется встроенный `xmir-patcher`. Если
 мастер не смог открыть SSH:
 
 - не обновляйте прошивку нового роутера до установки Enodia;
-- попробуйте открыть SSH через оригинальный [xmir-patcher](https://github.com/openwrt-xiaomi/xmir-patcher) или проект
-  [xiaomi-rp01-root](https://github.com/perrywey/xiaomi-rp01-root#1-prerequisites) (актуально для новых прошивок
-  BE3600/BE6500);
-- если не получилось — откатите прошивку на более раннюю версию (например, через MiWiFi Repair Tool) и запустите мастер
-  установки снова.
+- посмотрите тему своей модели на 4PDA, там пишут, на каких версиях прошивки SSH открывается и чем:
+  [BE3600](https://4pda.to/forum/index.php?showtopic=1082660),
+  [BE3600 Pro](https://4pda.to/forum/index.php?showtopic=1096055),
+  [BE5000](https://4pda.to/forum/index.php?showtopic=1088946),
+  [BE6500](https://4pda.to/forum/index.php?showtopic=1092730),
+  [BE7000](https://4pda.to/forum/index.php?showtopic=1070166),
+  [BE10000](https://4pda.to/forum/index.php?showtopic=1059931),
+  [BE10000 Pro](https://4pda.to/forum/index.php?showtopic=1111865),
+  [AX3600](https://4pda.to/forum/index.php?showtopic=983152);
+- попробуйте свежий [xmir-patcher](https://github.com/openwrt-xiaomi/xmir-patcher). Для BE3600 Pro есть отдельная
+  инструкция [xiaomi-rp01-root](https://github.com/perrywey/xiaomi-rp01-root#1-prerequisites); по отзывам, она помогла и
+  на BE6500 с прошивкой 1.0.64;
+- если не получилось, поставьте более раннюю прошивку утилитой Xiaomi для Windows
+  [MiWiFi Repair Tool](https://bigota.miwifi.com/xiaoqiang/tools/MIWIFIRepairTool.x86.zip). Берите файл прошивки только для своей
+  модели и своего региона: чужая может вывести роутер из строя.
+
+Когда вход под `root` заработает, вернитесь в мастер установки, выберите на шаге «Доступ» пункт «Доступ уже открыт» и
+введите пароль `root`.
 
 ### Что будет после обновления прошивки Xiaomi?
 
-Обновление прошивки может закрыть доступ по SSH. Тогда запустите мастер установки ещё раз — он откроет доступ заново.
+Обновление прошивки может закрыть доступ по SSH. Тогда запустите мастер установки ещё раз — он откроет доступ заново (если не вышло, см. [«Не открывается SSH»](#ssh-closed)).
 Настройки Enodia лежат отдельно от кода; перед обновлением прошивки на всякий случай сохраните их в панели
 («Роутер» → «Бэкап настроек»).
 
