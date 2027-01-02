@@ -38,6 +38,9 @@ cannot open SSH:
 - try the latest [xmir-patcher](https://github.com/openwrt-xiaomi/xmir-patcher). BE3600 Pro has its own guide,
   [xiaomi-rp01-root](https://github.com/perrywey/xiaomi-rp01-root#1-prerequisites); users report it also worked on a
   BE6500 with firmware 1.0.64;
+- for BE7000, users report that SSH opens on 1.1.7, and that the same guide,
+  [xiaomi-rp01-root](https://github.com/perrywey/xiaomi-rp01-root#en), worked on 1.1.38 (Chinese version). We do not know
+  a working method for 1.1.41 yet — you need an earlier firmware;
 - if that fails, install an earlier firmware with Xiaomi's Windows utility
   [MiWiFi Repair Tool](https://bigota.miwifi.com/xiaoqiang/tools/MIWIFIRepairTool.x86.zip). Use a firmware file only for your exact
   model and region: a foreign one can brick the router.
@@ -73,6 +76,21 @@ reliable. More — [Protocols](protocols.md).
 A VPN on the router works for every device at once — a TV, a console, a smart speaker — where a VPN app cannot be
 installed. Nobody has to toggle it by hand: selected traffic goes through the tunnel automatically, everything else goes
 direct.
+
+### Will the VPN work if the router is in access point mode? { #access-point }
+
+No. In access point mode devices reach the internet through the main router, such as your ISP's gateway, and Enodia does
+not see their traffic.
+
+Switch the Xiaomi to its normal router mode with automatic addressing (DHCP) and connect its WAN port to the gateway. You
+do not need PPPoE on the Xiaomi, and the gateway can stay as it is. Keep the same Wi-Fi name and password and your devices
+will reconnect by themselves, but their home network addresses will change.
+
+### How do I install Enodia in a mesh network? { #mesh }
+
+Install it on the main router, the one connected to your ISP. The other nodes pass their traffic through it, so the rules
+should apply to devices connected to them too. You do not need Enodia on the nodes. We have not tested individual mesh
+sets: if the VPN does not work on a node, tell us in the chat.
 
 ### The `:8088` panel won't open, or the browser warns about HTTPS
 
@@ -195,6 +213,20 @@ Geo categories, rule groups and custom domains are only needed for custom scenar
 
 ![Routing screen: common list, adding rules and categories](media/faq/routing-en.webp){ .clip loading=lazy }
 
+### A site goes through the VPN because of a ready-made list — how do I exclude it? { #list-exclude }
+
+Add a **“bypass VPN”** rule for the domain in «Routing»: it takes priority over the lists. This is the most reliable way,
+because a site can end up in the VPN without being on the list itself. Duolingo, for example, is not in the social networks
+group, but it shares some Amazon and Akamai addresses with sites that are.
+
+If the site is on the list and the list comes from `iplist.opencck.org`, you can put the exclusion right in the source link.
+Version 2.0 does not accept square brackets there: write `%5B` instead of `[` and `%5D` instead of `]`. For example, social
+networks without Facebook:
+
+```
+https://iplist.opencck.org/?format=text&data=cidr4&group=socials&exclude%5Bsite%5D=facebook.com
+```
+
 ### How do I route YouTube separately (via WARP, Zapret or ByeDPI) and the rest via VPN?
 
 Raise a second path in «Connection» → «Additional exits», then point the desired category or domain group to that exit
@@ -288,6 +320,15 @@ working. You can also export a file in the AmneziaVPN app and add it as a regula
 
 ![Connection → Subscriptions screen: adding a subscription URL and picking Happ](media/faq/subs-en.webp){ .clip loading=lazy }
 
+### A Happ subscription can't be added or updated { #sub-happ }
+
+When the router presents itself as the `Happ` app, the provider may send complex profiles made for that app instead of
+plain links, and the router will not accept all of them. One such error says that geo files are needed; you do not have to
+add them by hand.
+
+Add the subscription in «Connection» → «Subscriptions» and choose **“Enodia”** under **“Present itself as”**: the provider
+may then send plain links. If you get a placeholder instead of servers, choose `Happ`.
+
 ### Why connect to a server through WARP?
 
 If your ISP blocks the VPN server's address, try connecting to the server through another exit, such as WARP.
@@ -301,6 +342,24 @@ For other options, see [WARP over MASQUE](protocols.md#masque) and [free connect
 
 One WARP key can only be active in one place at a time — the same config cannot be used as both the main VPN and an
 additional exit. Register a separate WARP config with one button if you need two independent WARP paths.
+
+### WARP can't be created: Cloudflare did not respond { #warp-register }
+
+The router registers WARP at `api.cloudflareclient.com`, directly first and then through a working VPN. The error means
+that the address did not respond. Try these in order:
+
+1. Turn on the VPN with any working server and try again. Only the registration goes through the VPN; the router measures
+   the speed of WARP addresses directly.
+2. Route `api.cloudflareclient.com` to an additional exit with Zapret or ByeDPI and try again. Users report that this helps.
+3. Upload a ready-made WARP config as a regular AmneziaWG server.
+
+### Why won't “Fastest” WARP start on a router with 256 MB of RAM? { #warp-memory }
+
+Comparing speeds needs about 80 MB of free RAM, and models such as the BE3600 usually have less. The router checks its
+memory first and refuses so that it does not freeze.
+
+Choose **“First available”**: it needs less, about 60 MB. To free memory, turn off what you do not use in «Router» →
+«Firmware services». If there is still not enough, upload a ready-made WARP config.
 
 ### Where do I enter a WARP+ key?
 
@@ -429,6 +488,9 @@ enables the chosen one with automatic rollback protection.
 Open “Network” → “DNS for specific sites”. Add a list of names and pick a DNS server for it. You can enter Cyrillic names.
 Enter a name in the check field to see which rule applies.
 
+Masks such as `*` and `*.ru` do not work here. To change DNS for all sites, open «Network» → «Encrypted DNS» and choose
+another resolver or «Custom resolver». Your own resolver must support encryption: you cannot enter a plain DNS server there.
+
 ### Should I enable ad blocking on the router?
 
 In «Network» → «Blocking» you can enable ad and tracker lists for the whole home network. Keep in mind that large lists
@@ -469,6 +531,8 @@ Use «Router» → «Removal» or run the setup wizard and choose «Remove from 
 keeping settings or remove the whole system back to stock. Full removal runs in two stages: VPN rules and services come
 down first, and files are deleted only after confirming the panel stopped — if something fails earlier, the panel stays
 working so you can retry. Details — [Removing](install.md#removing).
+
+You do not need to reset the router to factory settings for this.
 
 ### Where do I ask?
 
